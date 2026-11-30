@@ -132,7 +132,7 @@ export const Input_Template_DirectOutput: FlowNodeInputItemType = {
   label: i18nT('app:direct_output'),
   description: i18nT('app:direct_output_desc'),
   toolDescription:
-    'Output mode hook. true = send this workflow final answer to the user verbatim as the complete reply and end the loop (use ONLY for finished-product outputs, e.g. a pre-built workflow formatted reply). false/omit = result returns to you for integration (default).'
+    'Output mode hook. true = stream this workflow final answer to the user verbatim as a finished-product segment (use ONLY for finished-product outputs, e.g. a pre-built workflow formatted reply). The loop continues: after the call, decide whether the task is complete; if not, keep calling tools or add a closing remark. Never repeat or summarize the segment. false/omit = result returns to you for integration (default).'
 };
 
 export const Input_Template_VisibleToMain: FlowNodeInputItemType = {

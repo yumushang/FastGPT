@@ -111,19 +111,22 @@ beforeEach(() => {
 });
 
 describe('runToolCall directOutput hook (read at call time)', () => {
-  it('LLM arg true terminates loop and promotes response; passes pool/model down', async () => {
+  it('LLM arg true promotes segment without stopping; passes pool/model down', async () => {
     const props = buildProps(false);
     await runToolCall(props);
     const res = await callTool({ directOutput: true });
 
-    expect(res.stop).toBe(true);
+    expect(res.stop).toBeFalsy();
     expect(res.terminalResponse).toBe('工具输出');
     expect(workflowCaptured[0].parentToolNodes).toEqual([poolTool]);
     expect(workflowCaptured[0].parentToolModel).toBe('m');
     expect(props.runtimeNodes[0].inputs.find((i: any) => i.key === 'directOutput').value).toBe(
       true
     );
-    expect(props.workflowStreamResponse).not.toHaveBeenCalled();
+    const fast = props.workflowStreamResponse.mock.calls.filter(
+      ([e]: any) => e.event === 'fastAnswer'
+    );
+    expect(fast).toHaveLength(1);
   });
 
   it('omitted arg with node default false stays in summary mode', async () => {
@@ -196,7 +199,7 @@ describe('runToolCall interactive resume restores LLM params', () => {
     expect(workflowCaptured[0].parentToolNodes).toEqual([poolTool]);
     expect(workflowCaptured[0].lastInteractive).toBeTruthy();
     expect(res.terminalResponse).toBe('工具输出');
-    expect(res.stop).toBe(true);
+    expect(res.stop).toBeFalsy();
   });
 });
 
@@ -225,17 +228,20 @@ describe('directOutput keeps child streaming; tracker dedups parent push', () =>
     expect(workflowCaptured[0].stream).toBe(true);
     expect(workflowCaptured[0].workflowStreamResponse).toBe(props.workflowStreamResponse);
     expect(res.terminalResponse).toBe('工具输出');
-    expect(res.terminalResponseStreamed).toBeFalsy();
-    expect(res.stop).toBe(true);
+    expect(res.stop).toBeFalsy();
   });
 
-  it('child streaming during run marks terminalResponseStreamed', async () => {
+  it('child streaming during run: no duplicate push', async () => {
     const props = buildProps(false, true);
     props.simulateStream = true;
     props.streamTracker = { count: 0 };
     await runToolCall(props);
     const res = await callTool({ directOutput: true });
-    expect(res.terminalResponseStreamed).toBe(true);
+    const fast = props.workflowStreamResponse.mock.calls.filter(
+      ([e]: any) => e.event === 'fastAnswer'
+    );
+    expect(fast).toHaveLength(0);
+    expect(props.streamTracker.count).toBe(1);
     expect(res.terminalResponse).toBe('工具输出');
   });
 
@@ -274,12 +280,76 @@ describe('directOutput keeps child streaming; tracker dedups parent push', () =>
     expect(res.terminalResponse).toBe('工具输出');
   });
 
-  it('resume streaming marks terminalResponseStreamed', async () => {
+  it('resume streaming: no duplicate push', async () => {
     const props = buildProps(false, true);
     props.simulateStream = true;
     props.streamTracker = { count: 0 };
     await runToolCall(props);
-    const res = await resumeCall('{"directOutput":true}');
-    expect(res.terminalResponseStreamed).toBe(true);
+    await resumeCall('{"directOutput":true}');
+    const fast = props.workflowStreamResponse.mock.calls.filter(
+      ([e]: any) => e.event === 'fastAnswer'
+    );
+    expect(fast).toHaveLength(0);
+    expect(props.streamTracker.count).toBe(1);
+  });
+});
+
+describe('directOutput multi-segment continuation', () => {
+  it('two unstreamed segments push in call order', async () => {
+    const props = buildProps(false, true);
+    props.streamTracker = { count: 0 };
+    await runToolCall(props);
+    workflowResponse = { toolResponses: '段A' };
+    const r1 = await callTool({ directOutput: true });
+    workflowResponse = { toolResponses: '段B' };
+    const r2 = await callTool({ directOutput: true });
+    const fast = props.workflowStreamResponse.mock.calls
+      .filter(([e]: any) => e.event === 'fastAnswer')
+      .map(([e]: any) => e.data.choices[0].delta.content);
+    expect(fast).toEqual(['段A', '段B']);
+    expect(props.streamTracker.count).toBe(2);
+    expect(r1.stop).toBeFalsy();
+    expect(r2.stop).toBeFalsy();
+  });
+
+  it('forbidStream child (empty assistantResponses) injects segment into history', async () => {
+    const props = buildProps(false, true);
+    await runToolCall(props);
+    workflowResponse = { assistantResponses: [], toolResponses: '段F' };
+    const res = await callTool({ directOutput: true });
+    expect(
+      res.assistantMessages.some((m: any) => m.role === 'assistant' && m.content === '段F')
+    ).toBe(true);
+  });
+
+  it('child history with text: no injection duplicate', async () => {
+    const props = buildProps(false, true);
+    await runToolCall(props);
+    workflowResponse = {
+      assistantResponses: [{ text: { content: '子正文' } }],
+      toolResponses: '子正文'
+    };
+    const res = await callTool({ directOutput: true });
+    const texts = res.assistantMessages
+      .filter((m: any) => m.role === 'assistant')
+      .map((m: any) => m.content);
+    expect(texts).toEqual(['子正文']);
+  });
+
+  it('global non-stream: no push, terminal still promoted', async () => {
+    const props = buildProps(false, false);
+    props.workflowStreamResponse = undefined;
+    await runToolCall(props);
+    const res = await callTool({ directOutput: true });
+    expect(res.terminalResponse).toBe('工具输出');
+    expect(res.stop).toBeFalsy();
+  });
+
+  it('stopTool still stops the loop', async () => {
+    const props = buildProps(false, true);
+    await runToolCall(props);
+    workflowResponse = { flowResponses: [{ toolStop: true }] };
+    const res = await callTool({});
+    expect(res.stop).toBe(true);
   });
 });

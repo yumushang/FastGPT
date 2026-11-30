@@ -304,20 +304,17 @@ describe('dispatchRunTools subAgent branch', () => {
     expect(res.data.answerText).toBe('子终答');
   });
 
-  it('promotes terminalResponse to final reply with fastAnswer', async () => {
+  it('terminalResponse promotes answerText; history keeps preview; no push at this layer', async () => {
     scripted = { terminalResponse: '成品原文' };
     const props = subProps();
     const res: any = await dispatchRunTools(props as any);
     expect(res.data.answerText).toBe('成品原文');
     expect(res.toolResponses).toBe('成品原文');
-    expect(res.assistantResponses).toEqual([{ text: { content: '成品原文' } }]);
-    expect(props.workflowStreamResponse).toHaveBeenCalledWith(
-      expect.objectContaining({ event: 'fastAnswer' })
-    );
+    expect(res.assistantResponses).toEqual([{ text: { content: '子终答' } }]);
     const fastCalls = props.workflowStreamResponse.mock.calls.filter(
       ([e]: any) => e.event === 'fastAnswer'
     );
-    expect(fastCalls).toHaveLength(1);
+    expect(fastCalls).toHaveLength(0);
   });
 
   it('no terminalResponse: no fastAnswer push', async () => {
@@ -329,15 +326,20 @@ describe('dispatchRunTools subAgent branch', () => {
     expect(fastCalls).toHaveLength(0);
   });
 
-  it('terminalResponse already streamed by child: no duplicate fastAnswer', async () => {
-    scripted = { terminalResponse: '成品原文', terminalResponseStreamed: true };
-    const props = subProps();
+  it('silent sub (isResponseAnswerText=false): assistantResponses undefined gate kept', async () => {
+    scripted = { terminalResponse: '成品原文' };
+    const props = subProps({
+      params: {
+        model: 'm',
+        systemPrompt: '',
+        userChatInput: '任务',
+        history: 0,
+        isResponseAnswerText: false
+      }
+    });
     const res: any = await dispatchRunTools(props as any);
     expect(res.data.answerText).toBe('成品原文');
-    const fastCalls = props.workflowStreamResponse.mock.calls.filter(
-      ([e]: any) => e.event === 'fastAnswer'
-    );
-    expect(fastCalls).toHaveLength(0);
+    expect(res.assistantResponses).toBeUndefined();
   });
 });
 

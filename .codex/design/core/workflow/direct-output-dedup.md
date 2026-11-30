@@ -50,3 +50,27 @@ index.ts 补推条件改为 `terminalResponse && !terminalResponseStreamed`。
 嵌套天然成立：孙级流式计入共享 tracker，子层 delta>0 → 子层补推跳过与否由其父层 delta 决定，逐层唯一。
 pluginOutput 不推 SSE（父补推为唯一输出，不计数）；runApp 自动换行不计数（避免误判）。
 验证：单测 177/177（fix24 静默断言改为流式透传+tracker 标记）；E2E 3/3（子流式 fastAnswer 携带正文且全文仅一份、嵌套孙级流式仅一份）。
+
+## fix29（2026-11-30）：直出多段续跑，不终止循环
+
+需求：主节点依次调用多个直出子应用；原 stop=toolStop||isTerminal 使第一段后循环终止、
+terminalResponse last-wins 丢段。定稿：直出=段落原文流式+空行分隔；循环继续由模型判断任务
+是否结束；并行批批内串行（执行层本串行）；历史=live。
+
+改动：
+- agentCall：terminalResponse 累积（\n\n 拼接）；resume 种子写入循环变量；直出段清零
+  consecutiveRequestToolTimes（防 >5 墙）；删 terminalResponseStreamed 全链路。
+- toolCall canvas/resume：stop 仅 toolStop；per-call 补推（isTerminal && !childStreamed，
+  不受 isResponseAnswerText 门控）+ tracker count++；forbidStream 子历史无正文时注入
+  assistant 段（守卫=无正文，非 !childStreamed）。
+- index.ts：删层末补推；assistantResponses 仅删 terminalResponse 特判、保留
+  isResponseAnswerText/useAgentPlan 门控（silent sub 靠 answerText 兜底进父历史）。
+- answer.ts 前缀 \n→\n\n（空行分隔；runApp 自动 \n 叠加为三换行，渲染折叠为一个空行）。
+- 提示词/i18n/catalog：删 "end the loop"，改"调用后判断任务是否完成，未完成继续调工具或收尾，勿复述段落"。
+
+验证：单测 189/189（含 agentCall.directOutput 5 例、answer 前缀 2 例、stopTool 回归、
+嵌套混合/全局非流式/注入/顺序补推）；E2E 10/10（跨轮顺序+空行+历史一致、并行批串行、
+forbidStream 历史注入、挂起 resume、7 轮长链 tool_choice 恒 auto、嵌套唯一）。
+环境注记：GeoLite2-City.mmdb 曾缺失致 init-geo 失败与 geo 单测 20 失败（环境非代码），
+已从 P3TERX/GeoLite.mmdb download 分支恢复；chatTest 不落历史，历史断言须用
+/api/v2/chat/completions(stream:true，纯 data 无 event 行) + POST getRecords_v2。

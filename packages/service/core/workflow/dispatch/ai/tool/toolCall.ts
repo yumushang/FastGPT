@@ -85,7 +85,6 @@ type ResponseType = {
   finish_reason: CompletionFinishReason;
   toolWorkflowInteractiveResponse?: ToolCallChildrenInteractive;
   terminalResponse?: string;
-  terminalResponseStreamed?: boolean;
 };
 
 export const runToolCall = async (props: DispatchToolModuleProps): Promise<ResponseType> => {
@@ -232,8 +231,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     finish_reason,
     error,
     requestIds,
-    terminalResponse,
-    terminalResponseStreamed
+    terminalResponse
   } = await runAgentCall({
     maxRunAgentTimes: 50,
     body: {
@@ -335,8 +333,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
         usages = [],
         interactive,
         stop,
-        terminalResponse,
-        terminalResponseStreamed
+        terminalResponse
       } = await (async () => {
         // 拦截 plan 控制工具调用
         if (isPlanToolName(call.function?.name)) {
@@ -529,23 +526,40 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
           // 直接输出钩子：调用时读取覆写后的参数，成品答复终止循环并原样提升
           const isTerminal = directOutput && !toolRunResponse.workflowInteractiveResponse;
 
+          // 直出段：子未流式时本层立即补推（顺序正确；不受 isResponseAnswerText 门控）
+          if (isTerminal && !childStreamed) {
+            workflowStreamResponse?.({
+              event: SseResponseEventEnum.fastAnswer,
+              data: textAdaptGptResponse({ text: stringToolResponse })
+            });
+            if (workflowStreamResponse && workflowProps.streamTracker)
+              workflowProps.streamTracker.count++;
+          }
+          const childAssistantMessages = chats2GPTMessages({
+            messages: [
+              {
+                obj: ChatRoleEnum.AI,
+                value: toolRunResponse.assistantResponses
+              }
+            ],
+            reserveId: false
+          });
+          // forbidStream 子应用历史无段落：注入一条 assistant 正文保证历史=live
+          if (
+            isTerminal &&
+            !childAssistantMessages.some((m) => m.role === 'assistant' && m.content)
+          ) {
+            childAssistantMessages.push({ role: 'assistant', content: stringToolResponse });
+          }
+
           return {
             response: stringToolResponse,
             flowResponse: toolRunResponse,
-            assistantMessages: chats2GPTMessages({
-              messages: [
-                {
-                  obj: ChatRoleEnum.AI,
-                  value: toolRunResponse.assistantResponses
-                }
-              ],
-              reserveId: false
-            }),
+            assistantMessages: childAssistantMessages,
             usages: toolRunResponse.flowUsages,
             interactive: toolRunResponse.workflowInteractiveResponse,
-            stop: toolRunResponse.flowResponses?.some((item) => item.toolStop) || isTerminal,
-            terminalResponse: isTerminal ? stringToolResponse : undefined,
-            terminalResponseStreamed: isTerminal && childStreamed
+            stop: toolRunResponse.flowResponses?.some((item) => item.toolStop),
+            terminalResponse: isTerminal ? stringToolResponse : undefined
           };
         }
       })();
@@ -579,8 +593,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
         usages,
         interactive,
         stop,
-        terminalResponse,
-        terminalResponseStreamed
+        terminalResponse
       };
     },
     handleInteractiveTool: async ({ childrenResponse, toolParams }) => {
@@ -662,6 +675,17 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       const childStreamed = (workflowProps.streamTracker?.count ?? 0) > streamCountBefore;
       // console.dir(runtimeEdges, { depth: null });
       const stringToolResponse = formatToolResponse(toolRunResponse.toolResponses);
+      const isTerminal = directOutput && !toolRunResponse.workflowInteractiveResponse;
+
+      // 直出段：子未流式时本层立即补推（顺序正确；不受 isResponseAnswerText 门控）
+      if (isTerminal && !childStreamed) {
+        workflowStreamResponse?.({
+          event: SseResponseEventEnum.fastAnswer,
+          data: textAdaptGptResponse({ text: stringToolResponse })
+        });
+        if (workflowStreamResponse && workflowProps.streamTracker)
+          workflowProps.streamTracker.count++;
+      }
 
       if (isResponseAnswerText) {
         workflowStreamResponse?.({
@@ -690,16 +714,18 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
         reserveId: false
       });
 
-      const isTerminal = directOutput && !toolRunResponse.workflowInteractiveResponse;
+      // forbidStream 子应用历史无段落：注入一条 assistant 正文保证历史=live
+      if (isTerminal && !assistantMessages.some((m) => m.role === 'assistant' && m.content)) {
+        assistantMessages.push({ role: 'assistant', content: stringToolResponse });
+      }
 
       return {
         response: stringToolResponse,
         assistantMessages,
         usages: toolRunResponse.flowUsages,
         interactive: toolRunResponse.workflowInteractiveResponse,
-        stop: toolRunResponse.flowResponses?.some((item) => item.toolStop) || isTerminal,
-        terminalResponse: isTerminal ? stringToolResponse : undefined,
-        terminalResponseStreamed: isTerminal && childStreamed
+        stop: toolRunResponse.flowResponses?.some((item) => item.toolStop),
+        terminalResponse: isTerminal ? stringToolResponse : undefined
       };
     }
   });
@@ -728,7 +754,6 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     assistantResponses: finalAssistantResponses,
     finish_reason,
     toolWorkflowInteractiveResponse: interactiveResponse,
-    terminalResponse,
-    terminalResponseStreamed
+    terminalResponse
   };
 };

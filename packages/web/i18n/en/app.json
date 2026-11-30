@@ -487,7 +487,7 @@
   "tool_pool_mode": "Tool pool mode",
   "tool_pool_mode_desc": "When enabled, this node's model only sees sub-agent tools directly; other tools are injected into the prompt as a name catalog, and the model assigns them via whitelist when delegating. Requires at least one connected sub-agent node.",
   "direct_output": "Direct output",
-  "direct_output_desc": "Output hook: when the caller declares true, this tool's answer is returned to the user verbatim as the final reply and the loop ends immediately (no summarization). For finished-product workflows. Default false (result returns to the main agent for integration).",
+  "direct_output_desc": "Output hook: when the caller declares true, this tool's answer streams to the user verbatim as a finished-product segment (no summarization); after the call the model decides whether the task is complete and may keep calling tools or add a closing remark. For finished-product workflows. Default false (result returns to the main agent for integration).",
   "visible_to_main": "Visible to main node",
   "visible_to_main_desc": "In tool pool mode, when enabled this tool stays in the main node model's tool list and can be called directly (combine with the direct-output hook for finished products); when disabled it only appears in the pool catalog and is used via sub-agent whitelists.",
   "use_user_confirm": "User confirmation",

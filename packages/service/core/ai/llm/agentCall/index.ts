@@ -68,7 +68,6 @@ type RunAgentCallProps = {
     interactive?: WorkflowInteractiveResponseType;
     stop?: boolean;
     terminalResponse?: string;
-    terminalResponseStreamed?: boolean;
   }>;
   // 处理工具响应
   handleToolResponse: (e: {
@@ -81,7 +80,6 @@ type RunAgentCallProps = {
     interactive?: WorkflowInteractiveResponseType;
     stop?: boolean;
     terminalResponse?: string;
-    terminalResponseStreamed?: boolean;
   }>;
 } & ResponseEvents;
 
@@ -92,7 +90,6 @@ type RunAgentResponse = {
   assistantMessages: ChatCompletionMessageParam[]; // Step assistant response messages
   interactiveResponse?: ToolCallChildrenInteractive;
   terminalResponse?: string;
-  terminalResponseStreamed?: boolean;
 
   // Usage
   model: string;
@@ -177,7 +174,6 @@ export const runAgentCall = async ({
   let finish_reason: CompletionFinishReason | undefined;
   let requestError: any;
   let terminalResponse: string | undefined;
-  let terminalResponseStreamed = false;
   const childrenUsages: ChatNodeUsageType[] = [];
 
   // 处理 tool 里的交互
@@ -188,8 +184,7 @@ export const runAgentCall = async ({
       usages,
       interactive,
       stop,
-      terminalResponse: resumeTerminalResponse,
-      terminalResponseStreamed: resumeTerminalStreamed
+      terminalResponse: resumeTerminalResponse
     } = await handleInteractiveTool(childrenInteractiveParams);
 
     // 将 requestMessages 复原成上一轮中断时的内容，并附上 tool response
@@ -236,12 +231,14 @@ export const runAgentCall = async ({
         assistantMessages,
         interactiveResponse,
         terminalResponse: resumeTerminalResponse,
-        terminalResponseStreamed: resumeTerminalStreamed,
         finish_reason: 'stop'
       };
     }
 
-    // 正常完成该工具的响应，继续进行工具调用
+    // 正常完成该工具的响应，继续进行工具调用；resume 续跑不丢挂起前已产生的直出段
+    if (resumeTerminalResponse !== undefined) {
+      terminalResponse = resumeTerminalResponse;
+    }
   }
 
   // 自循环运行
@@ -377,15 +374,18 @@ export const runAgentCall = async ({
         usages: toolUsages,
         interactive,
         stop,
-        terminalResponse: toolTerminalResponse,
-        terminalResponseStreamed: toolTerminalStreamed
+        terminalResponse: toolTerminalResponse
       } = await handleToolResponse({
         call: tool,
         messages: cloneRequestMessages
       });
       if (toolTerminalResponse !== undefined) {
-        terminalResponse = toolTerminalResponse;
-        terminalResponseStreamed = !!toolTerminalStreamed;
+        terminalResponse =
+          terminalResponse !== undefined
+            ? `${terminalResponse}\n\n${toolTerminalResponse}`
+            : toolTerminalResponse;
+        // 直出段视同用户可见正文，防长链撞 >5 连续工具轮墙
+        consecutiveRequestToolTimes = 0;
       }
       childrenUsages.push(...toolUsages);
       usagePush(toolUsages);
@@ -465,7 +465,6 @@ export const runAgentCall = async ({
     assistantMessages,
     interactiveResponse,
     terminalResponse,
-    terminalResponseStreamed,
     finish_reason
   };
 };
