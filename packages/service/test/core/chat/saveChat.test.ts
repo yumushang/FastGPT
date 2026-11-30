@@ -358,6 +358,63 @@ describe('pushChatRecords', () => {
       expect(logs[0].totalPoints).toBe(15);
     });
 
+    it('should persist childVariables and keep them when later rounds omit the field', async () => {
+      const ids = { appId: testAppId, teamId: testTeamId, tmbId: testTmbId };
+      const props1 = createMockProps(
+        {
+          chatId: 'child-vars-chat',
+          childVariables: { 'child-app': { currentCity: '连云港市' } }
+        },
+        ids
+      );
+      await pushChatRecords(props1);
+      const chat1 = await MongoChat.findOne({ appId: testAppId, chatId: 'child-vars-chat' });
+      expect(chat1?.childVariables).toEqual({ 'child-app': { currentCity: '连云港市' } });
+
+      const props2 = createMockProps({ chatId: 'child-vars-chat' }, ids);
+      await pushChatRecords(props2);
+      const chat2 = await MongoChat.findOne({ appId: testAppId, chatId: 'child-vars-chat' });
+      expect(chat2?.childVariables).toEqual({ 'child-app': { currentCity: '连云港市' } });
+    });
+
+    it('should read childVariables by child app namespace', async () => {
+      const { getChatChildVariables } = await import('@fastgpt/service/core/chat/controller');
+      const ids = { appId: testAppId, teamId: testTeamId, tmbId: testTmbId };
+      await pushChatRecords(
+        createMockProps(
+          {
+            chatId: 'child-vars-read',
+            childVariables: {
+              'child-a': { currentCity: 'A市' },
+              'child-b': { jgName: 'B机构' }
+            }
+          },
+          ids
+        )
+      );
+      expect(
+        await getChatChildVariables({
+          appId: testAppId,
+          chatId: 'child-vars-read',
+          childAppId: 'child-a'
+        })
+      ).toEqual({ currentCity: 'A市' });
+      expect(
+        await getChatChildVariables({
+          appId: testAppId,
+          chatId: 'child-vars-read',
+          childAppId: 'missing'
+        })
+      ).toEqual({});
+      expect(
+        await getChatChildVariables({
+          appId: testAppId,
+          chatId: 'no-such-chat',
+          childAppId: 'child-a'
+        })
+      ).toEqual({});
+    });
+
     it('should merge metadata from existing chat', async () => {
       const props1 = createMockProps(
         {

@@ -187,6 +187,10 @@ export const DispatchNodeResponseSchema = z
     nodeInputs: z.record(z.string(), z.any()).optional().meta({ description: '节点输入' }),
     nodeOutputs: z.record(z.string(), z.any()).optional().meta({ description: '节点输出' }),
     mergeSignId: z.string().optional().meta({ description: '合并签名 ID' }),
+    childVariables: z
+      .record(z.string(), z.record(z.string(), z.any()))
+      .optional()
+      .meta({ description: '工具调用子应用会话级保留的变量增量' }),
 
     // bill
     tokens: z.number().optional().meta({ description: '总 token' }),

@@ -12,6 +12,23 @@ import { getLogger, LogCategories } from '../../common/logger';
 
 const logger = getLogger(LogCategories.MODULE.CHAT.HISTORY);
 
+/** 读取工具调用子应用在本会话保留的变量增量（按子应用命名空间隔离）。 */
+export async function getChatChildVariables({
+  appId,
+  chatId,
+  childAppId
+}: {
+  appId: string;
+  chatId: string;
+  childAppId: string;
+}): Promise<Record<string, unknown>> {
+  const chat = await MongoChat.findOne({ appId, chatId }, 'childVariables').lean();
+  const childVariables = chat?.childVariables as
+    | Record<string, Record<string, unknown>>
+    | undefined;
+  return childVariables?.[childAppId] ?? {};
+}
+
 export async function getChatItems({
   includeDeleted = false,
   appId,

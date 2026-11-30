@@ -42,6 +42,7 @@ export type DispatchFlowResponse = {
   [DispatchNodeResponseKeyEnum.memories]?: Record<string, any>;
   [DispatchNodeResponseKeyEnum.customFeedbacks]?: string[];
   [DispatchNodeResponseKeyEnum.newVariables]: Record<string, any>;
+  childVariables?: Record<string, Record<string, unknown>>;
   durationSeconds: number;
 };
 

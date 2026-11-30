@@ -115,6 +115,7 @@ export type ChatSchemaType = {
   variableList?: VariableItemType[];
   welcomeText?: string;
   variables: Record<string, any>;
+  childVariables?: Record<string, Record<string, unknown>>;
   pluginInputs?: FlowNodeInputItemType[];
   metadata?: Record<string, any>;
 

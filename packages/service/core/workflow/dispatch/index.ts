@@ -1652,6 +1652,7 @@ export const runWorkflow = async (data: RunWorkflowProps): Promise<DispatchFlowR
       [DispatchNodeResponseKeyEnum.toolResponses]:
         '工作流嵌套深度超过上限（20 层），请减少子代理委派层级后重试。',
       [DispatchNodeResponseKeyEnum.newVariables]: data.variableState.toStoreRecord(),
+      childVariables: {},
       durationSeconds: 0
     };
   }
@@ -1758,6 +1759,16 @@ export const runWorkflow = async (data: RunWorkflowProps): Promise<DispatchFlowR
             });
           }
 
+          const childVariables = workflowQueue.chatResponses.reduce<
+            Record<string, Record<string, unknown>>
+          >((acc, item) => {
+            const cv = (item as { childVariables?: Record<string, Record<string, unknown>> })
+              .childVariables;
+            if (!cv) return acc;
+            for (const [id, vars] of Object.entries(cv)) acc[id] = { ...acc[id], ...vars };
+            return acc;
+          }, {});
+
           return {
             flowResponses: workflowQueue.chatResponses,
             flowUsages: workflowQueue.chatNodeUsages,
@@ -1769,6 +1780,7 @@ export const runWorkflow = async (data: RunWorkflowProps): Promise<DispatchFlowR
             ),
             [DispatchNodeResponseKeyEnum.toolResponses]: workflowQueue.toolRunResponse,
             [DispatchNodeResponseKeyEnum.newVariables]: data.variableState.toStoreRecord(),
+            childVariables: Object.keys(childVariables).length ? childVariables : undefined,
             [DispatchNodeResponseKeyEnum.memories]:
               Object.keys(workflowQueue.system_memories).length > 0
                 ? workflowQueue.system_memories

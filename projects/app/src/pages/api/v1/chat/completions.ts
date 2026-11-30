@@ -216,7 +216,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         field: `obj value nodeOutputs`
       }),
       getAppLatestVersion(app._id, app),
-      MongoChat.findOne({ appId: app._id, chatId }, 'source variableList variables')
+      MongoChat.findOne({ appId: app._id, chatId }, 'source variableList variables childVariables')
     ]);
 
     // Get store variables(Api variable precedence)
@@ -281,6 +281,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       flowUsages,
       assistantResponses,
       newVariables,
+      childVariables,
       durationSeconds,
       system_memories,
       customFeedbacks
@@ -347,6 +348,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       nodes,
       appChatConfig: chatConfig,
       variables: newVariables,
+      childVariables: { ...chatDetail?.childVariables, ...childVariables },
       newTitle,
       shareId,
       outLinkUid: outLinkUserId,

@@ -48,6 +48,7 @@ export type Props = {
   nodes: StoreNodeItemType[];
   appChatConfig?: AppChatConfigType;
   variables?: Record<string, any>;
+  childVariables?: Record<string, Record<string, unknown>>;
   newTitle: string;
   source: `${ChatSourceEnum}`;
   sourceName?: string;
@@ -407,6 +408,7 @@ export const finalizeChatRound = async (props: Props) => {
     nodes,
     appChatConfig,
     variables,
+    childVariables,
     newTitle,
     source,
     sourceName,
@@ -528,6 +530,7 @@ export const finalizeChatRound = async (props: Props) => {
           variableList,
           welcomeText,
           variables: variables || {},
+          ...(childVariables ? { childVariables } : {}),
           pluginInputs,
           title: newTitle,
           source,
@@ -681,6 +684,7 @@ export const pushChatRecords = async (props: Props) => {
     nodes,
     appChatConfig,
     variables,
+    childVariables,
     newTitle,
     source,
     sourceName,
@@ -766,6 +770,7 @@ export const pushChatRecords = async (props: Props) => {
             variableList,
             welcomeText,
             variables: variables || {},
+            ...(childVariables ? { childVariables } : {}),
             pluginInputs,
             title: newTitle,
             source,

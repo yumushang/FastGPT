@@ -79,6 +79,11 @@ const ChatSchema = new Schema({
     type: Object,
     default: {}
   },
+  childVariables: {
+    // 工具调用子应用会话级保留的变量增量：{ [childAppId]: { [varKey]: storeValue } }
+    type: Object,
+    default: {}
+  },
   pluginInputs: Array,
   metadata: {
     //For special storage
