@@ -273,6 +273,8 @@ export const runAgentCall = async ({
     }
 
     // 2. Request LLM
+    // 已有直出段落时，收尾正文与末段之间补空行（流式首块前推送，历史 content 同前缀）
+    let roundStreamPrefixed = false;
     let {
       requestId,
       answerText: answer,
@@ -297,10 +299,22 @@ export const runAgentCall = async ({
       userKey,
       isAborted,
       onReasoning,
-      onStreaming,
+      onStreaming: (e) => {
+        if (!roundStreamPrefixed && terminalResponse !== undefined) {
+          roundStreamPrefixed = true;
+          onStreaming?.({ text: '\n\n' });
+        }
+        onStreaming?.(e);
+      },
       onToolCall,
       onToolParam
     });
+    if (answer && terminalResponse !== undefined) {
+      answer = `\n\n${answer}`;
+      if (llmAssistantMessage && typeof llmAssistantMessage.content === 'string') {
+        llmAssistantMessage.content = `\n\n${llmAssistantMessage.content}`;
+      }
+    }
 
     finish_reason = finishReason;
     requestError = error;

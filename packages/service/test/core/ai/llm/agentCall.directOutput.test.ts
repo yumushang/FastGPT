@@ -95,6 +95,8 @@ describe('runAgentCall directOutput multi-segment continuation', () => {
     expect(res.terminalResponse).toBe('段A\n\n段B');
     expect(llmBodies.length).toBe(3);
     expect(res.finish_reason).toBe('stop');
+    const closing = res.completeMessages[res.completeMessages.length - 1];
+    expect(closing.content).toBe('\n\n收尾');
   });
 
   it('directOutput rounds reset consecutive tool counter (7 rounds stay auto)', async () => {

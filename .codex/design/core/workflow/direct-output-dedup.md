@@ -74,3 +74,12 @@ forbidStream 历史注入、挂起 resume、7 轮长链 tool_choice 恒 auto、�
 环境注记：GeoLite2-City.mmdb 曾缺失致 init-geo 失败与 geo 单测 20 失败（环境非代码），
 已从 P3TERX/GeoLite.mmdb download 分支恢复；chatTest 不落历史，历史断言须用
 /api/v2/chat/completions(stream:true，纯 data 无 event 行) + POST getRecords_v2。
+
+## fix30（2026-11-30）：收尾总结与末段空行分隔
+
+用户反馈：主节点收尾总结紧贴末段（提示词约束不足）。修订：agentCall 循环内，当
+terminalResponse 已存在（已有直出段）时——流式首块前经 onStreaming 补推 `\n\n`
+（roundStreamPrefixed 每轮重置），且 llmAssistantMessage.content 同前缀（历史=live）。
+非流式/静默子代理不受影响（onStreaming no-op；silent sub assistantResponses=undefined）。
+验证：单测 93/93（含收尾 content 前缀断言）；E2E 4/4（跨轮/并行批/嵌套的 live 与历史
+均 `段落BBB\n\n收尾`）。
