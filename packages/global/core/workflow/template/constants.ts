@@ -26,6 +26,7 @@ import type { FlowNodeTemplateType } from '../type/node';
 import { CustomFeedbackNode } from './system/customFeedback';
 import { IfElseNode } from './system/ifElse/index';
 import { FormInputNode } from './system/interactive/formInput';
+import { HostToolNode } from './system/interactive/hostTool';
 import { UserSelectNode } from './system/interactive/userSelect';
 import { LafModule } from './system/laf';
 import { LoopNode } from './system/loop/loop';
@@ -72,7 +73,8 @@ export const appSystemModuleTemplates: FlowNodeTemplateType[] = [
   ...systemNodes,
   CustomFeedbackNode,
   UserSelectNode,
-  FormInputNode
+  FormInputNode,
+  HostToolNode
 ];
 /* plugin flow module templates */
 export const pluginSystemModuleTemplates: FlowNodeTemplateType[] = [

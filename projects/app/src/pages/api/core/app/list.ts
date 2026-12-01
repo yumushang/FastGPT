@@ -299,7 +299,11 @@ async function handler(req: ApiRequestProps<ListAppBody>): Promise<AppListItemTy
 
       const { modules, ...rest } = app;
       const hasInteractiveNode = modules?.some((item) =>
-        [FlowNodeTypeEnum.formInput, FlowNodeTypeEnum.userSelect].includes(item.flowNodeType)
+        [
+          FlowNodeTypeEnum.formInput,
+          FlowNodeTypeEnum.userSelect,
+          FlowNodeTypeEnum.hostTool
+        ].includes(item.flowNodeType)
       );
 
       return {

@@ -267,6 +267,10 @@ export enum NodeInputKeyEnum {
   // form input
   userInputForms = 'userInputForms',
 
+  // host tool
+  hostToolName = 'hostToolName',
+  hostToolArgs = 'hostToolArgs',
+
   // comment
   commentText = 'commentText',
   commentSize = 'commentSize',
@@ -333,6 +337,9 @@ export enum NodeOutputKeyEnum {
 
   // form input
   formInputResult = 'formInputResult',
+
+  // host tool
+  hostToolResult = 'hostToolResult',
 
   // File
   fileTitle = 'fileTitle',

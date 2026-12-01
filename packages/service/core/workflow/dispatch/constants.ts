@@ -33,6 +33,7 @@ import { dispatchUpdateVariable } from './tools/runUpdateVar';
 import { dispatchTextEditor } from './tools/textEditor';
 import { dispatchSkill } from './tools/skill';
 import { dispatchRunAgent } from './ai/agent';
+import { dispatchHostTool } from './interactive/hostTool';
 
 export const callbackMap: Record<FlowNodeTypeEnum, Function> = {
   [FlowNodeTypeEnum.workflowStart]: dispatchWorkflowStart,
@@ -73,6 +74,7 @@ export const callbackMap: Record<FlowNodeTypeEnum, Function> = {
   [FlowNodeTypeEnum.nestedStart]: dispatchLoopStart,
   [FlowNodeTypeEnum.nestedEnd]: dispatchLoopEnd,
   [FlowNodeTypeEnum.formInput]: dispatchFormInput,
+  [FlowNodeTypeEnum.hostTool]: dispatchHostTool,
   [FlowNodeTypeEnum.tool]: dispatchRunTool,
 
   // none
@@ -118,6 +120,7 @@ export const FlowNodeTypeResTextMap: Record<FlowNodeTypeEnum, string> = {
   [FlowNodeTypeEnum.nestedEnd]: 'loopOutputValue',
   [FlowNodeTypeEnum.parallelRun]: 'parallelResult',
   [FlowNodeTypeEnum.formInput]: 'formInputResult',
+  [FlowNodeTypeEnum.hostTool]: 'hostToolResult',
   [FlowNodeTypeEnum.tool]: 'toolRes',
   [FlowNodeTypeEnum.toolCall]: 'toolRes', // todo 需要确定
   [FlowNodeTypeEnum.subAgent]: 'toolRes',

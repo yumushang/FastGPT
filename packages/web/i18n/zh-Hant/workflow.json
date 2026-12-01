@@ -74,6 +74,8 @@
   "foldAll": "全部折疊",
   "form_input_result": "使用者完整輸入結果",
   "form_input_result_tip": "一個包含完整結果的物件",
+  "host_tool_result": "工具返回結果",
+  "host_tool_result_tip": "宿主橋接工具的原始返回值（物件/陣列/字串）",
   "full_field_extraction": "欄位完整擷取",
   "full_field_extraction_description": "當所有欄位都被完整擷取時回傳 true（模型擷取或使用預設值都算成功）",
   "full_response_data": "完整回應資料",

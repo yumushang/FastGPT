@@ -236,4 +236,46 @@ describe('checkWorkflowNodeAndConnection', () => {
     const result = checkWorkflowNodeAndConnection({ nodes: [], edges: [] });
     expect(result).toBeUndefined();
   });
+
+  it('blocks hostTool publish when tool name missing and passes when preset', () => {
+    const buildNodes = (value: string): Node[] => [
+      {
+        id: 'host1',
+        type: FlowNodeTypeEnum.hostTool,
+        data: {
+          nodeId: 'host1',
+          flowNodeType: FlowNodeTypeEnum.hostTool,
+          inputs: [
+            {
+              key: NodeInputKeyEnum.hostToolName,
+              required: true,
+              value,
+              renderTypeList: [FlowNodeInputTypeEnum.input]
+            }
+          ],
+          outputs: []
+        },
+        position: { x: 0, y: 0 }
+      } as any
+    ];
+
+    expect(checkWorkflowNodeAndConnection({ nodes: buildNodes(''), edges: [] })).toEqual(['host1']);
+    const startNode = {
+      id: 'start',
+      type: FlowNodeTypeEnum.workflowStart,
+      data: {
+        nodeId: 'start',
+        flowNodeType: FlowNodeTypeEnum.workflowStart,
+        inputs: [],
+        outputs: []
+      },
+      position: { x: 0, y: 0 }
+    } as any;
+    expect(
+      checkWorkflowNodeAndConnection({
+        nodes: [startNode, ...buildNodes('getCurrentXfjInfoForKhzb')],
+        edges: [{ id: 'e1', source: 'start', target: 'host1', type: EDGE_TYPE }]
+      })
+    ).toBeUndefined();
+  });
 });

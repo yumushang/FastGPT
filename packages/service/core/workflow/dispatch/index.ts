@@ -1705,6 +1705,7 @@ export const runWorkflow = async (data: RunWorkflowProps): Promise<DispatchFlowR
             if (
               item.flowNodeType !== FlowNodeTypeEnum.userSelect &&
               item.flowNodeType !== FlowNodeTypeEnum.formInput &&
+              item.flowNodeType !== FlowNodeTypeEnum.hostTool &&
               item.flowNodeType !== FlowNodeTypeEnum.toolCall &&
               item.flowNodeType !== FlowNodeTypeEnum.subAgent
             ) {

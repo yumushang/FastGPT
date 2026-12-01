@@ -499,6 +499,14 @@ export const checkWorkflowNodeAndConnection = ({
         return [data.nodeId];
       }
     }
+    if (data.flowNodeType === FlowNodeTypeEnum.hostTool) {
+      const toolName = data.inputs.find(
+        (input) => input.key === NodeInputKeyEnum.hostToolName
+      )?.value;
+      if (typeof toolName !== 'string' || !toolName.trim()) {
+        return [data.nodeId];
+      }
+    }
     if (data.flowNodeType === FlowNodeTypeEnum.toolCall) {
       const toolConnections = edges.filter(
         (edge) =>

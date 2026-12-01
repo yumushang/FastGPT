@@ -321,6 +321,7 @@ export const DispatchNodeResponseSchema = z
     userSelectResult: z.string().optional().meta({ description: '用户选择结果' }),
     // form input
     formInputResult: z.record(z.string(), z.any()).optional().meta({ description: '表单输入结果' }),
+    hostToolResult: z.any().optional().meta({ description: '宿主工具返回结果' }),
 
     // update var
     updateVarResult: z.array(z.any()).optional().meta({ description: '更新变量结果' }),

@@ -171,6 +171,7 @@ export enum FlowNodeTypeEnum {
   nestedEnd = 'loopEnd',
   parallelRun = 'parallelRun',
   formInput = 'formInput',
+  hostTool = 'hostTool',
   tool = 'tool',
   toolSet = 'toolSet',
 
@@ -367,9 +368,10 @@ export const isNestedParentNodeType = (flowNodeType: FlowNodeTypeEnum | string):
 /** 交互类节点类型集合（在 parallelRun 体内禁止使用）。 */
 export const INTERACTIVE_NODE_TYPES: ReadonlySet<FlowNodeTypeEnum> = new Set([
   FlowNodeTypeEnum.userSelect,
-  FlowNodeTypeEnum.formInput
+  FlowNodeTypeEnum.formInput,
+  FlowNodeTypeEnum.hostTool
 ]);
 
-/** 返回 true 表示该节点是交互类节点（userSelect / formInput）。 */
+/** 返回 true 表示该节点是交互类节点（userSelect / formInput / hostTool）。 */
 export const isInteractiveNodeType = (flowNodeType: FlowNodeTypeEnum | string): boolean =>
   INTERACTIVE_NODE_TYPES.has(flowNodeType as FlowNodeTypeEnum);

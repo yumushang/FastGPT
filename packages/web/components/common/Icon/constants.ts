@@ -319,6 +319,9 @@ export const iconPaths = {
   'core/workflow/template/formInput': () => import('./icons/core/workflow/template/formInput.svg'),
   'core/workflow/template/formInputLinear': () =>
     import('./icons/core/workflow/template/formInputLinear.tsx'),
+  'core/workflow/template/hostTool': () => import('./icons/core/workflow/template/hostTool.svg'),
+  'core/workflow/template/hostToolLinear': () =>
+    import('./icons/core/workflow/template/hostToolLinear.tsx'),
   'core/workflow/template/httpRequest': () =>
     import('./icons/core/workflow/template/httpRequest.svg'),
   'core/workflow/template/httpRequestLinear': () =>

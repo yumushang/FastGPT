@@ -514,7 +514,8 @@ export const useWorkflow = () => {
     const unSupportedInParallel = [
       ...unSupportedInLoop,
       FlowNodeTypeEnum.userSelect,
-      FlowNodeTypeEnum.formInput
+      FlowNodeTypeEnum.formInput,
+      FlowNodeTypeEnum.hostTool
     ];
 
     if (!node || node.data.parentNodeId) return;

@@ -76,6 +76,8 @@
   "foldAll": "全部折叠",
   "form_input_result": "用户完整输入结果",
   "form_input_result_tip": "一个包含完整结果的对象",
+  "host_tool_result": "工具返回结果",
+  "host_tool_result_tip": "宿主桥接工具的原始返回值（对象/数组/字符串）",
   "full_field_extraction": "字段完全提取",
   "full_field_extraction_description": "提取字段全部填充时返回 true （模型提取或使用默认值均属于成功）",
   "full_response_data": "完整响应数据",

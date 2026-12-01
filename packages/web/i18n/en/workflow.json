@@ -74,6 +74,8 @@
   "foldAll": "Collapse all",
   "form_input_result": "User complete input result",
   "form_input_result_tip": "an object containing the complete result",
+  "host_tool_result": "Tool result",
+  "host_tool_result_tip": "Raw return value of the host bridge tool (object/array/string)",
   "full_field_extraction": "Full Field Extraction",
   "full_field_extraction_description": "Returns true when all fields are fully extracted (success includes model extraction or using default values)",
   "full_response_data": "Full Response Data",

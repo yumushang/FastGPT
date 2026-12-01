@@ -13,6 +13,7 @@ const consoleLogger = {
 
 vi.mock('@fastgpt/service/common/logger', () => ({
   getLogger: () => consoleLogger,
+  withContext: (_ctx: any, fn: any) => fn(),
   configureLogger: vi.fn(),
   disposeLogger: vi.fn(),
   LogCategories: new Proxy(
