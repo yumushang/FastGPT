@@ -34,7 +34,10 @@ import type { WorkflowInteractiveResponseType } from '@fastgpt/global/core/workf
 import {
   CONFIRM_TOOL,
   CONFIRM_TOOL_NAME,
+  CONFIRM_EMPTY_RESPONSE,
+  CONFIRM_SKIP_RESPONSE,
   ConfirmToolSchema,
+  getConfirmToolResponseText,
   normalizeConfirm
 } from '@fastgpt/global/core/workflow/node/agent/confirmTools';
 import {
@@ -611,25 +614,12 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
             return {};
           }
         })();
-        const hasAnswer = Object.values(answers ?? {}).some((v) =>
-          Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && v !== ''
-        );
-        if ((answers as { skip?: boolean })?.skip === true) {
-          return {
-            response: '用户跳过本次确认，请按默认策略继续执行。',
-            assistantMessages: [],
-            usages: []
-          };
-        }
-        if (!hasAnswer) {
-          return {
-            response: '用户未提供有效答案，请重新询问或按默认策略继续。',
-            assistantMessages: [],
-            usages: []
-          };
-        }
-        const response = formatToolResponse(answers);
-        if (isResponseAnswerText) {
+        const response = getConfirmToolResponseText(answers);
+        if (
+          isResponseAnswerText &&
+          response !== CONFIRM_SKIP_RESPONSE &&
+          response !== CONFIRM_EMPTY_RESPONSE
+        ) {
           workflowStreamResponse?.({
             id: toolParams.toolCallId,
             event: SseResponseEventEnum.toolResponse,

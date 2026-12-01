@@ -28,6 +28,11 @@ import { MongoTeam } from '@fastgpt/service/support/user/team/teamSchema';
 import { MongoUser } from '@fastgpt/service/support/user/schema';
 import { TeamMemberRoleEnum } from '@fastgpt/global/support/user/team/constant';
 import type { SearchDataResponseItemType } from '@fastgpt/global/core/dataset/type';
+import {
+  CONFIRM_SKIP_RESPONSE,
+  getConfirmToolResponseText
+} from '@fastgpt/global/core/workflow/node/agent/confirmTools';
+import { chats2GPTMessages } from '@fastgpt/global/core/chat/adapt';
 
 const createMockProps = (
   overrides?: Partial<Props>,
@@ -72,6 +77,70 @@ const createMockProps = (
   durationSeconds: 2.5,
   ...overrides
 });
+
+const createConfirmInteractive = (confirmCard = true) => ({
+  type: 'toolChildrenInteractive' as const,
+  params: {
+    childrenResponse: {
+      type: 'userInput' as const,
+      params: {
+        description: '',
+        ...(confirmCard ? { confirmCard: true } : {}),
+        submitted: false,
+        inputForm: [
+          {
+            key: 'q0',
+            type: FlowNodeInputTypeEnum.radio,
+            label: '请选择口径',
+            value: undefined,
+            valueType: WorkflowIOValueTypeEnum.string,
+            required: true
+          }
+        ]
+      },
+      entryNodeIds: ['user_confirm'],
+      memoryEdges: [],
+      nodeOutputs: []
+    },
+    toolParams: { memoryRequestMessages: [], toolCallId: 'call_confirm_1' }
+  },
+  entryNodeIds: ['toolCallNode'],
+  memoryEdges: [],
+  nodeOutputs: []
+});
+
+const seedConfirmAiItem = async (
+  ids: { appId: string; teamId: string; tmbId: string },
+  interactive: ReturnType<typeof createConfirmInteractive>
+) => {
+  await MongoChatItem.create({
+    chatId: 'test-chat-id',
+    teamId: ids.teamId,
+    tmbId: ids.tmbId,
+    appId: ids.appId,
+    obj: ChatRoleEnum.AI,
+    dataId: 'confirm-data-id',
+    value: [
+      {
+        tools: [
+          {
+            id: 'call_confirm_1',
+            toolName: '人工确认',
+            toolAvatar: 'core/workflow/template/userSelect',
+            params: JSON.stringify({ questions: [{ question: '请选择口径' }] }),
+            response: '等待用户确认：请选择口径。',
+            functionName: 'user_confirm'
+          }
+        ]
+      },
+      { interactive }
+    ]
+  });
+};
+
+const findConfirmTool = (chatItem: {
+  value: { tools?: { id: string; response?: string | null }[] }[];
+}) => chatItem.value.flatMap((v) => v.tools ?? []).find((t) => t.id === 'call_confirm_1');
 
 describe('pushChatRecords', () => {
   let testAppId: string;
@@ -1434,6 +1503,103 @@ describe('pushChatRecords', () => {
       });
       // Should have merged responses
       expect(responses.length).toBeGreaterThan(0);
+    });
+
+    it('should write confirm answer back to the tool response and survive history rebuild', async () => {
+      const ids = { appId: testAppId, teamId: testTeamId, tmbId: testTmbId };
+      const interactive = createConfirmInteractive();
+      await seedConfirmAiItem(ids, interactive);
+
+      const props = createMockProps(
+        {
+          userContent: {
+            obj: ChatRoleEnum.Human,
+            value: [{ text: { content: JSON.stringify({ q0: '业务口径' }) } }]
+          },
+          aiContent: { obj: ChatRoleEnum.AI, value: [], responseData: [] }
+        },
+        ids
+      );
+
+      await updateInteractiveChat({ interactive, ...props });
+
+      const chatItem = await MongoChatItem.findOne({
+        appId: testAppId,
+        chatId: props.chatId,
+        obj: ChatRoleEnum.AI
+      });
+      if (chatItem?.obj !== ChatRoleEnum.AI) throw new Error('missing AI chat item');
+
+      const expected = getConfirmToolResponseText({ q0: '业务口径' });
+      const tool = findConfirmTool(chatItem);
+      expect(tool?.response).toBe(expected);
+      expect(tool?.response).not.toContain('等待用户确认');
+
+      // 下一轮历史还原必须带上用户选择，而不是占位文本
+      const messages = chats2GPTMessages({
+        messages: [chatItem.toObject()],
+        reserveId: false,
+        reserveTool: true
+      });
+      const toolMsg = messages.find(
+        (m) =>
+          m.role === 'tool' && (m as { tool_call_id?: string }).tool_call_id === 'call_confirm_1'
+      );
+      expect(toolMsg?.content).toBe(expected);
+    });
+
+    it('should write skip notice back to the tool response', async () => {
+      const ids = { appId: testAppId, teamId: testTeamId, tmbId: testTmbId };
+      const interactive = createConfirmInteractive();
+      await seedConfirmAiItem(ids, interactive);
+
+      const props = createMockProps(
+        {
+          userContent: {
+            obj: ChatRoleEnum.Human,
+            value: [{ text: { content: JSON.stringify({ skip: true }) } }]
+          },
+          aiContent: { obj: ChatRoleEnum.AI, value: [], responseData: [] }
+        },
+        ids
+      );
+
+      await updateInteractiveChat({ interactive, ...props });
+
+      const chatItem = await MongoChatItem.findOne({
+        appId: testAppId,
+        chatId: props.chatId,
+        obj: ChatRoleEnum.AI
+      });
+      if (chatItem?.obj !== ChatRoleEnum.AI) throw new Error('missing AI chat item');
+      expect(findConfirmTool(chatItem)?.response).toBe(CONFIRM_SKIP_RESPONSE);
+    });
+
+    it('should not rewrite tool response for non-confirm userInput form', async () => {
+      const ids = { appId: testAppId, teamId: testTeamId, tmbId: testTmbId };
+      const interactive = createConfirmInteractive(false);
+      await seedConfirmAiItem(ids, interactive);
+
+      const props = createMockProps(
+        {
+          userContent: {
+            obj: ChatRoleEnum.Human,
+            value: [{ text: { content: JSON.stringify({ q0: '业务口径' }) } }]
+          },
+          aiContent: { obj: ChatRoleEnum.AI, value: [], responseData: [] }
+        },
+        ids
+      );
+
+      await updateInteractiveChat({ interactive, ...props });
+
+      const chatItem = await MongoChatItem.findOne({
+        appId: testAppId,
+        chatId: props.chatId,
+        obj: ChatRoleEnum.AI
+      });
+      if (chatItem?.obj !== ChatRoleEnum.AI) throw new Error('missing AI chat item');
+      expect(findConfirmTool(chatItem)?.response).toBe('等待用户确认：请选择口径。');
     });
   });
 });

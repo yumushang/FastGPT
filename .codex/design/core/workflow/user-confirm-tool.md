@@ -77,3 +77,17 @@ handleInteractiveTool 拦截解析 ──> 替换占位 tool message.content ─
 - [x] v2 前端：ConfirmCard 卡片（翻页/点选即答/多选勾选/自定义/跳过）+ ChatBox 挂载 + 摘要回显 + i18n
 - [x] v2 验证：API E2E 7/7（confirmCard/description/skip/嵌套）；浏览器卡片全链路（布局对照截图/翻页/点选即答/多选勾选/末题完成/自定义回车/跳过/摘要回显）；global 1593、service 1777/1778、app 590/591（仅存量失败）；tsc 与 next build 类型门禁通过；E2E 环境已清理
 - [x] 提交并打 tag：bf33ddd15 / v4.14.31-ch-fix23（2026-11-24，用户指示；branch 与 tag 已 push origin）
+
+## 修复记录：用户选择未回写持久化历史（2026-12-01）
+
+现象：调用大模型时 messages 里 earlier 的 user_confirm tool 消息仍是「等待用户确认：…」占位，模型以为用户没答 → 反复发起确认。
+
+根因：resume 只在运行时内存替换占位（`agentCall/index.ts:191`），confirm 分支返回 `assistantMessages:[]`（`toolCall.ts`），答案从未写回 DB `tools[].response`；`updateInteractiveChat` 只回填 `interactive.params.inputForm[].value`（供 UI），下一轮 `chats2GPTMessages` 原样取占位 `tool.response`（`adapt.ts:263`），interactive 被跳过（`adapt.ts:313`）→ 占位回流。与业界共识（LangGraph/OpenAI Agents SDK/Vercel AI SDK：答案须作为原 tool_call_id 的 tool 结果写回并持久化）相悖。
+
+修复（仅核心，用户定范围）：
+- `confirmTools.ts` 新增 `getConfirmToolResponseText(answers)` + `CONFIRM_SKIP_RESPONSE`/`CONFIRM_EMPTY_RESPONSE`，`toolCall.ts` confirm 分支改用之（文案/流式行为逐字保持）。
+- `updateInteractiveChat`（`saveChat.ts`）在 inputForm 回填后，`confirmCard` 守卫下按 `toolParams.toolCallId` 把答案文本写回匹配 `tools[].response`。下一轮历史还原天然带答案，`adapt.ts` 无需改。
+
+不在本轮：存量脏会话（不处理）、重复 user 消息的通用 resume 加固（不动）、嵌套 subAgent 内层回写（外层 no-op，后续）。
+
+验证：global 1603/1603；service 1887 通过（仅存量 clearDirFiles Node24 失败）；app 595 通过（仅存量 request.test 失败）；新增格式化单测 7、saveChat 写回/历史还原回归/skip/非确认守卫 3、userConfirm parity 12 全过；改动源文件 tsc 零报错、eslint 0。

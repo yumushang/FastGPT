@@ -57,6 +57,20 @@ export const confirmToolsMap = {
   }
 };
 
+export const CONFIRM_SKIP_RESPONSE = '用户跳过本次确认，请按默认策略继续执行。';
+export const CONFIRM_EMPTY_RESPONSE = '用户未提供有效答案，请重新询问或按默认策略继续。';
+
+// resume 回流与持久化回写共用，保证模型当次所见与后续历史还原的 tool 结果一致
+export const getConfirmToolResponseText = (answers: unknown): string => {
+  const obj = answers && typeof answers === 'object' ? (answers as Record<string, unknown>) : {};
+  if (obj.skip === true) return CONFIRM_SKIP_RESPONSE;
+  const hasAnswer = Object.values(obj).some((v) =>
+    Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && v !== ''
+  );
+  if (!hasAnswer) return CONFIRM_EMPTY_RESPONSE;
+  return JSON.stringify(obj, null, 2);
+};
+
 export const CONFIRM_TOOL: ChatCompletionTool = {
   type: 'function',
   function: {

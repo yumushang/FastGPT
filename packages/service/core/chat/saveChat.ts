@@ -38,6 +38,7 @@ import { getFlatAppResponses } from '@fastgpt/global/core/chat/utils';
 import { getErrText } from '@fastgpt/global/common/error/utils';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
 import { normalizeChatFileStoreValues } from './fileStoreValue';
+import { getConfirmToolResponseText } from '@fastgpt/global/core/workflow/node/agent/confirmTools';
 
 export type Props = {
   chatId: string;
@@ -1009,6 +1010,24 @@ export const updateInteractiveChat = async ({
 
     // 将最新的 interactive 赋值给最后一条消息（最后一条必然是带交互的消息）
     chatItem.value[chatItem.value.length - 1].interactive = interactive;
+
+    // 人工确认：把用户选择写回对应 tool 结果，避免下一轮历史还原仍读到「等待用户确认」占位
+    if (finalInteractive.type === 'userInput' && finalInteractive.params?.confirmCard) {
+      const toolCallId =
+        interactive.type === 'toolChildrenInteractive'
+          ? interactive.params.toolParams?.toolCallId
+          : undefined;
+      if (toolCallId) {
+        const responseText = getConfirmToolResponseText(parsedUserInteractiveVal);
+        for (const val of chatItem.value) {
+          const tool = val.tools?.find((t) => t.id === toolCallId);
+          if (tool) {
+            tool.response = responseText;
+            break;
+          }
+        }
+      }
+    }
   }
 
   // Update current items
