@@ -92,6 +92,7 @@
   "model.request_url_tip": "If this value is filled in, a request will be made directly to this address without going through the configuration of the model channel.\n\nThe interface needs to follow OpenAI’s API format and fill in the complete request address, for example:\n\nLLM: {{host}}/v1/chat/completions\nEmbedding: {{host}}/v1/embeddings\nSTT: {{host}}/v1/audio/transcriptions\nTTS: {{host}}/v1/audio/speech\nRerank: {{host}}/v1/rerank",
   "model.response_format": "Response format",
   "model.response_format_placeholder": "Custom parameters",
+  "model.show_active_only": "Active only",
   "model.show_stop_sign": "Display stop sequence parameters",
   "model.show_top_p": "Show Top-p parameters",
   "model.test_mode": "Mark as test model",

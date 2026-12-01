@@ -92,6 +92,7 @@
   "model.request_url_tip": "如果填寫該值，則會直接向該地址發起請求，不經過模型渠道的配置。\n\n接口需要遵循 OpenAI 的 API格式，並填寫完整請求地址，例如：\nLLM: {{host}}/v1/chat/completions\nEmbedding: {{host}}/v1/embeddings\nSTT: {{host}}/v1/audio/transcriptions\nTTS: {{host}}/v1/audio/speech\nRerank: {{host}}/v1/rerank",
   "model.response_format": "響應格式",
   "model.response_format_placeholder": "自訂參數",
+  "model.show_active_only": "只看啟用",
   "model.show_stop_sign": "展示停止序列參數",
   "model.show_top_p": "展示 Top-p 參數",
   "model.test_mode": "標記為測試模型",

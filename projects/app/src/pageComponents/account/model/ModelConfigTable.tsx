@@ -340,6 +340,17 @@ const ModelTable = ({ Tab }: { Tab: React.ReactNode }) => {
                 list={selectModelTypeList.current}
               />
             </HStack>
+            <HStack flexShrink={0} ml={6}>
+              <Box fontSize={'sm'} color={'myGray.900'}>
+                {t('account:model.show_active_only')}
+              </Box>
+              <Switch
+                size={'sm'}
+                isChecked={showActive}
+                onChange={(e) => setShowActive(e.target.checked)}
+                colorScheme={'myBlue'}
+              />
+            </HStack>
             <Box flex={1} />
             <Box flex={'0 0 250px'}>
               <SearchInput
