@@ -60,18 +60,21 @@ export const HostToolNode: FlowNodeTemplateType = {
 /** 挂起壳：复用 userInput 交互协议，ch-ai 自动填充按 description 调宿主 bridge 工具。 */
 export const getHostToolInteractive = ({
   tool,
-  args
+  args,
+  label
 }: {
   tool: string;
   args: Record<string, any>;
+  label?: string;
 }) => ({
   type: 'userInput' as const,
   params: {
+    hostToolShell: true,
     description: JSON.stringify({ tool, args }),
     inputForm: [
       {
         key: NodeOutputKeyEnum.hostToolResult,
-        label: i18nT('workflow:host_tool_result'),
+        label: label || i18nT('workflow:host_tool_result'),
         type: FlowNodeInputTypeEnum.textarea,
         value: '',
         valueType: WorkflowIOValueTypeEnum.string,

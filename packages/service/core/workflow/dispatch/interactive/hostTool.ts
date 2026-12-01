@@ -53,13 +53,20 @@ const parseSubmitValue = (text: string): any => {
   }
 };
 
+const HOST_TOOL_RESULT_LABELS: Record<string, string> = {
+  en: 'Tool result',
+  'zh-CN': '工具返回结果',
+  'zh-Hant': '工具返回結果'
+};
+
 export const dispatchHostTool = async (props: Props): Promise<HostToolResponse> => {
   const {
     histories,
     node,
     params: { hostToolName, hostToolArgs },
     query,
-    lastInteractive
+    lastInteractive,
+    lang
   } = props;
 
   if (!node.isEntry || lastInteractive?.type !== 'userInput') {
@@ -70,7 +77,8 @@ export const dispatchHostTool = async (props: Props): Promise<HostToolResponse> 
     return {
       [DispatchNodeResponseKeyEnum.interactive]: getHostToolInteractive({
         tool,
-        args: normalizeArgs(hostToolArgs)
+        args: normalizeArgs(hostToolArgs),
+        label: HOST_TOOL_RESULT_LABELS[String(lang)] || HOST_TOOL_RESULT_LABELS['zh-CN']
       })
     };
   }

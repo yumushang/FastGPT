@@ -60,6 +60,19 @@ ch-ai 提交语义对照（chat-util.js buildInteractiveSubmitContent）：bridg
 | Phase 6 画布迁移 | 用户两次确认维持暂缓；待解除后执行 |
 | 浏览器视觉受限项 | 配置面板标签/工具边拖拽/parallel toast/发布阻断 UI：in-app browser AX 不含 React Flow 子树、合成指针被拒、dev 重启后 hydration 停滞；生产构建稳定服务器 + role 注入重试见会话记录 |
 
+## 历史展示修复（2026-12-01，用户实测反馈）
+
+现象：① 历史记录中工具卡 Response 显示占位（`none`/空）；② 交互摘要显示裸 key `workflow:host_tool_result: 跳过`。
+
+根因与修复（两仓）：
+- **F2 label 本地化**（FastGPT）：服务端 `i18nT` 运行时恒等返回 key，交互 label 两端 UI 均原样渲染。dispatch 改为按请求 `lang` 取三语文案（zh-CN/en/zh-Hant 映射），壳构造接受显式 `label`；零 UI 改动。
+- **标记**：壳 params 增加 `hostToolShell: true`（供回写与展示识别，UI 忽略未知字段）。
+- **F1b 空值回填**（FastGPT saveChat.updateInteractiveChat）：单字段表单且提交对象不含该键时，`item.value` 回填整个对象 → 历史摘要不再「跳过」（兼容新旧提交线格式）。
+- **F1 工具结果回写**（FastGPT saveChat）：confirmCard 专用写回泛化为「最内层 toolChildrenInteractive 的 toolCallId」；`hostToolShell` 按解包规则（单 hostToolResult 键解包）用 JSON/字符串格式化后写入 `tools[].response` → 刷新后工具卡显示真实结果（旧记录不追溯）。
+- **F3 提交包装**（ch-ai chat-util.buildInteractiveSubmitContent）：单键表单 + 对象不含该键 → 包 `{[key]: value}`；服务端解包语义不变，当轮本地回显即正确（老版本 ch-ai 可靠 F1/F1b 在刷新后正确）。
+
+测试：saveChat 新增 3 用例（对象回填+回写、单键解包、嵌套壳仅更新最内层）；全量 45/45；dispatch 10/10（新增 label/marker 断言）；API E2E 4/4。
+
 ## 测试基础设施修正（本次顺带）
 
 - test/mocks/common/log.ts：logger mock 补 `withContext: (_ctx, fn) => fn()`。原缺失/错误实现导致 withActiveSpan 回环返回 logger 对象（dispatch 返回形状异常、controller finalize 报 map/CastError），属共享 mock 缺陷修正。

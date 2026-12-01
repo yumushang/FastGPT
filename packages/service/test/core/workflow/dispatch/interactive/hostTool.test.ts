@@ -15,7 +15,8 @@ const suspendProps = (params: Record<string, any> = {}) =>
       ...params
     },
     query: [],
-    lastInteractive: undefined
+    lastInteractive: undefined,
+    lang: 'zh-CN'
   }) as any;
 
 const resumeProps = (content: string, lastInteractiveType = 'userInput') =>
@@ -45,6 +46,8 @@ describe('dispatchHostTool suspend', () => {
     expect(interactive.params.inputForm).toHaveLength(1);
     expect(interactive.params.inputForm[0].key).toBe(TRANSPORT_KEY);
     expect(interactive.params.inputForm[0].required).toBe(false);
+    expect(interactive.params.inputForm[0].label).toBe('工具返回结果');
+    expect(interactive.params.hostToolShell).toBe(true);
     expect(interactive.params.confirmCard).toBeUndefined();
   });
 

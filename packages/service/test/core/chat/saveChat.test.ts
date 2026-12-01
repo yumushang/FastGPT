@@ -766,6 +766,178 @@ describe('pushChatRecords', () => {
     });
   });
 
+  const hostUserInputShell = () => ({
+    type: 'userInput' as const,
+    params: {
+      description: '{"tool":"getPageHtml","args":{}}',
+      hostToolShell: true,
+      submitted: false,
+      inputForm: [
+        {
+          key: 'hostToolResult',
+          type: FlowNodeInputTypeEnum.textarea,
+          label: '工具返回结果',
+          value: '',
+          valueType: WorkflowIOValueTypeEnum.string,
+          required: false
+        }
+      ]
+    },
+    entryNodeIds: ['host1'],
+    memoryEdges: [],
+    nodeOutputs: []
+  });
+
+  const createHostToolInteractive = (nested = false) => {
+    const inner = {
+      type: 'toolChildrenInteractive' as const,
+      params: {
+        childrenResponse: hostUserInputShell(),
+        toolParams: { memoryRequestMessages: [], toolCallId: 'call_host_1' }
+      },
+      entryNodeIds: ['tools1'],
+      memoryEdges: [],
+      nodeOutputs: []
+    };
+    if (!nested) return inner;
+    return {
+      type: 'toolChildrenInteractive' as const,
+      params: {
+        childrenResponse: inner,
+        toolParams: { memoryRequestMessages: [], toolCallId: 'call_sub_1' }
+      },
+      entryNodeIds: ['tools1'],
+      memoryEdges: [],
+      nodeOutputs: []
+    };
+  };
+
+  const seedHostToolAiItem = async (
+    ids: { appId: string; teamId: string; tmbId: string },
+    interactive: ReturnType<typeof createHostToolInteractive>
+  ) => {
+    await MongoChatItem.create({
+      chatId: 'test-chat-id',
+      teamId: ids.teamId,
+      tmbId: ids.tmbId,
+      appId: ids.appId,
+      obj: ChatRoleEnum.AI,
+      dataId: 'host-tool-data-id',
+      value: [
+        {
+          tools: [
+            {
+              id: 'call_sub_1',
+              toolName: '子代理',
+              toolAvatar: '',
+              params: '{}',
+              response: 'sub-wait',
+              functionName: 'sub1'
+            },
+            {
+              id: 'call_host_1',
+              toolName: '获取当前页面Html代码',
+              toolAvatar: '',
+              params: '{}',
+              response: 'none',
+              functionName: 'host1'
+            }
+          ]
+        },
+        { interactive }
+      ]
+    });
+  };
+
+  const findHostFormValue = (chatItem: any) =>
+    chatItem?.value?.find((v: any) => v.interactive)?.interactive?.params?.childrenResponse?.params
+      ?.childrenResponse?.params?.inputForm?.[0]?.value ??
+    chatItem?.value?.find((v: any) => v.interactive)?.interactive?.params?.childrenResponse?.params
+      ?.inputForm?.[0]?.value;
+
+  const findHostTool = (chatItem: any, id = 'call_host_1') =>
+    chatItem?.value?.flatMap((v: any) => v.tools ?? []).find((t: any) => t.id === id);
+
+  describe('updateInteractiveChat hostTool writeback', () => {
+    let ids: { appId: string; teamId: string; tmbId: string };
+
+    beforeEach(async () => {
+      const user = await MongoUser.create({
+        username: `host-tool-user-${Date.now()}`,
+        password: 'test-password'
+      });
+      const team = await MongoTeam.create({
+        name: 'Host Tool Team',
+        ownerId: user._id,
+        avatar: 'test-avatar',
+        createTime: new Date(),
+        balance: 0,
+        teamDomain: `host-tool-${Date.now()}`
+      });
+      const member = await MongoTeamMember.create({
+        teamId: team._id,
+        userId: user._id,
+        name: 'Host Tool Member',
+        role: TeamMemberRoleEnum.owner,
+        status: 'active',
+        createTime: new Date(),
+        defaultTeam: true
+      });
+      ids = {
+        appId: '000000000000000000000001',
+        teamId: String(team._id),
+        tmbId: String(member._id)
+      };
+    });
+
+    const submit = async (interactive: any, content: string) => {
+      const props = createMockProps(
+        {
+          userContent: {
+            obj: ChatRoleEnum.Human,
+            value: [{ text: { content } }]
+          },
+          aiContent: { obj: ChatRoleEnum.AI, value: [], responseData: [] }
+        },
+        ids
+      );
+      await updateInteractiveChat({ interactive, ...props });
+      const chatItem = await MongoChatItem.findOne({
+        appId: ids.appId,
+        chatId: props.chatId,
+        obj: ChatRoleEnum.AI
+      });
+      return chatItem as any;
+    };
+
+    it('backfills whole object into single-field form and rewrites tool response', async () => {
+      const interactive = createHostToolInteractive();
+      await seedHostToolAiItem(ids, interactive);
+      const chatItem = await submit(interactive, JSON.stringify({ html: '<div/>' }));
+
+      expect(findHostFormValue(chatItem)).toEqual({ html: '<div/>' });
+      expect(findHostTool(chatItem)?.response).toBe(JSON.stringify({ html: '<div/>' }, null, 2));
+    });
+
+    it('unwraps single-key hostToolResult submission for value and response', async () => {
+      const interactive = createHostToolInteractive();
+      await seedHostToolAiItem(ids, interactive);
+      const chatItem = await submit(interactive, JSON.stringify({ hostToolResult: 'abc' }));
+
+      expect(findHostFormValue(chatItem)).toBe('abc');
+      expect(findHostTool(chatItem)?.response).toBe('abc');
+    });
+
+    it('updates only the deepest tool id in nested shells', async () => {
+      const interactive = createHostToolInteractive(true);
+      await seedHostToolAiItem(ids, interactive);
+      const chatItem = await submit(interactive, JSON.stringify({ hostToolResult: { x: 1 } }));
+
+      expect(findHostTool(chatItem)?.response).toBe(JSON.stringify({ x: 1 }, null, 2));
+      expect(findHostTool(chatItem, 'call_sub_1')?.response).toBe('sub-wait');
+    });
+  });
+
   describe('updateInteractiveChat function', () => {
     it('should skip update if chatId is empty', async () => {
       const props = createMockProps(

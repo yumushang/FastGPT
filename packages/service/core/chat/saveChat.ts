@@ -968,7 +968,17 @@ export const updateInteractiveChat = async ({
       typeof parsedUserInteractiveVal === 'object'
     ) {
       finalInteractive.params.inputForm = finalInteractive.params.inputForm.map((item) => {
-        const itemValue = parsedUserInteractiveVal[item.key];
+        let itemValue = parsedUserInteractiveVal[item.key];
+        // 单字段表单且提交对象未包含该键（如宿主工具原样返回对象）时，整对象回填展示
+        if (
+          itemValue === undefined &&
+          finalInteractive.params.inputForm.length === 1 &&
+          parsedUserInteractiveVal &&
+          typeof parsedUserInteractiveVal === 'object' &&
+          !Array.isArray(parsedUserInteractiveVal)
+        ) {
+          itemValue = parsedUserInteractiveVal;
+        }
         if (itemValue === undefined) return item;
 
         // 如果是密码类型，加密后存储
@@ -1011,16 +1021,42 @@ export const updateInteractiveChat = async ({
     // 将最新的 interactive 赋值给最后一条消息（最后一条必然是带交互的消息）
     chatItem.value[chatItem.value.length - 1].interactive = interactive;
 
-    // 人工确认：把用户选择写回对应 tool 结果，避免下一轮历史还原仍读到「等待用户确认」占位
-    if (finalInteractive.type === 'userInput' && finalInteractive.params?.confirmCard) {
-      const toolCallId =
-        interactive.type === 'toolChildrenInteractive'
-          ? interactive.params.toolParams?.toolCallId
-          : undefined;
-      if (toolCallId) {
-        const responseText = getConfirmToolResponseText(parsedUserInteractiveVal);
+    // 交互类工具：把真实结果写回对应 tool 消息，避免历史还原仍读到挂起占位
+    if (
+      finalInteractive.type === 'userInput' &&
+      (finalInteractive.params?.confirmCard || finalInteractive.params?.hostToolShell)
+    ) {
+      const deepestToolCallId = (() => {
+        let current: any = interactive;
+        let toolCallId: string | undefined;
+        let depth = 0;
+        while (current && depth < 10) {
+          const id = current?.params?.toolParams?.toolCallId;
+          if (typeof id === 'string' && id) toolCallId = id;
+          current = current?.params?.childrenResponse;
+          depth++;
+        }
+        return toolCallId;
+      })();
+      if (deepestToolCallId) {
+        const responseText = finalInteractive.params?.hostToolShell
+          ? (() => {
+              const parsed: any = parsedUserInteractiveVal;
+              // 与 dispatch 解包规则一致：仅单 hostToolResult 键时解包
+              const value =
+                parsed &&
+                typeof parsed === 'object' &&
+                !Array.isArray(parsed) &&
+                Object.keys(parsed).length === 1 &&
+                'hostToolResult' in parsed
+                  ? parsed.hostToolResult
+                  : parsed;
+              if (value === undefined || value === null || value === '') return 'none';
+              return typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
+            })()
+          : getConfirmToolResponseText(parsedUserInteractiveVal);
         for (const val of chatItem.value) {
-          const tool = val.tools?.find((t) => t.id === toolCallId);
+          const tool = val.tools?.find((t) => t.id === deepestToolCallId);
           if (tool) {
             tool.response = responseText;
             break;
