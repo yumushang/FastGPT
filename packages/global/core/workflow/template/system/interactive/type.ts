@@ -128,7 +128,8 @@ export const UserInputInteractiveSchema = z.object({
     description: z.string(),
     inputForm: z.array(UserInputFormItemSchema),
     submitted: z.boolean().optional(),
-    confirmCard: z.boolean().optional() // docked question-card UI (user_confirm)
+    confirmCard: z.boolean().optional(), // docked question-card UI (user_confirm)
+    hostToolShell: z.boolean().optional() // transport shell for hostTool node suspension
   })
 });
 export type UserInputInteractive = z.infer<typeof UserInputInteractiveSchema>;
