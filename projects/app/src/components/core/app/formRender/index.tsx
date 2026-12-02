@@ -75,6 +75,12 @@ const InputRender = (props: InputRenderProps) => {
     [bg, isDisabled, isInvalid, onChange, placeholder, t, value]
   );
 
+  // 文本类控件展示对象值时序列化，避免 [object Object]（如交互记录回填的宿主工具结果）
+  const textDisplayValue =
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? JSON.stringify(value)
+      : (value as any);
+
   if (customRender) {
     return <>{customRender(props)}</>;
   }
@@ -83,6 +89,7 @@ const InputRender = (props: InputRenderProps) => {
     return (
       <PromptEditor
         {...commonProps}
+        value={textDisplayValue}
         variables={props.variables}
         variableLabels={props.variableLabels}
         title={props.title}
@@ -98,6 +105,7 @@ const InputRender = (props: InputRenderProps) => {
     return (
       <PromptEditor
         {...commonProps}
+        value={textDisplayValue}
         isRichText={props.isRichText}
         variables={props.variables}
         variableLabels={props.variableLabels}

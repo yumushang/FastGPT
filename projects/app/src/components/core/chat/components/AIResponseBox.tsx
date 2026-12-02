@@ -640,6 +640,14 @@ const AIResponseBox = ({
     if (interactive.type === 'userInput' && interactive.params.confirmCard) {
       return interactive.params.submitted ? <ConfirmCardSummary interactive={interactive} /> : null;
     }
+    // 宿主工具为静默取数，结果已在工具卡展示，不渲染交互摘要
+    if (
+      interactive.type === 'userInput' &&
+      interactive.params.hostToolShell &&
+      interactive.params.submitted
+    ) {
+      return null;
+    }
     if (interactive.type === 'userInput' || interactive.type === 'agentPlanAskUserForm') {
       return (
         <RenderUserFormInteractive
