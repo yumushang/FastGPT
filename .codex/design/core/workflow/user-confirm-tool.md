@@ -91,3 +91,24 @@ handleInteractiveTool 拦截解析 ──> 替换占位 tool message.content ─
 不在本轮：存量脏会话（不处理）、重复 user 消息的通用 resume 加固（不动）、嵌套 subAgent 内层回写（外层 no-op，后续）。
 
 验证：global 1603/1603；service 1887 通过（仅存量 clearDirFiles Node24 失败）；app 595 通过（仅存量 request.test 失败）；新增格式化单测 7、saveChat 写回/历史还原回归/skip/非确认守卫 3、userConfirm parity 12 全过；改动源文件 tsc 零报错、eslint 0。
+
+## 修复记录二：resume 同轮子应用继承历史缺答案（方案 A，2026-12-01）
+
+现象：外层主 toolCall 正常，但子应用内层 toolCall（如「业务口径」）继承的对话历史仍为「等待用户确认」占位，内层模型与 historyPreview 缺用户选择。
+
+根因：resume 同轮内，API 开头 getChatItems 加载的内存 histories 为写回前旧快照；该 lean 数组经 dispatch/index.ts:993 全节点共享、经 toolCall.ts:517 `...workflowProps` 下传子应用（runApp.ts:102,195 / plugin/run.ts:207），内层经 adapt.ts:263 原样还原占位。DB 写回在 dispatch 结束后才执行，只利于跨轮（修复记录一）。主 agent 正常仅因 resume 对自己的 memoryRequestMessages 注入答案（agentCall:191-198）。
+
+方案 A（已实施）：dispatch 之前把答案就地 patch 进共享 histories。
+- 新增纯函数 `packages/service/core/workflow/dispatch/utils/confirmResume.ts` 的 `patchConfirmResumeHistories({histories,lastInteractive,query})`：extractDeepestInteractive→userInput+confirmCard 守卫（排除 hostToolShell）→沿 childrenResponse 下钻取最深 toolParams.toolCallId（镜像 saveChat:1029-1040）→getConfirmToolResponseText(JSON.parse(chatValue2RuntimePrompt(query).text) catch→{})（镜像 toolCall:609-617）→遍历 histories AI 项匹配 tools[].id（兼容 deprecated value.tool）写 response。
+- 单点调用：dispatch/index.ts runWorkflow 内 :1698 后、queue 构造前，`if (isRootRuntime)` 守卫。**root 守卫必要**：plugin/run.ts:225-229 覆写 query 但继承 lastInteractive，无守卫子层会用插件输入误覆盖正确答案；子运行 deep≥2 不 patch。
+
+影响面核查（均安全）：rewriteHistories slice(0,-2) 仅 userSelect/formInput/hostTool 产出且浅拷贝保留引用；getLastInteractiveValue 只读 interactive 且在 patch 前；concatHistories 在 patch 前；filter/compress 只受文本长度影响（属修复目标）；historyPreview 读 toolName 不读 response；DB 写回重新 findOne 新 mongoose doc、文本同源逐字一致、时序在后不互覆盖；variableState histories 为 runtimeOnly 不落库；全仓无 cloneDeep(histories)。
+不改清单：saveChat/toolCall/agentCall/adapt/hostToolShell/runApp/plugin/getHistories/rewriteHistories 现有逻辑零改动。
+显式不修边界：memoryRequestMessages 壳内其它历史 confirm 占位（agentCall:191 只替换当前 toolCallId）；正常路径上一轮 DB 写回已修正。
+
+测试覆盖映射：
+- helper 正确性 → test/core/workflow/dispatch/utils/confirmResume.test.ts（10 例：命中/重建/skip/空/非法JSON/无confirmCard/无interactive/嵌套只改最深/无匹配/deprecated+null/非AI）。
+- 同轮继承 → test/core/workflow/dispatch/ai/tool/userConfirm.resumeInherit.test.ts（4 例：内层 messages 带答案、子 runWorkflow 同引用继承、未 patch 基线仍占位、历史重建带答案）。
+- 回归 → userConfirm.toolCall(10)/agentCall.userConfirm(2)/saveChat/runApp/dispatch index 全过。
+验证：global 1605/1605；service 1904 通过（仅存量 clearDirFiles）；app 595 通过（仅存量 request.test）；改动文件 tsc 无真实错误（仅测试包自引用基线 TS2307）、eslint 0。
+回滚：删除调用块+import+confirmResume.ts 及其测试即可，零现有逻辑改动、无数据迁移。

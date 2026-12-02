@@ -46,6 +46,7 @@ import { surrenderProcess } from '../../../common/system/tools';
 import type { DispatchFlowResponse, WorkflowDebugResponse } from './type';
 import { rewriteRuntimeWorkFlow, filterOrphanEdges } from './utils';
 import { WorkflowVariableState } from './utils/variables';
+import { patchConfirmResumeHistories } from './utils/confirmResume';
 import { getHandleId } from '@fastgpt/global/core/workflow/utils';
 import { callbackMap, FlowNodeTypeResTextMap } from './constants';
 import { anyValueDecrypt } from '../../../common/secret/utils';
@@ -1696,6 +1697,16 @@ export const runWorkflow = async (data: RunWorkflowProps): Promise<DispatchFlowR
           data.retainDatasetCite = data.retainDatasetCite ?? true;
           data.responseDetail = data.responseDetail ?? true;
           data.responseAllData = data.responseAllData ?? true;
+
+          // resume 同轮：把确认答案写回共享 histories，供子应用/内层节点继承。
+          // 仅根运行时执行：子运行（如 plugin）会覆写 query 但继承 lastInteractive，避免误覆盖。
+          if (isRootRuntime) {
+            patchConfirmResumeHistories({
+              histories: data.histories,
+              lastInteractive: data.lastInteractive,
+              query: data.query
+            });
+          }
 
           // Start process width initInput
           const entryNodes = data.runtimeNodes.filter((item) => item.isEntry);
