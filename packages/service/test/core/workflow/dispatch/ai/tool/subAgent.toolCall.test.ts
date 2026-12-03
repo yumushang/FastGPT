@@ -307,6 +307,10 @@ describe('directOutput multi-segment continuation', () => {
       .filter(([e]: any) => e.event === 'fastAnswer')
       .map(([e]: any) => e.data.choices[0].delta.content);
     expect(fast).toEqual(['段A', '段B']);
+    const fastFinal = props.workflowStreamResponse.mock.calls
+      .filter(([e]: any) => e.event === 'fastAnswer')
+      .map(([e]: any) => e.data.choices[0].delta.isFinal);
+    expect(fastFinal).toEqual([true, true]);
     expect(props.streamTracker.count).toBe(2);
     expect(r1.stop).toBeFalsy();
     expect(r2.stop).toBeFalsy();

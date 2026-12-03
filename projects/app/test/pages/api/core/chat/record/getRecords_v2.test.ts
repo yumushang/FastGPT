@@ -230,4 +230,14 @@ describe('reorderAIResponseValue', () => {
     // and won't be appended at the end either (since skillId is falsy)
     expect(result).toEqual([tool]);
   });
+
+  it('should not inject isFinal (read-time marking stays outside reorder)', () => {
+    const input: AIChatItemValueItemType[] = [
+      { tools: [createTool('t1', 'T')] },
+      { text: { content: 'final' } }
+    ];
+    const result = reorderAIResponseValue(input);
+    expect(result[result.length - 1].text).toEqual({ content: 'final' });
+    expect(result.some((v) => v.text?.isFinal !== undefined)).toBe(false);
+  });
 });

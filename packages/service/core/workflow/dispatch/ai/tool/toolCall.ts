@@ -19,6 +19,7 @@ import {
   chatValue2RuntimePrompt
 } from '@fastgpt/global/core/chat/adapt';
 import type { AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
+import { sealFinalAnswerText } from '@fastgpt/global/core/chat/utils';
 import { formatToolResponse, initToolCallEdges, initToolNodes } from './utils';
 import { parseJsonArgs } from '../../../../ai/utils';
 import { sliceStrStartEnd } from '@fastgpt/global/common/string/tools';
@@ -533,7 +534,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
           if (isTerminal && !childStreamed) {
             workflowStreamResponse?.({
               event: SseResponseEventEnum.fastAnswer,
-              data: textAdaptGptResponse({ text: stringToolResponse })
+              data: textAdaptGptResponse({ text: stringToolResponse, isFinal: true })
             });
             if (workflowStreamResponse && workflowProps.streamTracker)
               workflowProps.streamTracker.count++;
@@ -671,7 +672,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       if (isTerminal && !childStreamed) {
         workflowStreamResponse?.({
           event: SseResponseEventEnum.fastAnswer,
-          data: textAdaptGptResponse({ text: stringToolResponse })
+          data: textAdaptGptResponse({ text: stringToolResponse, isFinal: true })
         });
         if (workflowStreamResponse && workflowProps.streamTracker)
           workflowProps.streamTracker.count++;
@@ -733,6 +734,11 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     ? compactToolCallPlanResponses({ assistantResponses, finalPlan: activePlan })
     : assistantResponses;
 
+  // 事后封缄：循环结束后标记最终答复尾段（GPTMessages2Chats 之外，避免影响历史重建）
+  const sealedAssistantResponses = sealFinalAnswerText(finalAssistantResponses, {
+    clean: !error && !interactiveResponse && finish_reason === 'stop'
+  });
+
   return {
     requestIds,
     error,
@@ -741,7 +747,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     toolCallOutputTokens: outputTokens,
     toolCallTotalPoints: llmTotalPoints,
     completeMessages,
-    assistantResponses: finalAssistantResponses,
+    assistantResponses: sealedAssistantResponses,
     finish_reason,
     toolWorkflowInteractiveResponse: interactiveResponse,
     terminalResponse

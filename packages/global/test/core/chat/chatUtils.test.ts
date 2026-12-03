@@ -19,7 +19,8 @@ import {
   getFlatAppResponses,
   checkInteractiveResponseStatus,
   mergeChatResponseData,
-  removeAIResponseCite
+  removeAIResponseCite,
+  sealFinalAnswerText
 } from '@fastgpt/global/core/chat/utils';
 import type { AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
 
@@ -613,5 +614,107 @@ describe('removeAIResponseCite', () => {
 
     expect(result[0].id).toBe('item1');
     expect(result[0].text?.content).toBe('Hello ');
+  });
+});
+
+describe('sealFinalAnswerText', () => {
+  const toolValue = (): AIChatItemValueItemType => ({
+    tools: [
+      {
+        id: 't1',
+        toolName: 'T',
+        toolAvatar: '',
+        params: '{}',
+        response: 'r',
+        functionName: 't'
+      }
+    ]
+  });
+
+  it('marks trailing text after last tool anchor', () => {
+    const values: AIChatItemValueItemType[] = [
+      { text: { content: '中间' } },
+      toolValue(),
+      { text: { content: '最终' } }
+    ];
+    const result = sealFinalAnswerText(values, { clean: true });
+    expect(result[0].text?.isFinal).toBeUndefined();
+    expect(result[2].text?.isFinal).toBe(true);
+  });
+
+  it('treats merged {reasoning,text} as body, not anchor', () => {
+    const values: AIChatItemValueItemType[] = [
+      toolValue(),
+      { reasoning: { content: '想' }, text: { content: '答' } }
+    ];
+    const result = sealFinalAnswerText(values, { clean: true });
+    expect(result[1].text?.isFinal).toBe(true);
+  });
+
+  it('reasoning-only value is an anchor', () => {
+    const values: AIChatItemValueItemType[] = [
+      { reasoning: { content: '想' } },
+      { text: { content: '答' } }
+    ];
+    const result = sealFinalAnswerText(values, { clean: true });
+    expect(result[1].text?.isFinal).toBe(true);
+  });
+
+  it('does not mark when clean=false and clears old marks', () => {
+    const values: AIChatItemValueItemType[] = [{ text: { content: 'a', isFinal: true } }];
+    const result = sealFinalAnswerText(values, { clean: false });
+    expect(result[0].text).toEqual({ content: 'a' });
+  });
+
+  it('skips records with stepId/interactive guards', () => {
+    const withStep: AIChatItemValueItemType[] = [
+      toolValue(),
+      { stepId: 's1', text: { content: '答' } }
+    ];
+    expect(sealFinalAnswerText(withStep, { clean: true })[1].text?.isFinal).toBeUndefined();
+
+    const withInteractive: AIChatItemValueItemType[] = [
+      { interactive: { type: 'userSelect' } as any },
+      { text: { content: '答' } }
+    ];
+    expect(sealFinalAnswerText(withInteractive, { clean: true })[1].text?.isFinal).toBeUndefined();
+  });
+
+  it('clears non-trailing marks idempotently', () => {
+    const values: AIChatItemValueItemType[] = [
+      { text: { content: '旧', isFinal: true } },
+      toolValue(),
+      { text: { content: '新' } }
+    ];
+    const result = sealFinalAnswerText(values, { clean: true });
+    expect(result[0].text).toEqual({ content: '旧' });
+    expect(result[2].text?.isFinal).toBe(true);
+  });
+
+  it('marks pure text record (no anchor)', () => {
+    const values: AIChatItemValueItemType[] = [{ text: { content: '答' } }];
+    expect(sealFinalAnswerText(values, { clean: true })[0].text?.isFinal).toBe(true);
+  });
+
+  it('does not mark when record ends with anchor', () => {
+    const values: AIChatItemValueItemType[] = [{ text: { content: '答' } }, toolValue()];
+    const result = sealFinalAnswerText(values, { clean: true });
+    expect(result[0].text?.isFinal).toBeUndefined();
+  });
+
+  it('keeps empty array', () => {
+    expect(sealFinalAnswerText([], { clean: true })).toEqual([]);
+  });
+
+  it('uses the LAST anchor for trailing run', () => {
+    const values: AIChatItemValueItemType[] = [
+      toolValue(),
+      { text: { content: 'a' } },
+      { reasoning: { content: 'r' } },
+      { text: { content: 'b' } }
+    ];
+    const result = sealFinalAnswerText(values, { clean: true });
+    expect(result[1].text?.isFinal).toBeUndefined();
+    expect(result[3].text?.isFinal).toBe(true);
   });
 });

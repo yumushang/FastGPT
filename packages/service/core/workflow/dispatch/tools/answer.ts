@@ -25,7 +25,8 @@ export const dispatchAnswer = (props: Record<string, any>): AnswerResponse => {
   workflowStreamResponse?.({
     event: SseResponseEventEnum.fastAnswer,
     data: textAdaptGptResponse({
-      text: responseText
+      text: responseText,
+      isFinal: true
     })
   });
   if (workflowStreamResponse && props.streamTracker) props.streamTracker.count++;

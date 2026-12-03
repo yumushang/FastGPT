@@ -72,6 +72,7 @@ type ResponseQueueItemType = CommonResponseType &
         event: SseResponseEventEnum.fastAnswer | SseResponseEventEnum.answer;
         text?: string;
         reasoningText?: string;
+        isFinal?: boolean;
       }
     | {
         event: SseResponseEventEnum.interactive;
@@ -145,10 +146,12 @@ function handleEventSourceData(params: HandleEventSourceDataParams) {
       }
 
       case SseResponseEventEnum.answer: {
-        const reasoningText = obj.choices?.[0]?.delta?.reasoning_content || '';
+        const delta = obj.choices?.[0]?.delta;
+        const reasoningText = delta?.reasoning_content || '';
+        const isFinal = delta?.isFinal === true;
         enqueue({ responseValueId, stepId, event, reasoningText });
 
-        const content = obj.choices?.[0]?.delta?.content || '';
+        const content = delta?.content || '';
 
         if (splitAnswerTextByCharacter) {
           for (const item of content) {
@@ -158,15 +161,22 @@ function handleEventSourceData(params: HandleEventSourceDataParams) {
           enqueue({ responseValueId, stepId, event, text: content });
         }
 
+        // 收尾封缄信号（content 为空 + isFinal）：标记尾段为最终答复
+        if (isFinal && !content) {
+          enqueue({ responseValueId, stepId, event, text: '', isFinal: true });
+        }
+
         break;
       }
 
       case SseResponseEventEnum.fastAnswer: {
-        const reasoningText = obj.choices?.[0]?.delta?.reasoning_content || '';
+        const delta = obj.choices?.[0]?.delta;
+        const reasoningText = delta?.reasoning_content || '';
+        const isFinal = delta?.isFinal === true;
         enqueue({ responseValueId, stepId, event, reasoningText });
 
-        const text = obj.choices?.[0]?.delta?.content || '';
-        enqueue({ responseValueId, stepId, event, text });
+        const text = delta?.content || '';
+        enqueue({ responseValueId, stepId, event, text, isFinal });
 
         break;
       }

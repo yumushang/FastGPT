@@ -60,7 +60,11 @@ import { useContextSelector } from 'use-context-selector';
 import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import { useCreation, useDebounceEffect, useMemoizedFn, useThrottleFn } from 'ahooks';
 import MyIcon from '@fastgpt/web/components/common/Icon';
-import { mergeChatResponseData, mergePlanSSEValue } from '@fastgpt/global/core/chat/utils';
+import {
+  mergeChatResponseData,
+  mergePlanSSEValue,
+  sealFinalAnswerText
+} from '@fastgpt/global/core/chat/utils';
 import { getWebReqUrl } from '@fastgpt/web/common/system/utils';
 import { ChatRecordContext } from '@/web/core/chat/context/chatRecordContext';
 import { ChatContext } from '@/web/core/chat/context/chatContext';
@@ -353,6 +357,7 @@ const ChatBox = ({
       event,
       text = '',
       reasoningText,
+      isFinal,
       status,
       name,
       tool,
@@ -457,6 +462,10 @@ const ChatBox = ({
             };
           }
           if (event === SseResponseEventEnum.answer || event === SseResponseEventEnum.fastAnswer) {
+            // 收尾封缄信号：无正文增量时标记尾段为最终答复
+            if (isFinal && !text && !reasoningText) {
+              return { ...item, value: sealFinalAnswerText(item.value, { clean: true }) };
+            }
             if (reasoningText) {
               if (updateValue?.reasoning && updateValue.stepId === stepId) {
                 updateValue.reasoning.content += reasoningText;
@@ -484,6 +493,7 @@ const ChatBox = ({
             if (text) {
               if (updateValue?.text && updateValue.stepId === stepId) {
                 updateValue.text.content += text;
+                if (isFinal) updateValue.text.isFinal = true;
                 return {
                   ...item,
                   value: [
@@ -496,7 +506,8 @@ const ChatBox = ({
                 const newValue: AIChatItemValueItemType = {
                   id: responseValueId,
                   text: {
-                    content: text
+                    content: text,
+                    ...(isFinal && { isFinal: true })
                   }
                 };
                 return {

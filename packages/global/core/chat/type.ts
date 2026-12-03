@@ -210,7 +210,8 @@ export const AIChatItemValueSchema = z.object({
   planId: z.string().nullish(),
   text: z
     .object({
-      content: z.string()
+      content: z.string(),
+      isFinal: z.boolean().optional()
     })
     .nullish(),
   reasoning: z

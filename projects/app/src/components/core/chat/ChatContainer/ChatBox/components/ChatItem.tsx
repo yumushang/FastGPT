@@ -35,6 +35,13 @@ import ChatBoxDivider from '../../../Divider';
 import { eventBus, EventNameEnum } from '@/web/common/utils/eventbus';
 import { ConfirmPlanAgentText } from '@fastgpt/global/core/workflow/runtime/constants';
 import { useMemoEnhance } from '@fastgpt/web/hooks/useMemoEnhance';
+import AIProcessFold from '../../../components/AIProcessFold';
+import {
+  splitProcessAndAnswer,
+  countProcessTools,
+  hasVisibleAnswer,
+  hasPendingConfirm
+} from '../../../components/processFold';
 
 const ResponseTags = dynamic(() => import('./ResponseTags'));
 
@@ -100,7 +107,8 @@ const AIContentCard = React.memo(function AIContentCard({
   isLastChild,
   isChatting,
   questionGuides,
-  onOpenCiteModal
+  onOpenCiteModal,
+  foldMode
 }: {
   dataId: string;
   chatValue: AIChatItemValueItemType[];
@@ -108,49 +116,76 @@ const AIContentCard = React.memo(function AIContentCard({
   isChatting: boolean;
   questionGuides: string[];
   onOpenCiteModal: (e?: OnOpenCiteModalProps) => void;
+  foldMode: 'disabled' | 'enabled' | 'alwaysOpen';
 }) {
   const lastValue = chatValue[chatValue.length - 1];
   const lastIsText = lastValue?.text;
   const lastIsReasoning = lastValue?.reasoning;
+
+  const processLen = useMemo(
+    () => (foldMode === 'disabled' ? 0 : splitProcessAndAnswer(chatValue)),
+    [chatValue, foldMode]
+  );
+  const foldActive = processLen > 0;
+
+  const renderValue = (value: AIChatItemValueItemType, originalIndex: number) => {
+    const isLastResponse = isLastChild && originalIndex === chatValue.length - 1;
+    const key = `${dataId}-ai-${originalIndex}`;
+    const folded = value.stepId
+      ? chatValue.find((item) => item.stepTitle?.stepId === value.stepId)?.stepTitle?.folded ?? true
+      : false;
+
+    if (folded) return null;
+
+    return (
+      <Box
+        key={key}
+        _notFirst={
+          value.stepId
+            ? {
+                pb: 2,
+                pl: 4,
+                borderLeft: '4px solid',
+                borderLeftColor: 'myGray.200'
+              }
+            : {
+                mt: 2
+              }
+        }
+      >
+        <AIResponseBox
+          chatItemDataId={dataId}
+          value={value}
+          isLastResponseValue={isLastResponse}
+          isLastChild={isLastChild}
+          isChatting={isChatting}
+          onOpenCiteModal={onOpenCiteModal}
+        />
+      </Box>
+    );
+  };
+
   return (
     <Flex flexDirection={'column'}>
-      {chatValue.map((value, i) => {
-        const isLastResponse = isLastChild && i === chatValue.length - 1;
-        const key = `${dataId}-ai-${i}`;
-        const folded = value.stepId
-          ? chatValue.find((item) => item.stepTitle?.stepId === value.stepId)?.stepTitle?.folded ??
-            true
-          : false;
-
-        if (folded) return null;
-
-        return (
-          <Box
-            key={key}
-            _notFirst={
-              value.stepId
-                ? {
-                    pb: 2,
-                    pl: 4,
-                    borderLeft: '4px solid',
-                    borderLeftColor: 'myGray.200'
-                  }
-                : {
-                    mt: 2
-                  }
-            }
-          >
-            <AIResponseBox
-              chatItemDataId={dataId}
-              value={value}
-              isLastResponseValue={isLastResponse}
-              isLastChild={isLastChild}
-              isChatting={isChatting}
-              onOpenCiteModal={onOpenCiteModal}
-            />
-          </Box>
-        );
-      })}
+      {foldActive ? (
+        <>
+          <AIProcessFold
+            values={chatValue}
+            processLen={processLen}
+            dataId={dataId}
+            isLastChild={isLastChild}
+            isChatting={isChatting}
+            toolCount={countProcessTools(chatValue, processLen)}
+            hasAnswer={hasVisibleAnswer(chatValue, processLen)}
+            pendingConfirm={hasPendingConfirm(chatValue, processLen)}
+            alwaysOpen={foldMode === 'alwaysOpen'}
+            onOpenCiteModal={onOpenCiteModal}
+          />
+          {chatValue.slice(processLen).map((value, j) => renderValue(value, processLen + j))}
+        </>
+      ) : (
+        chatValue.map((value, i) => renderValue(value, i))
+      )}
 
       {/* 生成中占位动画（含断线续传拉流期间最后一条非文本时的 shimmer） */}
       {isLastChild && !lastIsText && !lastIsReasoning && isChatting && (
@@ -465,6 +500,13 @@ const ChatItem = ({ hasPlanCheck, ...props }: Props) => {
                     isChatting={isChatting}
                     questionGuides={questionGuides}
                     onOpenCiteModal={onOpenCiteModal}
+                    foldMode={
+                      chatType === 'test'
+                        ? 'disabled'
+                        : chatType === 'log'
+                          ? 'alwaysOpen'
+                          : 'enabled'
+                    }
                   />
                   {i === splitAiResponseResults.length - 1 && (
                     <ResponseTags

@@ -292,6 +292,49 @@ export const getPluginOutputsFromChatResponses = (responses: ChatHistoryItemResT
   return outputs;
 };
 
+/**
+ * 标记最终答复（服务端封缄与读时补标共用）。
+ * 先幂等清除旧标，再给「最后一个过程锚点之后的连续 text 尾段」打 text.isFinal=true。
+ * 过程锚点 = tools/skills/tool 非空，或 reasoning-only（有 reasoning 无 text）；
+ * {reasoning,text} 合并值不算锚点（同轮思考+正文，属最终轮）。
+ * clean=false（出错/交互挂起/中断/撞轮次上限）或含 plan/planStatus/stepTitle/interactive/stepId
+ * 的记录不标（专属形态/分步交既有 folded 机制）。
+ */
+export const sealFinalAnswerText = (
+  values: AIChatItemValueItemType[],
+  { clean }: { clean: boolean }
+): AIChatItemValueItemType[] => {
+  const cleared = values.map((item) => {
+    if (!item.text || item.text.isFinal === undefined) return item;
+    return { ...item, text: { content: item.text.content } };
+  });
+
+  if (!clean) return cleared;
+  if (cleared.some((v) => v.plan || v.planStatus || v.stepTitle || v.interactive || v.stepId)) {
+    return cleared;
+  }
+
+  const isAnchor = (v: AIChatItemValueItemType) => {
+    const hasTool =
+      (v.tools && v.tools.length > 0) || (v.skills && v.skills.length > 0) || !!v.tool;
+    const reasoningOnly = !!v.reasoning?.content && !v.text?.content;
+    return hasTool || reasoningOnly;
+  };
+
+  let lastAnchor = -1;
+  cleared.forEach((v, i) => {
+    if (isAnchor(v)) lastAnchor = i;
+  });
+
+  const result = [...cleared];
+  for (let i = lastAnchor + 1; i < result.length; i++) {
+    const v = result[i];
+    if (!v.text?.content) break;
+    result[i] = { ...v, text: { ...v.text, isFinal: true } };
+  }
+  return result;
+};
+
 export const getChatSourceByPublishChannel = (publishChannel: PublishChannelEnum) => {
   switch (publishChannel) {
     case PublishChannelEnum.share:

@@ -20,7 +20,7 @@ import {
   runtimePrompt2ChatsValue,
   GPTMessages2Chats
 } from '@fastgpt/global/core/chat/adapt';
-import { getPlanCallResponseText } from '@fastgpt/global/core/chat/utils';
+import { getPlanCallResponseText, sealFinalAnswerText } from '@fastgpt/global/core/chat/utils';
 import { filterMemoryMessages } from '../utils';
 import { parseI18nString } from '@fastgpt/global/common/i18n/utils';
 import { systemSubInfo } from '@fastgpt/global/core/workflow/node/agent/constants';
@@ -612,8 +612,9 @@ export const dispatchRunAgent = async (props: DispatchAgentModuleProps): Promise
       }
     }
 
-    // 任务结束
-    const answerText = assistantResponses
+    // 任务结束（capability 段已全部 push 完成），事后封缄最终答复尾段
+    const sealedAssistantResponses = sealFinalAnswerText(assistantResponses, { clean: true });
+    const answerText = sealedAssistantResponses
       .filter((item) => item.text?.content)
       .map((item) => item.text!.content)
       .join('');
@@ -628,7 +629,7 @@ export const dispatchRunAgent = async (props: DispatchAgentModuleProps): Promise
         [planMessagesKey]: undefined,
         [planBufferKey]: undefined
       },
-      [DispatchNodeResponseKeyEnum.assistantResponses]: assistantResponses,
+      [DispatchNodeResponseKeyEnum.assistantResponses]: sealedAssistantResponses,
       [DispatchNodeResponseKeyEnum.nodeResponses]: nodeResponses
     };
   } catch (error) {

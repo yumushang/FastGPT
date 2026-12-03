@@ -15,6 +15,7 @@ describe('dispatchAnswer blank-line separator', () => {
     expect(res[DispatchNodeResponseKeyEnum.nodeResponse].textOutput).toBe('正文');
     expect(push).toHaveBeenCalledWith(expect.objectContaining({ event: 'fastAnswer' }));
     expect(push.mock.calls[0][0].data.choices[0].delta.content).toBe('\n\n正文');
+    expect(push.mock.calls[0][0].data.choices[0].delta.isFinal).toBe(true);
     expect(tracker.count).toBe(1);
   });
 

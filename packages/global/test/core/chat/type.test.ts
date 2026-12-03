@@ -262,6 +262,27 @@ describe('AIChatItemValueSchema', () => {
     });
     expect(result.success).toBe(true);
   });
+
+  it('should accept text.isFinal and preserve it', () => {
+    const result = AIChatItemValueSchema.safeParse({
+      text: { content: 'x', isFinal: true }
+    });
+    expect(result.success).toBe(true);
+    expect(result.data?.text?.isFinal).toBe(true);
+  });
+
+  it('should not inject isFinal when omitted', () => {
+    const result = AIChatItemValueSchema.safeParse({ text: { content: 'x' } });
+    expect(result.success).toBe(true);
+    expect(result.data?.text).toEqual({ content: 'x' });
+  });
+
+  it('should reject non-boolean isFinal', () => {
+    const result = AIChatItemValueSchema.safeParse({
+      text: { content: 'x', isFinal: 'yes' }
+    });
+    expect(result.success).toBe(false);
+  });
 });
 
 describe('ToolCiteLinksSchema', () => {

@@ -33,7 +33,8 @@ import {
   filterPublicNodeResponseData,
   getChatTitleFromChatMessage,
   removeAIResponseCite,
-  removeEmptyUserInput
+  removeEmptyUserInput,
+  sealFinalAnswerText
 } from '@fastgpt/global/core/chat/utils';
 import { updateApiKeyUsage } from '@fastgpt/service/support/openapi/tools';
 import { getRunningUserInfoByTmbId } from '@fastgpt/service/support/user/team/utils';
@@ -448,6 +449,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       elapsedMs: Date.now() - dispatchStartedAt
     });
 
+    // 记录级权威封缄：跨节点归一，仅保留最终答复尾段标记（interactive/plan/stepId 由 helper 守卫跳过）
+    const recordError =
+      flowResponses[flowResponses.length - 1]?.error ||
+      flowResponses[flowResponses.length - 1]?.errorText;
+    const sealedAssistantResponses = sealFinalAnswerText(assistantResponses, {
+      clean: !recordError
+    });
+    const finalAnswerCharCount = sealedAssistantResponses
+      .filter((item) => item.text?.isFinal)
+      .map((item) => item.text!.content)
+      .join('').length;
+
     // save chat
     const newTitle = isPlugin
       ? variables.cTime || formatTime2YMDHM(new Date())
@@ -456,7 +469,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const aiResponse: AIChatItemType & { dataId?: string } = {
       dataId: finalResponseChatItemId,
       obj: ChatRoleEnum.AI,
-      value: assistantResponses,
+      value: sealedAssistantResponses,
       [DispatchNodeResponseKeyEnum.nodeResponse]: flowResponses,
       memories: system_memories,
       customFeedbacks
@@ -533,7 +546,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         event: SseResponseEventEnum.answer,
         data: textAdaptGptResponse({
           text: null,
-          finish_reason: 'stop'
+          finish_reason: 'stop',
+          ...(finalAnswerCharCount > 0 && {
+            isFinal: true,
+            extraData: { finalAnswerCharCount }
+          })
         })
       });
 
@@ -546,7 +563,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       await mirror?.shrinkTTLAfterComplete();
       res.end();
     } else {
-      const formatResponseContent = removeAIResponseCite(assistantResponses, retainDatasetCite);
+      const formatResponseContent = removeAIResponseCite(
+        sealedAssistantResponses,
+        retainDatasetCite
+      );
       const formattdResponse = (() => {
         if (formatResponseContent.length === 0)
           return {

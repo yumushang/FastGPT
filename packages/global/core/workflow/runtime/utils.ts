@@ -514,13 +514,15 @@ export const textAdaptGptResponse = ({
   reasoning_content,
   model = '',
   finish_reason = null,
-  extraData = {}
+  extraData = {},
+  isFinal
 }: {
   model?: string;
   text?: string | null;
   reasoning_content?: string | null;
   finish_reason?: null | 'stop';
   extraData?: Object;
+  isFinal?: boolean;
 }) => {
   return {
     ...extraData,
@@ -533,7 +535,8 @@ export const textAdaptGptResponse = ({
         delta: {
           role: ChatCompletionRequestMessageRoleEnum.Assistant,
           content: text,
-          ...(reasoning_content && { reasoning_content })
+          ...(reasoning_content && { reasoning_content }),
+          ...(isFinal === true && { isFinal: true })
         },
         index: 0,
         finish_reason

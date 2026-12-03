@@ -260,9 +260,9 @@ export const dispatchPiAgent = async (props: DispatchAgentModuleProps): Promise<
       throw new Error(agent.state.errorMessage);
     }
 
-    // Build assistant responses
+    // Build assistant responses（聚合正文即最终答复；errorMessage 已在上方抛出）
     if (answerText) {
-      assistantResponses.push({ text: { content: answerText } });
+      assistantResponses.push({ text: { content: answerText, isFinal: true } });
     }
 
     return {

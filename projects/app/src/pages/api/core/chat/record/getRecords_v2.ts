@@ -10,7 +10,8 @@ import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
 import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import {
   filterPublicNodeResponseData,
-  removeAIResponseCite
+  removeAIResponseCite,
+  sealFinalAnswerText
 } from '@fastgpt/global/core/chat/utils';
 import { GetChatTypeEnum } from '@fastgpt/global/core/chat/constants';
 import type { AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
@@ -186,6 +187,14 @@ async function handler(
       }
     });
   }
+
+  // 读时补标：旧记录无显式 isFinal 时按位置封缄最终答复尾段。
+  // 仅本 handler 调用（禁下沉 reorderAIResponseValue/共享 utils，resume 不补标）。
+  result.histories.forEach((item) => {
+    if (item.obj === ChatRoleEnum.AI && !item.value.some((v) => v.text?.isFinal !== undefined)) {
+      item.value = sealFinalAnswerText(item.value, { clean: true });
+    }
+  });
 
   const list = isPlugin ? result.histories : transformPreviewHistories(result.histories, showCite);
 

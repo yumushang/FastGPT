@@ -1857,6 +1857,38 @@ describe('textAdaptGptResponse', () => {
     const result = textAdaptGptResponse({});
     expect(result.choices[0].delta.content).toBeUndefined();
   });
+
+  it('should write isFinal into delta only when true', () => {
+    const result = textAdaptGptResponse({ text: 'Hi', isFinal: true });
+    expect(result.choices[0].delta.isFinal).toBe(true);
+  });
+
+  it('should not write isFinal key when false or omitted', () => {
+    const falseResult = textAdaptGptResponse({ text: 'Hi', isFinal: false });
+    expect(falseResult.choices[0].delta).toEqual({ role: 'assistant', content: 'Hi' });
+    const omitted = textAdaptGptResponse({ text: 'Hi' });
+    expect('isFinal' in omitted.choices[0].delta).toBe(false);
+    expect(JSON.stringify(omitted)).not.toContain('isFinal');
+  });
+
+  it('should not pollute top level or choices[0] with isFinal', () => {
+    const result = textAdaptGptResponse({ text: 'Hi', isFinal: true });
+    expect(result).not.toHaveProperty('isFinal');
+    expect(result.choices[0]).not.toHaveProperty('isFinal');
+  });
+
+  it('should support seal event shape (null text + isFinal + finish_reason + charCount)', () => {
+    const result = textAdaptGptResponse({
+      text: null,
+      finish_reason: 'stop',
+      isFinal: true,
+      extraData: { finalAnswerCharCount: 2 }
+    });
+    expect(result.choices[0].delta.content).toBe(null);
+    expect(result.choices[0].delta.isFinal).toBe(true);
+    expect(result.choices[0].finish_reason).toBe('stop');
+    expect((result as any).finalAnswerCharCount).toBe(2);
+  });
 });
 
 describe('rewriteNodeOutputByHistories', () => {

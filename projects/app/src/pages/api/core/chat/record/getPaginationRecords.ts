@@ -11,7 +11,8 @@ import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
 import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import {
   filterPublicNodeResponseData,
-  removeAIResponseCite
+  removeAIResponseCite,
+  sealFinalAnswerText
 } from '@fastgpt/global/core/chat/utils';
 import { GetChatTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { parsePaginationRequest } from '@fastgpt/service/common/api/pagination';
@@ -101,6 +102,11 @@ export async function handler(
       if (item.obj === ChatRoleEnum.AI) {
         item.value = removeAIResponseCite(item.value, false);
       }
+    }
+
+    // 读时补标：旧记录无显式 isFinal 时按位置封缄最终答复尾段（ch-ai 历史入口）
+    if (item.obj === ChatRoleEnum.AI && !item.value.some((v) => v.text?.isFinal !== undefined)) {
+      item.value = sealFinalAnswerText(item.value, { clean: true });
     }
 
     // Add value type(适配旧版)

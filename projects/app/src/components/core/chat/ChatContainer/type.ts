@@ -22,6 +22,7 @@ export type generatingMessageProps = {
 
   text?: string;
   reasoningText?: string;
+  isFinal?: boolean;
   name?: string;
   status?: 'running' | 'finish';
   tool?: ToolModuleResponseItemType;
