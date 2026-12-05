@@ -120,6 +120,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       aiChatStopSign,
       aiChatResponseFormat,
       aiChatJsonSchema,
+      aiChatExtraBody,
       aiChatReasoning,
       isResponseAnswerText = true,
       useAgentSandbox,
@@ -253,7 +254,8 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       },
       requestOrigin,
       retainDatasetCite,
-      useVision: aiChatVision
+      useVision: aiChatVision,
+      extraBody: aiChatExtraBody
     },
     childrenInteractiveParams,
     controlToolNames: useAgentPlan ? [setPlanToolName, updatePlanToolName] : undefined,

@@ -36,9 +36,7 @@ export const normalizeConfirm = (
       const seen = new Set<string>();
       return {
         question: q.question.trim(),
-        options: options
-          .filter((o) => (seen.has(o.label) ? false : (seen.add(o.label), true)))
-          .slice(0, 8),
+        options: options.filter((o) => (seen.has(o.label) ? false : (seen.add(o.label), true))),
         multiple: q.multiple === true
       };
     })
@@ -103,7 +101,7 @@ export const CONFIRM_TOOL: ChatCompletionTool = {
                   ]
                 },
                 description:
-                  '2-8 choices, as plain strings or {label, description} objects. Omit or leave empty for a free-text question.'
+                  'Choices as plain strings or {label, description} objects. Omit or leave empty for a free-text question.'
               },
               multiple: {
                 type: 'boolean',

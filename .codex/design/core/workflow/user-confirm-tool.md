@@ -6,13 +6,13 @@
 
 agent 循环缺少"AI 判断需人工确认时输出问题让用户作答"的能力。既有 userSelect 仅单问题单选且选项画布静态配置；formInput(userInput) 交互具备多字段表单/剥壳/回填/resume 全链路，但 select/multipleSelect 是下拉控件，不符合"平铺 radio/checkbox"的要求。
 
-用户决策：开关默认开；平铺 radio（单选）/checkbox（多选）；两者均支持手动输入自定义答案；一次确认支持多个问题（1-5）。
+用户决策：开关默认开；平铺 radio（单选）/checkbox（多选）；两者均支持手动输入自定义答案；一次确认支持多个问题（1-5）；选项个数不限（2026-12-04 确认，原实现侧默认上限 8 已移除）。
 
 ## 工具契约
 
 - 名称 `user_confirm`（`SubAppIds.confirm`），定义于 `packages/global/core/workflow/node/agent/confirmTools.ts`。
 - 参数 zod：`{ questions: [{ question: string.min(1), options?: string[], multiple?: boolean }].min(1).max(5) }`。
-- 归一化 `normalizeConfirm`：options trim/去空/去重/上限 8；question 空白或 questions 空 → 返回错误文本**不挂起**。
+- 归一化 `normalizeConfirm`：options trim/去空/去重（不限个数）；question 空白或 questions 空 → 返回错误文本**不挂起**。
 - 每问合成一个表单字段：options 非空 → `radio`（multiple=false）/`checkbox`（multiple=true）；options 空 → `input` 纯手动。字段 key=`q0..q4`，`required:true`、`allowCustom:true`，valueType string/arrayString。
 - 交互类型用 **userInput**（不用 agentPlanAskUserForm：其 query 分支不回填会死循环）。
 - 挂起返回 `{ response:'等待用户确认：…', interactive, flowResponse:getConfirmToolWorkflowResponse(...), usages:[] }`；卡片显示名"人工确认"（systemSubInfo 注册）。
@@ -47,7 +47,7 @@ handleInteractiveTool 拦截解析 ──> 替换占位 tool message.content ─
 
 - 卡片挂载于 ChatBox 输入区（pending 时替换输入框）：`ConfirmCard.tsx`（Interactive 目录）。
 - 头部：当前问题标题 + 翻页器 `‹ 1/N ›` + ×；多问逐页作答。
-- 选项行：单选=编号圆点+加粗标题+灰色描述（点选即答）；多选=行内 Checkbox 勾选累加；options 支持 `{label, description}`（兼容纯字符串），normalize 按 label 去重/上限 8。
+- 选项行：单选=编号圆点+加粗标题+灰色描述（点选即答）；多选=行内 Checkbox 勾选累加；options 支持 `{label, description}`（兼容纯字符串），normalize 按 label 去重（不限个数）。
 - 底部：自由输入「告诉 FastGPT 你的想法」（回车=当前题自定义答案；多选回车追加）+「跳过」按钮。
 - 提交时机：单选点击/自定义回车后若全部已答且当前为末题→自动提交；否则跳下一未答题；多选勾选不自动提交，末题右箭头=完成提交；全答非末题自动跳末题。
 - 跳过/×：发送 `{skip:true}` → resume 拦截返回「用户跳过本次确认，请按默认策略继续执行。」不挂起。

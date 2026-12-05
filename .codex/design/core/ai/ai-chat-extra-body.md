@@ -14,8 +14,9 @@
 
 ### 范围
 
-- 本期仅接入 **AI 对话节点(chatNode)** 全链路;Agent 节点、工具调用节点共用同一弹窗,但它们的节点模板不新增该 input,弹窗通过「节点是否包含该 input」自动隐藏此字段,后续版本再接入。
-- 简易应用(Simple App)的 AI 设置同步读写该字段(chatNode 模板)。
+- Phase 1(2026-10-13):接入 **AI 对话节点(chatNode)** 全链路;Agent 节点共用同一弹窗,其节点模板无该 input,弹窗自动隐藏。
+- Phase 2(2026-12-04):接入 **工具调用节点(toolCall)** —— 节点模板新增 hidden input、dispatch 透传 `extraBody`、简易应用 toolTemplates 同步写值(取值同 aiSettings);Agent(subAgent/ChatAgent)节点仍未接入。
+- 简易应用(Simple App)的 AI 设置同步读写该字段(chatNode/toolCall 模板)。
 
 ## 开发设计
 
@@ -25,6 +26,7 @@
 AI 配置弹窗 (JsonEditor, 字符串)
   → 节点 hidden input: aiChatExtraBody (valueType: string, JSON 文本)
   → dispatch/ai/chat.ts 解构 params.aiChatExtraBody
+    (工具调用节点:dispatch/ai/tool/toolCall.ts → runAgentCall body.extraBody)
   → createLLMResponse body.extraBody
   → llmCompletionsBodyFormat: json5 解析
   → requestBody = { ...requestBody, ...modelData.defaultConfig, ...extraBody }  // 工作流优先
@@ -102,3 +104,4 @@ AI 配置弹窗 (JsonEditor, 字符串)
 - [x] 3. 前端:AISettingModal UI + SettingLLMModel 透传 + 工作流 RenderInput 聚合/条件展示 + ChatAgent(showExtraBody=false,因其生成 AgentNode 不落盘该字段)
 - [x] 4. 简易应用:SimpleApp utils 双向同步 + AppFormEditFormV1TypeSchema 补 zod 字段
 - [x] 5. 收尾:lint 变更文件(通过)、projects/app tsc(通过)、局部测试(35 通过)、全量测试(根 pnpm test 因 @fastgpt/admin 子模块未初始化而不可用,改跑 test:global/test:service/test:app,全部通过)
+- [x] Phase 2(2026-12-04):ToolCallNode 模板新增 hidden `aiChatExtraBody` input;DispatchToolModuleProps 补字段;`runToolCall` 透传 `extraBody` 至 `runAgentCall` body;简易应用 toolTemplates 的 toolCall 节点写入 `aiSettings.aiChatExtraBody`;单测补 2 例。存量高级编排中的旧 toolCall 节点无该 input(系统节点无自动回填机制),需重新添加节点后生效。

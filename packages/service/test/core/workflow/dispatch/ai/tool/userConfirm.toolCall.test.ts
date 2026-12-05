@@ -149,7 +149,7 @@ describe('user_confirm suspend intercept', () => {
     expect(res2.interactive).toBeUndefined();
   });
 
-  it('normalizes options (trim/dedupe/cap 8)', async () => {
+  it('normalizes options (trim/dedupe, no cap)', async () => {
     await runToolCall(buildProps());
     const res = await callConfirm({
       questions: [
@@ -157,7 +157,18 @@ describe('user_confirm suspend intercept', () => {
       ]
     });
     const list = res.interactive.params.inputForm[0].list;
-    expect(list.map((i: any) => i.value)).toEqual(['a', 'b', '1', '2', '3', '4', '5', '6']);
+    expect(list.map((i: any) => i.value)).toEqual([
+      'a',
+      'b',
+      '1',
+      '2',
+      '3',
+      '4',
+      '5',
+      '6',
+      '7',
+      '8'
+    ]);
   });
 
   it('second confirm in same round is guarded', async () => {
@@ -178,6 +189,19 @@ describe('user_confirm suspend intercept', () => {
     expect(agentCaptured.body.tools.some((t: any) => t.function.name === CONFIRM_TOOL_NAME)).toBe(
       true
     );
+  });
+});
+
+describe('toolCall extra body', () => {
+  it('passes aiChatExtraBody into LLM request body', async () => {
+    const extraBody = '{"reasoning_effort":"high"}';
+    await runToolCall(buildProps({ aiChatExtraBody: extraBody }));
+    expect(agentCaptured.body.extraBody).toBe(extraBody);
+  });
+
+  it('leaves extraBody undefined when node has no value', async () => {
+    await runToolCall(buildProps());
+    expect(agentCaptured.body.extraBody).toBeUndefined();
   });
 });
 
