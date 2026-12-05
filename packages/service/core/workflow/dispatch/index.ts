@@ -1658,12 +1658,6 @@ export const runWorkflow = async (data: RunWorkflowProps): Promise<DispatchFlowR
     };
   }
 
-  data.runtimeEdges = filterOrphanEdges({
-    edges: data.runtimeEdges,
-    nodes: data.runtimeNodes,
-    workflowId: data.runningAppInfo.id
-  });
-
   return observeWorkflowRun(
     {
       mode: data.mode,
@@ -1693,6 +1687,13 @@ export const runWorkflow = async (data: RunWorkflowProps): Promise<DispatchFlowR
             edges: data.runtimeEdges,
             lang: data.lang
           });
+          // 先展开再滤孤儿：resume 的边快照是展开后形态（含子工具边），先滤会因节点未重建而误删
+          data.runtimeEdges = filterOrphanEdges({
+            edges: data.runtimeEdges,
+            nodes: data.runtimeNodes,
+            workflowId: data.runningAppInfo.id
+          });
+          workflowSpan.setAttribute('fastgpt.workflow.edge_count', data.runtimeEdges.length);
           // Init default value
           data.retainDatasetCite = data.retainDatasetCite ?? true;
           data.responseDetail = data.responseDetail ?? true;
