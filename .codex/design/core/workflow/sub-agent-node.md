@@ -8,16 +8,15 @@
 
 ## 核心语义
 
-### 工具集 = 自身边工具 + 白名单追加
-- 子代理可挂自己的工具边（域内基线，静态可靠）。
-- 主节点调用时传 `toolWhitelist`（名称数组），从主节点工具池按名追加跨域工具（id 精确优先，名称大小写不敏感，重名全给）。
-- **空 whitelist = 仅自身边工具**（弱主模型兜底闭合）；零命中不硬错（misses 提示并入 system）；自身边与追加均空才报错列可用名称。
-- 主节点 `toolPoolMode` 开关（默认关）：主 LLM tools 仅子代理类工具，隐藏池以紧凑目录（名称+id+简介截断80）注入 system prompt；无子代理连接时退化关闭。
+### 工具集 = 仅自身边工具（2026-12-05 决策：白名单移除）
+- 子代理仅使用自身连线工具（一工具集一子代理）；`toolWhitelist` 参数与 misses 提示已移除。存量草稿残留 input 惰性：dispatch 无视 + getEdgeToolNodes 死键屏蔽不进主节点 schema。
+- 主节点 `toolPoolMode` 开关（默认关）：主 LLM tools 仅子代理类工具 + visibleToMain 工具，隐藏池以紧凑目录（名称+id+简介截断80）注入 system prompt 作委派参考；目录明示隐藏工具不可直调、需挂子代理边或开 visibleToMain；无子代理连接时退化关闭。
 - **可见性开关 `visibleToMain`**（工具节点输入，默认关，技能/应用节点模板自带）：poolMode 下开启的工具保留在主 LLM 工具列表，可被直调——成品工具直调通道（配合 directOutput 默认 true 实现"主节点直调报告工具、原文直出、无总结轮"）。修复背景：原 poolMode 隐藏一切非子代理工具，导致主节点无法直调成品应用工具、被迫委派子代理再二次总结。
-- 池逐层透传：`parentToolNodes`=调用方全池（childToolPool），孙代理继承同一池，白名单单调收窄。
+- 池逐层透传：`parentToolNodes`=调用方全池（childToolPool=调用方自身边工具），孙代理继承调用方自身边池；runApp asTool 判定仅依赖池成员身份。
+- **resume 顺序约束（2026-12-05 修复）**：runWorkflow 必须先 rewriteRuntimeWorkFlow（工具集展开）再 filterOrphanEdges。挂起快照 memoryEdges 为展开后形态（含子工具边），resume 根运行节点自发布版重建（展开前），先滤会把子工具边误删为孤儿且重展开无入边可复制 → 子代理自身边工具丢失。
 
 ### 参数由主节点掌控
-- `systemPrompt`/`userChatInput`/`toolWhitelist`/`directOutput` 均带 toolDescription → 进工具 JSON Schema，主模型按调用填值（initToolNodes/updateToolInputValue 覆写）。
+- `systemPrompt`/`userChatInput`/`directOutput` 均带 toolDescription → 进工具 JSON Schema，主模型按调用填值（initToolNodes/updateToolInputValue 覆写）。
 - **静态默认人设是可靠基线**：域角色/工具使用策略/边界/输出契约。动态覆写是每次调用特化（加分项）。
 - `inheritCallerModel`（默认 true）：子代理跟随调用方模型（画布自动填 model，空值继承不生效，必须开关）；关闭用本节点模型。
 - `history` 默认 0：独立上下文，任务须自包含。
@@ -55,7 +54,7 @@
 ## 三级降级阶梯
 
 ```
-Tier 1 全动态：主模型生成 systemPrompt + whitelist + task（强模型）
+Tier 1 全动态：主模型生成 systemPrompt + task（强模型）
 Tier 2 仅任务：主模型只传 task → 静态人设 + 自身边工具接管（DeepSeek flash 常态）
 Tier 3 不委派：关 poolMode → 主节点直调池工具（现状兜底）
 ```
@@ -69,10 +68,11 @@ Tier 3 不委派：关 poolMode → 主节点直调池工具（现状兜底）
 
 ## 实现落点
 
-- 枚举/键：`FlowNodeTypeEnum.subAgent`；`toolPoolMode/toolWhitelist/inheritCallerModel/directOutput`。
+- 枚举/键：`FlowNodeTypeEnum.subAgent`；`toolPoolMode/inheritCallerModel/directOutput`（`toolWhitelist` 枚举键保留作存量兼容，不再消费）。
 - 透传：ChatDispatchProps.parentToolNodes/parentToolModel；DispatchToolModuleProps.childToolPool。
-- 纯函数：`dispatch/ai/tool/subAgentUtils.ts`（normalizeWhitelist/matchPoolByWhitelist/mergeToolNodes/buildToolPoolCatalog/splitPoolForLLM/restoreToolStartParams/readDirectOutput）。
-- dispatchRunTools：subAgent 分支（边推导+白名单合并）、模型继承、catalog 注入、toolResponses 返回（修嵌套收 none）、terminalResponse 提升+fastAnswer。
+- 纯函数：`dispatch/ai/tool/subAgentUtils.ts`（buildToolPoolCatalog/splitPoolForLLM/restoreToolStartParams/readDirectOutput；normalizeWhitelist/matchPoolByWhitelist/mergeToolNodes 随白名单移除删除）。
+- dispatchRunTools：subAgent 分支（仅自身边推导）、模型继承、catalog 注入、toolResponses 返回（修嵌套收 none）、terminalResponse 提升+fastAnswer。
+- runWorkflow：先 rewriteRuntimeWorkFlow 再 filterOrphanEdges（resume 快照边保活，2026-12-05 修复）。
 - runToolCall：parentToolNodes/parentToolModel 透传（含 resume 路径）、handleToolResponse 调用时读 directOutput、handleInteractiveTool 还原 startParams（修既有 resume 丢参）。
 - dispatch/index：入口重置豁免 subAgent；深度超限显式错误。
 - 模板：subAgent.ts（新建）、toolCall.ts（toolPoolMode）、runApp.ts（directOutput，模板合并补既有节点）。
@@ -98,4 +98,5 @@ Tier 3 不委派：关 poolMode → 主节点直调池工具（现状兜底）
   - 验证：global 1593、service 1764/1765（既有 Node24）、app 590/591（既有 zustand）、lint/typecheck 通过；E2E 8/8（详情持久化/翻转回读/主 tools 含 reportApp+httpSet0+subFin 排除隐藏/直出 1 轮 fastAnswer 原文）+ 画布开关可见可编辑（appModule/toolSet/skill）
   - 边界：http/mcp 走 jsonSchema 忽略 toolParams → directOutput 仅节点开关生效；agent 路径无 poolMode（visibleToMain 惰性）；固定版本旧 tool 节点画布不显开关（切最新版恢复）
 - 注：入口豁免与深度逻辑在 runWorkflow 内部，由 E2E 覆盖（非单测）
+- [x] own-only 化 + resume 顺序修复（2026-12-05）：拆 toolWhitelist（模板/input/i18n/misses 提示/三纯函数），子代理仅自身边工具；runWorkflow 先展开再滤孤儿；回归 subAgent.ownEdgeResume.e2e（直连+hostTool 挂起 resume 双例）、subAgent.ownEdge.repro（新/旧 MCP 格式）、service 顺序回归 189/189、ai/tool 套件 94/94
 - E2E 环境要点：API 登录需 preLogin code + sha256 密码 + fastgpt_token cookie；新 Mongo 需插 team_subscriptions 默认 standard 文档；内置浏览器旧页面水合损坏时关闭开新页即恢复

@@ -94,7 +94,7 @@ v1 逐技能零参工具导致工具列表膨胀。v2 定稿（用户）：**不
   READ_SKILL_NAME/ReadSkillToolSchema/readSkillToolsMap/buildReadSkillTool。
 - 分流 `dispatch/ai/tool/index.ts`：skillNodes=fullToolNodes.filter(skill)（模式开）；dispatchable 排除
   skill 后再 splitPoolForLLM（**skill 不进 toolPoolMode 系统目录**）；childToolPool 仍含 skill（子代理
-  白名单可继承，子层同分流得自己的 read_skill）；runToolCall 传 skillNodes。
+  自身边技能经同分流进其 read_skill；白名单机制已于 2026-12-05 移除）；runToolCall 传 skillNodes。
 - 拦截 `toolCall.ts` handleToolResponse：parseJsonArgs+safeParse → nodeId 精确→name 首匹配（重名逃生门）→
   replaceEditorVariable(raw, runtimeNodesMap, variableState) → dispatchSkill 复用 → focus 字面追加 →
   getReadSkillToolWorkflowResponse 卡片；不 stop/不 interactive/不 runWorkflow。

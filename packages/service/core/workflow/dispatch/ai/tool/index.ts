@@ -40,7 +40,7 @@ import type { McpToolDataType } from '@fastgpt/global/core/app/tool/mcpTool/type
 import type { JSONSchemaInputType } from '@fastgpt/global/core/app/jsonschema';
 import { getToolConfigStatus } from '@fastgpt/global/core/app/formEdit/utils';
 import { readToolCallActivePlan } from './plan/activePlan';
-import { matchPoolByWhitelist, mergeToolNodes, splitPoolForLLM } from './subAgentUtils';
+import { splitPoolForLLM } from './subAgentUtils';
 
 type Response = DispatchNodeResultType<{
   [NodeOutputKeyEnum.answerText]: string;
@@ -70,7 +70,6 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
       isResponseAnswerText = true,
       useAgentPlan,
       toolPoolMode,
-      toolWhitelist,
       inheritCallerModel,
       useUserConfirm,
       useReadSkill
@@ -116,6 +115,8 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
           const tool = _!;
           const toolParams: FlowNodeInputItemType[] = [];
           tool?.inputs.forEach((input) => {
+            // 存量草稿残留的白名单 input 不再进主节点工具 schema
+            if (input.key === NodeInputKeyEnum.toolWhitelist) return;
             if (input.toolDescription) {
               toolParams.push(input);
             }
@@ -143,26 +144,12 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
         });
     };
 
-    // 子代理：自身边工具（域内基线）+ 主节点工具池白名单追加
-    let fullToolNodes: ToolNodeItemType[];
-    let whitelistNote = '';
-    if (isSubAgent) {
-      const ownEdgeTools = getEdgeToolNodes();
-      const pool = props.parentToolNodes ?? [];
-      const { selected, misses } = matchPoolByWhitelist(pool, toolWhitelist);
-      fullToolNodes = mergeToolNodes(ownEdgeTools, selected);
-      if (fullToolNodes.length === 0 && useUserConfirm === false) {
-        return getNodeErrResponse({
-          error: `子代理没有可用工具：自身未挂载工具，且白名单未匹配到工具池中的工具。当前工具池可用工具：${
-            pool.map((t) => `${t.name}(${t.nodeId})`).join('、') || '（空）'
-          }。请调整白名单后重试。`
-        });
-      }
-      if (misses.length > 0) {
-        whitelistNote = `注意：工具白名单中的 ${misses.join('、')} 不在工具池中，已忽略。`;
-      }
-    } else {
-      fullToolNodes = getEdgeToolNodes();
+    // 子代理仅使用自身连线工具（一工具集一子代理），白名单追加机制已移除
+    const fullToolNodes = getEdgeToolNodes();
+    if (isSubAgent && fullToolNodes.length === 0 && useUserConfirm === false) {
+      return getNodeErrResponse({
+        error: '子代理没有可用工具：请为子代理连接工具后重试。'
+      });
     }
     // 目录读取模式：技能节点剔出 LLM 工具列表与系统目录，改经 read_skill 深读
     const skillNodes =
@@ -203,7 +190,6 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
       toolModel.defaultSystemChatPrompt,
       systemPrompt,
       catalog,
-      whitelistNote,
       documentQuoteText
         ? replaceVariable(getDocumentQuotePrompt(version), {
             quote: documentQuoteText

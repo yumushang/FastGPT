@@ -142,15 +142,6 @@ export const SubAgentNode: FlowNodeTemplateType = {
         'The task for this sub-agent. Must be self-contained: the sub-agent cannot see the main conversation history. Include background, inputs and expected output.'
     },
     {
-      key: NodeInputKeyEnum.toolWhitelist,
-      renderTypeList: [FlowNodeInputTypeEnum.textarea, FlowNodeInputTypeEnum.reference],
-      valueType: WorkflowIOValueTypeEnum.arrayString,
-      label: i18nT('workflow:sub_agent_tool_whitelist'),
-      toolDescription:
-        'Additional tool names (from the caller tool pool catalog) this sub-agent may use, on top of its own connected tools. Array of strings; empty = only its own connected tools. Match by name (case-insensitive) or node id.',
-      required: false
-    },
-    {
       key: NodeInputKeyEnum.directOutput,
       renderTypeList: [FlowNodeInputTypeEnum.switch],
       valueType: WorkflowIOValueTypeEnum.boolean,

@@ -137,7 +137,7 @@ describe('SubAgentNode template', () => {
     expect(byKey[NodeInputKeyEnum.inheritCallerModel].value).toBe(true);
     expect(byKey[NodeInputKeyEnum.aiSystemPrompt].toolDescription).toBeTruthy();
     expect(byKey[NodeInputKeyEnum.userChatInput].toolDescription).toBeTruthy();
-    expect(byKey[NodeInputKeyEnum.toolWhitelist].toolDescription).toBeTruthy();
+    expect(byKey[NodeInputKeyEnum.toolWhitelist]).toBeUndefined();
     expect(byKey[NodeInputKeyEnum.directOutput].toolDescription).toBeTruthy();
     expect(getToolConfigStatus({ tool: SubAgentNode }).status).toBe('configured');
   });
@@ -178,49 +178,15 @@ describe('dispatchRunTools subAgent branch', () => {
       ...over
     });
 
-  it('merges own-edge tools with whitelist additions and inherits caller model', async () => {
-    await dispatchRunTools(
-      subProps({
-        params: {
-          useReadSkill: false,
-          model: 'main-model',
-          systemPrompt: '静态人设',
-          userChatInput: '任务',
-          history: 0,
-          toolWhitelist: ['财务:报销']
-        }
-      }) as any
-    );
+  it('sub uses only own-edge tools; caller pool ignored; inherits caller model', async () => {
+    await dispatchRunTools(subProps() as any);
     const p = captured[0];
-    expect(p.toolNodes.map((t: any) => t.nodeId)).toEqual(['own1', 'idA']);
-    expect(p.childToolPool.map((t: any) => t.nodeId)).toEqual(['own1', 'idA']);
+    expect(p.toolNodes.map((t: any) => t.nodeId)).toEqual(['own1']);
+    expect(p.childToolPool.map((t: any) => t.nodeId)).toEqual(['own1']);
     expect(p.toolModel.model).toBe('caller-model');
   });
 
-  it('empty whitelist keeps only own-edge tools', async () => {
-    await dispatchRunTools(subProps() as any);
-    expect(captured[0].toolNodes.map((t: any) => t.nodeId)).toEqual(['own1']);
-  });
-
-  it('whitelist misses are noted but not fatal when own tools exist', async () => {
-    await dispatchRunTools(
-      subProps({
-        params: {
-          useReadSkill: false,
-          model: 'm',
-          systemPrompt: '静态人设',
-          userChatInput: '任务',
-          history: 0,
-          toolWhitelist: ['不存在']
-        }
-      }) as any
-    );
-    expect(captured[0].toolNodes.map((t: any) => t.nodeId)).toEqual(['own1']);
-    expect(systemContent(captured[0])).toContain('不存在');
-    expect(systemContent(captured[0])).toContain('已忽略');
-  });
-
-  it('errors with available pool names when no tools at all', async () => {
+  it('errors with connect-tools hint when no tools at all', async () => {
     const res: any = await dispatchRunTools(
       baseProps({
         node: { ...subNode, isEntry: true },
@@ -233,12 +199,11 @@ describe('dispatchRunTools subAgent branch', () => {
           systemPrompt: '',
           userChatInput: '任务',
           history: 0,
-          toolWhitelist: ['不存在'],
           useUserConfirm: false
         }
       }) as any
     );
-    expect(res.toolResponses.error).toContain('财务:报销');
+    expect(res.toolResponses.error).toContain('请为子代理连接工具');
     expect(captured.length).toBe(0);
   });
 
@@ -478,20 +443,19 @@ describe('dispatchRunTools read_skill catalog mode', () => {
     expect(captured[0].skillNodes).toEqual([]);
   });
 
-  it('subAgent whitelist inherits pool skills into its read_skill catalog', async () => {
+  it('subAgent own-edge skills enter its read_skill catalog', async () => {
     const sub = rtTool('sub1', '财务子代理', FlowNodeTypeEnum.subAgent);
     await dispatchRunTools(
       baseProps({
         node: { ...sub, isEntry: true },
-        runtimeNodes: [sub],
-        runtimeEdges: [],
-        parentToolNodes: [sk],
+        runtimeNodes: [sub, sk],
+        runtimeEdges: [toolEdge('sub1', 'sk1')],
+        parentToolNodes: [],
         params: {
           model: 'm',
           systemPrompt: '',
           userChatInput: '任务',
-          history: 0,
-          toolWhitelist: ['池技能']
+          history: 0
         }
       }) as any
     );

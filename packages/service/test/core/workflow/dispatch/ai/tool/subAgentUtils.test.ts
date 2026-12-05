@@ -1,8 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  normalizeWhitelist,
-  matchPoolByWhitelist,
-  mergeToolNodes,
   buildToolPoolCatalog,
   splitPoolForLLM,
   restoreToolStartParams,
@@ -19,56 +16,6 @@ const tool = (nodeId: string, name: string, intro = ''): ToolNodeItemType => ({
   toolParams: []
 });
 
-describe('normalizeWhitelist', () => {
-  it('handles array / comma string / chinese comma / JSON string / newlines / empty', () => {
-    expect(normalizeWhitelist(['a', 'b'])).toEqual(['a', 'b']);
-    expect(normalizeWhitelist('a,b，c、d\ne')).toEqual(['a', 'b', 'c', 'd', 'e']);
-    expect(normalizeWhitelist('["a","b"]')).toEqual(['a', 'b']);
-    expect(normalizeWhitelist(' a , a ,b ')).toEqual(['a', 'b']);
-    expect(normalizeWhitelist('')).toEqual([]);
-    expect(normalizeWhitelist(null)).toEqual([]);
-    expect(normalizeWhitelist(undefined)).toEqual([]);
-    expect(normalizeWhitelist(123)).toEqual([]);
-  });
-});
-
-describe('matchPoolByWhitelist', () => {
-  const pool = [tool('idA', '财务:报销'), tool('idB', '财务:发票'), tool('idC', '人事:请假')];
-
-  it('empty whitelist selects nothing (own tools remain)', () => {
-    expect(matchPoolByWhitelist(pool, []).selected).toEqual([]);
-    expect(matchPoolByWhitelist(pool, '').selected).toEqual([]);
-  });
-
-  it('matches by name case-insensitively and by id', () => {
-    const { selected, misses } = matchPoolByWhitelist(pool, ['财务:报销', 'IDC']);
-    expect(selected.map((t) => t.nodeId)).toEqual(['idA']);
-    expect(misses).toEqual(['IDC']);
-  });
-
-  it('duplicate names give all matches', () => {
-    const dup = [tool('x1', '同名'), tool('x2', '同名')];
-    const { selected } = matchPoolByWhitelist(dup, ['同名']);
-    expect(selected.map((t) => t.nodeId)).toEqual(['x1', 'x2']);
-  });
-
-  it('reports misses for unknown names', () => {
-    const { selected, misses } = matchPoolByWhitelist(pool, ['不存在']);
-    expect(selected).toEqual([]);
-    expect(misses).toEqual(['不存在']);
-  });
-});
-
-describe('mergeToolNodes', () => {
-  it('dedupes by nodeId with own-edge priority', () => {
-    const own = [tool('a', 'ownA')];
-    const added = [tool('a', 'poolA'), tool('b', 'poolB')];
-    const merged = mergeToolNodes(own, added);
-    expect(merged.map((t) => t.nodeId)).toEqual(['a', 'b']);
-    expect(merged[0].name).toBe('ownA');
-  });
-});
-
 describe('buildToolPoolCatalog / splitPoolForLLM', () => {
   const sub = { ...tool('sub1', '财务子代理'), flowNodeType: FlowNodeTypeEnum.subAgent };
   const t1 = tool('idA', '财务:报销', '报销流程与标准说明'.repeat(10));
@@ -78,7 +25,8 @@ describe('buildToolPoolCatalog / splitPoolForLLM', () => {
     const catalog = buildToolPoolCatalog([t1, t2]);
     expect(catalog).toContain('名称: 财务:报销 | id: idA');
     expect(catalog).toContain('directOutput');
-    expect(catalog).toContain('toolWhitelist');
+    expect(catalog).toContain('自身连线');
+    expect(catalog).not.toContain('toolWhitelist');
     expect(catalog).not.toContain('报销流程与标准说明'.repeat(10));
     expect(buildToolPoolCatalog([])).toBe('');
   });
