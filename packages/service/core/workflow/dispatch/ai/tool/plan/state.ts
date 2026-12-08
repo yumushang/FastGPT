@@ -149,6 +149,20 @@ const applyStepStatus = ({
   };
 };
 
+/** 循环干净结束时收尾残留 in_progress；无变更返回原引用，供调用方判断是否补推 SSE。 */
+export const finalizePlanOnFinish = (plan?: AgentPlanType): AgentPlanType | undefined => {
+  if (!plan) return undefined;
+
+  let changed = false;
+  const steps = plan.steps.map((step) => {
+    if (step.status !== 'in_progress') return step;
+    changed = true;
+    return { ...step, status: 'done' as const };
+  });
+
+  return changed ? { ...plan, steps } : plan;
+};
+
 /** 创建 plan tool 的入口。 */
 export const applySetPlan = ({ input }: { input: unknown }): UpdatePlanStateResult => {
   const parsed = SetPlanArgsSchema.safeParse(input);

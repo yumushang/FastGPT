@@ -717,6 +717,21 @@ describe('sealFinalAnswerText', () => {
     expect(result[1].text?.isFinal).toBeUndefined();
     expect(result[3].text?.isFinal).toBe(true);
   });
+
+  it('skips records containing plan values regardless of position', () => {
+    const plan = {
+      planId: 'p1',
+      task: 't',
+      description: '',
+      source: 'toolCall',
+      steps: []
+    } as any;
+    const head: AIChatItemValueItemType[] = [{ plan }, toolValue(), { text: { content: '答' } }];
+    expect(sealFinalAnswerText(head, { clean: true })[2].text?.isFinal).toBeUndefined();
+
+    const tail: AIChatItemValueItemType[] = [toolValue(), { text: { content: '答' } }, { plan }];
+    expect(sealFinalAnswerText(tail, { clean: true })[1].text?.isFinal).toBeUndefined();
+  });
 });
 
 describe('removeAIResponseCite 子代理 childProcess 下钻', () => {

@@ -79,6 +79,8 @@ import {
   applySetPlan,
   applyPlanUpdate,
   createPlanAgentTools,
+  finalizePlanOnFinish,
+  PLAN_SYSTEM_PROMPT,
   setPlanToolName,
   updatePlanToolName
 } from './plan';
@@ -234,9 +236,17 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     }
   }
 
-  // 注入 plan 控制工具（引导词在工具 description 内）
+  // 注入 plan 控制工具与维护协议（卡片实时可见，状态必须随步骤推进）
   if (useAgentPlan) {
     tools.push(...createPlanAgentTools());
+    const planSystemMessage = finalMessages.find((m) => m.role === 'system');
+    if (planSystemMessage) {
+      finalMessages = finalMessages.map((m) =>
+        m.role === 'system' ? { ...m, content: `${m.content}\n\n${PLAN_SYSTEM_PROMPT}` } : m
+      );
+    } else {
+      finalMessages = [{ role: 'system', content: PLAN_SYSTEM_PROMPT }, ...finalMessages];
+    }
   }
   // 注入内置人工确认工具（默认开，存量节点无该 key 时视为开）
   if (useUserConfirm !== false) {
@@ -920,8 +930,23 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     .map((item) => item.value as AIChatItemValueItemType[])
     .flat();
 
+  // 干净结束（含直出成品答复）才收尾残留 in_progress；中断/挂起/出错/toolStop 保持原状
+  const cleanFinish =
+    !error &&
+    !interactiveResponse &&
+    !checkIsStopping() &&
+    (finish_reason === 'stop' || terminalResponse !== undefined);
+  const finalizedPlan = cleanFinish ? finalizePlanOnFinish(activePlan) : activePlan;
+  if (finalizedPlan && finalizedPlan !== activePlan && !isSubAgentLoop) {
+    workflowStreamResponse?.({
+      id: planValueId,
+      event: SseResponseEventEnum.plan,
+      data: { plan: finalizedPlan }
+    });
+  }
+
   const finalAssistantResponses = useAgentPlan
-    ? compactToolCallPlanResponses({ assistantResponses, finalPlan: activePlan })
+    ? compactToolCallPlanResponses({ assistantResponses, finalPlan: finalizedPlan })
     : assistantResponses;
 
   const withChildProcess = attachChildProcess(finalAssistantResponses, progressEntries);

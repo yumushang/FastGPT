@@ -53,11 +53,16 @@ export const compactToolCallPlanResponses = ({
     if (!isEmptyValue(next)) stripped.push(next);
   });
 
-  if (finalPlan && lastPlanEntry) {
-    stripped.splice(firstPlanIndex, 0, {
-      tools: [{ ...lastPlanEntry, hideInUI: true }],
-      plan: finalPlan
-    });
+  if (finalPlan) {
+    if (lastPlanEntry) {
+      stripped.splice(firstPlanIndex, 0, {
+        tools: [{ ...lastPlanEntry, hideInUI: true }],
+        plan: finalPlan
+      });
+    } else {
+      // 续跑轮无 plan 工具调用：裸值头插（头部 pending 必空，不扰动 tool_call/tool 配对）
+      stripped.unshift({ plan: finalPlan });
+    }
   }
 
   return stripped;

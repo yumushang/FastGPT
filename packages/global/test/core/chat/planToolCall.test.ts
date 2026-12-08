@@ -63,6 +63,19 @@ describe('chats2GPTMessages plan source discrimination', () => {
 
     expect(toolCallNames).toContain('plan_agent');
   });
+
+  it('bare toolCall plan value at head adds no messages and keeps tool pairing', () => {
+    const tailValues = [{ tools: [planToolEntry] }, { text: { content: '答' } }];
+    const withBare = chats2GPTMessages({
+      messages: [{ obj: ChatRoleEnum.AI, value: [{ plan: toolCallPlan }, ...tailValues] }],
+      reserveTool: true
+    });
+    const withoutBare = chats2GPTMessages({
+      messages: [{ obj: ChatRoleEnum.AI, value: tailValues }],
+      reserveTool: true
+    });
+    expect(withBare).toEqual(withoutBare);
+  });
 });
 
 describe('mergePlanSSEValue', () => {

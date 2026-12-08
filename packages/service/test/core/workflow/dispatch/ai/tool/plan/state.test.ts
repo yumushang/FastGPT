@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   applySetPlan,
-  applyPlanUpdate
+  applyPlanUpdate,
+  finalizePlanOnFinish
 } from '../../../../../../../core/workflow/dispatch/ai/tool/plan/state';
 
 describe('applySetPlan', () => {
@@ -96,5 +97,59 @@ describe('applyPlanUpdate', () => {
   it('rejects empty update payload', () => {
     const r = applyPlanUpdate({ plan: base(), update: {} });
     expect(r.success).toBe(false);
+  });
+});
+
+describe('finalizePlanOnFinish', () => {
+  const mixed = () => {
+    const plan = applySetPlan({ input: { name: 'p', steps: ['a', 'b', 'c'] } }).plan;
+    return applyPlanUpdate({
+      plan,
+      update: {
+        updates: [
+          { id: plan.steps[0].id, status: 'done', note: 'ok' },
+          { id: plan.steps[1].id, status: 'in_progress', note: 'working' },
+          { id: plan.steps[2].id, status: 'blocked' }
+        ]
+      }
+    }).plan;
+  };
+
+  it('closes only in_progress steps, keeps others and notes verbatim', () => {
+    const plan = mixed();
+    const snapshot = JSON.parse(JSON.stringify(plan));
+    const result = finalizePlanOnFinish(plan)!;
+
+    expect(result.steps.map((s) => s.status)).toEqual(['done', 'done', 'blocked']);
+    expect(result.steps[1].note).toBe('working');
+    expect(result.steps[0].note).toBe('ok');
+    expect(plan).toEqual(snapshot);
+    expect(result).not.toBe(plan);
+    expect(result.steps).not.toBe(plan.steps);
+  });
+
+  it('leaves pending/skipped/undefined statuses untouched', () => {
+    const plan = applySetPlan({ input: { name: 'p', steps: ['a', 'b', 'c'] } }).plan;
+    const skipped = applyPlanUpdate({
+      plan,
+      update: { updates: [{ id: plan.steps[0].id, status: 'skipped' }] }
+    }).plan;
+    const result = finalizePlanOnFinish(skipped)!;
+    expect(result.steps.map((s) => s.status)).toEqual(['skipped', 'pending', 'pending']);
+
+    const noStatus = { ...plan, steps: plan.steps.map((s) => ({ ...s, status: undefined })) };
+    expect(finalizePlanOnFinish(noStatus)!.steps.every((s) => s.status === undefined)).toBe(true);
+  });
+
+  it('returns same reference when nothing to close', () => {
+    const plan = mixed();
+    const closed = applyPlanUpdate({
+      plan,
+      update: { updates: [{ id: plan.steps[1].id, status: 'done' }] }
+    }).plan;
+    expect(finalizePlanOnFinish(closed)).toBe(closed);
+    const empty = { ...closed, steps: [] };
+    expect(finalizePlanOnFinish(empty)).toBe(empty);
+    expect(finalizePlanOnFinish(undefined)).toBeUndefined();
   });
 });

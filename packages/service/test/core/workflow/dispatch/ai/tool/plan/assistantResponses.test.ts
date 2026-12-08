@@ -81,4 +81,48 @@ describe('compactToolCallPlanResponses', () => {
     const result = compactToolCallPlanResponses({ assistantResponses: values });
     expect(result.length).toBe(0);
   });
+
+  it('inserts bare plan value at head when round has no plan tool call', () => {
+    const set = applySetPlan({ input: { name: 'p', steps: ['a'] } });
+    const values = [
+      { tools: [otherTool('t1')] },
+      { text: { content: 'final' } }
+    ] as AIChatItemValueItemType[];
+
+    const result = compactToolCallPlanResponses({
+      assistantResponses: values,
+      finalPlan: set.plan
+    });
+
+    expect(result.length).toBe(3);
+    expect(result[0]).toEqual({ plan: set.plan });
+    expect(result[0].tools).toBeUndefined();
+    expect(result[0].tool).toBeUndefined();
+    expect(result[1].tools?.map((t) => t.id)).toEqual(['t1']);
+    expect(result[2].text?.content).toBe('final');
+    expect(result.filter((v) => v.plan).length).toBe(1);
+  });
+
+  it('inserts bare plan value for empty round with finalPlan', () => {
+    const set = applySetPlan({ input: { name: 'p', steps: ['a'] } });
+    const result = compactToolCallPlanResponses({
+      assistantResponses: [],
+      finalPlan: set.plan
+    });
+    expect(result).toEqual([{ plan: set.plan }]);
+  });
+
+  it('keeps single plan value when plan tool calls exist', () => {
+    const set = applySetPlan({ input: { name: 'p', steps: ['a'] } });
+    const values = [
+      { tools: [planTool('c1', 'set_plan', set.message)] },
+      { text: { content: 'final' } }
+    ] as AIChatItemValueItemType[];
+    const result = compactToolCallPlanResponses({
+      assistantResponses: values,
+      finalPlan: set.plan
+    });
+    expect(result.filter((v) => v.plan).length).toBe(1);
+    expect(result[0].tools?.[0].hideInUI).toBe(true);
+  });
 });

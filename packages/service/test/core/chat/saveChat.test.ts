@@ -1422,6 +1422,110 @@ describe('pushChatRecords', () => {
       expect(lastValue.interactive.params.answer).toBe('深入了解 Rust 系统编程方向');
     });
 
+    describe('toolCall plan 原位合并', () => {
+      const hiddenTool = (id: string) => ({
+        id,
+        toolName: 'plan',
+        toolAvatar: '',
+        functionName: 'set_plan',
+        params: '{}',
+        response: 'ok',
+        hideInUI: true
+      });
+      const planValue = (planId: string, status: string, tools?: any[]) => ({
+        ...(tools ? { tools } : {}),
+        plan: {
+          planId,
+          task: 't',
+          description: '',
+          source: 'toolCall',
+          steps: [{ id: 's1', title: 'a', description: '', status }]
+        }
+      });
+      const seed = (value: any[]) =>
+        MongoChatItem.create({
+          chatId: 'test-chat-id',
+          teamId: testTeamId,
+          tmbId: testTmbId,
+          appId: testAppId,
+          obj: ChatRoleEnum.AI,
+          dataId: 'plan-merge-data-id',
+          value
+        });
+      const run = (incoming: any[]) =>
+        updateInteractiveChat({
+          interactive: createConfirmInteractive(),
+          ...createMockProps(
+            {
+              userContent: {
+                obj: ChatRoleEnum.Human,
+                value: [{ text: { content: JSON.stringify({ q0: '业务口径' }) } }]
+              },
+              aiContent: { obj: ChatRoleEnum.AI, value: incoming, responseData: [] }
+            },
+            { appId: testAppId, teamId: testTeamId, tmbId: testTmbId }
+          )
+        });
+      const load = async () => {
+        const item = await MongoChatItem.findOne({
+          appId: testAppId,
+          chatId: 'test-chat-id',
+          obj: ChatRoleEnum.AI
+        });
+        if (item?.obj !== ChatRoleEnum.AI) throw new Error('missing AI chat item');
+        return item.value as any[];
+      };
+
+      it('同 planId 原位更新 plan，保留隐藏工具条目与位置', async () => {
+        await seed([
+          { text: { content: '前' } },
+          planValue('p1', 'in_progress', [hiddenTool('c1')]),
+          { text: { content: '后' } }
+        ]);
+        await run([planValue('p1', 'done'), { text: { content: '续' } }]);
+
+        const value = await load();
+        expect(value.length).toBe(4);
+        expect(value.filter((v: any) => v.plan).length).toBe(1);
+        expect(value[1].plan.steps[0].status).toBe('done');
+        expect(value[1].tools.map((t: any) => t.id)).toEqual(['c1']);
+        expect(value[0].text.content).toBe('前');
+        expect(value[2].text.content).toBe('后');
+        expect(value[3].text.content).toBe('续');
+      });
+
+      it('incoming 隐藏条目按 id 去重 concat', async () => {
+        await seed([planValue('p1', 'in_progress', [hiddenTool('c1')])]);
+        await run([planValue('p1', 'done', [hiddenTool('c1'), hiddenTool('c2')])]);
+
+        const value = await load();
+        expect(value.length).toBe(1);
+        expect(value[0].tools.map((t: any) => t.id)).toEqual(['c1', 'c2']);
+        expect(value[0].plan.steps[0].status).toBe('done');
+      });
+
+      it('异 planId 与非 toolCall source 仍追加', async () => {
+        await seed([planValue('p1', 'in_progress', [hiddenTool('c1')])]);
+        await run([
+          planValue('p2', 'done'),
+          {
+            plan: {
+              planId: 'p1',
+              task: 't',
+              description: '',
+              steps: [{ id: 's1', title: 'a', description: '', status: 'done' }]
+            }
+          }
+        ]);
+
+        const value = await load();
+        expect(value.length).toBe(3);
+        expect(value[0].plan.steps[0].status).toBe('in_progress');
+        expect(value[1].plan.planId).toBe('p2');
+        expect(value[2].plan.source).toBeUndefined();
+      });
+    });
+
     it('should remove paymentPause interactive value', async () => {
       // Create an AI chat item with paymentPause interactive
       await MongoChatItem.create({

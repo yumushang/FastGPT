@@ -31,6 +31,10 @@ vi.mock('@fastgpt/service/core/ai/sandbox/toolCall', () => ({
 
 import { runToolCall } from '@fastgpt/service/core/workflow/dispatch/ai/tool/toolCall';
 import { runAgentCall } from '@fastgpt/service/core/ai/llm/agentCall';
+import {
+  applySetPlan,
+  applyPlanUpdate
+} from '@fastgpt/service/core/workflow/dispatch/ai/tool/plan/state';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 
 const agentBase = () => ({
@@ -473,5 +477,163 @@ describe('落库 childProcess', () => {
       .flatMap((v: any) => v.tools ?? [])
       .find((t: any) => t.id === 'c1');
     expect(tool.childProcess).toBeUndefined();
+  });
+});
+
+describe('循环结束 plan 收尾', () => {
+  const runningPlan = () => {
+    const plan = applySetPlan({ input: { name: 'p', steps: ['a', 'b'] } }).plan;
+    return applyPlanUpdate({
+      plan,
+      update: { updates: [{ id: plan.steps[0].id, status: 'in_progress' }] }
+    }).plan;
+  };
+  const planParams = { isResponseAnswerText: true, aiChatReasoning: true, useAgentPlan: true };
+  const planEventsOf = (props: any) => eventsOf(props).filter((e: any) => e.event === 'plan');
+
+  it('干净结束收尾 in_progress 并补推一次 plan 事件', async () => {
+    const plan = runningPlan();
+    const props = mainProps({ params: planParams, activePlan: plan });
+    const res = await runToolCall(props);
+
+    const events = planEventsOf(props);
+    expect(events).toHaveLength(1);
+    expect(events[0].id).toBeTruthy();
+    expect(events[0].data.plan.steps.map((s: any) => s.status)).toEqual(['done', 'pending']);
+    expect(res.assistantResponses[0].plan?.planId).toBe(plan.planId);
+    expect(res.assistantResponses[0].plan?.steps[0].status).toBe('done');
+    expect(res.assistantResponses[0].tools).toBeUndefined();
+  });
+
+  it('非干净结束（tool_calls/出错/交互挂起）不收尾不补推', async () => {
+    const extras = [
+      { finish_reason: 'tool_calls' },
+      { error: 'boom' },
+      { interactiveResponse: { type: 'toolChildrenInteractive', params: {} } }
+    ];
+    for (const extra of extras) {
+      const plan = runningPlan();
+      const props = mainProps({ params: planParams, activePlan: plan });
+      vi.mocked(runAgentCall).mockImplementationOnce(async (p: any) => {
+        agentCaptured = p;
+        return { ...agentBase(), assistantMessages: [], ...extra };
+      });
+      const res = await runToolCall(props);
+      expect(planEventsOf(props)).toHaveLength(0);
+      expect(res.assistantResponses[0].plan?.steps[0].status).toBe('in_progress');
+    }
+  });
+
+  it('用户中止不收尾', async () => {
+    const plan = runningPlan();
+    const props = mainProps({
+      params: planParams,
+      activePlan: plan,
+      checkIsStopping: () => true
+    });
+    const res = await runToolCall(props);
+    expect(planEventsOf(props)).toHaveLength(0);
+    expect(res.assistantResponses[0].plan?.steps[0].status).toBe('in_progress');
+  });
+
+  it('直出成品答复（finish_reason 非 stop）也收尾', async () => {
+    const plan = runningPlan();
+    const props = mainProps({ params: planParams, activePlan: plan });
+    vi.mocked(runAgentCall).mockImplementationOnce(async (p: any) => {
+      agentCaptured = p;
+      return {
+        ...agentBase(),
+        assistantMessages: [],
+        finish_reason: 'tool_calls',
+        terminalResponse: '成品'
+      };
+    });
+    const res = await runToolCall(props);
+    expect(planEventsOf(props)).toHaveLength(1);
+    expect(res.assistantResponses[0].plan?.steps[0].status).toBe('done');
+  });
+
+  it('子代理循环只收尾状态不推事件', async () => {
+    const plan = runningPlan();
+    const props = loopProps({
+      params: { isResponseAnswerText: false, aiChatReasoning: true, useAgentPlan: true },
+      activePlan: plan
+    });
+    const res = await runToolCall(props);
+    expect(eventsOf(props).map((e: any) => e.event)).not.toContain('plan');
+    expect(progressOf(props)).toHaveLength(0);
+    expect(res.assistantResponses[0].plan?.steps[0].status).toBe('done');
+  });
+
+  it('续跑轮普通工具调用后头部裸 plan、工具顺序不变', async () => {
+    const plan = runningPlan();
+    const props = mainProps({
+      params: planParams,
+      activePlan: plan,
+      toolNodes: [toolNode('kb', '搜索', FlowNodeTypeEnum.skill)],
+      runtimeNodes: [rtNode('kb', '搜索', FlowNodeTypeEnum.skill)]
+    });
+    vi.mocked(runAgentCall).mockImplementationOnce(async (p: any) => {
+      agentCaptured = p;
+      await callTool('kb', 't1');
+      return {
+        ...agentBase(),
+        assistantMessages: [
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 't1', type: 'function', function: { name: 'kb', arguments: '{}' } }]
+          },
+          { role: 'tool', tool_call_id: 't1', content: '结果' }
+        ]
+      };
+    });
+    const res = await runToolCall(props);
+    expect(res.assistantResponses[0].plan?.planId).toBe(plan.planId);
+    expect(res.assistantResponses[0].tools).toBeUndefined();
+    expect(res.assistantResponses[1].tools?.map((t: any) => t.id)).toEqual(['t1']);
+  });
+});
+
+describe('plan 维护协议注入', () => {
+  it('useAgentPlan 时注入系统协议且工具描述含步骤边界约束', async () => {
+    const props = mainProps({
+      params: { isResponseAnswerText: true, aiChatReasoning: true, useAgentPlan: true }
+    });
+    await runToolCall(props);
+
+    const system = agentCaptured.body.messages.find((m: any) => m.role === 'system');
+    expect(system.content).toContain('update_plan');
+    expect(system.content).toContain('in_progress');
+    expect(system.content).toContain('禁止连续执行两个步骤而不更新计划');
+
+    const upd = agentCaptured.body.tools.find((t: any) => t.function.name === 'update_plan');
+    expect(upd.function.description).toContain('step boundary');
+    const set = agentCaptured.body.tools.find((t: any) => t.function.name === 'set_plan');
+    expect(set.function.description).toContain('mark the first step in_progress');
+  });
+
+  it('已有 system 提示词时追加而非覆盖', async () => {
+    const props = mainProps({
+      messages: [
+        { role: 'system', content: '原有系统提示词' },
+        { role: 'user', content: 'q' }
+      ],
+      params: { isResponseAnswerText: true, aiChatReasoning: true, useAgentPlan: true }
+    });
+    await runToolCall(props);
+    const system = agentCaptured.body.messages.find((m: any) => m.role === 'system');
+    expect(system.content).toContain('原有系统提示词');
+    expect(system.content).toContain('禁止连续执行两个步骤而不更新计划');
+  });
+
+  it('未开启 useAgentPlan 不注入协议与 plan 工具', async () => {
+    const props = mainProps();
+    await runToolCall(props);
+    const system = agentCaptured.body.messages.find((m: any) => m.role === 'system');
+    expect(system?.content ?? '').not.toContain('禁止连续执行两个步骤而不更新计划');
+    expect(agentCaptured.body.tools.some((t: any) => t.function.name === 'update_plan')).toBe(
+      false
+    );
   });
 });

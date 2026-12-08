@@ -1,5 +1,6 @@
 import type {
   AIChatItemType,
+  AIChatItemValueItemType,
   ChatHistoryItemResType,
   UserChatItemType
 } from '@fastgpt/global/core/chat/type';
@@ -865,6 +866,40 @@ export const pushChatRecords = async (props: Props) => {
   }
 };
 
+/** resume 追加时同 planId 的 toolCall plan 原位合并：plan 取最新，隐藏工具条目保留（上下文重建唯一来源）。 */
+const mergeAppendedPlanValues = (
+  existing: AIChatItemValueItemType[],
+  incoming: AIChatItemValueItemType[]
+): AIChatItemValueItemType[] => {
+  const result = [...existing];
+  const appended: AIChatItemValueItemType[] = [];
+
+  incoming.forEach((value) => {
+    const plan = value.plan;
+    if (plan?.source !== 'toolCall') {
+      appended.push(value);
+      return;
+    }
+    const index = result.findIndex((v) => v.plan?.planId === plan.planId);
+    if (index === -1) {
+      appended.push(value);
+      return;
+    }
+    const old = result[index];
+    const oldTools = old.tools ?? (old.tool ? [old.tool] : []);
+    const newTools = value.tools ?? (value.tool ? [value.tool] : []);
+    const seen = new Set(oldTools.map((tool) => tool.id));
+    const tools = [...oldTools, ...newTools.filter((tool) => !seen.has(tool.id))];
+    result[index] = {
+      ...old,
+      plan,
+      ...(tools.length ? { tools, tool: undefined } : {})
+    };
+  });
+
+  return [...result, ...appended];
+};
+
 /*
   更新交互节点，包含两种情况：
   1. 更新当前的 items，并把 value 追加到当前 items
@@ -1074,7 +1109,9 @@ export const updateInteractiveChat = async ({
         : aiContent.customFeedbacks;
     }
     if (aiContent.value) {
-      chatItem.value = chatItem.value ? [...chatItem.value, ...aiContent.value] : aiContent.value;
+      chatItem.value = chatItem.value
+        ? mergeAppendedPlanValues(chatItem.value, aiContent.value)
+        : aiContent.value;
     }
     if (aiResponse.citeCollectionIds) {
       chatItem.citeCollectionIds = chatItem.citeCollectionIds

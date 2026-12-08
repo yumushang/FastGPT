@@ -28,7 +28,7 @@ export const createSetPlanTool = (name = 'set_plan'): ChatCompletionTool => ({
   function: {
     name,
     description:
-      'Create the active plan for a complex task. When planning is required, call this before any sandbox or runtime tool; do not inspect context first. Do not call it when continuing an existing active plan: use update_plan instead.',
+      'Create the active plan for a complex task. When planning is required, call this before any sandbox or runtime tool; do not inspect context first. Do not call it when continuing an existing active plan: use update_plan instead. After creating the plan, mark the first step in_progress via update_plan before executing it.',
     parameters: {
       type: 'object',
       properties: {
@@ -57,7 +57,7 @@ export const createUpdatePlanTool = (name = 'update_plan'): ChatCompletionTool =
   function: {
     name,
     description:
-      'Maintain an existing active plan. Provide updates to change existing step statuses, add_steps to append new step names, or both. At least one field is required.',
+      'Maintain an existing active plan at every step boundary: set a step to in_progress before executing it (including sub-agent delegation), and to done immediately after it finishes, setting the next step to in_progress in the same call. Never execute two consecutive steps without an update between them. Provide updates to change existing step statuses, add_steps to append new step names, or both. At least one field is required.',
     parameters: {
       type: 'object',
       properties: {
