@@ -283,6 +283,7 @@ event取值：
     - toolCall: 执行工具
     - toolParams: 工具参数
     - toolResponse: 工具返回
+    - toolProgress: 子代理执行过程增量（`data.toolProgress.parentId` 为归属的工具调用 id，`kind` 取 reasoning/text/toolCall/toolParams/toolResponse/error）
     - flowNodeStatus: 运行到的节点状态
     - flowResponses: 节点完整响应
     - updateVariables: 更新变量
@@ -590,6 +591,7 @@ event取值：
     - toolCall: 执行工具
     - toolParams: 工具参数
     - toolResponse: 工具返回
+    - toolProgress: 子代理执行过程增量（`data.toolProgress.parentId` 为归属的工具调用 id，`kind` 取 reasoning/text/toolCall/toolParams/toolResponse/error）
     - flowNodeStatus: 运行到的节点状态
     - flowResponses: 节点完整响应
     - updateVariables: 更新变量

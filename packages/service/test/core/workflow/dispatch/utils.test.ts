@@ -1176,3 +1176,56 @@ describe('toolSet switch propagation (visibleToMain/directOutput)', () => {
     expect(nodes.find((n) => n.nodeId === 'ts0')).toBeDefined();
   });
 });
+
+describe('getWorkflowResponseWrite toolProgress 策略', () => {
+  const mockRes = (): any => ({ closed: false });
+  const payload = {
+    toolProgress: { parentId: 'P', kind: 'text', id: 'k1', text: '增量' }
+  };
+  const lastWrite = () => vi.mocked(responseWrite).mock.calls.slice(-1)[0][0] as any;
+
+  it('detail=true 放行且 payload 逐字完整', () => {
+    vi.mocked(responseWrite).mockClear();
+    const fn = getWorkflowResponseWrite({ res: mockRes(), detail: true, streamResponse: true });
+    fn({ event: SseResponseEventEnum.toolProgress, data: payload });
+    expect(responseWrite).toHaveBeenCalledTimes(1);
+    expect(lastWrite().event).toBe('toolProgress');
+    expect(JSON.parse(lastWrite().data)).toEqual(payload);
+  });
+
+  it('detail=false 丢弃，不污染 OpenAI 兼容通道', () => {
+    vi.mocked(responseWrite).mockClear();
+    const fn = getWorkflowResponseWrite({ res: mockRes(), detail: false, streamResponse: true });
+    fn({ event: SseResponseEventEnum.toolProgress, data: payload });
+    expect(responseWrite).not.toHaveBeenCalled();
+  });
+
+  it('showNodeStatus=false 丢弃（跟随运行状态开关）', () => {
+    vi.mocked(responseWrite).mockClear();
+    const fn = getWorkflowResponseWrite({
+      res: mockRes(),
+      detail: true,
+      streamResponse: true,
+      showNodeStatus: false
+    });
+    fn({ event: SseResponseEventEnum.toolProgress, data: payload });
+    expect(responseWrite).not.toHaveBeenCalled();
+  });
+
+  it('streamResponse=false 丢弃', () => {
+    vi.mocked(responseWrite).mockClear();
+    const fn = getWorkflowResponseWrite({ res: mockRes(), detail: true, streamResponse: false });
+    fn({ event: SseResponseEventEnum.toolProgress, data: payload });
+    expect(responseWrite).not.toHaveBeenCalled();
+  });
+
+  it('顶层 id/stepId 被覆写时仍按 data.toolProgress.parentId 归属', () => {
+    vi.mocked(responseWrite).mockClear();
+    const fn = getWorkflowResponseWrite({ res: mockRes(), detail: true, streamResponse: true });
+    fn({ id: 'other', stepId: 's1', event: SseResponseEventEnum.toolProgress, data: payload });
+    const parsed = JSON.parse(lastWrite().data);
+    expect(parsed.toolProgress.parentId).toBe('P');
+    expect(parsed.responseValueId).toBe('other');
+    expect(parsed.stepId).toBe('s1');
+  });
+});

@@ -3,7 +3,8 @@ import type {
   ChatItemMiniType,
   ToolRunResponseItemType,
   AIChatItemValueItemType,
-  ChatHistoryItemResType
+  ChatHistoryItemResType,
+  ToolProgressType
 } from '../../chat/type';
 import type { FlowNodeInputItemType, FlowNodeOutputItemType } from '../type/io';
 import type { StoreNodeItemType } from '../type/node';
@@ -105,6 +106,10 @@ export type ChatDispatchProps = {
   // 子代理继承：调用方工具池与生效模型
   parentToolNodes?: ToolNodeItemType[];
   parentToolModel?: string;
+  // 子代理进度：归属的工具调用 id（子代理卡片）。仅子代理自身循环消费。
+  toolProgressParentId?: string;
+  // 进度收集器：仅最外层创建，沿 props 下传，按 parentId 递归归属（含嵌套子代理）
+  toolProgressSink?: { consume: (progress: ToolProgressType) => void };
   workflowStreamResponse?: WorkflowResponseType;
   apiVersion?: 'v1' | 'v2';
 

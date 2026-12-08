@@ -8,6 +8,7 @@ import {
   type UserChatItemValueItemType
 } from './type';
 import { sliceStrStartEnd } from '../../common/string/tools';
+import { CHILD_PROCESS_MAX_DEPTH } from './toolProgress';
 import { PublishChannelEnum } from '../../support/outLink/constant';
 import { removeDatasetCiteText } from '../ai/llm/utils';
 import type { WorkflowInteractiveResponseType } from '../workflow/template/system/interactive/type';
@@ -240,7 +241,8 @@ export const filterPublicNodeResponseData = ({
 // Remove dataset cite in ai response
 export const removeAIResponseCite = <T extends AIChatItemValueItemType[] | string>(
   value: T,
-  retainCite: boolean
+  retainCite: boolean,
+  depth = 0
 ): T => {
   if (retainCite) return value;
 
@@ -248,25 +250,44 @@ export const removeAIResponseCite = <T extends AIChatItemValueItemType[] | strin
     return removeDatasetCiteText(value, false) as T;
   }
 
-  return value.map<AIChatItemValueItemType>((item) => ({
-    ...item,
-    ...(item.text?.content
-      ? {
-          text: {
-            ...item.text,
-            content: removeDatasetCiteText(item.text.content, false)
+  return value.map<AIChatItemValueItemType>((item) => {
+    const next: AIChatItemValueItemType = {
+      ...item,
+      ...(item.text?.content
+        ? {
+            text: {
+              ...item.text,
+              content: removeDatasetCiteText(item.text.content, false)
+            }
           }
-        }
-      : {}),
-    ...(item.reasoning?.content
-      ? {
-          reasoning: {
-            ...item.reasoning,
-            content: removeDatasetCiteText(item.reasoning.content, false)
+        : {}),
+      ...(item.reasoning?.content
+        ? {
+            reasoning: {
+              ...item.reasoning,
+              content: removeDatasetCiteText(item.reasoning.content, false)
+            }
           }
-        }
-      : {})
-  })) as T;
+        : {})
+    };
+    // 子代理过程内的正文/思考同样受 showCite 约束；无 childProcess 时逐字不变
+    if (depth < CHILD_PROCESS_MAX_DEPTH) {
+      if (item.tools?.some((tool) => tool?.childProcess?.length)) {
+        next.tools = item.tools.map((tool) =>
+          tool?.childProcess?.length
+            ? { ...tool, childProcess: removeAIResponseCite(tool.childProcess, false, depth + 1) }
+            : tool
+        );
+      }
+      if (item.tool?.childProcess?.length) {
+        next.tool = {
+          ...item.tool,
+          childProcess: removeAIResponseCite(item.tool.childProcess, false, depth + 1)
+        };
+      }
+    }
+    return next;
+  }) as T;
 };
 
 export const removeEmptyUserInput = (input?: UserChatItemValueItemType[]) => {

@@ -11,6 +11,7 @@ export enum SseResponseEventEnum {
   toolCall = 'toolCall', // tool start
   toolParams = 'toolParams', // tool params return
   toolResponse = 'toolResponse', // tool response return
+  toolProgress = 'toolProgress', // sub-agent execution progress, scoped by data.toolProgress.parentId
 
   flowResponses = 'flowResponses', // sse response request
   updateVariables = 'updateVariables',

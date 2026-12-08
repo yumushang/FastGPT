@@ -32,9 +32,34 @@ export const ToolModuleResponseItemSchema = z.object({
   params: z.string(),
   response: z.string().nullish(),
   functionName: z.string(),
-  hideInUI: z.boolean().nullish()
+  hideInUI: z.boolean().nullish(),
+  // 子代理执行过程，与 AI value 同构。字段存在即标记该工具为子代理。
+  // 递归结构沿用本仓 z.any() + TS 标注惯例（见 interactive/type.ts childrenResponse）
+  childProcess: z.array(z.any()).nullish()
 });
-export type ToolModuleResponseItemType = z.infer<typeof ToolModuleResponseItemSchema>;
+export type ToolModuleResponseItemType = Omit<
+  z.infer<typeof ToolModuleResponseItemSchema>,
+  'childProcess'
+> & {
+  childProcess?: AIChatItemValueItemType[] | null;
+};
+
+/* sub-agent progress delta（SSE toolProgress 事件的 data.toolProgress） */
+export type ToolProgressKind =
+  | 'reasoning'
+  | 'text'
+  | 'toolCall'
+  | 'toolParams'
+  | 'toolResponse'
+  | 'error';
+export type ToolProgressType = {
+  parentId: string;
+  kind: ToolProgressKind;
+  id?: string;
+  reasoning?: string;
+  text?: string;
+  tool?: Partial<ToolModuleResponseItemType> & { id: string };
+};
 
 /* step call */
 export const StepTitleItemSchema = z.object({

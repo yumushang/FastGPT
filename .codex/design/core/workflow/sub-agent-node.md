@@ -77,6 +77,7 @@ Tier 3 不委派：关 poolMode → 主节点直调池工具（现状兜底）
 - dispatch/index：入口重置豁免 subAgent；深度超限显式错误。
 - 模板：subAgent.ts（新建）、toolCall.ts（toolPoolMode）、runApp.ts（directOutput，模板合并补既有节点）。
 - 画布：NodeSubAgent（NodeTool 范式+工具 Divider）、NodeCard ToolSourceHandle 加 subAgent、hasToolNode 加 subAgent、校验（hasEdge 过滤修正 + subAgent 未挂载标红）。
+- 执行过程可视化：见 [sub-agent-progress.md](./sub-agent-progress.md)（toolProgress 协议 + childProcess 落库 + ch-ai 卡片内时间线；子代理 plan/planStatus 在 progress 模式显式抑制）。
 
 ## 边界与风险
 

@@ -718,3 +718,80 @@ describe('sealFinalAnswerText', () => {
     expect(result[3].text?.isFinal).toBe(true);
   });
 });
+
+describe('removeAIResponseCite 子代理 childProcess 下钻', () => {
+  const CITE = '[507f1f77bcf86cd799439011](CITE)';
+  const tool = (id: string, childProcess: AIChatItemValueItemType[]) => ({
+    id,
+    toolName: '财务子代理',
+    toolAvatar: '',
+    functionName: 'sub1',
+    params: '{}',
+    childProcess
+  });
+
+  it('剥离 tools 内 childProcess 的正文与思考 CITE', () => {
+    const value: AIChatItemValueItemType[] = [
+      {
+        tools: [
+          tool('p1', [
+            { text: { content: `答 ${CITE} 复` } },
+            { reasoning: { content: `想 ${CITE} 索` } }
+          ])
+        ]
+      }
+    ];
+    const result = removeAIResponseCite(value, false);
+    const child = result[0].tools![0].childProcess!;
+    expect(child[0].text!.content).toBe('答  复');
+    expect(child[1].reasoning!.content).toBe('想  索');
+  });
+
+  it('剥离单数 tool 内 childProcess 的 CITE', () => {
+    const value: AIChatItemValueItemType[] = [
+      { tool: tool('p1', [{ text: { content: `答 ${CITE}` } }]) }
+    ];
+    const result = removeAIResponseCite(value, false);
+    expect(result[0].tool!.childProcess![0].text!.content).toBe('答 ');
+  });
+
+  it('嵌套子代理递归剥离', () => {
+    const value: AIChatItemValueItemType[] = [
+      {
+        tools: [tool('p1', [{ tools: [tool('p2', [{ text: { content: `内 ${CITE} 层` } }])] }])]
+      }
+    ];
+    const result = removeAIResponseCite(value, false);
+    const inner = result[0].tools![0].childProcess![0].tools![0].childProcess!;
+    expect(inner[0].text!.content).toBe('内  层');
+  });
+
+  it('无 childProcess 时输出逐字不变', () => {
+    const value: AIChatItemValueItemType[] = [
+      { text: { content: `正文 ${CITE}` } },
+      {
+        tools: [
+          {
+            id: 't1',
+            toolName: '普通工具',
+            toolAvatar: '',
+            functionName: '',
+            params: '',
+            response: '结果'
+          }
+        ]
+      }
+    ];
+    const result = removeAIResponseCite(value, false);
+    expect(result[0].text!.content).toBe('正文 ');
+    expect(result[1].tools![0]).toEqual(value[1].tools![0]);
+    expect(result[1].tools![0].childProcess).toBeUndefined();
+  });
+
+  it('retainCite=true 时原样返回同一引用', () => {
+    const value: AIChatItemValueItemType[] = [
+      { tools: [tool('p1', [{ text: { content: `答 ${CITE}` } }])] }
+    ];
+    expect(removeAIResponseCite(value, true)).toBe(value);
+  });
+});

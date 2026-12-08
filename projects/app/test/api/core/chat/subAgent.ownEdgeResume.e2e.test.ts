@@ -8,6 +8,7 @@ import { NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workfl
 import { FlowNodeInputTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import { getUser } from '@test/datas/users';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
+import { createLLMResponse } from '@fastgpt/service/core/ai/llm/request';
 
 const llmQueue: any[] = [];
 const llmCaptured: any[] = [];
@@ -266,6 +267,28 @@ describe('subAgent own-edge tools after a prior tool round', () => {
     return res.jsonBody;
   };
 
+  // 既有 LLM mock 不触发流式回调；需要观察子代理内部步骤时临时补上，用后恢复
+  const withLLMCallbacks = async (fn: () => Promise<void>) => {
+    const original = vi.mocked(createLLMResponse).getMockImplementation();
+    vi.mocked(createLLMResponse).mockImplementation(async (props: any) => {
+      llmCaptured.push(
+        JSON.parse(JSON.stringify({ tools: props.body?.tools, messages: props.body?.messages }))
+      );
+      const next = llmQueue.shift() || llmText('默认回答');
+      for (const call of next.toolCalls ?? []) {
+        props.onToolCall?.({ call });
+        props.onToolParam?.({ tool: call, params: call.function.arguments });
+      }
+      if (next.answerText) props.onStreaming?.({ text: next.answerText });
+      return next;
+    });
+    try {
+      await fn();
+    } finally {
+      vi.mocked(createLLMResponse).mockImplementation(original!);
+    }
+  };
+
   const getInteractive = async (chatId: string) => {
     const items = await MongoChatItem.find({ chatId, obj: 'AI' }).lean();
     for (const item of items) {
@@ -318,5 +341,117 @@ describe('subAgent own-edge tools after a prior tool round', () => {
     const req = subRequest();
     expect(req).toBeTruthy();
     expect((req.tools || []).map((t: any) => t.function.name)).toContain('ts10');
+  });
+
+  /* 子代理进度：挂一个无网络依赖的 skill 工具，验证真实引擎下 parentId 贯通与落库 */
+  const skillNode = {
+    nodeId: 'sk1',
+    flowNodeType: FlowNodeTypeEnum.skill,
+    name: '政策条文技能',
+    intro: '返回政策正文',
+    inputs: [
+      {
+        key: NodeInputKeyEnum.textareaInput,
+        renderTypeList: [FlowNodeInputTypeEnum.textarea],
+        valueType: 'string',
+        value: '政策正文内容'
+      }
+    ],
+    outputs: []
+  };
+
+  const createSkillApp = async () => {
+    const sub = agentNode('sub1', FlowNodeTypeEnum.subAgent, '查询子代理');
+    sub.inputs.push({
+      key: NodeInputKeyEnum.useReadSkill,
+      renderTypeList: [FlowNodeInputTypeEnum.switch],
+      valueType: 'boolean',
+      value: false
+    } as any);
+    sub.inputs.push({
+      key: NodeInputKeyEnum.aiChatIsResponseText,
+      renderTypeList: [FlowNodeInputTypeEnum.hidden],
+      valueType: 'boolean',
+      value: false
+    } as any);
+    const app = await MongoApp.create({
+      name: 'subProgress E2E',
+      type: AppTypeEnum.advanced,
+      teamId: user.teamId,
+      tmbId: user.tmbId,
+      version: 'v2',
+      modules: [
+        startNode,
+        agentNode('tools1', FlowNodeTypeEnum.toolCall, '信访助理'),
+        sub,
+        skillNode
+      ],
+      edges: [edge('start', 'tools1'), toolEdge('tools1', 'sub1'), toolEdge('sub1', 'sk1')],
+      chatConfig: {}
+    });
+    return String(app._id);
+  };
+
+  it('子代理内部工具步骤落库到 childProcess，正文不混入主消息', async () => {
+    await withLLMCallbacks(async () => {
+      llmQueue.push(
+        llmTool('sub1', { userChatInput: '查政策' }),
+        llmTool('sk1', {}),
+        llmText('子终答'),
+        llmText('汇总完成')
+      );
+      const appId = await createSkillApp();
+      const chatId = getNanoid(24);
+      await send(appId, chatId, '查政策');
+
+      const items = await MongoChatItem.find({ chatId, obj: 'AI' }).lean();
+      const values = items.flatMap((item: any) => item.value ?? []);
+      const allTools = values.flatMap((v: any) => v.tools ?? (v.tool ? [v.tool] : []));
+      const subTool = allTools.find((t: any) => t.functionName === 'sub1');
+
+      expect(subTool).toBeTruthy();
+      expect(Array.isArray(subTool.childProcess)).toBe(true);
+      const childTools = subTool.childProcess.flatMap((v: any) => v.tools ?? []);
+      expect(childTools.map((t: any) => t.functionName)).toContain('sk1');
+      expect(childTools.find((t: any) => t.functionName === 'sk1').response).toBeTruthy();
+      // 子代理正文归卡片，不出现在主消息顶层正文
+      expect(subTool.childProcess.some((v: any) => v.text?.content?.includes('子终答'))).toBe(true);
+      const topTexts = values.filter((v: any) => v.text?.content).map((v: any) => v.text.content);
+      expect(topTexts.some((text: string) => text.includes('子终答'))).toBe(false);
+      expect(topTexts.some((text: string) => text.includes('汇总完成'))).toBe(true);
+    });
+  });
+
+  it('子代理人工确认挂起→续跑：两轮同 id 落库，供前端按 id 合并', async () => {
+    await withLLMCallbacks(async () => {
+      llmQueue.push(
+        llmTool('sub1', { userChatInput: '查政策' }),
+        llmTool('user_confirm', { questions: [{ question: '是否提交？', options: [] }] }),
+        llmText('子终答'),
+        llmText('汇总完成')
+      );
+      const appId = await createSkillApp();
+      const chatId = getNanoid(24);
+      await send(appId, chatId, '查政策');
+
+      const interactive = await getInteractive(chatId);
+      expect(interactive?.type).toBe('userInput');
+
+      await send(appId, chatId, JSON.stringify({ q0: '是' }));
+
+      const items = await MongoChatItem.find({ chatId, obj: 'AI' }).lean();
+      const values = items.flatMap((item: any) => item.value ?? []);
+      const subTools = values
+        .flatMap((v: any) => v.tools ?? (v.tool ? [v.tool] : []))
+        .filter((t: any) => t.functionName === 'sub1');
+
+      // 挂起轮 + resume 合成轮：同 id 两条，前端 mergeSubAgentToolItems 合并为一张卡
+      expect(subTools).toHaveLength(2);
+      expect(subTools[0].id).toBe(subTools[1].id);
+      expect(subTools.every((t: any) => Array.isArray(t.childProcess))).toBe(true);
+      // 挂起轮已收集到确认步骤；续跑轮带本轮结果
+      expect(subTools[0].childProcess.flatMap((v: any) => v.tools ?? []).length).toBeGreaterThan(0);
+      expect(subTools[1].response).toBeTruthy();
+    });
   });
 });

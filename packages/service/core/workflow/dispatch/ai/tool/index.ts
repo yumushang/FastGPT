@@ -16,7 +16,8 @@ import { type DispatchToolModuleProps, type ToolNodeItemType } from './type';
 import type {
   UserChatItemFileItemType,
   ChatItemMiniType,
-  UserChatItemValueItemType
+  UserChatItemValueItemType,
+  ToolProgressType
 } from '@fastgpt/global/core/chat/type';
 import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import {
@@ -75,6 +76,22 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
       useReadSkill
     }
   } = props;
+
+  // 子代理错误终态：错误返回不走 SSE，不补一条卡片内子步骤会永久转圈
+  const emitProgressError = (error: unknown) => {
+    const parentId = props.toolProgressParentId;
+    if (!parentId) return;
+    const payload: ToolProgressType = {
+      parentId,
+      kind: 'error',
+      text: error instanceof Error ? error.message : String(error)
+    };
+    props.toolProgressSink?.consume(payload);
+    props.workflowStreamResponse?.({
+      event: SseResponseEventEnum.toolProgress,
+      data: { toolProgress: payload }
+    });
+  };
 
   try {
     const isSubAgent = props.node.flowNodeType === FlowNodeTypeEnum.subAgent;
@@ -147,9 +164,9 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
     // 子代理仅使用自身连线工具（一工具集一子代理），白名单追加机制已移除
     const fullToolNodes = getEdgeToolNodes();
     if (isSubAgent && fullToolNodes.length === 0 && useUserConfirm === false) {
-      return getNodeErrResponse({
-        error: '子代理没有可用工具：请为子代理连接工具后重试。'
-      });
+      const error = '子代理没有可用工具：请为子代理连接工具后重试。';
+      emitProgressError(error);
+      return getNodeErrResponse({ error });
     }
     // 目录读取模式：技能节点剔出 LLM 工具列表与系统目录，改经 read_skill 深读
     const skillNodes =
@@ -298,6 +315,7 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
         .join('');
 
     if (error) {
+      emitProgressError(error);
       return getNodeErrResponse({
         error,
         [DispatchNodeResponseKeyEnum.nodeResponse]: {
@@ -359,6 +377,7 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
       [DispatchNodeResponseKeyEnum.interactive]: toolWorkflowInteractiveResponse
     };
   } catch (error) {
+    emitProgressError(error);
     return getNodeErrResponse({ error });
   }
 };

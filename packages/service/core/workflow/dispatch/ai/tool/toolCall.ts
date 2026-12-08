@@ -18,8 +18,13 @@ import {
   GPTMessages2Chats,
   chatValue2RuntimePrompt
 } from '@fastgpt/global/core/chat/adapt';
-import type { AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
+import type {
+  AIChatItemValueItemType,
+  ToolModuleResponseItemType,
+  ToolProgressType
+} from '@fastgpt/global/core/chat/type';
 import { sealFinalAnswerText } from '@fastgpt/global/core/chat/utils';
+import { applyToolProgress, compactChildProcess } from '@fastgpt/global/core/chat/toolProgress';
 import { formatToolResponse, initToolCallEdges, initToolNodes } from './utils';
 import { parseJsonArgs } from '../../../../ai/utils';
 import { sliceStrStartEnd } from '@fastgpt/global/common/string/tools';
@@ -30,7 +35,10 @@ import {
   WorkflowIOValueTypeEnum,
   NodeInputKeyEnum
 } from '@fastgpt/global/core/workflow/constants';
-import { FlowNodeInputTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import {
+  FlowNodeInputTypeEnum,
+  FlowNodeTypeEnum
+} from '@fastgpt/global/core/workflow/node/constant';
 import type { WorkflowInteractiveResponseType } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import {
   CONFIRM_TOOL,
@@ -91,6 +99,42 @@ type ResponseType = {
   terminalResponse?: string;
 };
 
+/**
+ * 子代理过程落库：按 call.id 把收集到的 childProcess 挂到工具项。
+ * resume 轮 assistantMessages 只含本轮工具消息（agentCall 只 push toolAssistantMessages），
+ * GPTMessages2Chats 产不出同 id 工具项 → 合成追加，由前端按 id 跨 value 合并去重。
+ */
+const attachChildProcess = (
+  values: AIChatItemValueItemType[],
+  entries: ToolModuleResponseItemType[]
+): AIChatItemValueItemType[] => {
+  if (!entries.length) return values;
+  const attached = new Set<string>();
+  const result = values.map((item) => {
+    const list = item.tools ?? (item.tool ? [item.tool] : []);
+    if (!list.length) return item;
+    let changed = false;
+    const next = list.map((tool) => {
+      const entry = tool?.id ? entries.find((item) => item.id === tool.id) : undefined;
+      if (!entry) return tool;
+      changed = true;
+      attached.add(entry.id);
+      return { ...tool, childProcess: compactChildProcess(entry.childProcess) };
+    });
+    if (!changed) return item;
+    return item.tools ? { ...item, tools: next } : { ...item, tool: next[0] };
+  });
+
+  const missing = entries.filter((entry) => !attached.has(entry.id));
+  if (!missing.length) return result;
+  return [
+    ...result,
+    ...missing.map((entry) => ({
+      tools: [{ ...entry, childProcess: compactChildProcess(entry.childProcess) }]
+    }))
+  ];
+};
+
 export const runToolCall = async (props: DispatchToolModuleProps): Promise<ResponseType> => {
   const {
     messages,
@@ -111,6 +155,8 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     retainDatasetCite = true,
     externalProvider,
     workflowStreamResponse,
+    toolProgressParentId,
+    toolProgressSink,
     usagePush,
     params: {
       temperature,
@@ -226,6 +272,62 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
   // 工具响应原始值
   const toolRunResponses: ChildResponseItemType[] = [];
 
+  /* 子代理进度：仅子代理自身循环发射。收集器只在最外层建——内层 assistantResponses
+     经 chats2GPTMessages 往返只保留 id/type/function，挂在内层的 childProcess 会丢。 */
+  const isSubAgentLoop =
+    !!toolProgressParentId && props.node?.flowNodeType === FlowNodeTypeEnum.subAgent;
+  // 本层卡片不可见时不挂进度，否则占位项会凭空造卡
+  const canShowCard = isResponseAnswerText || !!toolProgressParentId;
+  let progressEntries: ToolModuleResponseItemType[] = [];
+  const ownSink =
+    toolProgressParentId || !canShowCard
+      ? undefined
+      : {
+          consume: (progress: ToolProgressType) => {
+            const next = applyToolProgress([{ tools: progressEntries }], progress);
+            progressEntries = next.flatMap((item) => item.tools ?? (item.tool ? [item.tool] : []));
+          }
+        };
+  const activeSink = ownSink ?? toolProgressSink;
+  const emitProgress = (progress: Omit<ToolProgressType, 'parentId'>) => {
+    if (!toolProgressParentId) return;
+    const payload: ToolProgressType = { ...progress, parentId: toolProgressParentId };
+    activeSink?.consume(payload);
+    workflowStreamResponse?.({
+      event: SseResponseEventEnum.toolProgress,
+      data: { toolProgress: payload }
+    });
+  };
+  const getProgressParentId = (flowNodeType: string | undefined, callId: string) =>
+    canShowCard && flowNodeType === FlowNodeTypeEnum.subAgent ? callId : undefined;
+  // 内层不覆写 sink，沿用 props 里最外层传下来的那个
+  const childProgressProps = (parentId?: string) =>
+    parentId
+      ? { toolProgressParentId: parentId, ...(ownSink ? { toolProgressSink: ownSink } : {}) }
+      : {};
+  const registerProgressEntry = (
+    callId: string,
+    info: { name: string; avatar?: string },
+    functionName: string,
+    params: string
+  ) => {
+    if (!ownSink || progressEntries.some((item) => item.id === callId)) return;
+    progressEntries.push({
+      id: callId,
+      toolName: info.name,
+      toolAvatar: info.avatar ?? '',
+      functionName,
+      params,
+      childProcess: []
+    });
+  };
+  // resume 轮 assistantMessages 产不出同 id 工具项，合成时需要本轮结果
+  const setProgressEntryResponse = (callId: string, response: string) => {
+    progressEntries = progressEntries.map((item) =>
+      item.id === callId ? { ...item, response } : item
+    );
+  };
+
   const {
     inputTokens,
     outputTokens,
@@ -264,6 +366,10 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     usagePush,
     onReasoning({ text }) {
       if (!aiChatReasoning) return;
+      if (isSubAgentLoop) {
+        emitProgress({ kind: 'reasoning', reasoning: text });
+        return;
+      }
       workflowStreamResponse?.({
         event: SseResponseEventEnum.answer,
         data: textAdaptGptResponse({
@@ -272,6 +378,11 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       });
     },
     onStreaming({ text }) {
+      // 子代理正文归卡片，不计 streamTracker（保住父层 directOutput 补推去重）
+      if (isSubAgentLoop) {
+        emitProgress({ kind: 'text', text });
+        return;
+      }
       if (!isResponseAnswerText) return;
       workflowStreamResponse?.({
         event: SseResponseEventEnum.answer,
@@ -284,6 +395,8 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     },
     onToolCall({ call }) {
       if (isPlanToolName(call.function.name)) {
+        // 子代理计划不外发，避免污染主消息计划卡
+        if (isSubAgentLoop) return;
         workflowStreamResponse?.({
           id: planValueId,
           event: SseResponseEventEnum.planStatus,
@@ -291,6 +404,24 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
             planStatus: {
               status: call.function.name === setPlanToolName ? 'generating' : 'updating'
             }
+          }
+        });
+        return;
+      }
+      if (isSubAgentLoop) {
+        const info = getToolInfo(call.function.name);
+        emitProgress({
+          kind: 'toolCall',
+          id: call.id,
+          tool: {
+            id: call.id,
+            toolName: info?.name ?? '',
+            toolAvatar: info?.avatar ?? '',
+            functionName: call.function.name,
+            params: call.function.arguments ?? '',
+            ...(info?.rawData?.flowNodeType === FlowNodeTypeEnum.subAgent
+              ? { childProcess: [] }
+              : {})
           }
         });
         return;
@@ -307,7 +438,11 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
               toolName: toolNode.name,
               toolAvatar: toolNode.avatar,
               functionName: call.function.name,
-              params: call.function.arguments ?? ''
+              params: call.function.arguments ?? '',
+              // 子代理标记：卡片内时间线的准入依据
+              ...(toolNode.rawData?.flowNodeType === FlowNodeTypeEnum.subAgent
+                ? { childProcess: [] }
+                : {})
             }
           }
         });
@@ -315,6 +450,10 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     },
     onToolParam({ tool, params }) {
       if (isPlanToolName(tool.function.name)) return;
+      if (isSubAgentLoop) {
+        emitProgress({ kind: 'toolParams', id: tool.id, tool: { id: tool.id, params } });
+        return;
+      }
       if (!isResponseAnswerText) return;
       workflowStreamResponse?.({
         id: tool.id,
@@ -359,7 +498,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
               message: result.message
             })
           );
-          if (result.success) {
+          if (result.success && !isSubAgentLoop) {
             workflowStreamResponse?.({
               id: planValueId,
               event: SseResponseEventEnum.plan,
@@ -517,12 +656,22 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
             startParams
           );
           const streamCountBefore = workflowProps.streamTracker?.count ?? 0;
+          const progressParentId = getProgressParentId(toolNode.flowNodeType, call.id);
+          if (progressParentId) {
+            registerProgressEntry(
+              call.id,
+              toolNode,
+              call.function.name,
+              call.function.arguments ?? ''
+            );
+          }
           const toolRunResponse = await runWorkflow({
             ...workflowProps,
             runtimeNodes,
             parentToolNodes: childToolPool ?? toolNodes,
             parentToolModel: toolModel.model,
-            isToolCall: true
+            isToolCall: true,
+            ...childProgressProps(progressParentId)
           });
           const childStreamed = (workflowProps.streamTracker?.count ?? 0) > streamCountBefore;
 
@@ -573,7 +722,13 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       if (interactive) {
         pendingInteractive = true;
       }
-      if (isResponseAnswerText && !isPlanToolName(call.function?.name)) {
+      if (isSubAgentLoop && !isPlanToolName(call.function?.name)) {
+        emitProgress({
+          kind: 'toolResponse',
+          id: call.id,
+          tool: { id: call.id, response: sliceStrStartEnd(response, 50000, 50000) }
+        });
+      } else if (isResponseAnswerText && !isPlanToolName(call.function?.name)) {
         workflowStreamResponse?.({
           id: call.id,
           event: SseResponseEventEnum.toolResponse,
@@ -618,11 +773,15 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
           }
         })();
         const response = getConfirmToolResponseText(answers);
-        if (
-          isResponseAnswerText &&
-          response !== CONFIRM_SKIP_RESPONSE &&
-          response !== CONFIRM_EMPTY_RESPONSE
-        ) {
+        const showConfirmResponse =
+          response !== CONFIRM_SKIP_RESPONSE && response !== CONFIRM_EMPTY_RESPONSE;
+        if (isSubAgentLoop && showConfirmResponse) {
+          emitProgress({
+            kind: 'toolResponse',
+            id: toolParams.toolCallId,
+            tool: { id: toolParams.toolCallId, response }
+          });
+        } else if (isResponseAnswerText && showConfirmResponse) {
           workflowStreamResponse?.({
             id: toolParams.toolCallId,
             event: SseResponseEventEnum.toolResponse,
@@ -656,6 +815,22 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
         )
       );
       const streamCountBefore = workflowProps.streamTracker?.count ?? 0;
+      const resumeEntryNode = runtimeNodes.find((n) =>
+        childrenResponse.entryNodeIds.includes(n.nodeId)
+      );
+      const progressParentId = getProgressParentId(
+        resumeEntryNode?.flowNodeType,
+        toolParams.toolCallId
+      );
+      if (progressParentId) {
+        const functionName = confirmCall?.function.name ?? resumeEntryNode?.nodeId ?? '';
+        registerProgressEntry(
+          toolParams.toolCallId,
+          getToolInfo(functionName),
+          functionName,
+          confirmCall?.function.arguments ?? ''
+        );
+      }
       const toolRunResponse = await runWorkflow({
         ...workflowProps,
         lastInteractive: childrenResponse,
@@ -663,7 +838,8 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
         runtimeEdges,
         parentToolNodes: childToolPool ?? toolNodes,
         parentToolModel: toolModel.model,
-        isToolCall: true
+        isToolCall: true,
+        ...childProgressProps(progressParentId)
       });
       const childStreamed = (workflowProps.streamTracker?.count ?? 0) > streamCountBefore;
       // console.dir(runtimeEdges, { depth: null });
@@ -680,7 +856,16 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
           workflowProps.streamTracker.count++;
       }
 
-      if (isResponseAnswerText) {
+      if (isSubAgentLoop) {
+        emitProgress({
+          kind: 'toolResponse',
+          id: toolParams.toolCallId,
+          tool: {
+            id: toolParams.toolCallId,
+            response: sliceStrStartEnd(stringToolResponse, 50000, 50000)
+          }
+        });
+      } else if (isResponseAnswerText) {
         workflowStreamResponse?.({
           id: toolParams.toolCallId,
           event: SseResponseEventEnum.toolResponse,
@@ -694,6 +879,9 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
             }
           }
         });
+      }
+      if (progressParentId) {
+        setProgressEntryResponse(toolParams.toolCallId, stringToolResponse);
       }
 
       toolRunResponses.push(toolRunResponse);
@@ -736,8 +924,10 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     ? compactToolCallPlanResponses({ assistantResponses, finalPlan: activePlan })
     : assistantResponses;
 
+  const withChildProcess = attachChildProcess(finalAssistantResponses, progressEntries);
+
   // 事后封缄：循环结束后标记最终答复尾段（GPTMessages2Chats 之外，避免影响历史重建）
-  const sealedAssistantResponses = sealFinalAnswerText(finalAssistantResponses, {
+  const sealedAssistantResponses = sealFinalAnswerText(withChildProcess, {
     clean: !error && !interactiveResponse && finish_reason === 'stop'
   });
 
