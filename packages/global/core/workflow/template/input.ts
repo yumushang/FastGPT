@@ -143,3 +143,13 @@ export const Input_Template_VisibleToMain: FlowNodeInputItemType = {
   label: i18nT('app:visible_to_main'),
   description: i18nT('app:visible_to_main_desc')
 };
+
+// 无 toolDescription：不进 LLM 工具 schema；无 canEdit：storeNode2FlowNode 会注入存量节点
+export const Input_Template_ProcessInCard: FlowNodeInputItemType = {
+  key: NodeInputKeyEnum.processInCard,
+  renderTypeList: [FlowNodeInputTypeEnum.switch],
+  valueType: WorkflowIOValueTypeEnum.boolean,
+  value: false,
+  label: i18nT('app:process_in_card'),
+  description: i18nT('app:process_in_card_desc')
+};

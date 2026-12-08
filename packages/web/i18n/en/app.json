@@ -490,6 +490,8 @@
   "direct_output_desc": "Output hook: when the caller declares true, this tool's answer streams to the user verbatim as a finished-product segment (no summarization); after the call the model decides whether the task is complete and may keep calling tools or add a closing remark. For finished-product workflows. Default false (result returns to the main agent for integration).",
   "visible_to_main": "Visible to main node",
   "visible_to_main_desc": "In tool pool mode, when enabled this tool stays in the main node model's tool list and can be called directly (combine with the direct-output hook for finished products); when disabled it only appears in the pool catalog and is used via sub-agent whitelists.",
+  "process_in_card": "Fold process into tool card",
+  "process_in_card_desc": "When enabled, if this app is called as a tool by a main node, its internal workflow text, reasoning and tool calls are folded into the tool card timeline instead of being written to the top level of the main conversation; the app's final answer is still returned to the model as the tool response. Enabling this disables \"Direct output\" for this node. Requires the main node to have \"Return AI answer\" enabled or to be called by a sub-agent; no process is shown when the app has streaming disabled. Default off (current behavior).",
   "use_user_confirm": "User confirmation",
   "use_user_confirm_desc": "When enabled, the AI can proactively ask the user for decisions/confirmations (flat radio/checkbox/free-text, multiple questions at once) and continue after the user answers.",
   "use_read_skill": "Skill catalog reading",

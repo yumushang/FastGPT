@@ -813,6 +813,22 @@ describe('appData2FlowNodeIO', () => {
       { label: 'option2', value: 'option2' }
     ]);
   });
+
+  it('should include processInCard switch defaulted to false without toolDescription/canEdit', () => {
+    const result = appData2FlowNodeIO({});
+    const switchInput = result.inputs.find((i) => i.key === NodeInputKeyEnum.processInCard);
+    expect(switchInput).toBeDefined();
+    expect(switchInput?.value).toBe(false);
+    expect(switchInput?.renderTypeList).toEqual([FlowNodeInputTypeEnum.switch]);
+    expect(switchInput?.toolDescription).toBeUndefined();
+    expect(switchInput?.canEdit).toBeUndefined();
+  });
+
+  it('should keep processInCard unique after concatToolVisibilityInputs', async () => {
+    const { concatToolVisibilityInputs } = await import('@fastgpt/global/core/workflow/utils');
+    const result = concatToolVisibilityInputs(appData2FlowNodeIO({}).inputs);
+    expect(result.filter((i) => i.key === NodeInputKeyEnum.processInCard)).toHaveLength(1);
+  });
 });
 
 describe('toolData2FlowNodeIO', () => {
@@ -1352,6 +1368,12 @@ describe('concatToolVisibilityInputs', () => {
       { key: 'visibleToMain', valueType: 'boolean', value: true }
     ] as any;
     expect(concatToolVisibilityInputs(existing)).toEqual(existing);
+  });
+
+  it('does not add processInCard (仅 appModule 模板自带，避免 plugin/tool/toolSet 长出开关)', async () => {
+    const { concatToolVisibilityInputs } = await import('@fastgpt/global/core/workflow/utils');
+    const result = concatToolVisibilityInputs([]);
+    expect(result.some((i) => i.key === NodeInputKeyEnum.processInCard)).toBe(false);
   });
 });
 

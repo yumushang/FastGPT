@@ -43,6 +43,7 @@ import { IfElseResultEnum } from './template/system/ifElse/constant';
 import {
   Input_Template_File_Link,
   Input_Template_History,
+  Input_Template_ProcessInCard,
   Input_Template_Stream_MODE,
   Input_Template_UserChatInput
 } from './template/input';
@@ -298,6 +299,7 @@ export const appData2FlowNodeIO = ({
         ? [Input_Template_File_Link]
         : []),
       Input_Template_UserChatInput,
+      Input_Template_ProcessInCard,
       ...variableInput
     ],
     outputs: [

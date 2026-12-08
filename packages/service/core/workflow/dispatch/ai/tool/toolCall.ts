@@ -12,6 +12,7 @@ import {
   replaceEditorVariable
 } from '@fastgpt/global/core/workflow/runtime/utils';
 import { runWorkflow } from '../../index';
+import type { WorkflowResponseType } from '../../type';
 import type { ChildResponseItemType, DispatchToolModuleProps, ToolNodeItemType } from './type';
 import {
   chats2GPTMessages,
@@ -137,6 +138,41 @@ const attachChildProcess = (
   ];
 };
 
+/**
+ * 落库兜底：子应用本轮没有产生任何卡片事件（如关闭流式）时，
+ * 把它返回的 assistantResponses 重放成进度事件，保证卡片不为空。
+ */
+const replayAssistantResponsesToProgress = (
+  values: AIChatItemValueItemType[] | null | undefined,
+  emit: (progress: Omit<ToolProgressType, 'parentId'>) => void
+) => {
+  (values ?? []).forEach((item) => {
+    if (item?.reasoning?.content) emit({ kind: 'reasoning', reasoning: item.reasoning.content });
+    if (item?.text?.content) emit({ kind: 'text', text: item.text.content });
+
+    const tools = item?.tools ?? (item?.tool ? [item.tool] : []);
+    tools.forEach((tool) => {
+      if (!tool?.id) return;
+      emit({
+        kind: 'toolCall',
+        id: tool.id,
+        tool: {
+          id: tool.id,
+          toolName: tool.toolName ?? '',
+          toolAvatar: tool.toolAvatar ?? '',
+          functionName: tool.functionName ?? '',
+          params: tool.params ?? '',
+          ...(tool.hideInUI ? { hideInUI: true } : {}),
+          ...(tool.childProcess ? { childProcess: tool.childProcess } : {})
+        }
+      });
+      if (tool.response != null) {
+        emit({ kind: 'toolResponse', id: tool.id, tool: { id: tool.id, response: tool.response } });
+      }
+    });
+  });
+};
+
 export const runToolCall = async (props: DispatchToolModuleProps): Promise<ResponseType> => {
   const {
     messages,
@@ -176,6 +212,22 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       useUserConfirm
     }
   } = workflowProps;
+
+  /* 应用工具「过程收进卡片」开关快照。
+     必须早于任何 initToolNodes：initToolNodes 会用模型入参覆写节点 input
+     （utils.ts updateToolInputValue），模型可伪造同名 key 翻转开关。 */
+  const appCardSwitchMap = new Map<string, boolean>(
+    (runtimeNodes ?? [])
+      .filter((node) => node.flowNodeType === FlowNodeTypeEnum.appModule)
+      .map((node) => [
+        node.nodeId,
+        node.inputs?.find((input) => input.key === NodeInputKeyEnum.processInCard)?.value === true
+      ])
+  );
+  const isAppCardTool = (nodeId?: string, flowNodeType?: string) =>
+    flowNodeType === FlowNodeTypeEnum.appModule &&
+    !!nodeId &&
+    appCardSwitchMap.get(nodeId) === true;
 
   // 构建 tools 参数
   const toolNodesMap = new Map<string, ToolNodeItemType>();
@@ -299,17 +351,33 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
           }
         };
   const activeSink = ownSink ?? toolProgressSink;
-  const emitProgress = (progress: Omit<ToolProgressType, 'parentId'>) => {
-    if (!toolProgressParentId) return;
-    const payload: ToolProgressType = { ...progress, parentId: toolProgressParentId };
+  const emitProgressTo = (
+    parentId: string | undefined,
+    progress: Omit<ToolProgressType, 'parentId'>
+  ) => {
+    if (!parentId) return;
+    const payload: ToolProgressType = { ...progress, parentId };
     activeSink?.consume(payload);
     workflowStreamResponse?.({
       event: SseResponseEventEnum.toolProgress,
       data: { toolProgress: payload }
     });
   };
-  const getProgressParentId = (flowNodeType: string | undefined, callId: string) =>
-    canShowCard && flowNodeType === FlowNodeTypeEnum.subAgent ? callId : undefined;
+  const emitProgress = (progress: Omit<ToolProgressType, 'parentId'>) =>
+    emitProgressTo(toolProgressParentId, progress);
+  const getProgressParentId = (
+    flowNodeType: string | undefined,
+    callId: string,
+    nodeId?: string
+  ) => {
+    if (!canShowCard) return undefined;
+    if (flowNodeType === FlowNodeTypeEnum.subAgent) return callId;
+    return isAppCardTool(nodeId, flowNodeType) ? callId : undefined;
+  };
+  // 卡片内时间线的准入依据（消费端只认 childProcess 字段存在）
+  const shouldMarkChildProcess = (raw?: ToolNodeItemType) =>
+    raw?.flowNodeType === FlowNodeTypeEnum.subAgent ||
+    isAppCardTool(raw?.nodeId, raw?.flowNodeType);
   // 内层不覆写 sink，沿用 props 里最外层传下来的那个
   const childProgressProps = (parentId?: string) =>
     parentId
@@ -336,6 +404,89 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     progressEntries = progressEntries.map((item) =>
       item.id === callId ? { ...item, response } : item
     );
+  };
+
+  /**
+   * 应用工具「过程收进卡片」：把子应用工作流的 SSE 事件翻译成挂到该工具项的进度事件。
+   * 正文/思考/工具调用全部改道，不再写主会话顶层；plan 系事件抑制，其余原样透传。
+   */
+  const createChildCardWriter = (parentId: string) => {
+    let sawCardEvent = false;
+    let seenContent = false;
+
+    const emit = (progress: Omit<ToolProgressType, 'parentId'>) => {
+      sawCardEvent = true;
+      emitProgressTo(parentId, progress);
+    };
+
+    const writer: WorkflowResponseType = (e) => {
+      const { event, data } = e;
+
+      if (typeof data === 'string') {
+        if (event === SseResponseEventEnum.answer || event === SseResponseEventEnum.fastAnswer) {
+          return;
+        }
+        workflowStreamResponse?.(e);
+        return;
+      }
+
+      switch (event) {
+        case SseResponseEventEnum.answer:
+        case SseResponseEventEnum.fastAnswer: {
+          const delta = (data as any)?.choices?.[0]?.delta;
+          const reasoning =
+            typeof delta?.reasoning_content === 'string' ? delta.reasoning_content : '';
+          const content = typeof delta?.content === 'string' ? delta.content : '';
+          // 心跳与空增量丢弃：applyToolProgress 会为空调量新建空 text 项，破坏阶段判断
+          if (!reasoning && !content) return;
+          if (reasoning) emit({ kind: 'reasoning', reasoning });
+          if (content) {
+            // 子应用开头向主 answer 塞的 '\n' 属于主答复分隔符，不进卡片
+            if (!seenContent && !content.trim()) return;
+            seenContent = true;
+            emit({ kind: 'text', text: content });
+          }
+          return;
+        }
+        case SseResponseEventEnum.toolCall: {
+          const tool = (data as any)?.tool;
+          if (!tool?.id) return;
+          emit({ kind: 'toolCall', id: tool.id, tool });
+          return;
+        }
+        case SseResponseEventEnum.toolParams: {
+          const tool = (data as any)?.tool;
+          if (!tool?.id || !tool.params) return;
+          emit({ kind: 'toolParams', id: tool.id, tool: { id: tool.id, params: tool.params } });
+          return;
+        }
+        case SseResponseEventEnum.toolResponse: {
+          const tool = (data as any)?.tool;
+          if (!tool?.id) return;
+          emit({
+            kind: 'toolResponse',
+            id: tool.id,
+            tool: { id: tool.id, response: tool.response }
+          });
+          return;
+        }
+        case SseResponseEventEnum.toolProgress: {
+          // 内层 emitProgress / emitProgressError 已消费过 sink，这里只转发 SSE，避免步骤翻倍
+          sawCardEvent = true;
+          workflowStreamResponse?.(e);
+          return;
+        }
+        case SseResponseEventEnum.plan:
+        case SseResponseEventEnum.planStatus:
+        case SseResponseEventEnum.stepTitle:
+          // 子应用计划不外发，避免污染主消息计划卡
+          return;
+        default:
+          workflowStreamResponse?.(e);
+      }
+    };
+
+    return { writer, sawCardEvent: () => sawCardEvent };
   };
 
   const {
@@ -429,9 +580,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
             toolAvatar: info?.avatar ?? '',
             functionName: call.function.name,
             params: call.function.arguments ?? '',
-            ...(info?.rawData?.flowNodeType === FlowNodeTypeEnum.subAgent
-              ? { childProcess: [] }
-              : {})
+            ...(shouldMarkChildProcess(info?.rawData) ? { childProcess: [] } : {})
           }
         });
         return;
@@ -449,10 +598,8 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
               toolAvatar: toolNode.avatar,
               functionName: call.function.name,
               params: call.function.arguments ?? '',
-              // 子代理标记：卡片内时间线的准入依据
-              ...(toolNode.rawData?.flowNodeType === FlowNodeTypeEnum.subAgent
-                ? { childProcess: [] }
-                : {})
+              // 卡片内时间线的准入依据
+              ...(shouldMarkChildProcess(toolNode.rawData) ? { childProcess: [] } : {})
             }
           }
         });
@@ -660,13 +807,22 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
           initToolNodes(runtimeNodes, [toolNode.nodeId], startParams);
           initToolCallEdges(runtimeEdges, [toolNode.nodeId]);
 
-          // 直出命中判定在运行前；子运行保持流式，靠 streamTracker 增量去重父级补推
-          const directOutput = readDirectOutput(
-            runtimeNodes.find((n) => n.nodeId === toolNode.nodeId),
-            startParams
+          const progressParentId = getProgressParentId(
+            toolNode.flowNodeType,
+            call.id,
+            toolNode.nodeId
           );
+          // 应用工具开启「过程收进卡片」：正文与过程都进卡片，直出钩子整体失效
+          const collapseToCard =
+            !!progressParentId && isAppCardTool(toolNode.nodeId, toolNode.flowNodeType);
+          // 直出命中判定在运行前；子运行保持流式，靠 streamTracker 增量去重父级补推
+          const directOutput = collapseToCard
+            ? false
+            : readDirectOutput(
+                runtimeNodes.find((n) => n.nodeId === toolNode.nodeId),
+                startParams
+              );
           const streamCountBefore = workflowProps.streamTracker?.count ?? 0;
-          const progressParentId = getProgressParentId(toolNode.flowNodeType, call.id);
           if (progressParentId) {
             registerProgressEntry(
               call.id,
@@ -675,15 +831,40 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
               call.function.arguments ?? ''
             );
           }
-          const toolRunResponse = await runWorkflow({
-            ...workflowProps,
-            runtimeNodes,
-            parentToolNodes: childToolPool ?? toolNodes,
-            parentToolModel: toolModel.model,
-            isToolCall: true,
-            ...childProgressProps(progressParentId)
-          });
+          const cardWriter =
+            collapseToCard && progressParentId
+              ? createChildCardWriter(progressParentId)
+              : undefined;
+          const toolRunResponse = await (async () => {
+            try {
+              return await runWorkflow({
+                ...workflowProps,
+                runtimeNodes,
+                parentToolNodes: childToolPool ?? toolNodes,
+                parentToolModel: toolModel.model,
+                isToolCall: true,
+                ...childProgressProps(progressParentId),
+                ...(cardWriter ? { workflowStreamResponse: cardWriter.writer } : {})
+              });
+            } catch (error) {
+              // 子应用抛错时本层 emitProgressError 用的是 props 级 parentId，卡片内拿不到错误态
+              if (cardWriter) {
+                emitProgressTo(progressParentId, {
+                  kind: 'error',
+                  text: error instanceof Error ? error.message : String(error)
+                });
+              }
+              throw error;
+            }
+          })();
           const childStreamed = (workflowProps.streamTracker?.count ?? 0) > streamCountBefore;
+
+          // 兜底：子应用本轮没有产生任何卡片事件（如关闭流式）时，重放其 assistantResponses
+          if (cardWriter && !cardWriter.sawCardEvent()) {
+            replayAssistantResponsesToProgress(toolRunResponse.assistantResponses, (progress) =>
+              emitProgressTo(progressParentId, progress)
+            );
+          }
 
           // Format tool response
           const stringToolResponse = formatToolResponse(toolRunResponse.toolResponses);
@@ -700,15 +881,18 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
             if (workflowStreamResponse && workflowProps.streamTracker)
               workflowProps.streamTracker.count++;
           }
-          const childAssistantMessages = chats2GPTMessages({
-            messages: [
-              {
-                obj: ChatRoleEnum.AI,
-                value: toolRunResponse.assistantResponses
-              }
-            ],
-            reserveId: false
-          });
+          // 收进卡片时子应用正文不再进主消息与历史，只把工具响应回给模型
+          const childAssistantMessages = collapseToCard
+            ? []
+            : chats2GPTMessages({
+                messages: [
+                  {
+                    obj: ChatRoleEnum.AI,
+                    value: toolRunResponse.assistantResponses
+                  }
+                ],
+                reserveId: false
+              });
           // forbidStream 子应用历史无段落：注入一条 assistant 正文保证历史=live
           if (
             isTerminal &&
@@ -817,21 +1001,26 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       initToolNodes(runtimeNodes, childrenResponse.entryNodeIds, startParams);
       initToolCallEdges(runtimeEdges, childrenResponse.entryNodeIds);
 
-      // 直出命中：resume 子运行同样保持流式，靠 tracker 增量去重
-      const directOutput = childrenResponse.entryNodeIds.some((id: string) =>
-        readDirectOutput(
-          runtimeNodes.find((n) => n.nodeId === id),
-          startParams
-        )
-      );
-      const streamCountBefore = workflowProps.streamTracker?.count ?? 0;
       const resumeEntryNode = runtimeNodes.find((n) =>
         childrenResponse.entryNodeIds.includes(n.nodeId)
       );
       const progressParentId = getProgressParentId(
         resumeEntryNode?.flowNodeType,
-        toolParams.toolCallId
+        toolParams.toolCallId,
+        resumeEntryNode?.nodeId
       );
+      const collapseToCard =
+        !!progressParentId && isAppCardTool(resumeEntryNode?.nodeId, resumeEntryNode?.flowNodeType);
+      // 直出命中：resume 子运行同样保持流式，靠 tracker 增量去重
+      const directOutput = collapseToCard
+        ? false
+        : childrenResponse.entryNodeIds.some((id: string) =>
+            readDirectOutput(
+              runtimeNodes.find((n) => n.nodeId === id),
+              startParams
+            )
+          );
+      const streamCountBefore = workflowProps.streamTracker?.count ?? 0;
       if (progressParentId) {
         const functionName = confirmCall?.function.name ?? resumeEntryNode?.nodeId ?? '';
         registerProgressEntry(
@@ -841,16 +1030,36 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
           confirmCall?.function.arguments ?? ''
         );
       }
-      const toolRunResponse = await runWorkflow({
-        ...workflowProps,
-        lastInteractive: childrenResponse,
-        runtimeNodes,
-        runtimeEdges,
-        parentToolNodes: childToolPool ?? toolNodes,
-        parentToolModel: toolModel.model,
-        isToolCall: true,
-        ...childProgressProps(progressParentId)
-      });
+      const cardWriter =
+        collapseToCard && progressParentId ? createChildCardWriter(progressParentId) : undefined;
+      const toolRunResponse = await (async () => {
+        try {
+          return await runWorkflow({
+            ...workflowProps,
+            lastInteractive: childrenResponse,
+            runtimeNodes,
+            runtimeEdges,
+            parentToolNodes: childToolPool ?? toolNodes,
+            parentToolModel: toolModel.model,
+            isToolCall: true,
+            ...childProgressProps(progressParentId),
+            ...(cardWriter ? { workflowStreamResponse: cardWriter.writer } : {})
+          });
+        } catch (error) {
+          if (cardWriter) {
+            emitProgressTo(progressParentId, {
+              kind: 'error',
+              text: error instanceof Error ? error.message : String(error)
+            });
+          }
+          throw error;
+        }
+      })();
+      if (cardWriter && !cardWriter.sawCardEvent()) {
+        replayAssistantResponsesToProgress(toolRunResponse.assistantResponses, (progress) =>
+          emitProgressTo(progressParentId, progress)
+        );
+      }
       const childStreamed = (workflowProps.streamTracker?.count ?? 0) > streamCountBefore;
       // console.dir(runtimeEdges, { depth: null });
       const stringToolResponse = formatToolResponse(toolRunResponse.toolResponses);
@@ -895,15 +1104,17 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       }
 
       toolRunResponses.push(toolRunResponse);
-      const assistantMessages = chats2GPTMessages({
-        messages: [
-          {
-            obj: ChatRoleEnum.AI,
-            value: toolRunResponse.assistantResponses
-          }
-        ],
-        reserveId: false
-      });
+      const assistantMessages = collapseToCard
+        ? []
+        : chats2GPTMessages({
+            messages: [
+              {
+                obj: ChatRoleEnum.AI,
+                value: toolRunResponse.assistantResponses
+              }
+            ],
+            reserveId: false
+          });
 
       // forbidStream 子应用历史无段落：注入一条 assistant 正文保证历史=live
       if (isTerminal && !assistantMessages.some((m) => m.role === 'assistant' && m.content)) {

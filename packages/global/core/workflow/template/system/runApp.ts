@@ -1,7 +1,11 @@
 import { FlowNodeTemplateTypeEnum } from '../../constants';
 import { FlowNodeTypeEnum } from '../../node/constant';
 import { type FlowNodeTemplateType } from '../../type/node';
-import { Input_Template_DirectOutput, Input_Template_VisibleToMain } from '../input';
+import {
+  Input_Template_DirectOutput,
+  Input_Template_VisibleToMain,
+  Input_Template_ProcessInCard
+} from '../input';
 
 export const RunAppNode: FlowNodeTemplateType = {
   id: FlowNodeTypeEnum.appModule,
@@ -14,6 +18,6 @@ export const RunAppNode: FlowNodeTemplateType = {
   name: '',
   showStatus: false,
   isTool: false,
-  inputs: [Input_Template_DirectOutput, Input_Template_VisibleToMain],
+  inputs: [Input_Template_DirectOutput, Input_Template_VisibleToMain, Input_Template_ProcessInCard],
   outputs: []
 };
