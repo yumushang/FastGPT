@@ -255,7 +255,7 @@ export const ConfirmCardSummary = ({ interactive }: { interactive: UserInputInte
             ? f.value.join('、') || t('chat:confirm_card_skip')
             : String(f.value ?? '') || t('chat:confirm_card_skip')}
           {f.description && (
-            <Box fontSize={'xs'} color={'myGray.500'} mt={0.5} lineClamp={2}>
+            <Box fontSize={'xs'} color={'myGray.500'} mt={0.5} noOfLines={2}>
               {f.description}
             </Box>
           )}
