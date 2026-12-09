@@ -122,6 +122,24 @@ const ConfirmCard = ({
         </Flex>
       </Flex>
 
+      {field.description && (
+        <Box
+          bg={'myGray.50'}
+          borderRadius={'md'}
+          px={3}
+          py={2}
+          mb={2}
+          fontSize={'xs'}
+          lineHeight={1.6}
+          color={'myGray.700'}
+          whiteSpace={'pre-wrap'}
+          maxH={'180px'}
+          overflowY={'auto'}
+        >
+          {field.description}
+        </Box>
+      )}
+
       <Flex flexDirection={'column'} gap={1} mb={2}>
         {field.list?.map((opt, i) => {
           const selected = isMultiple
@@ -164,16 +182,16 @@ const ConfirmCard = ({
                   {i + 1}
                 </Flex>
               )}
-              <Box>
+              <Flex alignItems={'baseline'} flexWrap={'wrap'} columnGap={3} rowGap={0.5}>
                 <Box fontSize={'sm'} fontWeight={'medium'} color={'myGray.900'}>
                   {opt.label}
                 </Box>
                 {opt.description && (
-                  <Box fontSize={'xs'} color={'myGray.500'} mt={0.5}>
+                  <Box fontSize={'xs'} color={'myGray.500'}>
                     {opt.description}
                   </Box>
                 )}
-              </Box>
+              </Flex>
             </Flex>
           );
         })}
@@ -236,6 +254,11 @@ export const ConfirmCardSummary = ({ interactive }: { interactive: UserInputInte
           {Array.isArray(f.value)
             ? f.value.join('、') || t('chat:confirm_card_skip')
             : String(f.value ?? '') || t('chat:confirm_card_skip')}
+          {f.description && (
+            <Box fontSize={'xs'} color={'myGray.500'} mt={0.5} lineClamp={2}>
+              {f.description}
+            </Box>
+          )}
         </Box>
       ))}
     </Flex>

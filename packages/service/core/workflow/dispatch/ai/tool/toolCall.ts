@@ -759,6 +759,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
               inputForm: questions.map((q, i) => ({
                 key: `q${i}`,
                 label: q.question,
+                ...(q.detail ? { description: q.detail } : {}),
                 type: q.options.length
                   ? q.multiple
                     ? FlowNodeInputTypeEnum.checkbox

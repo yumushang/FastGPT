@@ -140,6 +140,22 @@ describe('user_confirm suspend intercept', () => {
     ]);
   });
 
+  it('maps question detail into inputForm description', async () => {
+    await runToolCall(buildProps());
+    const res = await callConfirm({
+      questions: [
+        {
+          question: '是否按此范围执行？',
+          detail: '  范围：全市（含9个县区）；时间：2026年1月1日至12月9日。  '
+        },
+        { question: '补充说明' }
+      ]
+    });
+    const form = res.interactive.params.inputForm;
+    expect(form[0].description).toBe('范围：全市（含9个县区）；时间：2026年1月1日至12月9日。');
+    expect(form[1].description).toBeUndefined();
+  });
+
   it('invalid args do not suspend', async () => {
     await runToolCall(buildProps());
     const res = await callConfirm({ questions: [] });

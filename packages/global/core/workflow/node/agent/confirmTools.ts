@@ -10,6 +10,7 @@ export const ConfirmOptionSchema = z.union([
 
 export const ConfirmQuestionSchema = z.object({
   question: z.string().min(1),
+  detail: z.string().optional(),
   options: z.array(ConfirmOptionSchema).optional(),
   multiple: z.boolean().optional()
 });
@@ -23,7 +24,7 @@ export type ConfirmOptionType = { label: string; description?: string };
 
 export const normalizeConfirm = (
   questions: ConfirmQuestionType[]
-): { question: string; options: ConfirmOptionType[]; multiple: boolean }[] =>
+): { question: string; detail?: string; options: ConfirmOptionType[]; multiple: boolean }[] =>
   questions
     .map((q) => {
       const options = (q.options ?? [])
@@ -34,8 +35,10 @@ export const normalizeConfirm = (
         )
         .filter((o) => o.label);
       const seen = new Set<string>();
+      const detail = q.detail?.trim();
       return {
         question: q.question.trim(),
+        detail: detail || undefined,
         options: options.filter((o) => (seen.has(o.label) ? false : (seen.add(o.label), true))),
         multiple: q.multiple === true
       };
@@ -74,7 +77,7 @@ export const CONFIRM_TOOL: ChatCompletionTool = {
   function: {
     name: CONFIRM_TOOL_NAME,
     description:
-      'Ask the user one or more confirmation questions and WAIT for their answers. Call this when you need a user decision, approval, or choice before proceeding (e.g. confirm an action, pick among alternatives). Questions render as a docked card with flat numbered options (single choice), inline checkboxes (multiple choice), or a free-text input when no options are given; users may also type a custom answer or skip. Do NOT use it for pure information questions you can answer yourself. Do NOT call it in parallel with other tools. The tool result contains the user answers keyed by question index, or a skip notice.',
+      'Ask the user one or more confirmation questions and WAIT for their answers. Call this when you need a user decision, approval, or choice before proceeding (e.g. confirm an action, pick among alternatives). Questions render as a docked card with flat numbered options (single choice), inline checkboxes (multiple choice), or a free-text input when no options are given; users may also type a custom answer or skip. Do NOT use it for pure information questions you can answer yourself. Do NOT call it in parallel with other tools. The tool result contains the user answers keyed by question index, or a skip notice. Formatting rules: write each `question` as one short sentence (about 40 characters or fewer) ending with a question mark; move scope, context, outlines or examples into the optional `detail` field (multi-line allowed) instead of stuffing them into `question`; keep option labels short and attach a short one-line `description` to an option when its label alone is ambiguous.',
     parameters: {
       type: 'object',
       properties: {
@@ -84,7 +87,15 @@ export const CONFIRM_TOOL: ChatCompletionTool = {
           items: {
             type: 'object',
             properties: {
-              question: { type: 'string', description: 'The question text shown to the user.' },
+              question: {
+                type: 'string',
+                description: 'Short single-sentence question ending with a question mark.'
+              },
+              detail: {
+                type: 'string',
+                description:
+                  'Optional supporting context displayed under the question: scope, ranges, outlines, examples. Multi-line allowed; it does not affect the answer format.'
+              },
               options: {
                 type: 'array',
                 items: {
