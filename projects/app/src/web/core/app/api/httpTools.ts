@@ -26,3 +26,7 @@ export const putUpdateHttpTool = (data: UpdateHttpToolsBodyType) =>
 
 export const postRunHTTPTool = (data: RunHttpToolBodyType) =>
   POST<RunHttpToolResponseType>('/core/app/httpTools/runTool', data);
+
+export const postGenerateHttpModelNames = (data: {
+  tools: { name: string; description?: string }[];
+}) => POST<{ modelNames: string[] }>('/core/app/httpTools/generateModelNames', data);

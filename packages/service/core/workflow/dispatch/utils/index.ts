@@ -32,6 +32,8 @@ import { parsetMcpToolConfig } from '@fastgpt/global/core/app/tool/mcpTool/utils
 import { getMcpToolsets } from '../../../app/tool/mcpTool/entity';
 import { getHttpToolsets } from '../../../app/tool/httpTool/entity';
 import { getHTTPToolList } from '../../../app/http';
+import { getToolSetChildNodeIds } from '@fastgpt/global/core/app/tool/utils';
+import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
 
 export const getWorkflowResponseWrite = ({
   res,
@@ -318,10 +320,16 @@ export const rewriteRuntimeWorkFlow = async ({
 
           // mcpToolsetVal.toolId: 旧版 MCP
           const toolSetId = mcpToolsetVal.toolId || toolSetNode.pluginId;
+          // 函数名沿用画布节点 id 前缀，未配 modelName 时与历史逐字节一致
+          const childNodeIds = getToolSetChildNodeIds({
+            source: AppToolSourceEnum.mcp,
+            toolSetId: toolSetNode.nodeId,
+            toolList
+          });
           toolList.forEach((tool, index) => {
             const newToolNode = inheritToolSetSwitchInputs(
               getMCPToolRuntimeNode({
-                nodeId: `${toolSetNode.nodeId}${index}`,
+                nodeId: childNodeIds[index],
                 toolSetId,
                 toolsetName: toolSetNode.name,
                 avatar: toolSetNode.avatar,
@@ -338,11 +346,16 @@ export const rewriteRuntimeWorkFlow = async ({
 
           const toolList = await getHTTPToolList(app);
 
+          const childNodeIds = getToolSetChildNodeIds({
+            source: AppToolSourceEnum.http,
+            toolSetId: toolSetNode.nodeId,
+            toolList
+          });
           toolList.forEach((tool: HttpToolConfigType, index: number) => {
             const newToolNode = inheritToolSetSwitchInputs(
               getHTTPToolRuntimeNode({
                 tool,
-                nodeId: `${toolSetNode.nodeId}${index}`,
+                nodeId: childNodeIds[index],
                 avatar: toolSetNode.avatar,
                 toolSetId: toolSetNode.pluginId!,
                 toolsetName: toolSetNode.name

@@ -1,5 +1,6 @@
 import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
 import { getHTTPToolSetRuntimeNode } from '@fastgpt/global/core/app/tool/httpTool/utils';
+import { findDuplicateModelName } from '@fastgpt/global/core/app/tool/utils';
 import { NextAPI } from '@/service/middleware/entry';
 import type { ApiRequestProps, ApiResponseType } from '@fastgpt/service/type/next';
 import { authApp } from '@fastgpt/service/support/permission/app/auth';
@@ -18,6 +19,11 @@ async function handler(req: ApiRequestProps<UpdateHttpToolsBodyType>, res: ApiRe
     UpdateHttpToolsBodySchema.parse(req.body);
 
   const { app } = await authApp({ req, authToken: true, appId, per: ManagePermissionVal });
+
+  const duplicateModelName = findDuplicateModelName(toolList);
+  if (duplicateModelName) {
+    return Promise.reject(`Duplicate model name: ${duplicateModelName}`);
+  }
 
   const formatedHeaderAuth = storeSecretValue(headerSecret);
 

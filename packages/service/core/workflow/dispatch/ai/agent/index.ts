@@ -282,7 +282,8 @@ export const dispatchRunAgent = async (props: DispatchAgentModuleProps): Promise
       };
     };
     const getSubApp = (id: string) => {
-      const formatId = id.slice(1);
+      // diff user tool id and system tool id by prefix 't'
+      const formatId = id.startsWith('t') ? id.slice(1) : id;
       return agentSubAppsMap.get(id) || agentSubAppsMap.get(formatId);
     };
 

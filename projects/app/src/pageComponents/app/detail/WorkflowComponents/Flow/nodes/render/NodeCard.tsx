@@ -54,6 +54,10 @@ import {
   type PluginStatusType
 } from '@fastgpt/global/core/plugin/type';
 import { splitCombineToolId, getToolRawId } from '@fastgpt/global/core/app/tool/utils';
+import {
+  reservedToolNames,
+  TOOL_ALIAS_REGEX
+} from '@fastgpt/global/core/workflow/node/agent/constants';
 import { getAppPermission } from '@/web/core/app/api';
 import { ObjectIdSchema } from '@fastgpt/global/common/type/mongo';
 
@@ -369,6 +373,12 @@ const NodeCard = (props: Props) => {
                   </Flex>
 
                   <NodeIntro nodeId={nodeId} intro={intro} />
+
+                  {node?.toolAlias && (
+                    <Box fontSize={'xs'} color={'myGray.500'} mt={0.5}>
+                      {t('workflow:tool_alias')}: {node.toolAlias}
+                    </Box>
+                  )}
                 </Box>
               )}
             </Box>
@@ -697,12 +707,34 @@ const MenuRender = React.memo(function MenuRender({
     (v) => v
   );
   const onChangeNode = useContextSelector(WorkflowActionsContext, (v) => v.onChangeNode);
+  const nodeIsTool = useContextSelector(
+    WorkflowUtilsContext,
+    (ctx) => ctx.splitToolInputs([], nodeId)?.isTool
+  );
 
   const { computedNewNodeName } = useWorkflowUtils();
 
   // Get current node to check if folded
   const currentNode = getNodeById(nodeId);
   const isFolded = currentNode?.isFolded;
+
+  const { onOpenModal: onOpenAliasModal, EditModal: EditAliasModal } = useEditTitle({
+    title: t('workflow:tool_alias'),
+    tip: t('workflow:tool_alias_tip'),
+    placeholder: t('workflow:tool_alias_placeholder'),
+    valueRule: (val) => {
+      const alias = val.trim();
+      if (!alias) return;
+      if (!TOOL_ALIAS_REGEX.test(alias)) return t('workflow:tool_alias_invalid');
+
+      const nodeList = getNodeList();
+      const isTaken =
+        reservedToolNames.has(alias) ||
+        nodeList.some((node) => node.nodeId === alias) ||
+        nodeList.some((node) => node.nodeId !== nodeId && node.toolAlias === alias);
+      if (isTaken) return t('workflow:tool_alias_conflict');
+    }
+  });
 
   const onCopyNode = useCallback(
     (nodeId: string) => {
@@ -804,6 +836,27 @@ const MenuRender = React.memo(function MenuRender({
 
   const Render = useMemo(() => {
     const menuList = [
+      ...(nodeIsTool
+        ? [
+            {
+              icon: 'common/edit',
+              label: t('workflow:tool_alias'),
+              variant: 'whiteBase',
+              onClick: () =>
+                onOpenAliasModal({
+                  defaultVal: currentNode?.toolAlias ?? '',
+                  onSuccess: (val) => {
+                    onChangeNode({
+                      nodeId,
+                      type: 'attr',
+                      key: 'toolAlias',
+                      value: val.trim() || undefined
+                    });
+                  }
+                })
+            }
+          ]
+        : []),
       ...(menuForbid?.fold
         ? []
         : [
@@ -885,6 +938,7 @@ const MenuRender = React.memo(function MenuRender({
           ))}
         </Box>
         <DebugInputModal />
+        <EditAliasModal maxLength={64} />
       </>
     );
   }, [
@@ -894,12 +948,16 @@ const MenuRender = React.memo(function MenuRender({
     menuForbid?.fold,
     t,
     DebugInputModal,
+    EditAliasModal,
     openDebugNode,
     nodeId,
     onCopyNode,
     onDelNode,
     isFolded,
-    onChangeNode
+    onChangeNode,
+    nodeIsTool,
+    onOpenAliasModal,
+    currentNode?.toolAlias
   ]);
 
   return Render;

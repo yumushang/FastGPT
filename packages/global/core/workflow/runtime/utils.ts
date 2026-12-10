@@ -267,6 +267,7 @@ export const storeNodes2RuntimeNodes = (
         avatar: node.avatar,
         intro: node.intro,
         toolDescription: node.toolDescription,
+        toolAlias: node.toolAlias,
         flowNodeType: node.flowNodeType,
         showStatus: node.showStatus,
         isEntry: entryNodeIds.includes(node.nodeId),

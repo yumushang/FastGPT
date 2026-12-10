@@ -135,7 +135,7 @@ const SchemaConfigModal = ({
       return putUpdateHttpTool({
         appId: appDetail._id,
         baseUrl: apiData.serverPath,
-        toolList,
+        toolList: preserveModelName(toolSetData?.toolList ?? [], toolList),
         apiSchemaStr: data.apiSchemaStr || '',
         headerSecret: data.headerSecret || {},
         customHeaders: data.customHeaders || '{}'
@@ -376,10 +376,25 @@ const mergeHttpToolList = (
 ) => {
   const importToolMap = new Map(importToolList.map((tool) => [tool.name, tool]));
 
-  return [
+  const merged = [
     ...existingToolList.filter((tool) => !importToolMap.has(tool.name)),
     ...Array.from(importToolMap.values())
   ];
+
+  return preserveModelName(existingToolList, merged);
+};
+
+// 导入/重新配置会重建工具对象，按 name 保留已配置的模型名
+const preserveModelName = (
+  existingToolList: HttpToolConfigType[],
+  nextToolList: HttpToolConfigType[]
+) => {
+  const modelNameMap = new Map(existingToolList.map((tool) => [tool.name, tool.modelName]));
+
+  return nextToolList.map((tool) => {
+    const modelName = tool.modelName ?? modelNameMap.get(tool.name);
+    return modelName ? { ...tool, modelName } : tool;
+  });
 };
 
 export default React.memo(SchemaConfigModal);

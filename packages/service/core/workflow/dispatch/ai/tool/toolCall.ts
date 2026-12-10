@@ -231,13 +231,26 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
 
   // 构建 tools 参数
   const toolNodesMap = new Map<string, ToolNodeItemType>();
+  const toolFnNameMap = new Map<string, string>();
+  const nodeIdSet = new Set(toolNodes.map((item) => item.nodeId));
+  const usedAlias = new Set<string>();
   const tools: ChatCompletionTool[] = toolNodes.map((item) => {
     toolNodesMap.set(item.nodeId, item);
+
+    // 别名冲突时回落 nodeId，保证历史 nodeId 名仍可解析
+    const alias = item.toolAlias;
+    const fnName = alias && !nodeIdSet.has(alias) && !usedAlias.has(alias) ? alias : item.nodeId;
+    if (fnName !== item.nodeId) {
+      usedAlias.add(alias!);
+      toolNodesMap.set(alias!, item);
+    }
+    toolFnNameMap.set(item.nodeId, fnName);
+
     if (item.jsonSchema) {
       return {
         type: 'function',
         function: {
-          name: item.nodeId,
+          name: fnName,
           description: `${item.name}: ${item.toolDescription || item.intro}`,
           parameters: item.jsonSchema
         }
@@ -260,7 +273,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     return {
       type: 'function',
       function: {
-        name: item.nodeId,
+        name: fnName,
         description: `${item.name}: ${item.toolDescription || item.intro}`,
         parameters: {
           type: 'object',
@@ -994,10 +1007,16 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
         return { response, assistantMessages: [], usages: [] };
       }
       // 还原上一轮 LLM 注入的参数（systemPrompt/任务/白名单/输出钩子），避免 resume 丢参
+      // 入口节点可能配置了模型别名，历史 tool_calls 里存的是别名而非 nodeId
       const startParams = restoreToolStartParams(
         toolParams.memoryRequestMessages,
         toolParams.toolCallId,
-        childrenResponse.entryNodeIds
+        [
+          ...childrenResponse.entryNodeIds,
+          ...childrenResponse.entryNodeIds
+            .map((id: string) => toolFnNameMap.get(id))
+            .filter((name: string | undefined): name is string => !!name)
+        ]
       );
       initToolNodes(runtimeNodes, childrenResponse.entryNodeIds, startParams);
       initToolCallEdges(runtimeEdges, childrenResponse.entryNodeIds);

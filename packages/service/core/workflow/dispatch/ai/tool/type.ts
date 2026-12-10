@@ -52,6 +52,7 @@ export type ToolNodeItemType = {
   avatar?: RuntimeNodeItemType['avatar'];
   intro?: RuntimeNodeItemType['intro'];
   toolDescription?: RuntimeNodeItemType['toolDescription'];
+  toolAlias?: RuntimeNodeItemType['toolAlias'];
   flowNodeType: RuntimeNodeItemType['flowNodeType'];
 
   jsonSchema?: JSONSchemaInputType;

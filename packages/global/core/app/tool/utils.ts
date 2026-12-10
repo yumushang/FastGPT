@@ -85,3 +85,65 @@ export const getToolRawId = (id: string) => {
   // 兼容 toolset
   return toolId.split('/')[0];
 };
+
+/**
+ * 模型侧工具名约束：OpenAI 要求 function name 匹配 ^[a-zA-Z0-9_-]{1,64}$
+ * 工具集子节点名形如 `${source}-${toolSetId}-${modelName}`，前缀占掉固定长度，剩余给 modelName
+ */
+export const TOOL_MODEL_NAME_REGEX = /^[a-zA-Z0-9_-]{1,35}$/;
+export const MAX_MODEL_TOOL_NAME_LENGTH = 64;
+
+export const getToolSetModelNodeId = ({
+  source,
+  toolSetId,
+  modelName
+}: {
+  source: AppToolSourceEnum.mcp | AppToolSourceEnum.http;
+  toolSetId: string;
+  modelName: string;
+}) => `${source}-${toolSetId}-${modelName}`;
+
+/**
+ * 计算工具集子节点的运行时 nodeId（即模型侧函数名）。
+ * 未配置/非法/重名/超长时回落 `${toolSetId}${index}`，与历史行为逐字节一致。
+ */
+export const getToolSetChildNodeIds = ({
+  source,
+  toolSetId,
+  toolList
+}: {
+  source: AppToolSourceEnum.mcp | AppToolSourceEnum.http;
+  toolSetId: string;
+  toolList: { modelName?: string }[];
+}): string[] => {
+  const used = new Set<string>();
+
+  return toolList.map((tool, index) => {
+    const fallback = `${toolSetId}${index}`;
+    const modelName = tool.modelName;
+
+    if (!modelName || !TOOL_MODEL_NAME_REGEX.test(modelName) || used.has(modelName)) {
+      return fallback;
+    }
+
+    const nodeId = getToolSetModelNodeId({ source, toolSetId, modelName });
+    if (nodeId.length > MAX_MODEL_TOOL_NAME_LENGTH) return fallback;
+
+    used.add(modelName);
+    return nodeId;
+  });
+};
+
+/** 返回第一个重复的 modelName，空值不参与判重 */
+export const findDuplicateModelName = (toolList: { modelName?: string }[]) => {
+  const seen = new Set<string>();
+
+  for (const tool of toolList) {
+    const modelName = tool.modelName;
+    if (!modelName) continue;
+    if (seen.has(modelName)) return modelName;
+    seen.add(modelName);
+  }
+
+  return undefined;
+};

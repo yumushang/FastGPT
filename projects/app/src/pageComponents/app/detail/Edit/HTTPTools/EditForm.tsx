@@ -3,12 +3,13 @@ import {
   Button,
   Center,
   Flex,
+  Input,
   ModalBody,
   ModalFooter,
   Switch,
   useDisclosure
 } from '@chakra-ui/react';
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import FormLabel from '@fastgpt/web/components/common/MyBox/FormLabel';
 import { useTranslation } from 'next-i18next';
@@ -20,13 +21,15 @@ import { type HttpToolConfigType } from '@fastgpt/global/core/app/tool/httpTool/
 import MyModal from '@fastgpt/web/components/common/MyModal';
 import Avatar from '@fastgpt/web/components/common/Avatar';
 import MyBox from '@fastgpt/web/components/common/MyBox';
-import { putUpdateHttpTool } from '@/web/core/app/api/httpTools';
+import { putUpdateHttpTool, postGenerateHttpModelNames } from '@/web/core/app/api/httpTools';
 import QuestionTip from '@fastgpt/web/components/common/MyTooltip/QuestionTip';
 import SchemaConfigModal from './SchemaConfigModal';
 import ManualToolModal from './ManualToolModal';
 import type { StoreSecretValueType } from '@fastgpt/global/common/secret/type';
 import type { UpdateHttpToolsBodyType } from '@fastgpt/global/openapi/core/app/httpTools/api';
 import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
+import { TOOL_MODEL_NAME_REGEX } from '@fastgpt/global/core/app/tool/utils';
+import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 
 const EditForm = ({
   currentTool,
@@ -52,8 +55,21 @@ const EditForm = ({
 
   const [toolDetail, setToolDetail] = useState<HttpToolConfigType | null>(null);
   const [editingManualTool, setEditingManualTool] = useState<HttpToolConfigType | null>(null);
+  const [modelNameTool, setModelNameTool] = useState<{
+    tool: HttpToolConfigType;
+    index: number;
+  } | null>(null);
 
   const isBatchMode = apiSchemaStr !== undefined;
+
+  // set 级配置必须取 modules 原值：props 里的 baseUrl/headerSecret 已被 Edit.tsx 归一化成 ''/{}，
+  // 回传归一化值会把手动集写成批量集、把缺失的鉴权写成 {}
+  const rawToolSet = useMemo(() => {
+    const toolSetNode = appDetail.modules.find(
+      (item) => item.flowNodeType === FlowNodeTypeEnum.toolSet
+    );
+    return toolSetNode?.toolConfig?.httpToolSet;
+  }, [appDetail.modules]);
 
   const {
     onOpen: onOpenConfigModal,
@@ -68,6 +84,47 @@ const EditForm = ({
   const { openConfirm: openDeleteAllConfirm, ConfirmModal: DeleteAllConfirmModal } = useConfirm({
     type: 'delete'
   });
+  const { openConfirm: openGenerateConfirm, ConfirmModal: GenerateConfirmModal } = useConfirm({
+    type: 'common'
+  });
+
+  const { runAsync: runUpdateToolList, loading: isUpdatingToolList } = useRequest(
+    async (updatedToolList: HttpToolConfigType[]) =>
+      await putUpdateHttpTool({
+        appId: appDetail._id,
+        toolList: updatedToolList,
+        baseUrl: rawToolSet?.baseUrl,
+        apiSchemaStr: rawToolSet?.apiSchemaStr,
+        customHeaders: rawToolSet?.customHeaders,
+        headerSecret: rawToolSet?.headerSecret ?? undefined
+      }),
+    {
+      manual: true,
+      onSuccess: () => {
+        reloadApp();
+      },
+      errorToast: t('common:update_failed')
+    }
+  );
+
+  const { runAsync: runGenerateModelNames, loading: isGeneratingModelNames } = useRequest(
+    async () => {
+      const list = toolList || [];
+      const res = await postGenerateHttpModelNames({
+        tools: list.map((tool) => ({ name: tool.name, description: tool.description }))
+      });
+      await runUpdateToolList(
+        list.map((tool, index) => ({
+          ...tool,
+          modelName: res.modelNames[index] || tool.modelName
+        }))
+      );
+    },
+    {
+      manual: true,
+      errorToast: t('app:HTTP_tools_model_name_generate_failed')
+    }
+  );
 
   const { runAsync: runDeleteHttpTool, loading: isDeletingTool } = useRequest(
     async (updatedToolList: HttpToolConfigType[]) =>
@@ -95,6 +152,21 @@ const EditForm = ({
               total: toolList?.length || 0
             })}
           </FormLabel>
+          <Button
+            size={'sm'}
+            variant={'whitePrimary'}
+            mr={2}
+            isLoading={isGeneratingModelNames}
+            isDisabled={!toolList || toolList.length === 0}
+            onClick={() => {
+              openGenerateConfirm({
+                customContent: t('app:HTTP_tools_model_name_ai_generate_confirm'),
+                onConfirm: () => runGenerateModelNames()
+              })();
+            }}
+          >
+            {t('app:HTTP_tools_model_name_ai_generate')}
+          </Button>
           {isBatchMode ? (
             <Button
               px={'2'}
@@ -151,7 +223,7 @@ const EditForm = ({
           )}
         </Flex>
 
-        <MyBox mt={3} isLoading={isDeletingTool}>
+        <MyBox mt={3} isLoading={isDeletingTool || isUpdatingToolList || isGeneratingModelNames}>
           {toolList && toolList.length > 0 ? (
             toolList.map((tool, index) => {
               return (
@@ -225,6 +297,19 @@ const EditForm = ({
                       >
                         {tool.description || t('app:tools_no_description')}
                       </Box>
+                      {tool.modelName && (
+                        <Box
+                          mt={0.5}
+                          overflow="hidden"
+                          whiteSpace="nowrap"
+                          color={'primary.600'}
+                          textOverflow="ellipsis"
+                          fontSize={'12px'}
+                          lineHeight={'16px'}
+                        >
+                          {tool.modelName}
+                        </Box>
+                      )}
                     </Box>
                     <Box flex={1} />
                   </Flex>
@@ -240,6 +325,20 @@ const EditForm = ({
                     bg="linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,1) 15%, rgba(255,255,255,1) 100%)"
                     paddingLeft="20px"
                   >
+                    <MyIconButton
+                      size={'16px'}
+                      icon={'common/text/t'}
+                      p={2}
+                      border={'1px solid'}
+                      borderColor={'myGray.250'}
+                      hoverBg={'rgba(51, 112, 255, 0.10)'}
+                      hoverBorderColor={'primary.300'}
+                      tip={t('app:HTTP_tools_model_name')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setModelNameTool({ tool, index });
+                      }}
+                    />
                     {isBatchMode ? (
                       <MyIconButton
                         size={'16px'}
@@ -329,12 +428,85 @@ const EditForm = ({
           editingTool={editingManualTool}
         />
       )}
+      {modelNameTool && (
+        <ModelNameModal
+          tool={modelNameTool.tool}
+          toolList={toolList || []}
+          onClose={() => setModelNameTool(null)}
+          onConfirm={(modelName) => {
+            const nextTool = { ...modelNameTool.tool, modelName: modelName || undefined };
+            runUpdateToolList(
+              (toolList || []).map((item, i) => (i === modelNameTool.index ? nextTool : item))
+            );
+            setModelNameTool(null);
+          }}
+        />
+      )}
       <DeleteAllConfirmModal />
+      <GenerateConfirmModal />
     </>
   );
 };
 
 export default React.memo(EditForm);
+
+const ModelNameModal = ({
+  tool,
+  toolList,
+  onClose,
+  onConfirm
+}: {
+  tool: HttpToolConfigType;
+  toolList: HttpToolConfigType[];
+  onClose: () => void;
+  onConfirm: (modelName: string) => void;
+}) => {
+  const { t } = useTranslation();
+  const [value, setValue] = useState(tool.modelName || '');
+
+  const error = (() => {
+    if (!value) return '';
+    if (!TOOL_MODEL_NAME_REGEX.test(value)) return t('app:HTTP_tools_model_name_invalid');
+    if (toolList.some((item) => item.name !== tool.name && item.modelName === value)) {
+      return t('app:HTTP_tools_model_name_duplicate');
+    }
+    return '';
+  })();
+
+  return (
+    <MyModal
+      isOpen={true}
+      iconSrc="common/edit"
+      iconColor={'primary.600'}
+      title={t('app:HTTP_tools_model_name')}
+      onClose={onClose}
+      w={'420px'}
+    >
+      <ModalBody>
+        <Box fontSize={'14px'} color={'myGray.900'}>
+          {tool.name}
+        </Box>
+        <Input
+          mt={3}
+          placeholder={t('app:HTTP_tools_model_name_placeholder')}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+        />
+        <Box mt={2} fontSize={'12px'} color={error ? 'red.500' : 'myGray.500'}>
+          {error || t('app:HTTP_tools_model_name_tip')}
+        </Box>
+      </ModalBody>
+      <ModalFooter>
+        <Button variant={'whitePrimary'} size={'md'} mr={3} onClick={onClose}>
+          {t('common:Cancel')}
+        </Button>
+        <Button size={'md'} isDisabled={!!error} onClick={() => onConfirm(value.trim())}>
+          {t('common:Confirm')}
+        </Button>
+      </ModalFooter>
+    </MyModal>
+  );
+};
 
 const ToolDetailModal = ({
   tool,

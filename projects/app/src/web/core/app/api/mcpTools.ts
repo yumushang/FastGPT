@@ -25,3 +25,7 @@ export const postRunMCPTool = (data: RunMcpToolBodyType) =>
 
 export const getMcpChildren = (data: GetMcpChildrenQueryType) =>
   GET<GetMcpChildrenResponseType>('/core/app/mcpTools/getChildren', data);
+
+export const postGenerateMcpModelNames = (data: {
+  tools: { name: string; description?: string }[];
+}) => POST<{ modelNames: string[] }>('/core/app/mcpTools/generateModelNames', data);

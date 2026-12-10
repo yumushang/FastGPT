@@ -148,6 +148,7 @@ export type RuntimeNodeItemType = {
   avatar?: StoreNodeItemType['avatar'];
   intro?: StoreNodeItemType['intro'];
   toolDescription?: StoreNodeItemType['toolDescription'];
+  toolAlias?: StoreNodeItemType['toolAlias'];
   flowNodeType: StoreNodeItemType['flowNodeType'];
   showStatus?: StoreNodeItemType['showStatus'];
   isEntry?: boolean;

@@ -8,11 +8,12 @@ import { AppContext } from '../../context';
 import { useContextSelector } from 'use-context-selector';
 import MyIconButton from '@fastgpt/web/components/common/Icon/button';
 import { type McpToolConfigType } from '@fastgpt/global/core/app/tool/mcpTool/type';
+import { TOOL_MODEL_NAME_REGEX } from '@fastgpt/global/core/app/tool/utils';
 import MyModal from '@fastgpt/web/components/common/MyModal';
 import Avatar from '@fastgpt/web/components/common/Avatar';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import type { GetMcpToolsBodyType } from '@fastgpt/global/openapi/core/app/mcpTools/api';
-import { getMCPTools } from '@/web/core/app/api/mcpTools';
+import { getMCPTools, postGenerateMcpModelNames } from '@/web/core/app/api/mcpTools';
 import HeaderAuthConfig from '@/components/common/secret/HeaderAuthConfig';
 import { type StoreSecretValueType } from '@fastgpt/global/common/secret/type';
 import type { JsonSchemaPropertiesItemType } from '@fastgpt/global/core/app/jsonschema';
@@ -39,15 +40,46 @@ const EditForm = ({
   const { t } = useTranslation();
 
   const [toolDetail, setToolDetail] = useState<McpToolConfigType | null>(null);
+  const [modelNameTool, setModelNameTool] = useState<{
+    tool: McpToolConfigType;
+    index: number;
+  } | null>(null);
 
   const { runAsync: runGetMCPTools, loading: isGettingTools } = useRequest(
     async (data: GetMcpToolsBodyType) => await getMCPTools(data),
     {
       onSuccess: (res) => {
-        setToolList(res);
-        setCurrentTool(res[0]);
+        // 重新解析会整表覆盖，保留已配置的模型名
+        const modelNameMap = new Map(toolList.map((tool) => [tool.name, tool.modelName]));
+        const nextToolList = res.map((tool: McpToolConfigType) => {
+          const modelName = modelNameMap.get(tool.name);
+          return modelName ? { ...tool, modelName } : tool;
+        });
+        setToolList(nextToolList);
+        setCurrentTool(nextToolList[0]);
       },
       errorToast: t('app:MCP_tools_parse_failed')
+    }
+  );
+
+  const { runAsync: runGenerateModelNames, loading: isGeneratingModelNames } = useRequest(
+    async () =>
+      await postGenerateMcpModelNames({
+        tools: toolList.map((tool) => ({ name: tool.name, description: tool.description }))
+      }),
+    {
+      onSuccess: (res) => {
+        const nextToolList = toolList.map((tool, index) => ({
+          ...tool,
+          modelName: res.modelNames[index] || tool.modelName
+        }));
+        setToolList(nextToolList);
+        if (currentTool) {
+          const nextCurrent = nextToolList.find((tool) => tool.name === currentTool.name);
+          if (nextCurrent) setCurrentTool(nextCurrent);
+        }
+      },
+      errorToast: t('app:MCP_tools_model_name_generate_failed')
     }
   );
 
@@ -95,6 +127,15 @@ const EditForm = ({
               total: toolList.length || 0
             })}
           </FormLabel>
+          <Button
+            size={'sm'}
+            variant={'whitePrimary'}
+            isLoading={isGeneratingModelNames}
+            isDisabled={toolList.length === 0}
+            onClick={() => runGenerateModelNames()}
+          >
+            {t('app:MCP_tools_model_name_ai_generate')}
+          </Button>
         </Flex>
 
         <Box mt={3}>
@@ -152,6 +193,17 @@ const EditForm = ({
                     >
                       {tool.description || t('app:tools_no_description')}
                     </Box>
+                    {tool.modelName && (
+                      <Box
+                        fontSize={'12px'}
+                        color={'primary.600'}
+                        whiteSpace="nowrap"
+                        overflow="hidden"
+                        textOverflow="ellipsis"
+                      >
+                        {tool.modelName}
+                      </Box>
+                    )}
                   </Box>
                   <Box flex={1} />
                 </Flex>
@@ -167,6 +219,20 @@ const EditForm = ({
                   background="linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,1) 15%, rgba(255,255,255,1) 100%)"
                   paddingLeft="20px"
                 >
+                  <MyIconButton
+                    size={'16px'}
+                    icon={'common/edit'}
+                    p={2}
+                    border={'1px solid'}
+                    borderColor={'myGray.250'}
+                    hoverBg={'rgba(51, 112, 255, 0.10)'}
+                    hoverBorderColor={'primary.300'}
+                    tip={t('app:MCP_tools_model_name')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setModelNameTool({ tool, index });
+                    }}
+                  />
                   <MyIconButton
                     size={'16px'}
                     icon={'common/detail'}
@@ -189,11 +255,85 @@ const EditForm = ({
       </Box>
 
       {toolDetail && <ToolDetailModal tool={toolDetail} onClose={() => setToolDetail(null)} />}
+
+      {modelNameTool && (
+        <ModelNameModal
+          tool={modelNameTool.tool}
+          toolList={toolList}
+          onClose={() => setModelNameTool(null)}
+          onConfirm={(modelName) => {
+            const nextTool = { ...modelNameTool.tool, modelName: modelName || undefined };
+            setToolList(toolList.map((item, i) => (i === modelNameTool.index ? nextTool : item)));
+            if (currentTool?.name === modelNameTool.tool.name) {
+              setCurrentTool(nextTool);
+            }
+            setModelNameTool(null);
+          }}
+        />
+      )}
     </>
   );
 };
 
 export default React.memo(EditForm);
+
+const ModelNameModal = ({
+  tool,
+  toolList,
+  onClose,
+  onConfirm
+}: {
+  tool: McpToolConfigType;
+  toolList: McpToolConfigType[];
+  onClose: () => void;
+  onConfirm: (modelName: string) => void;
+}) => {
+  const { t } = useTranslation();
+  const [value, setValue] = useState(tool.modelName || '');
+
+  const error = (() => {
+    if (!value) return '';
+    if (!TOOL_MODEL_NAME_REGEX.test(value)) return t('app:MCP_tools_model_name_invalid');
+    if (toolList.some((item) => item.name !== tool.name && item.modelName === value)) {
+      return t('app:MCP_tools_model_name_duplicate');
+    }
+    return '';
+  })();
+
+  return (
+    <MyModal
+      isOpen={true}
+      iconSrc="common/edit"
+      iconColor={'primary.600'}
+      title={t('app:MCP_tools_model_name')}
+      onClose={onClose}
+      w={'420px'}
+    >
+      <ModalBody>
+        <Box fontSize={'14px'} color={'myGray.900'}>
+          {tool.name}
+        </Box>
+        <Input
+          mt={3}
+          placeholder={t('app:MCP_tools_model_name_placeholder')}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+        />
+        <Box mt={2} fontSize={'12px'} color={error ? 'red.500' : 'myGray.500'}>
+          {error || t('app:MCP_tools_model_name_tip')}
+        </Box>
+      </ModalBody>
+      <ModalFooter>
+        <Button variant={'whitePrimary'} size={'md'} mr={3} onClick={onClose}>
+          {t('common:Cancel')}
+        </Button>
+        <Button size={'md'} isDisabled={!!error} onClick={() => onConfirm(value.trim())}>
+          {t('common:Confirm')}
+        </Button>
+      </ModalFooter>
+    </MyModal>
+  );
+};
 
 const ToolDetailModal = ({ tool, onClose }: { tool: McpToolConfigType; onClose: () => void }) => {
   const { t } = useTranslation();

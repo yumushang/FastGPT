@@ -1,11 +1,14 @@
 import { SecretValueTypeSchema } from '../../../../common/secret/type';
 import { JSONSchemaInputTypeSchema } from '../../jsonschema';
+import { TOOL_MODEL_NAME_REGEX } from '../utils';
 import z from 'zod';
 
 export const McpToolConfigSchema = z.object({
   name: z.string(),
   description: z.string(),
-  inputSchema: JSONSchemaInputTypeSchema.optional()
+  inputSchema: JSONSchemaInputTypeSchema.optional(),
+  // 模型侧可读函数名，缺省时沿用 `${toolSetId}${index}`
+  modelName: z.string().regex(TOOL_MODEL_NAME_REGEX).optional()
 });
 export type McpToolConfigType = z.infer<typeof McpToolConfigSchema>;
 

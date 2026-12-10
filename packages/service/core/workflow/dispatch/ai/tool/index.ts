@@ -153,6 +153,7 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
             avatar: tool.avatar,
             intro: tool.intro,
             toolDescription: tool.toolDescription,
+            toolAlias: tool.toolAlias,
             jsonSchema: tool.jsonSchema,
             toolParams,
             visibleToMain:

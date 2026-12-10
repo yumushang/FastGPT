@@ -150,7 +150,7 @@ export const dispatchPiAgent = async (props: DispatchAgentModuleProps): Promise<
       };
     };
     const getSubApp = (id: string) => {
-      const formatId = id.slice(1);
+      const formatId = id.startsWith('t') ? id.slice(1) : id;
       return agentSubAppsMap.get(id) || agentSubAppsMap.get(formatId);
     };
 

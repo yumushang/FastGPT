@@ -194,7 +194,9 @@ const ManualToolModal = ({
               ...(isFormBody ? { formData: bodyFormData } : {})
             }
           }),
-        headerSecret: data.headerSecret
+        headerSecret: data.headerSecret,
+        // 编辑工具会整体重建对象，保留已配置的模型名
+        ...(editingTool?.modelName && { modelName: editingTool.modelName })
       };
 
       const toolSetNode = appDetail.modules.find(

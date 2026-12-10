@@ -1,6 +1,7 @@
 import { StoreSecretValueTypeSchema } from '../../../../common/secret/type';
 import { JSONSchemaInputTypeSchema, JSONSchemaOutputTypeSchema } from '../../jsonschema';
 import { ContentTypes } from '../../../workflow/constants';
+import { TOOL_MODEL_NAME_REGEX } from '../utils';
 import z from 'zod';
 
 const PathDataTypeSchema = z.object({
@@ -39,6 +40,9 @@ export const HttpToolConfigTypeSchema = z.object({
       formData: z.array(z.object({ key: z.string(), value: z.string() })).optional()
     })
     .optional(),
-  headerSecret: StoreSecretValueTypeSchema.nullish()
+  headerSecret: StoreSecretValueTypeSchema.nullish(),
+
+  // 模型侧可读函数名，缺省时沿用 `${toolSetId}${index}`
+  modelName: z.string().regex(TOOL_MODEL_NAME_REGEX).optional()
 });
 export type HttpToolConfigType = z.infer<typeof HttpToolConfigTypeSchema>;

@@ -105,3 +105,9 @@ export const systemSubInfo: Record<
   ...confirmToolsMap,
   ...readSkillToolsMap
 };
+
+/** 画布工具节点别名（模型侧函数名）约束 */
+export const TOOL_ALIAS_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/** 系统内置工具占用的函数名，画布工具别名不得使用 */
+export const reservedToolNames = new Set<string>(Object.keys(systemSubInfo));

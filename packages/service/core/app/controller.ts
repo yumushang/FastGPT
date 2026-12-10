@@ -31,6 +31,10 @@ import { MongoAppRecord } from './record/schema';
 import { mongoSessionRun } from '../../common/mongo/sessionRun';
 import { getLogger, LogCategories } from '../../common/logger';
 import { deleteSandboxesByAppId, deleteSandboxesByChatIds } from '../ai/sandbox/controller';
+import {
+  reservedToolNames,
+  TOOL_ALIAS_REGEX
+} from '@fastgpt/global/core/workflow/node/agent/constants';
 
 const logger = getLogger(LogCategories.MODULE.APP.FOLDER);
 
@@ -87,6 +91,28 @@ export const beforeUpdateAppFormat = ({ nodes }: { nodes?: StoreNodeItemType[] }
       });
     }
   });
+
+  // 校验画布工具别名：仅在配置了别名时生效，存量节点不受影响
+  const aliasNodes = nodes.filter((node) => !!node.toolAlias);
+  if (aliasNodes.length > 0) {
+    const nodeIdSet = new Set(nodes.map((node) => node.nodeId));
+    const usedAlias = new Set<string>();
+
+    aliasNodes.forEach((node) => {
+      const alias = node.toolAlias!;
+
+      if (!TOOL_ALIAS_REGEX.test(alias)) {
+        throw new Error(`Invalid tool alias: ${alias}`);
+      }
+      if (reservedToolNames.has(alias) || nodeIdSet.has(alias)) {
+        throw new Error(`Tool alias is reserved: ${alias}`);
+      }
+      if (usedAlias.has(alias)) {
+        throw new Error(`Duplicate tool alias: ${alias}`);
+      }
+      usedAlias.add(alias);
+    });
+  }
 };
 
 /* Get apps */

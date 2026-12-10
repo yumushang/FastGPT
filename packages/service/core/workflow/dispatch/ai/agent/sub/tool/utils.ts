@@ -1,5 +1,6 @@
 import type { SkillToolType } from '@fastgpt/global/core/ai/skill/type';
-import { splitCombineToolId } from '@fastgpt/global/core/app/tool/utils';
+import { getToolSetChildNodeIds, splitCombineToolId } from '@fastgpt/global/core/app/tool/utils';
+import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
 import type { localeType } from '@fastgpt/global/common/i18n/type';
 import { getChildAppPreviewNode } from '../../../../../../app/tool/controller';
 import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
@@ -67,7 +68,7 @@ export const getAgentRuntimeTools = async ({
       name: name,
       intro: toolDescription || intro
     });
-    const formatToolId = `t${toolId}`;
+    const formatToolId = /^\d/.test(toolId) ? `t${toolId}` : toolId;
 
     if (jsonSchema) {
       return {
@@ -196,11 +197,16 @@ export const getAgentRuntimeTools = async ({
             const toolList = await getMCPChildren(app);
 
             const toolSetId = mcpToolsetVal.toolId || toolNode.pluginId;
+            const childNodeIds = getToolSetChildNodeIds({
+              source: AppToolSourceEnum.mcp,
+              toolSetId,
+              toolList
+            });
             const children = toolList.map((tool, index) => {
               const newToolNode = getMCPToolRuntimeNode({
                 toolSetId,
                 toolsetName: toolNode.name,
-                nodeId: `${toolSetId}${index}`,
+                nodeId: childNodeIds[index],
                 avatar: toolNode.avatar,
                 tool
               });
@@ -227,10 +233,15 @@ export const getAgentRuntimeTools = async ({
               };
             });
           } else if (httpToolsetVal) {
+            const childNodeIds = getToolSetChildNodeIds({
+              source: AppToolSourceEnum.http,
+              toolSetId: pluginId,
+              toolList: httpToolsetVal.toolList
+            });
             const children = httpToolsetVal.toolList.map((tool: HttpToolConfigType, index) => {
               const newToolNode = getHTTPToolRuntimeNode({
                 tool,
-                nodeId: `${pluginId}${index}`,
+                nodeId: childNodeIds[index],
                 avatar: toolNode.avatar,
                 toolSetId: pluginId,
                 toolsetName: toolNode.name

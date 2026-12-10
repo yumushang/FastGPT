@@ -26,6 +26,7 @@ export const uiWorkflow2StoreWorkflow = ({
     name: item.data.name,
     intro: item.data.intro,
     toolDescription: item.data.toolDescription,
+    toolAlias: item.data.toolAlias,
     avatar: item.data.avatar,
     flowNodeType: item.data.flowNodeType,
     showStatus: item.data.showStatus,

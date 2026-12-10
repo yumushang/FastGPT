@@ -77,6 +77,7 @@ export const FlowNodeCommonTypeSchema = z.object({
   name: z.string(), // name
   intro: z.string().optional(), // template list intro
   toolDescription: z.string().optional(), // tool description
+  toolAlias: z.string().optional(), // 模型侧可读函数名，缺省时沿用 nodeId
   showStatus: z.boolean().optional(), // chatting response step status
 
   version: z.string().optional(), // version
