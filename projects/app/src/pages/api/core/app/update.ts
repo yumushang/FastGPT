@@ -28,6 +28,7 @@ import { getI18nAppType } from '@fastgpt/service/support/user/audit/util';
 import { i18nT } from '@fastgpt/web/i18n/utils';
 import { getS3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
 import { updateParentFoldersUpdateTime } from '@fastgpt/service/core/app/controller';
+import { TOOL_ALIAS_REGEX } from '@fastgpt/global/core/workflow/node/agent/constants';
 
 export type AppUpdateQuery = {
   appId: string;
@@ -47,12 +48,18 @@ export type AppUpdateBody = AppUpdateParams;
 //  (2) 目标目录的管理权限
 //  (3) 如果从根目录移动或移动到根目录，需要有团队的应用创建权限
 async function handler(req: ApiRequestProps<AppUpdateBody, AppUpdateQuery>) {
-  const { parentId, name, avatar, type, intro, nodes, edges, chatConfig, teamTags } = req.body;
+  const { parentId, name, avatar, type, intro, modelName, nodes, edges, chatConfig, teamTags } =
+    req.body;
 
   const { appId } = req.query;
 
   if (!appId) {
     Promise.reject(CommonErrEnum.missingParams);
+  }
+
+  const nextModelName = modelName === undefined ? undefined : modelName.trim();
+  if (nextModelName && !TOOL_ALIAS_REGEX.test(nextModelName)) {
+    return Promise.reject('Invalid tool model name');
   }
   const isMove = parentId !== undefined;
 
@@ -126,6 +133,7 @@ async function handler(req: ApiRequestProps<AppUpdateBody, AppUpdateQuery>) {
         ...(type && { type }),
         ...(avatar && { avatar }),
         ...(intro !== undefined && { intro }),
+        ...(nextModelName !== undefined && { modelName: nextModelName }),
         ...(teamTags && { teamTags }),
         ...(nodes && {
           modules: nodes

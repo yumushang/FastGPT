@@ -213,3 +213,36 @@ describe('getAgentRuntimeTools - HTTP 工具集子节点命名', () => {
     expect(res.map((item) => item.id)).toEqual([`${APP_ID}0`]);
   });
 });
+
+describe('getAgentRuntimeTools - 工作流工具应用级 modelName', () => {
+  const APP_ID = 'd'.repeat(24);
+
+  const buildAppToolNode = (modelName?: string) => ({
+    nodeId: APP_ID,
+    flowNodeType: FlowNodeTypeEnum.appModule,
+    name: '四则运算计算器',
+    avatar: 'avatar',
+    intro: '工具简介',
+    inputs: [],
+    outputs: [],
+    ...(modelName && { modelName })
+  });
+
+  it('未配置 modelName 时函数名仍为插件 id', async () => {
+    getChildAppPreviewNode.mockResolvedValue(buildAppToolNode());
+
+    const res = await runTools(APP_ID);
+
+    expect(res[0]!.id).toBe(APP_ID);
+    expect(res[0]!.requestSchema.function.name).toBe(APP_ID);
+  });
+
+  it('配置 modelName 后函数名可读，id 仍是插件 id（路由不变）', async () => {
+    getChildAppPreviewNode.mockResolvedValue(buildAppToolNode('calculator'));
+
+    const res = await runTools(APP_ID);
+
+    expect(res[0]!.id).toBe(APP_ID);
+    expect(res[0]!.requestSchema.function.name).toBe('calculator');
+  });
+});

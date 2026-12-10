@@ -60,6 +60,7 @@ const AppSchema = new Schema(
       type: String,
       default: ''
     },
+    modelName: String,
     templateId: String,
 
     updateTime: {

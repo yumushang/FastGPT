@@ -157,6 +157,8 @@ const WorkflowInitContextProvider = ({
         versionLabel: node.data.versionLabel,
         isLatestVersion: node.data.isLatestVersion,
         isFolded: node.data.isFolded,
+        // getNodeById 以本投影做深比较依赖：漏掉的字段改了也不会刷新，会读到旧节点快照
+        toolAlias: node.data.toolAlias,
         inputs: node.data.inputs.map((input) => {
           return {
             key: input.key,

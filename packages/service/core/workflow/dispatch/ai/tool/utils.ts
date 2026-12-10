@@ -3,6 +3,52 @@ import { type AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
 import { type FlowNodeInputItemType } from '@fastgpt/global/core/workflow/type/io';
 import { type RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import { type RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
+import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import { splitCombineToolId, getToolRawId } from '@fastgpt/global/core/app/tool/utils';
+import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
+import { ObjectIdSchema } from '@fastgpt/global/common/type/mongo';
+import { MongoApp } from '../../../../app/schema';
+
+/**
+ * 团队应用/插件工具节点的应用级模型名。
+ * 工具集子节点的名字来自 toolList，不走这里。
+ */
+export const getAppToolModelNames = async (nodes: RuntimeNodeItemType[]) => {
+  const appIds = nodes
+    .filter(
+      (node) =>
+        (node.flowNodeType === FlowNodeTypeEnum.appModule ||
+          node.flowNodeType === FlowNodeTypeEnum.pluginModule) &&
+        !!node.pluginId
+    )
+    .map((node) => {
+      // 画布上可能残留非法/历史格式的 pluginId，取名失败不能中断整个工具调用
+      try {
+        const { source, pluginId } = splitCombineToolId(node.pluginId!);
+        return source === AppToolSourceEnum.personal ? getToolRawId(pluginId) : '';
+      } catch {
+        return '';
+      }
+    })
+    .filter((id) => ObjectIdSchema.safeParse(id).success);
+
+  if (appIds.length === 0) return new Map<string, string>();
+
+  const apps = await MongoApp.find({ _id: { $in: appIds } }, 'modelName').lean();
+
+  return new Map(
+    apps.filter((app) => !!app.modelName).map((app) => [String(app._id), app.modelName!])
+  );
+};
+
+export const getAppToolModelName = (modelNames: Map<string, string>, pluginId?: string) => {
+  if (!pluginId) return undefined;
+  try {
+    return modelNames.get(getToolRawId(pluginId));
+  } catch {
+    return undefined;
+  }
+};
 
 export const updateToolInputValue = ({
   params,

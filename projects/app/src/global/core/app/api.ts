@@ -8,6 +8,7 @@ export type AppUpdateParams = {
   type?: AppTypeEnum;
   avatar?: string;
   intro?: string;
+  modelName?: string;
   nodes?: AppSchemaType['modules'];
   edges?: AppSchemaType['edges'];
   chatConfig?: AppSchemaType['chatConfig'];

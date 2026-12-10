@@ -273,6 +273,8 @@ export const getAgentRuntimeTools = async ({
           return [];
         } else {
           const cleanedPluginId = pluginId.replace(/[^a-zA-Z0-9_-]/g, '');
+          // 应用级模型名只改函数名，id 仍是插件 id（路由依赖它）
+          const fnName = toolNode.modelName || cleanedPluginId;
 
           return [
             {
@@ -284,7 +286,7 @@ export const getAgentRuntimeTools = async ({
               toolConfig: toolNode.toolConfig,
               params: tool.config,
               requestSchema: formatSchema({
-                toolId: cleanedPluginId,
+                toolId: fnName,
                 inputs: toolNode.inputs,
                 flowNodeType: toolNode.flowNodeType,
                 name: toolNode.name,

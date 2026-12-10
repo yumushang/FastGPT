@@ -344,7 +344,7 @@ export async function getChildAppPreviewNode({
   appId: string;
   versionId?: string;
   lang?: localeType;
-}): Promise<FlowNodeTemplateType> {
+}): Promise<FlowNodeTemplateType & { modelName?: string }> {
   const { source, pluginId } = splitCombineToolId(appId);
 
   const app: ChildAppType = await (async () => {
@@ -382,6 +382,7 @@ export async function getChildAppPreviewNode({
         name: item.name,
         avatar: item.avatar,
         intro: item.intro,
+        modelName: item.modelName,
         showStatus: true,
         workflow: {
           nodes: version.nodes,

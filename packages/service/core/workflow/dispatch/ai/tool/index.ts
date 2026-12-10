@@ -30,7 +30,7 @@ import {
 import { getHistoryPreview } from '@fastgpt/global/core/chat/utils';
 import { replaceVariable } from '@fastgpt/global/common/string/tools';
 import { getMultiplePrompt } from './constants';
-import { filterToolResponseToPreview } from './utils';
+import { filterToolResponseToPreview, getAppToolModelNames, getAppToolModelName } from './utils';
 import { getFileContentFromLinks, getHistoryFileLinks } from '../../tools/readFiles';
 import { parseUrlToFileType } from '../../../utils/context';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -108,11 +108,11 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
       fileLinks = undefined;
     }
 
-    const getEdgeToolNodes = (): ToolNodeItemType[] => {
+    const getEdgeToolNodes = async (): Promise<ToolNodeItemType[]> => {
       const toolNodeIds = filterToolNodeIdByEdges({ nodeId, edges: runtimeEdges });
 
       // Gets the module to which the tool is connected
-      return toolNodeIds
+      const edgeTools = toolNodeIds
         .map((nodeId) => {
           const tool = runtimeNodes.find((item) => item.nodeId === nodeId);
           return tool;
@@ -127,43 +127,47 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
             return false;
           }
           return true;
-        })
-        .map<ToolNodeItemType>((_) => {
-          const tool = _!;
-          const toolParams: FlowNodeInputItemType[] = [];
-          tool?.inputs.forEach((input) => {
-            // 存量草稿残留的白名单 input 不再进主节点工具 schema
-            if (input.key === NodeInputKeyEnum.toolWhitelist) return;
-            if (input.toolDescription) {
-              toolParams.push(input);
-            }
-            if (
-              (input.key === NodeInputKeyEnum.toolData || input.key === 'toolData') &&
-              input.value?.inputSchema
-            ) {
-              const value = input.value as McpToolDataType;
-              tool.jsonSchema = value.inputSchema;
-            }
-          });
-
-          return {
-            nodeId: tool.nodeId,
-            name: tool.name,
-            flowNodeType: tool.flowNodeType,
-            avatar: tool.avatar,
-            intro: tool.intro,
-            toolDescription: tool.toolDescription,
-            toolAlias: tool.toolAlias,
-            jsonSchema: tool.jsonSchema,
-            toolParams,
-            visibleToMain:
-              tool.inputs.find((i) => i.key === NodeInputKeyEnum.visibleToMain)?.value === true
-          };
         });
+
+      const appModelNames = await getAppToolModelNames(edgeTools as RuntimeNodeItemType[]);
+
+      return edgeTools.map<ToolNodeItemType>((_) => {
+        const tool = _!;
+        const toolParams: FlowNodeInputItemType[] = [];
+        tool?.inputs.forEach((input) => {
+          // 存量草稿残留的白名单 input 不再进主节点工具 schema
+          if (input.key === NodeInputKeyEnum.toolWhitelist) return;
+          if (input.toolDescription) {
+            toolParams.push(input);
+          }
+          if (
+            (input.key === NodeInputKeyEnum.toolData || input.key === 'toolData') &&
+            input.value?.inputSchema
+          ) {
+            const value = input.value as McpToolDataType;
+            tool.jsonSchema = value.inputSchema;
+          }
+        });
+
+        return {
+          nodeId: tool.nodeId,
+          name: tool.name,
+          flowNodeType: tool.flowNodeType,
+          avatar: tool.avatar,
+          intro: tool.intro,
+          toolDescription: tool.toolDescription,
+          // 节点别名优先，其次应用级模型名
+          toolAlias: tool.toolAlias || getAppToolModelName(appModelNames, tool.pluginId),
+          jsonSchema: tool.jsonSchema,
+          toolParams,
+          visibleToMain:
+            tool.inputs.find((i) => i.key === NodeInputKeyEnum.visibleToMain)?.value === true
+        };
+      });
     };
 
     // 子代理仅使用自身连线工具（一工具集一子代理），白名单追加机制已移除
-    const fullToolNodes = getEdgeToolNodes();
+    const fullToolNodes = await getEdgeToolNodes();
     if (isSubAgent && fullToolNodes.length === 0 && useUserConfirm === false) {
       const error = '子代理没有可用工具：请为子代理连接工具后重试。';
       emitProgressError(error);

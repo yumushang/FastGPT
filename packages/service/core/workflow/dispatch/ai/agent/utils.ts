@@ -63,9 +63,9 @@ export const getSubapps = async ({
     tmbId,
     lang
   });
+  const usedNames = new Set(completionTools.map((tool) => tool.function.name));
   formatTools.forEach((tool) => {
-    completionTools.push(tool.requestSchema);
-    subAppsMap.set(tool.id, {
+    const subApp = {
       type: tool.type,
       id: tool.id,
       name: tool.name,
@@ -73,7 +73,22 @@ export const getSubapps = async ({
       version: tool.version,
       toolConfig: tool.toolConfig,
       params: tool.params
-    });
+    };
+    subAppsMap.set(tool.id, subApp);
+
+    // 函数名与系统工具或其他工具重名时回落 id，避免模型侧出现同名工具
+    const fnName = tool.requestSchema.function.name;
+    if (fnName !== tool.id && usedNames.has(fnName)) {
+      tool.requestSchema.function.name = tool.id;
+    }
+    const finalName = tool.requestSchema.function.name;
+    usedNames.add(finalName);
+    completionTools.push(tool.requestSchema);
+
+    // 模型按函数名回调，别名也要能解析回同一个工具
+    if (finalName !== tool.id) {
+      subAppsMap.set(finalName, subApp);
+    }
   });
 
   return {

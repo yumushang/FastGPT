@@ -95,6 +95,8 @@ export const AppSchemaTypeSchema = z.object({
   name: z.string(),
   avatar: z.string(),
   intro: z.string(),
+  // 工作流工具作为工具被调用时的模型侧函数名，缺省时沿用插件 id / 画布 nodeId
+  modelName: z.string().optional(),
   templateId: z.string().optional(),
 
   updateTime: z.coerce.date(),

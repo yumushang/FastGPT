@@ -20,6 +20,8 @@ import {
 import type { RequireOnlyOne } from '@fastgpt/global/common/type/utils';
 import type { AppSchemaType } from '@fastgpt/global/core/app/type';
 import { AppRoleList } from '@fastgpt/global/support/permission/app/constant';
+import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import { TOOL_ALIAS_REGEX } from '@fastgpt/global/core/workflow/node/agent/constants';
 import Avatar from '@fastgpt/web/components/common/Avatar';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import MyModal from '@fastgpt/web/components/common/MyModal';
@@ -60,7 +62,8 @@ const InfoModal = ({ onClose }: { onClose: () => void }) => {
       await updateAppDetail({
         name: data.name,
         avatar: data.avatar,
-        intro: data.intro
+        intro: data.intro,
+        ...(appDetail.type === AppTypeEnum.workflowTool && { modelName: data.modelName || '' })
       });
     },
     {
@@ -152,6 +155,26 @@ const InfoModal = ({ onClose }: { onClose: () => void }) => {
           bg={'myWhite.600'}
           {...register('intro')}
         />
+
+        {appDetail.type === AppTypeEnum.workflowTool && (
+          <>
+            <Box mt={4} mb={1} fontSize={'sm'}>
+              {t('app:tool_model_name')}
+            </Box>
+            <Input
+              bg={'myWhite.600'}
+              maxLength={64}
+              placeholder={t('app:tool_model_name_placeholder')}
+              {...register('modelName', {
+                validate: (val) =>
+                  !val || TOOL_ALIAS_REGEX.test(val) || t('app:tool_model_name_invalid')
+              })}
+            />
+            <Box mt={1} fontSize={'xs'} color={errors.modelName ? 'red.500' : 'myGray.500'}>
+              {errors.modelName?.message || t('app:tool_model_name_tip')}
+            </Box>
+          </>
+        )}
 
         {/* role */}
         {appDetail.permission.hasManagePer && (
