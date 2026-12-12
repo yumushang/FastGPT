@@ -3,6 +3,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const getChildAppPreviewNode = vi.fn();
 const authAppByTmbId = vi.fn();
 const appFindOneLean = vi.fn();
+const getSystemToolChildren = vi.fn();
+vi.mock('@fastgpt/service/core/workflow/utils', () => ({
+  getSystemToolRunTimeNodeFromSystemToolset: (...args: any[]) => getSystemToolChildren(...args)
+}));
 const getMCPChildren = vi.fn();
 
 vi.mock('@fastgpt/service/core/app/tool/controller', () => ({
@@ -244,5 +248,55 @@ describe('getAgentRuntimeTools - 工作流工具应用级 modelName', () => {
 
     expect(res[0]!.id).toBe(APP_ID);
     expect(res[0]!.requestSchema.function.name).toBe('calculator');
+  });
+});
+
+describe('getAgentRuntimeTools - 系统工具集子节点命名', () => {
+  const TOOLSET_ID = 'systemTool-demoSet';
+
+  const buildSystemToolSetNode = () => ({
+    nodeId: 'sysSetNode',
+    flowNodeType: FlowNodeTypeEnum.toolSet,
+    name: '系统工具集',
+    avatar: 'avatar',
+    inputs: [],
+    outputs: [],
+    toolConfig: { systemToolSet: { toolId: TOOLSET_ID, toolList: [] } }
+  });
+
+  it('用系统工具自身 toolId 作函数名，id 仍是子节点 id', async () => {
+    getChildAppPreviewNode.mockResolvedValue(buildSystemToolSetNode());
+    getSystemToolChildren.mockResolvedValue([
+      {
+        nodeId: `${TOOLSET_ID}0`,
+        flowNodeType: FlowNodeTypeEnum.tool,
+        name: '获取当前时间',
+        inputs: [],
+        toolConfig: { systemTool: { toolId: 'systemTool-getCurrentTime' } }
+      }
+    ]);
+
+    const res = await runTools(TOOLSET_ID);
+
+    expect(res[0]!.id).toBe(`${TOOLSET_ID}0`);
+    expect(res[0]!.requestSchema.function.name).toBe('systemTool-getCurrentTime');
+    expect(res[0]!.toolConfig).toEqual({ systemTool: { toolId: 'systemTool-getCurrentTime' } });
+  });
+
+  it('toolId 不可用时回落子节点 id', async () => {
+    getChildAppPreviewNode.mockResolvedValue(buildSystemToolSetNode());
+    getSystemToolChildren.mockResolvedValue([
+      {
+        nodeId: `${TOOLSET_ID}0`,
+        flowNodeType: FlowNodeTypeEnum.tool,
+        name: '某工具',
+        inputs: [],
+        toolConfig: { systemTool: { toolId: '获取时间' } }
+      }
+    ]);
+
+    const res = await runTools(TOOLSET_ID);
+
+    expect(res[0]!.requestSchema.function.name).toBe(`${TOOLSET_ID}0`);
   });
 });

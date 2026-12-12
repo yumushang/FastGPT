@@ -4,6 +4,7 @@ import {
   getToolRawId,
   getToolSetChildNodeIds,
   findDuplicateModelName,
+  getSystemToolModelName,
   TOOL_MODEL_NAME_REGEX
 } from '@fastgpt/global/core/app/tool/utils';
 import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
@@ -265,5 +266,29 @@ describe('TOOL_MODEL_NAME_REGEX', () => {
     expect(TOOL_MODEL_NAME_REGEX.test('')).toBe(false);
     expect(TOOL_MODEL_NAME_REGEX.test('a'.repeat(36))).toBe(false);
     expect(TOOL_MODEL_NAME_REGEX.test('a b')).toBe(false);
+  });
+});
+
+describe('getSystemToolModelName', () => {
+  it('returns undefined for empty toolId', () => {
+    expect(getSystemToolModelName()).toBeUndefined();
+    expect(getSystemToolModelName('')).toBeUndefined();
+  });
+
+  it('keeps a readable system tool id as is', () => {
+    expect(getSystemToolModelName('systemTool-getCurrentTime')).toBe('systemTool-getCurrentTime');
+  });
+
+  it('normalizes illegal characters', () => {
+    expect(getSystemToolModelName('systemTool-获取 时间/now')).toBe('systemTool-_now');
+  });
+
+  it('returns undefined when nothing readable remains', () => {
+    expect(getSystemToolModelName('获取时间')).toBeUndefined();
+  });
+
+  it('caps the name at the function name limit', () => {
+    const result = getSystemToolModelName(`systemTool-${'a'.repeat(80)}`);
+    expect(result!.length).toBe(64);
   });
 });

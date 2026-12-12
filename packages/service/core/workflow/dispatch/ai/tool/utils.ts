@@ -4,7 +4,11 @@ import { type FlowNodeInputItemType } from '@fastgpt/global/core/workflow/type/i
 import { type RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import { type RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
-import { splitCombineToolId, getToolRawId } from '@fastgpt/global/core/app/tool/utils';
+import {
+  splitCombineToolId,
+  getToolRawId,
+  getSystemToolModelName
+} from '@fastgpt/global/core/app/tool/utils';
 import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
 import { ObjectIdSchema } from '@fastgpt/global/common/type/mongo';
 import { MongoApp } from '../../../../app/schema';
@@ -48,6 +52,15 @@ export const getAppToolModelName = (modelNames: Map<string, string>, pluginId?: 
   } catch {
     return undefined;
   }
+};
+
+/** 模型侧函数名取值优先级：节点别名 > 应用级模型名 > 系统工具 toolId > 回落 nodeId */
+export const resolveToolAlias = (node: RuntimeNodeItemType, appModelNames: Map<string, string>) => {
+  return (
+    node.toolAlias ||
+    getAppToolModelName(appModelNames, node.pluginId) ||
+    getSystemToolModelName(node.toolConfig?.systemTool?.toolId)
+  );
 };
 
 export const updateToolInputValue = ({

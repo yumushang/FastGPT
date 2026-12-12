@@ -30,7 +30,7 @@ import {
 import { getHistoryPreview } from '@fastgpt/global/core/chat/utils';
 import { replaceVariable } from '@fastgpt/global/common/string/tools';
 import { getMultiplePrompt } from './constants';
-import { filterToolResponseToPreview, getAppToolModelNames, getAppToolModelName } from './utils';
+import { filterToolResponseToPreview, getAppToolModelNames, resolveToolAlias } from './utils';
 import { getFileContentFromLinks, getHistoryFileLinks } from '../../tools/readFiles';
 import { parseUrlToFileType } from '../../../utils/context';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -156,8 +156,8 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
           avatar: tool.avatar,
           intro: tool.intro,
           toolDescription: tool.toolDescription,
-          // 节点别名优先，其次应用级模型名
-          toolAlias: tool.toolAlias || getAppToolModelName(appModelNames, tool.pluginId),
+          // 节点别名 > 应用级模型名 > 系统工具 toolId
+          toolAlias: resolveToolAlias(tool, appModelNames),
           jsonSchema: tool.jsonSchema,
           toolParams,
           visibleToMain:

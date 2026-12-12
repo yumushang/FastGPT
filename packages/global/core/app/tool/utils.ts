@@ -147,3 +147,19 @@ export const findDuplicateModelName = (toolList: { modelName?: string }[]) => {
 
   return undefined;
 };
+
+/**
+ * 系统工具没有 app 记录，用其 toolId（形如 systemTool-getCurrentTime）派生模型侧函数名，
+ * 替代随机画布 nodeId。非法字符归一，超长或清洗后为空时返回 undefined 走回落。
+ */
+export const getSystemToolModelName = (toolId?: string) => {
+  if (!toolId) return undefined;
+
+  const name = toolId
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, MAX_MODEL_TOOL_NAME_LENGTH);
+
+  return name || undefined;
+};

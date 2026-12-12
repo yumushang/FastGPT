@@ -77,3 +77,55 @@ describe('getAppToolModelName', () => {
     expect(getAppToolModelName(map, 'not-an-object-id')).toBeUndefined();
   });
 });
+
+describe('resolveToolAlias 取值优先级', () => {
+  const map = new Map([[APP_ID, 'app_level_name']]);
+  const sysNode = (extra: any = {}) =>
+    ({
+      nodeId: 'canvasNodeId',
+      flowNodeType: FlowNodeTypeEnum.tool,
+      pluginId: APP_ID,
+      toolConfig: { systemTool: { toolId: 'systemTool-getCurrentTime' } },
+      inputs: [],
+      outputs: [],
+      ...extra
+    }) as any;
+
+  it('节点别名最优先', async () => {
+    const { resolveToolAlias } = await import(
+      '@fastgpt/service/core/workflow/dispatch/ai/tool/utils'
+    );
+    expect(resolveToolAlias(sysNode({ toolAlias: 'node_alias' }), map)).toBe('node_alias');
+  });
+
+  it('无节点别名时用应用级模型名', async () => {
+    const { resolveToolAlias } = await import(
+      '@fastgpt/service/core/workflow/dispatch/ai/tool/utils'
+    );
+    expect(resolveToolAlias(sysNode(), map)).toBe('app_level_name');
+  });
+
+  it('系统工具无应用记录时用 toolId 派生名', async () => {
+    const { resolveToolAlias } = await import(
+      '@fastgpt/service/core/workflow/dispatch/ai/tool/utils'
+    );
+    expect(resolveToolAlias(sysNode({ pluginId: 'systemTool-getCurrentTime' }), map)).toBe(
+      'systemTool-getCurrentTime'
+    );
+  });
+
+  it('MCP/HTTP 工具集子节点不受影响，仍回落 nodeId', async () => {
+    const { resolveToolAlias } = await import(
+      '@fastgpt/service/core/workflow/dispatch/ai/tool/utils'
+    );
+    const child = {
+      nodeId: 'ts10',
+      flowNodeType: FlowNodeTypeEnum.tool,
+      pluginId: 'mcp-appid/toolA',
+      toolConfig: { mcpTool: { toolId: 'mcp-appid/toolA' } },
+      inputs: [],
+      outputs: []
+    } as any;
+    expect(resolveToolAlias(child, map)).toBeUndefined();
+  });
+});

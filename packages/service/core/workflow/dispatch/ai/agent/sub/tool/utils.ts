@@ -1,5 +1,9 @@
 import type { SkillToolType } from '@fastgpt/global/core/ai/skill/type';
-import { getToolSetChildNodeIds, splitCombineToolId } from '@fastgpt/global/core/app/tool/utils';
+import {
+  getToolSetChildNodeIds,
+  splitCombineToolId,
+  getSystemToolModelName
+} from '@fastgpt/global/core/app/tool/utils';
 import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
 import type { localeType } from '@fastgpt/global/common/i18n/type';
 import { getChildAppPreviewNode } from '../../../../../../app/tool/controller';
@@ -183,7 +187,9 @@ export const getAgentRuntimeTools = async ({
               toolConfig: child.toolConfig,
               params: tool.config,
               requestSchema: formatSchema({
-                toolId: child.nodeId,
+                // 系统工具用自身 toolId 作函数名，id 仍是子节点 id（路由依赖它）
+                toolId:
+                  getSystemToolModelName(child.toolConfig?.systemTool?.toolId) || child.nodeId,
                 inputs: child.inputs,
                 flowNodeType: child.flowNodeType,
                 name: child.name,
