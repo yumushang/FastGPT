@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import {
-  applyDocBlockOps,
-  createDocBlocks,
-  type DocOp
-} from '@fastgpt/global/common/string/markdownBlocks';
+import type { DocOp } from '@fastgpt/global/common/string/markdownBlocks';
+
+// remark 系依赖为 ESM-only，懒加载避免拖入启动 chunk
+const loadMarkdownBlocks = () => import('@fastgpt/global/common/string/markdownBlocks');
 import { connectionMongo } from '../../../common/mongo';
 import { MongoChat } from '../chatSchema';
 import { MongoChatDocument } from './schema';
@@ -70,6 +69,7 @@ export async function createDocument(
   const previous = await lookup();
   if (previous) return result(previous);
   checkSize({ title, markdown });
+  const { createDocBlocks } = await loadMarkdownBlocks();
   const doc = new MongoChatDocument({
     ...match,
     docId: randomUUID(),
@@ -125,6 +125,7 @@ export async function editDocument(
   }
   if (doc.version !== expectedVersion || doc.requestIds.includes(requestId)) throw conflict();
   checkSize({ ops });
+  const { applyDocBlockOps } = await loadMarkdownBlocks();
   const { blocks, blockSeq, changes } = applyDocBlockOps(doc, ops);
   const update = { blocks, blockSeq, version, lastChanges: changes, updateTime: new Date() };
   checkSize({ ...doc, ...update, requestIds: [...doc.requestIds, requestId] });

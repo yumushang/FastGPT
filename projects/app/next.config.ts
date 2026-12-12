@@ -73,7 +73,9 @@ const nextConfig: NextConfig = {
     'tiktoken',
     '@opentelemetry/api-logs',
     '@mariozechner/pi-agent-core',
-    '@mariozechner/pi-ai'
+    '@mariozechner/pi-ai',
+    // ESM-only 且传递依赖 chokidar/fsevents 原生资产，打入 bundle 会使 Turbopack 构建失败
+    '@cozeloop/ai'
   ],
   // 优化大库的 barrel exports tree-shaking
   experimental: {

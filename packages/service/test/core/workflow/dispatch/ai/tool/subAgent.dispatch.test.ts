@@ -128,6 +128,26 @@ beforeEach(() => {
   scripted = {};
 });
 
+describe('文档能力只来自本节点的工具连线', () => {
+  it.each([
+    ['node1', true, true],
+    ['other', true, false],
+    ['node1', false, false]
+  ] as const)('source=%s enabled=%s', async (source, enabled, expected) => {
+    const docs = ['d1', 'd2'].map((id) => rtTool(id, '文档', FlowNodeTypeEnum.documentEdit));
+    await dispatchRunTools(
+      baseProps({
+        documentContext: enabled ? { enabled: true } : undefined,
+        runtimeNodes: docs,
+        runtimeEdges: docs.map((doc) => toolEdge(source, doc.nodeId))
+      }) as any
+    );
+    expect(captured[0].documentNode?.nodeId).toBe(expected ? 'd1' : undefined);
+    expect(captured[0].toolNodes).toEqual([]);
+    expect(captured[0].childToolPool).toEqual([]);
+  });
+});
+
 describe('SubAgentNode template', () => {
   it('is a tool with isolated context, silent streaming and LLM-facing params', () => {
     expect(SubAgentNode.isTool).toBe(true);

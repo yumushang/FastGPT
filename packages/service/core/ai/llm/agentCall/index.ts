@@ -378,12 +378,11 @@ export const runAgentCall = async ({
     const cloneRequestMessages = requestMessages.slice();
     // 推送 AI 生成后的 assistantMessages
     if (llmAssistantMessage) {
+      const rawToolCalls =
+        'tool_calls' in llmAssistantMessage ? llmAssistantMessage.tool_calls : undefined;
       const message =
-        compactToolCall && llmAssistantMessage.tool_calls
-          ? {
-              ...llmAssistantMessage,
-              tool_calls: llmAssistantMessage.tool_calls.map(compactToolCall)
-            }
+        compactToolCall && rawToolCalls
+          ? { ...llmAssistantMessage, tool_calls: rawToolCalls.map(compactToolCall) }
           : llmAssistantMessage;
       assistantMessages.push(message);
       requestMessages.push(message);

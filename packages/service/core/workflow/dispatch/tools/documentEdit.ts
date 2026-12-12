@@ -8,7 +8,6 @@ import type {
   ChatDispatchProps,
   DispatchNodeResultType
 } from '@fastgpt/global/core/workflow/runtime/type';
-import { getDocOutline } from '@fastgpt/global/common/string/markdownBlocks';
 import type { DocumentUpdatePayload } from '../type';
 
 const docId = z.string().regex(/^[\w-]{1,128}$/);
@@ -127,7 +126,10 @@ export async function runDocumentTool({
         title,
         version,
         total: blocks.length,
-        blocks: name === 'doc_outline' ? getDocOutline(part) : part
+        blocks:
+          name === 'doc_outline'
+            ? (await import('@fastgpt/global/common/string/markdownBlocks')).getDocOutline(part)
+            : part
       });
     }
   } catch (error) {
