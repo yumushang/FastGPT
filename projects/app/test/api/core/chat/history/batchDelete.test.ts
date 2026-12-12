@@ -5,6 +5,8 @@ import { ChatRoleEnum, ChatSourceEnum } from '@fastgpt/global/core/chat/constant
 import { getNanoid } from '@fastgpt/global/common/string/tools';
 import { MongoApp } from '@fastgpt/service/core/app/schema';
 import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
+import { MongoChatDocument } from '@fastgpt/service/core/chat/document/schema';
+import { createDocument } from '@fastgpt/service/core/chat/document/controller';
 import { MongoChatItem } from '@fastgpt/service/core/chat/chatItemSchema';
 import { MongoChatItemResponse } from '@fastgpt/service/core/chat/chatItemResponseSchema';
 import { getUser } from '@test/datas/users';
@@ -95,6 +97,12 @@ describe('batchDelete api test', () => {
   });
 
   it('should batch delete multiple chats successfully', async () => {
+    for (const chatId of chatIds) {
+      await createDocument(
+        { teamId: String(testUser.teamId), appId, chatId, uid: String(testUser.tmbId) },
+        { requestId: 'create', title: '报告', markdown: '正文' }
+      );
+    }
     const deleteIds = [chatIds[0], chatIds[1]];
 
     const res = await Call<ChatBatchDeleteBodyType, {}>(handler, {
@@ -128,6 +136,7 @@ describe('batchDelete api test', () => {
       chatId: { $in: deleteIds }
     });
     expect(remainingChatItemResponses).toHaveLength(0);
+    expect(await MongoChatDocument.distinct('chatId', { appId })).toEqual([chatIds[2]]);
 
     // Verify that non-deleted chat still exists
     const nonDeletedChat = await MongoChat.findOne({

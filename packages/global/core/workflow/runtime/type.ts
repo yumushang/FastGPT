@@ -91,6 +91,7 @@ export type ChatDispatchProps = {
 
   chatId: string;
   responseChatItemId?: string;
+  documentContext?: { enabled: true; docId?: string; version?: number };
   histories: ChatItemMiniType[];
   variableState: WorkflowVariableStateLike; // global variable state
   query: UserChatItemValueItemType[]; // trigger query

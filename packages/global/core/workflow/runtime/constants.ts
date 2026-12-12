@@ -1,6 +1,7 @@
 import { FlowNodeInputTypeEnum } from '../node/constant';
 
 export enum SseResponseEventEnum {
+  documentUpdate = 'documentUpdate',
   error = 'error',
   workflowDuration = 'workflowDuration', // workflow duration
   answer = 'answer', // animation stream

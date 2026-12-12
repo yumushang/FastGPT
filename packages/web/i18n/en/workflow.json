@@ -215,6 +215,8 @@
   "template.workflow_start": "Start",
   "skill_content": "Skill Instructions",
   "skill_content_placeholder": "Enter the skill instructions (prompt). Variables can be inserted.",
+  "document_edit_node": "Document editing",
+  "intro_document_edit_node": "Connect only to the tool port of a Tool Call node. The model can create documents, view outlines, read content and edit specific sections in the current conversation.",
   "skill_node": "Skill",
   "skill_output": "Skill Text",
   "text_concatenation": "Text Editor",

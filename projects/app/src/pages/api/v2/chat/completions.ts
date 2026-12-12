@@ -3,6 +3,7 @@ import { authApp } from '@fastgpt/service/support/permission/app/auth';
 import { authCert, clearCookie } from '@fastgpt/service/support/permission/auth/common';
 import { getSseErrorResponse, sseErrRes, jsonRes } from '@fastgpt/service/common/response';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
+import { z } from 'zod';
 import { ChatRoleEnum, ChatSourceEnum } from '@fastgpt/global/core/chat/constants';
 import { SseResponseEventEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import { dispatchWorkFlow } from '@fastgpt/service/core/workflow/dispatch';
@@ -99,6 +100,24 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     responseChatItemId,
     metadata
   } = CompletionsPropsSchema.parse(req.body);
+
+  const documentContext =
+    metadata?.document?.enabled === true && stream && detail && chatId
+      ? z
+          .union([
+            z.strictObject({ enabled: z.literal(true) }),
+            z.strictObject({
+              enabled: z.literal(true),
+              docId: z.string().regex(/^[\w-]{1,128}$/),
+              version: z.number().int().positive()
+            })
+          ])
+          .parse(metadata.document)
+      : undefined;
+  if (documentContext && metadata) {
+    metadata = { ...metadata };
+    delete metadata.document;
+  }
 
   const originIp = getIpFromRequest(req);
 
@@ -423,6 +442,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           uid: String(outLinkUserId || tmbId),
 
           chatId: saveChatId,
+          ...(documentContext && { documentContext }),
           responseChatItemId: finalResponseChatItemId,
           runtimeNodes,
           runtimeEdges: storeEdges2RuntimeEdges(edges, interactive),

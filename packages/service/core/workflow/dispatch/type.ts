@@ -46,6 +46,16 @@ export type DispatchFlowResponse = {
   durationSeconds: number;
 };
 
+export type DocumentUpdatePayload = {
+  docId: string;
+  title: string;
+  version: number;
+  baseVersion: number;
+  changes: ReturnType<
+    typeof import('@fastgpt/global/common/string/markdownBlocks').applyDocBlockOps
+  >['changes'];
+};
+
 const WorkflowResponseItemSchema = z.object({
   id: z.string().optional(),
   stepId: z.string().optional(),

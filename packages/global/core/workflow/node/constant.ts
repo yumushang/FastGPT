@@ -163,6 +163,7 @@ export enum FlowNodeTypeEnum {
   code = 'code',
   textEditor = 'textEditor',
   skill = 'skill',
+  documentEdit = 'documentEdit',
   customFeedback = 'customFeedback',
   readFiles = 'readFiles',
   userSelect = 'userSelect',

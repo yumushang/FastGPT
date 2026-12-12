@@ -167,8 +167,15 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
     };
 
     // 子代理仅使用自身连线工具（一工具集一子代理），白名单追加机制已移除
-    const fullToolNodes = await getEdgeToolNodes();
-    if (isSubAgent && fullToolNodes.length === 0 && useUserConfirm === false) {
+    const edgeTools = await getEdgeToolNodes();
+    // 能力节点只认当前代理自己的工具连线，不进普通工具池，也不传给子代理。
+    const documentNode = props.documentContext?.enabled
+      ? edgeTools.find((tool) => tool.flowNodeType === FlowNodeTypeEnum.documentEdit)
+      : undefined;
+    const fullToolNodes = edgeTools.filter(
+      (tool) => tool.flowNodeType !== FlowNodeTypeEnum.documentEdit
+    );
+    if (isSubAgent && !documentNode && fullToolNodes.length === 0 && useUserConfirm === false) {
       const error = '子代理没有可用工具：请为子代理连接工具后重试。';
       emitProgressError(error);
       return getNodeErrResponse({ error });
@@ -288,6 +295,7 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
         runtimeEdges,
         toolNodes: llmToolNodes,
         childToolPool: fullToolNodes,
+        documentNode,
         skillNodes,
         toolModel,
         messages: adaptMessages,

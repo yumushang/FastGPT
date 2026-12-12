@@ -1,0 +1,75 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import {
+  getDocumentTools,
+  runDocumentTool
+} from '../../../../../core/workflow/dispatch/tools/documentEdit';
+import type { ChatDispatchProps } from '@fastgpt/global/core/workflow/runtime/type';
+
+const db = vi.hoisted(() => ({
+  createDocument: vi.fn(),
+  editDocument: vi.fn(),
+  getDocument: vi.fn(),
+  listDocuments: vi.fn()
+}));
+vi.mock('../../../../../core/chat/document/controller', () => db);
+const emit = vi.fn();
+const props = {
+  documentContext: { enabled: true },
+  chatId: 'chat',
+  uid: 'user',
+  runningAppInfo: { teamId: 'team', id: 'app', tmbId: 'owner' },
+  responseChatItemId: 'turn1',
+  workflowStreamResponse: emit
+} as unknown as ChatDispatchProps;
+const call = (name: string, args: unknown, workflowProps = props) =>
+  runDocumentTool({ name, args, workflowProps, callId: 'call1' });
+const meta = { docId: 'A', title: '报告', version: 2 };
+const block = { blockId: 3, markdown: '新版内容', type: 'paragraph' };
+const edit = {
+  docId: 'A',
+  expectedVersion: 1,
+  ops: [{ action: 'replace', blockId: 3, markdown: block.markdown }]
+};
+
+describe('document tools', () => {
+  beforeEach(() => vi.resetAllMocks());
+  it('describes current selection without sending the report', () => {
+    const tools = getDocumentTools(meta);
+    expect(tools.map((t) => t.function.name)).toEqual([
+      'doc_create',
+      'doc_outline',
+      'doc_read',
+      'doc_edit'
+    ]);
+    expect(tools[1].function.description).toContain('docId=A');
+    expect(tools[3].function.parameters?.required).toContain('expectedVersion');
+  });
+  it('sends the committed delta only and returns a short receipt', async () => {
+    const patch = { ...meta, baseVersion: 1, changes: [{ action: 'replace', block }] };
+    db.editDocument.mockResolvedValue({ ...patch, blocks: [block] });
+    expect(JSON.parse(await call('doc_edit', edit))).toEqual({ ...meta, saved: true });
+    expect(db.editDocument).toHaveBeenCalledWith(
+      { appId: 'app', teamId: 'team', uid: 'user', chatId: 'chat' },
+      { ...edit, requestId: JSON.stringify(['turn1', 'call1']) }
+    );
+    expect(emit).toHaveBeenCalledWith({ event: 'documentUpdate', data: patch });
+  });
+  it('does not push on missing capability, bad input or rejected write', async () => {
+    await call('doc_edit', edit, { ...props, documentContext: undefined });
+    await call('doc_edit', { ...edit, expectedVersion: -1 });
+    expect(db.editDocument).not.toHaveBeenCalled();
+    db.editDocument.mockRejectedValue(new Error('conflict'));
+    expect(await call('doc_edit', edit)).toContain('失败');
+    expect(emit).not.toHaveBeenCalled();
+  });
+  it('creates then lists and reads scoped data without further updates', async () => {
+    db.createDocument.mockResolvedValue({ ...meta, baseVersion: 0, changes: [] });
+    await call('doc_create', { title: meta.title, markdown: '首稿' });
+    db.listDocuments.mockResolvedValue([meta]);
+    db.getDocument.mockResolvedValue({ ...meta, blocks: [block] });
+    expect(JSON.parse(await call('doc_outline', {})).documents).toEqual([meta]);
+    expect(JSON.parse(await call('doc_outline', { docId: 'A' })).blocks[0].blockId).toBe(3);
+    expect(JSON.parse(await call('doc_read', { docId: 'A', blockId: 3 })).blocks).toEqual([block]);
+    expect(emit).toHaveBeenCalledTimes(1);
+  });
+});

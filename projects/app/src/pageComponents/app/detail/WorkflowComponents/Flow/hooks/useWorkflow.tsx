@@ -26,6 +26,7 @@ import { useKeyboard } from './useKeyboard';
 import { useContextSelector } from 'use-context-selector';
 import { type THelperLine } from '@/web/core/workflow/type';
 import { NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
+import { canConnectDocumentEdit } from '@/web/core/workflow/utils';
 import { useDebounceEffect, useMemoizedFn } from 'ahooks';
 import { type FlowNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 import {
@@ -844,6 +845,14 @@ export const useWorkflow = () => {
   }, [setConnectingEdge]);
   const onConnect = useCallback(
     ({ connect }: { connect: Connection }) => {
+      const node = getNodeById(connect.target);
+      if (
+        node?.flowNodeType === FlowNodeTypeEnum.documentEdit &&
+        (connect.targetHandle !== NodeOutputKeyEnum.selectedTools ||
+          !canConnectDocumentEdit(getNodeById(connect.source)?.flowNodeType, connect.sourceHandle))
+      ) {
+        return;
+      }
       setEdges((state) =>
         addEdge(
           {
@@ -855,7 +864,6 @@ export const useWorkflow = () => {
       );
 
       // Add default input
-      const node = getNodeById(connect.target);
       if (!node) return;
 
       // 1. Add file input

@@ -69,6 +69,8 @@ type RunAgentCallProps = {
     stop?: boolean;
     terminalResponse?: string;
   }>;
+  // 工具执行仍使用原参数，仅缩减发回模型和写入历史的调用副本。
+  compactToolCall?: (call: ChatCompletionMessageToolCall) => ChatCompletionMessageToolCall;
   // 处理工具响应
   handleToolResponse: (e: {
     call: ChatCompletionMessageToolCall;
@@ -129,6 +131,7 @@ export const runAgentCall = async ({
   onCompressContext,
   childrenInteractiveParams,
   controlToolNames,
+  compactToolCall,
   handleInteractiveTool,
   handleToolResponse,
   onToolCompress,
@@ -375,8 +378,15 @@ export const runAgentCall = async ({
     const cloneRequestMessages = requestMessages.slice();
     // 推送 AI 生成后的 assistantMessages
     if (llmAssistantMessage) {
-      assistantMessages.push(llmAssistantMessage);
-      requestMessages.push(llmAssistantMessage);
+      const message =
+        compactToolCall && llmAssistantMessage.tool_calls
+          ? {
+              ...llmAssistantMessage,
+              tool_calls: llmAssistantMessage.tool_calls.map(compactToolCall)
+            }
+          : llmAssistantMessage;
+      assistantMessages.push(message);
+      requestMessages.push(message);
     }
 
     // 4. Call tools

@@ -12,6 +12,7 @@ import { MongoEvaluation } from './evaluation/evalSchema';
 import { removeEvaluationJob } from './evaluation/mq';
 import { MongoChatItem } from '../chat/chatItemSchema';
 import { MongoChat } from '../chat/chatSchema';
+import { MongoChatDocument } from '../chat/document/schema';
 import { MongoOutLink } from '../../support/outLink/schema';
 import { MongoOpenApi } from '../../support/openapi/schema';
 import { MongoAppVersion } from './version/schema';
@@ -196,6 +197,7 @@ export const deleteAppDataProcessor = async ({
   await MongoAppChatLog.deleteMany({ teamId, appId });
   await MongoChatItemResponse.deleteMany({ appId });
   await MongoChatItem.deleteMany({ appId });
+  await MongoChatDocument.deleteMany({ teamId, appId });
   await MongoChat.deleteMany({ appId });
 
   // 3. 删除应用相关数据（使用事务）

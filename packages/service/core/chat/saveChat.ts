@@ -8,6 +8,7 @@ import type { ChatSourceEnum } from '@fastgpt/global/core/chat/constants';
 import { ChatGenerateStatusEnum, ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import { MongoChatItem } from './chatItemSchema';
 import { MongoChat } from './chatSchema';
+import { MongoChatDocument } from './document/schema';
 import { mongoSessionRun } from '../../common/mongo/sessionRun';
 import { type StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 import { getAppChatConfig, getGuideModule } from '@fastgpt/global/core/workflow/utils';
@@ -660,6 +661,7 @@ export const failChatRound = async (params: FailChatRoundParams) => {
       // 本轮未写入任何消息时删除空 chat 记录，避免日志/历史里残留空会话
       const hasChatItem = await MongoChatItem.exists({ appId, chatId }).session(session);
       if (!hasChatItem) {
+        await MongoChatDocument.deleteMany({ appId, chatId }, { session });
         await MongoChat.deleteOne({ appId, chatId }, { session });
       }
       logger.info('Chat round marked as error', {

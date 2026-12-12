@@ -215,6 +215,8 @@
   "template.workflow_start": "流程開始",
   "skill_content": "技能指令正文",
   "skill_content_placeholder": "輸入技能指令正文（提示詞），可插入變數",
+  "document_edit_node": "文件編輯",
+  "intro_document_edit_node": "僅可連接至工具呼叫節點的工具連接埠，讓模型在目前對話中建立文件、查看大綱、讀取及局部修改內文。",
   "skill_node": "技能",
   "skill_output": "技能正文",
   "text_concatenation": "文字串接",

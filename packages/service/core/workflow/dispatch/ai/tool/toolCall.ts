@@ -56,6 +56,7 @@ import {
   buildReadSkillTool
 } from '@fastgpt/global/core/workflow/node/agent/readSkillTools';
 import { dispatchSkill } from '../../tools/skill';
+import { getDocumentTools, isDocumentToolName, runDocumentTool } from '../../tools/documentEdit';
 import { runAgentCall } from '../../../../ai/llm/agentCall';
 import type { ToolCallChildrenInteractive } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import type { JsonSchemaPropertiesItemType } from '@fastgpt/global/core/app/jsonschema';
@@ -173,7 +174,31 @@ const replayAssistantResponsesToProgress = (
   });
 };
 
-export const runToolCall = async (props: DispatchToolModuleProps): Promise<ResponseType> => {
+// 只处理本次执行过的文档调用，避免误改旧流程中同名的普通工具。
+const compactDocumentMessages = (
+  messages: ChatCompletionMessageParam[],
+  summaries: Map<string, string>
+): ChatCompletionMessageParam[] => {
+  if (!summaries.size) return messages;
+  return messages.map((message) => {
+    if (message.role === 'tool' && summaries.has(message.tool_call_id)) {
+      return { ...message, content: summaries.get(message.tool_call_id)! };
+    }
+    if (message.role !== 'assistant' || !message.tool_calls) return message;
+    return {
+      ...message,
+      tool_calls: message.tool_calls.map((call) =>
+        summaries.has(call.id) && isDocumentToolName(call.function.name)
+          ? { ...call, function: { ...call.function, arguments: '{}' } }
+          : call
+      )
+    };
+  });
+};
+
+export const runToolCall = async (
+  props: DispatchToolModuleProps & { documentNode?: ToolNodeItemType }
+): Promise<ResponseType> => {
   const {
     messages,
     toolNodes,
@@ -181,7 +206,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     childrenInteractiveParams,
     childToolPool,
     skillNodes,
-
+    documentNode,
     ...workflowProps
   } = props;
   const {
@@ -233,7 +258,16 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
   const toolNodesMap = new Map<string, ToolNodeItemType>();
   const toolFnNameMap = new Map<string, string>();
   const nodeIdSet = new Set(toolNodes.map((item) => item.nodeId));
-  const usedAlias = new Set<string>();
+  const documentTools =
+    documentNode && workflowProps.documentContext?.enabled
+      ? getDocumentTools(workflowProps.documentContext)
+      : [];
+  const isDocumentCall = (name?: string) => documentTools.length > 0 && isDocumentToolName(name);
+  const documentSummaries = new Map<string, string>();
+  const usedAlias = new Set(documentTools.map((tool) => tool.function.name));
+  for (const nodeId of nodeIdSet) {
+    if (isDocumentCall(nodeId)) throw new Error(`工具节点 ID 与文档工具名称冲突：${nodeId}`);
+  }
   const tools: ChatCompletionTool[] = toolNodes.map((item) => {
     toolNodesMap.set(item.nodeId, item);
 
@@ -321,6 +355,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
   if (skillNodes?.length) {
     tools.push(buildReadSkillTool(skillNodes));
   }
+  tools.push(...documentTools);
   const planValueId = getNanoid();
   let activePlan = props.activePlan;
   let pendingInteractive = false;
@@ -328,6 +363,9 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     !!useAgentPlan && (name === setPlanToolName || name === updatePlanToolName);
 
   const getToolInfo = (name: string) => {
+    if (documentNode && isDocumentCall(name)) {
+      return { name: documentNode.name, avatar: documentNode.avatar ?? '' };
+    }
     const systemTool = systemSubInfo[name];
     if (systemTool) {
       return {
@@ -515,6 +553,12 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     terminalResponse
   } = await runAgentCall({
     maxRunAgentTimes: 50,
+    compactToolCall: documentTools.length
+      ? (call) =>
+          isDocumentCall(call.function.name)
+            ? { ...call, function: { ...call.function, arguments: '{}' } }
+            : call
+      : undefined,
     body: {
       messages: finalMessages,
       tools,
@@ -592,7 +636,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
             toolName: info?.name ?? '',
             toolAvatar: info?.avatar ?? '',
             functionName: call.function.name,
-            params: call.function.arguments ?? '',
+            params: isDocumentCall(call.function.name) ? '{}' : call.function.arguments ?? '',
             ...(shouldMarkChildProcess(info?.rawData) ? { childProcess: [] } : {})
           }
         });
@@ -610,7 +654,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
               toolName: toolNode.name,
               toolAvatar: toolNode.avatar,
               functionName: call.function.name,
-              params: call.function.arguments ?? '',
+              params: isDocumentCall(call.function.name) ? '{}' : call.function.arguments ?? '',
               // 卡片内时间线的准入依据
               ...(shouldMarkChildProcess(toolNode.rawData) ? { childProcess: [] } : {})
             }
@@ -619,7 +663,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       }
     },
     onToolParam({ tool, params }) {
-      if (isPlanToolName(tool.function.name)) return;
+      if (isPlanToolName(tool.function.name) || isDocumentCall(tool.function.name)) return;
       if (isSubAgentLoop) {
         emitProgress({ kind: 'toolParams', id: tool.id, tool: { id: tool.id, params } });
         return;
@@ -650,6 +694,27 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
         stop,
         terminalResponse
       } = await (async () => {
+        if (isDocumentCall(call.function.name)) {
+          const { name } = call.function;
+          // 写操作不修复截断的 JSON，避免把未生成完的正文当成完整提交。
+          let args;
+          try {
+            args = JSON.parse(call.function.arguments);
+          } catch {
+            args = undefined;
+          }
+          const response =
+            args && typeof args === 'object' && !Array.isArray(args)
+              ? await runDocumentTool({ workflowProps, name, args, callId: call.id })
+              : '文档工具参数必须是完整的 JSON 对象。';
+          // 写入返回保存回执；读取和大纲含正文，仅在本轮模型上下文中保留原值。
+          const summary =
+            name === 'doc_read' || name === 'doc_outline'
+              ? `${name} 已调用，最新内容请重新读取。`
+              : response;
+          documentSummaries.set(call.id, summary);
+          return { response };
+        }
         // 拦截 plan 控制工具调用
         if (isPlanToolName(call.function?.name)) {
           const args = parseJsonArgs(call.function.arguments);
@@ -930,11 +995,12 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
       if (interactive) {
         pendingInteractive = true;
       }
+      const visibleResponse = documentSummaries.get(call.id) ?? response;
       if (isSubAgentLoop && !isPlanToolName(call.function?.name)) {
         emitProgress({
           kind: 'toolResponse',
           id: call.id,
-          tool: { id: call.id, response: sliceStrStartEnd(response, 50000, 50000) }
+          tool: { id: call.id, response: sliceStrStartEnd(visibleResponse, 50000, 50000) }
         });
       } else if (isResponseAnswerText && !isPlanToolName(call.function?.name)) {
         workflowStreamResponse?.({
@@ -946,7 +1012,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
               toolName: '',
               toolAvatar: '',
               params: '',
-              response: sliceStrStartEnd(response, 50000, 50000)
+              response: sliceStrStartEnd(visibleResponse, 50000, 50000)
             }
           }
         });
@@ -1152,8 +1218,16 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     }
   });
 
+  // 等模型循环结束再压缩读取结果；交互续跑快照也是持久化通道。
+  if (interactiveResponse && documentSummaries.size) {
+    const { toolParams } = interactiveResponse.params;
+    toolParams.memoryRequestMessages = compactDocumentMessages(
+      toolParams.memoryRequestMessages,
+      documentSummaries
+    );
+  }
   const assistantResponses = GPTMessages2Chats({
-    messages: assistantMessages,
+    messages: compactDocumentMessages(assistantMessages, documentSummaries),
     reserveTool: true,
     reserveReason: aiChatReasoning,
     getToolInfo
@@ -1194,7 +1268,7 @@ export const runToolCall = async (props: DispatchToolModuleProps): Promise<Respo
     toolCallInputTokens: inputTokens,
     toolCallOutputTokens: outputTokens,
     toolCallTotalPoints: llmTotalPoints,
-    completeMessages,
+    completeMessages: compactDocumentMessages(completeMessages, documentSummaries),
     assistantResponses: sealedAssistantResponses,
     finish_reason,
     toolWorkflowInteractiveResponse: interactiveResponse,

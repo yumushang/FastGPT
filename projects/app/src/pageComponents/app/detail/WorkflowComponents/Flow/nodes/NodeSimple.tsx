@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { type NodeProps } from 'reactflow';
 import NodeCard from './render/NodeCard';
+import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import { type FlowNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 import Container from '../components/Container';
 import RenderInput from './render/RenderInput';
@@ -32,6 +33,17 @@ const NodeSimple = ({
   );
 
   const Render = useMemo(() => {
+    if (data.flowNodeType === FlowNodeTypeEnum.documentEdit) {
+      return (
+        <NodeCard
+          minW={minW}
+          maxW={maxW}
+          selected={selected}
+          {...data}
+          menuForbid={{ debug: true }}
+        />
+      );
+    }
     return (
       <NodeCard minW={minW} maxW={maxW} selected={selected} {...data}>
         {isTool && (

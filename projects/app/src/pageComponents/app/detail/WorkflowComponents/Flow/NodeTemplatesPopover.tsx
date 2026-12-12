@@ -1,4 +1,5 @@
 import MyBox from '@fastgpt/web/components/common/MyBox';
+import { canConnectDocumentEdit } from '@/web/core/workflow/utils';
 import React from 'react';
 import { useContextSelector } from 'use-context-selector';
 import { EDGE_TYPE, FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -17,7 +18,10 @@ import { WorkflowModalContext } from '../context/workflowModalContext';
 const NodeTemplatesPopover = () => {
   const { handleParams, setHandleParams } = useContextSelector(WorkflowModalContext, (v) => v);
 
-  const { setNodes, setEdges } = useContextSelector(WorkflowBufferDataContext, (v) => v);
+  const { setNodes, setEdges, getNodeById } = useContextSelector(
+    WorkflowBufferDataContext,
+    (v) => v
+  );
 
   const {
     templateType,
@@ -133,7 +137,14 @@ const NodeTemplatesPopover = () => {
             <NodeTemplateList
               onAddNode={onAddNode}
               isPopover={true}
-              templates={templates}
+              templates={
+                canConnectDocumentEdit(
+                  getNodeById(handleParams.nodeId)?.flowNodeType,
+                  handleParams.handleId
+                )
+                  ? templates
+                  : templates.filter((item) => item.flowNodeType !== FlowNodeTypeEnum.documentEdit)
+              }
               templateType={templateType}
               onUpdateParentId={onUpdateParentId}
             />

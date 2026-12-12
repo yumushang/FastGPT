@@ -32,6 +32,7 @@ import { dispatchLafRequest } from './tools/runLaf';
 import { dispatchUpdateVariable } from './tools/runUpdateVar';
 import { dispatchTextEditor } from './tools/textEditor';
 import { dispatchSkill } from './tools/skill';
+import { dispatchDocumentEdit } from './tools/documentEdit';
 import { dispatchRunAgent } from './ai/agent';
 import { dispatchHostTool } from './interactive/hostTool';
 
@@ -66,6 +67,7 @@ export const callbackMap: Record<FlowNodeTypeEnum, Function> = {
   [FlowNodeTypeEnum.code]: dispatchCodeSandbox,
   [FlowNodeTypeEnum.textEditor]: dispatchTextEditor,
   [FlowNodeTypeEnum.skill]: dispatchSkill,
+  [FlowNodeTypeEnum.documentEdit]: dispatchDocumentEdit,
   [FlowNodeTypeEnum.customFeedback]: dispatchCustomFeedback,
   [FlowNodeTypeEnum.readFiles]: dispatchReadFiles,
   [FlowNodeTypeEnum.userSelect]: dispatchUserSelect,
@@ -112,6 +114,7 @@ export const FlowNodeTypeResTextMap: Record<FlowNodeTypeEnum, string> = {
   [FlowNodeTypeEnum.code]: 'customOutputs',
   [FlowNodeTypeEnum.textEditor]: 'textOutput',
   [FlowNodeTypeEnum.skill]: 'textOutput',
+  [FlowNodeTypeEnum.documentEdit]: '',
   [FlowNodeTypeEnum.customFeedback]: 'customOutputs',
   [FlowNodeTypeEnum.readFiles]: 'readFiles',
   [FlowNodeTypeEnum.userSelect]: 'userSelectResult',

@@ -836,7 +836,7 @@ const MenuRender = React.memo(function MenuRender({
 
   const Render = useMemo(() => {
     const menuList = [
-      ...(nodeIsTool
+      ...(nodeIsTool && currentNode?.flowNodeType !== FlowNodeTypeEnum.documentEdit
         ? [
             {
               icon: 'common/edit',
@@ -957,6 +957,7 @@ const MenuRender = React.memo(function MenuRender({
     onChangeNode,
     nodeIsTool,
     onOpenAliasModal,
+    currentNode?.flowNodeType,
     currentNode?.toolAlias
   ]);
 

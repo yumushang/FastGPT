@@ -1,0 +1,128 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applyDocBlockOps,
+  createDocBlocks,
+  getDocOutline,
+  joinDocBlocks,
+  replaceInBlockText,
+  type DocOp
+} from '@fastgpt/global/common/string/markdownBlocks';
+
+describe('Markdown 文档块', () => {
+  it('按根节点原文切分，保留嵌套结构、引用定义和缩进', () => {
+    const parts = [
+      '# 报告',
+      '[参考][ref] 和 $x$',
+      '- [x] 第一项\n  - 子项\n- 第二项',
+      '| A | B |\n| --- | --- |\n| 1 | 2 |',
+      '> 引用\n>\n> 第二段',
+      '```ts\n# not heading\n\nconst a = 1;\n```',
+      '$$\na+b\n\nc\n$$',
+      '    indented code',
+      '[ref]: https://example.org'
+    ];
+    const markdown = parts.join('\n\n');
+    const { blocks, blockSeq } = createDocBlocks(markdown);
+    expect(blockSeq).toBe(parts.length);
+    expect(blocks.map((b) => b.type)).toEqual([
+      'heading',
+      'paragraph',
+      'list',
+      'table',
+      'blockquote',
+      'code',
+      'math',
+      'code',
+      'definition'
+    ]);
+    expect(blocks.map((b) => b.markdown)).toEqual(parts);
+    expect(joinDocBlocks(blocks)).toBe(markdown);
+    const edited = applyDocBlockOps({ blocks, blockSeq }, [
+      { action: 'replace_text', blockId: 2, oldContent: '参考', newContent: '出处' }
+    ]);
+    expect(joinDocBlocks(edited.blocks)).toBe(markdown.replace('参考', '出处'));
+  });
+
+  it('兼容空文档和连续标题，预览有长度上限', () => {
+    expect(createDocBlocks(' \n')).toEqual({ blocks: [], blockSeq: 0 });
+    expect(getDocOutline([])).toEqual([]);
+    const { blocks } = createDocBlocks('\uFEFF### 首节\r\n次节\r\n---\r\n\r\n' + '文'.repeat(100));
+    expect(getDocOutline(blocks)).toEqual([
+      { blockId: 1, type: 'heading', level: 3, preview: '### 首节' },
+      { blockId: 2, type: 'heading', level: 2, preview: '次节 ---' },
+      { blockId: 3, type: 'paragraph', level: 0, preview: '文'.repeat(80) }
+    ]);
+  });
+
+  it('按顺序提供可回放的锚点，替换保留首 ID，重复段落只改目标块', () => {
+    const state = createDocBlocks('原文\n\n原文\n\n结尾');
+    const result = applyDocBlockOps(state, [
+      { action: 'insert', blockId: 0, markdown: '# 标题\n\n前言' },
+      { action: 'replace', blockId: 2, markdown: '第二段\n\n补充' },
+      { action: 'delete', blockId: 3 },
+      { action: 'insert', blockId: 6, markdown: '尾声' },
+      { action: 'replace_text', blockId: 7, oldContent: '尾声', newContent: '结论' }
+    ]);
+    expect(result.blockSeq).toBe(7);
+    expect(result.blocks.map((b) => b.blockId)).toEqual([4, 5, 1, 2, 6, 7]);
+    expect(result.blocks[2]).toBe(state.blocks[0]);
+    expect(joinDocBlocks(result.blocks)).toBe('# 标题\n\n前言\n\n原文\n\n第二段\n\n补充\n\n结论');
+    expect(result.changes).toEqual([
+      { action: 'insert', afterId: 0, block: result.blocks[0] },
+      { action: 'insert', afterId: 4, block: result.blocks[1] },
+      { action: 'replace', block: result.blocks[3] },
+      { action: 'insert', afterId: 2, block: result.blocks[4] },
+      { action: 'delete', blockId: 3 },
+      { action: 'insert', afterId: 6, block: { blockId: 7, type: 'paragraph', markdown: '尾声' } },
+      { action: 'replace', block: result.blocks[5] }
+    ]);
+  });
+
+  it('清空后继续递增', () => {
+    const empty = applyDocBlockOps(createDocBlocks('段落'), [{ action: 'delete', blockId: 1 }]);
+    expect(
+      applyDocBlockOps(empty, [{ action: 'insert', blockId: 0, markdown: '新段落' }]).blockSeq
+    ).toBe(2);
+  });
+
+  const invalid: DocOp[] = [
+    { action: 'delete', blockId: 0 },
+    { action: 'insert', blockId: 99, markdown: '未知' },
+    { action: 'replace', blockId: 1, markdown: '  ' },
+    { action: 'insert', blockId: 1, markdown: '```\n未闭合' },
+    { action: 'insert', blockId: 2, markdown: '- 相邻列表' },
+    { action: 'replace_text', blockId: 1, oldContent: '原文', newContent: '跨\n\n块' },
+    { action: 'replace_text', blockId: 1, oldContent: '原文' }
+  ];
+  it.each(invalid)('非法操作整批回滚：%j', (op) => {
+    const state = createDocBlocks('原文\n\n- 列表');
+    expect(() =>
+      applyDocBlockOps(state, [{ action: 'insert', blockId: 0, markdown: '新增' }, op])
+    ).toThrow();
+    expect(state).toEqual(createDocBlocks('原文\n\n- 列表'));
+  });
+});
+
+describe('块内文本替换', () => {
+  it('优先精确匹配并按字面量插入', () => {
+    expect(replaceInBlockText('a b / a  b', 'a b', '$&')).toBe('$& / a  b');
+    expect(replaceInBlockText('前\t  a\r\n  b  后', 'a b', '')).toBe('前\t    后');
+  });
+  it.each(['年度工作总及下一步安排', '年度工作总总结及下一步安排', '年度工作总洁及下一步安排'])(
+    '唯一近似匹配：%s',
+    (text) => {
+      expect(replaceInBlockText(`前${text}后`, '年度工作总结及下一步安排', '计划')).toBe(
+        '前计划后'
+      );
+    }
+  );
+  it.each([
+    ['aaa', 'aa'],
+    ['a  b a\nb', 'a b'],
+    ['内容', ' '],
+    ['内容', '内客'],
+    ['年度工作总洁及下一步安排，年度工作总接及下一步安排', '年度工作总结及下一步安排']
+  ])('拒绝歧义、空白或低置信匹配：%s', (text, target) => {
+    expect(() => replaceInBlockText(text, target, '新')).toThrow();
+  });
+});

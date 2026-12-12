@@ -12,7 +12,8 @@ import {
   EDGE_TYPE
 } from '@fastgpt/global/core/workflow/node/constant';
 import { WorkflowIOValueTypeEnum } from '@fastgpt/global/core/workflow/constants';
-import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
+import { NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
+import { moduleTemplatesFlat } from '@fastgpt/global/core/workflow/template/constants';
 import {
   nodeTemplate2FlowNode,
   storeNode2FlowNode,
@@ -197,6 +198,45 @@ describe('filterWorkflowNodeOutputsByType', () => {
 });
 
 describe('checkWorkflowNodeAndConnection', () => {
+  it('only accepts document editing through a toolCall tool edge', () => {
+    const template = moduleTemplatesFlat.find((item) => item.id === FlowNodeTypeEnum.documentEdit);
+    expect(template).toMatchObject({
+      flowNodeType: FlowNodeTypeEnum.documentEdit,
+      isTool: true,
+      showSourceHandle: false,
+      showTargetHandle: false,
+      inputs: [],
+      outputs: []
+    });
+    const nodes: Node[] = [
+      FlowNodeTypeEnum.workflowStart,
+      FlowNodeTypeEnum.documentEdit,
+      FlowNodeTypeEnum.toolCall
+    ].map((flowNodeType) => ({
+      id: flowNodeType,
+      data: { nodeId: flowNodeType, flowNodeType, inputs: [], outputs: [] },
+      position: { x: 0, y: 0 }
+    }));
+    const start = { id: 'start', source: nodes[0].id, target: nodes[2].id };
+    const tool = {
+      id: 'tool',
+      source: nodes[2].id,
+      target: nodes[1].id,
+      sourceHandle: NodeOutputKeyEnum.selectedTools,
+      targetHandle: NodeOutputKeyEnum.selectedTools
+    };
+    const check = (...edges: Edge[]) =>
+      checkWorkflowNodeAndConnection({ nodes, edges: [start, ...edges] });
+    const error = [FlowNodeTypeEnum.documentEdit];
+    expect(check(tool)).toBeUndefined();
+    expect(check()).toEqual(error);
+    expect(check({ ...tool, sourceHandle: 'right' })).toEqual(error);
+    expect(check({ ...tool, targetHandle: 'left' })).toEqual(error);
+    expect(check(tool, { id: 'out', source: tool.target, target: tool.source })).toEqual(error);
+    nodes[2].data.flowNodeType = FlowNodeTypeEnum.subAgent;
+    expect(check(tool)).toEqual(error);
+  });
+
   it('should validate nodes and connections', () => {
     const nodes: Node[] = [
       {

@@ -1,5 +1,6 @@
 import type { NextApiResponse } from 'next';
 import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
+import { MongoChatDocument } from '@fastgpt/service/core/chat/document/schema';
 import { MongoChatItem } from '@fastgpt/service/core/chat/chatItemSchema';
 import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
 import { NextAPI } from '@/service/middleware/entry';
@@ -41,6 +42,7 @@ async function handler(req: ApiRequestProps, res: NextApiResponse) {
       .lean()
       .session(session);
 
+    await MongoChatDocument.deleteMany({ appId, chatId: { $in: chatIds } }, { session });
     await MongoChatItem.deleteMany(
       {
         appId,

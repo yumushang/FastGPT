@@ -422,6 +422,11 @@ export const getNodeAllSource = ({
 };
 
 /* ====== Connection ======= */
+export const canConnectDocumentEdit = (
+  sourceType: FlowNodeTypeEnum | undefined,
+  sourceHandle: string | null | undefined
+) => sourceType === FlowNodeTypeEnum.toolCall && sourceHandle === NodeOutputKeyEnum.selectedTools;
+
 // Connectivity check result type
 type ConnectivityIssue = {
   nodeId: string;
@@ -518,6 +523,20 @@ export const checkWorkflowNodeAndConnection = ({
       if (toolConnections.length === 0 && !useAgentSandbox) {
         return [data.nodeId];
       }
+    }
+    // 文档节点仅声明能力，不能参与普通执行链或挂到子代理。
+    if (data.flowNodeType === FlowNodeTypeEnum.documentEdit) {
+      const invalidEdge = edges.some(
+        (edge) =>
+          edge.source === data.nodeId ||
+          (edge.target === data.nodeId &&
+            (edge.targetHandle !== NodeOutputKeyEnum.selectedTools ||
+              !canConnectDocumentEdit(
+                nodes.find((n) => n.data.nodeId === edge.source)?.data.flowNodeType,
+                edge.sourceHandle
+              )))
+      );
+      if (!isToolNode || invalidEdge) return [data.nodeId];
     }
     // 子代理必须挂载到某个工具调用节点（作为工具被委派）
     if (data.flowNodeType === FlowNodeTypeEnum.subAgent && !isToolNode) {
