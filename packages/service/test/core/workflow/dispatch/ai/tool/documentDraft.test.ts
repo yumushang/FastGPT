@@ -45,6 +45,43 @@ describe('document draft', () => {
   });
   afterEach(() => vi.useRealTimers());
 
+  it('选区草稿按授权版本流式发送片段，不允许模型指定其他目标', async () => {
+    const selection = { startBlockId: 3, endBlockId: 3, startOffset: 1, endOffset: 2, text: '乙' };
+    const documentContext = { enabled: true as const, docId: 'A', version: 3, selection };
+    const d = createDocumentDrafts({ ...props, documentContext })!;
+    db.getDocument.mockResolvedValue({ ...doc, blocks: [{ blockId: 3, markdown: '甲乙' }] });
+    const name = 'doc_rewrite_selection';
+    d.start('a', name, '{"markdown":"新');
+    await vi.advanceTimersByTimeAsync(51);
+    expect(emit).toHaveBeenCalledWith({
+      event: 'documentDraft',
+      data: {
+        action: 'rewrite_selection',
+        draftId: JSON.stringify(['turn1', 'a']),
+        seq: 1,
+        phase: 'delta',
+        text: '新',
+        docId: 'A',
+        baseVersion: 3,
+        blockId: 3,
+        opIndex: 0
+      }
+    });
+    d.append('a', '稿"}');
+    const handle = await d.finish('a', name);
+    expect(emit.mock.calls[1][0].data.text).toBe('稿');
+    handle?.fail();
+    expect(emit.mock.calls[2][0].data.phase).toBe('failed');
+    d.start('b', 'doc_create', '{"markdown":"X"}');
+    d.start('c', name, '{"docId":"B","markdown":"X"}');
+    db.getDocument.mockResolvedValue({ ...doc, blocks: [{ blockId: 3, markdown: '甲丙' }] });
+    d.start('d', name, '{"markdown":"X"}');
+    await vi.advanceTimersByTimeAsync(51);
+    expect(emit).toHaveBeenCalledTimes(3);
+    expect(db.editDocument).not.toHaveBeenCalled();
+    d.close();
+  });
+
   it('sends the first create chunk and only new text, ordered from seq 1', async () => {
     const text = JSON.stringify({ title: 'T', markdown: '# 标题\n正文😀"\\' });
     const done = feed(text, 7);

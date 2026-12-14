@@ -1,3 +1,4 @@
+import type { DocumentSelection } from '../../chat/document';
 import type { ChatNodeUsageType } from '../../../support/wallet/bill/type';
 import type {
   ChatItemMiniType,
@@ -91,7 +92,12 @@ export type ChatDispatchProps = {
 
   chatId: string;
   responseChatItemId?: string;
-  documentContext?: { enabled: true; docId?: string; version?: number };
+  documentContext?: {
+    enabled: true;
+    docId?: string;
+    version?: number;
+    selection?: DocumentSelection;
+  };
   histories: ChatItemMiniType[];
   variableState: WorkflowVariableStateLike; // global variable state
   query: UserChatItemValueItemType[]; // trigger query

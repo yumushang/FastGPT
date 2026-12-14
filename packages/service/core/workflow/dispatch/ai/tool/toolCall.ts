@@ -263,7 +263,8 @@ export const runToolCall = async (
     documentNode && workflowProps.documentContext?.enabled
       ? getDocumentTools(workflowProps.documentContext)
       : [];
-  const isDocumentCall = (name?: string) => documentTools.length > 0 && isDocumentToolName(name);
+  const isDocumentCall = (name?: string) =>
+    documentTools.some((tool) => tool.function.name === name);
   const drafts = documentTools.length && stream ? createDocumentDrafts(workflowProps) : undefined;
   const documentSummaries = new Map<string, string>();
   const usedAlias = new Set(documentTools.map((tool) => tool.function.name));
@@ -614,7 +615,8 @@ export const runToolCall = async (
         workflowProps.streamTracker.count++;
     },
     onToolCall({ call }) {
-      drafts?.start(call.id, call.function.name, call.function.arguments);
+      if (isDocumentCall(call.function.name))
+        drafts?.start(call.id, call.function.name, call.function.arguments);
       if (isPlanToolName(call.function.name)) {
         // 子代理计划不外发，避免污染主消息计划卡
         if (isSubAgentLoop) return;

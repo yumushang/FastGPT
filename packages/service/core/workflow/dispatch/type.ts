@@ -50,7 +50,7 @@ export type DocumentDraftPayload = { draftId: string; seq: number } & (
   | { phase: 'failed' }
   | {
       phase: 'delta';
-      action: 'create' | 'insert' | 'replace' | 'replace_text' | 'delete';
+      action: 'rewrite_selection' | 'create' | 'insert' | 'replace' | 'replace_text' | 'delete';
       text: string;
       title?: string;
       docId?: string;

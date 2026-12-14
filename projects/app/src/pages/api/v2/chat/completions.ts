@@ -1,3 +1,6 @@
+import { documentSelectionSchema } from '@fastgpt/global/core/chat/document';
+import { getDocument } from '@fastgpt/service/core/chat/document/controller';
+import { resolveSelection } from '@fastgpt/service/core/chat/document/selection';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { authApp } from '@fastgpt/service/support/permission/app/auth';
 import { authCert, clearCookie } from '@fastgpt/service/support/permission/auth/common';
@@ -101,7 +104,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     metadata
   } = CompletionsPropsSchema.parse(req.body);
 
-  const documentContext =
+  const documentContext: import('@fastgpt/global/core/workflow/runtime/type').ChatDispatchProps['documentContext'] =
     metadata?.document?.enabled === true && stream && detail && chatId
       ? z
           .union([
@@ -109,11 +112,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
             z.strictObject({
               enabled: z.literal(true),
               docId: z.string().regex(/^[\w-]{1,128}$/),
-              version: z.number().int().positive()
+              version: z.number().int().positive(),
+              selection: documentSelectionSchema.optional()
             })
           ])
           .parse(metadata.document)
       : undefined;
+  if (metadata?.document?.selection !== undefined && !documentContext)
+    throw new Error('选区需要有效的流式文档会话');
   if (documentContext && metadata) {
     metadata = { ...metadata };
     delete metadata.document;
@@ -208,6 +214,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }))
     ) {
       return;
+    }
+
+    if (documentContext?.selection) {
+      if (!documentContext.docId || !chatId || customUid || authType !== AuthUserTypeEnum.token)
+        throw new Error('选区需要本人登录会话');
+      const scope = { teamId: String(teamId), appId: String(app._id), chatId, uid: String(tmbId) };
+      const snapshot = await getDocument(scope, documentContext.docId);
+      resolveSelection(snapshot, documentContext);
     }
 
     pushTrack.teamChatQPM({ teamId });

@@ -106,3 +106,40 @@ describe('document tools', () => {
     expect(emit).not.toHaveBeenCalled();
   });
 });
+
+it('选区模式只允许读取目标和改写片段，拒绝额外参数与停止后的写入', async () => {
+  vi.resetAllMocks();
+  const selection = { startBlockId: 3, endBlockId: 3, startOffset: 2, endOffset: 4, text: '内容' };
+  const documentContext = { enabled: true as const, ...meta, selection };
+  const selected = { ...props, documentContext };
+  const tools = getDocumentTools(documentContext);
+  expect(tools.map((t) => t.function.name)).toEqual([
+    'doc_outline',
+    'doc_read',
+    'doc_rewrite_selection'
+  ]);
+  expect(tools[2].function.description).toContain('内容');
+  const name = 'doc_rewrite_selection';
+  db.getDocument.mockResolvedValue({ ...meta, blocks: [block] });
+  await call('doc_edit', edit, selected);
+  await call('doc_create', { title: 'T', markdown: 'X' }, selected);
+  await call('doc_read', { docId: 'B' }, selected);
+  await call(name, { markdown: 'X' });
+  await call(name, { markdown: 'X', docId: 'B' }, selected);
+  expect(db.getDocument).not.toHaveBeenCalled();
+  await call(name, { markdown: 'X' }, { ...selected, checkIsStopping: () => true });
+  await call(name, { markdown: '  ' }, selected);
+  expect(db.createDocument).not.toHaveBeenCalled();
+  expect(db.editDocument).not.toHaveBeenCalled();
+  db.editDocument.mockResolvedValue({ ...meta, version: 3, baseVersion: 2, changes: [] });
+  await call(name, { markdown: '文稿' }, selected);
+  expect(db.editDocument).toHaveBeenCalledWith(
+    expect.objectContaining({ uid: 'user' }),
+    expect.objectContaining({
+      docId: 'A',
+      expectedVersion: 2,
+      ops: [{ action: 'replace', blockId: 3, markdown: '新版文稿' }]
+    })
+  );
+  expect(emit).toHaveBeenCalledTimes(1);
+});

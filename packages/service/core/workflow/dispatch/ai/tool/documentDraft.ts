@@ -1,3 +1,4 @@
+import { resolveSelection } from '../../../../chat/document/selection';
 import type { ChatDispatchProps } from '@fastgpt/global/core/workflow/runtime/type';
 import { SseResponseEventEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import * as documentController from '../../../../chat/document/controller';
@@ -6,8 +7,8 @@ import type { DocumentDraftPayload } from '../../type';
 type Fields = Record<string, string | number>;
 type Reader = Generator<void, void, string>;
 
-// Only the two flat write schemas are accepted. Resume at the exact code unit across chunks.
-function* decode(root: Fields, ops: Fields[], edit: boolean): Reader {
+// Only the registered write schemas are accepted. Resume at the exact code unit across chunks.
+function* decode(root: Fields, ops: Fields[], edit: boolean, rewrite: boolean): Reader {
   let c: string = yield;
   function* space(): Reader {
     while (/^[ \t\r\n]$/.test(c)) c = yield;
@@ -48,7 +49,9 @@ function* decode(root: Fields, ops: Fields[], edit: boolean): Reader {
         ? ['action', 'blockId', 'markdown', 'newContent', 'oldContent']
         : edit
           ? ['docId', 'expectedVersion', 'ops']
-          : ['title', 'markdown'];
+          : rewrite
+            ? ['markdown']
+            : ['title', 'markdown'];
     const seen = new Set<string>();
     while (true) {
       let key = '';
@@ -103,6 +106,8 @@ function* decode(root: Fields, ops: Fields[], edit: boolean): Reader {
 }
 
 function draft(props: ChatDispatchProps, id: string, edit: boolean) {
+  const target = props.documentContext;
+  const selection = target?.selection;
   const { runningAppInfo, uid, chatId, workflowStreamResponse } = props;
   const scope = {
     teamId: runningAppInfo.teamId,
@@ -112,7 +117,7 @@ function draft(props: ChatDispatchProps, id: string, edit: boolean) {
   };
   const root: Fields = {},
     ops: Fields[] = [];
-  const parser = decode(root, ops, edit);
+  const parser = decode(root, ops, edit, !!selection);
   parser.next();
   let seq = 0,
     closed = false,
@@ -177,7 +182,12 @@ function draft(props: ChatDispatchProps, id: string, edit: boolean) {
         draftId: id,
         seq: ++seq,
         phase: 'delta',
-        action,
+        action: selection ? 'rewrite_selection' : action,
+        ...(selection && {
+          docId: target.docId,
+          baseVersion: target.version,
+          blockId: selection.startBlockId
+        }),
         text,
         opIndex,
         ...(title && { title }),
@@ -190,6 +200,11 @@ function draft(props: ChatDispatchProps, id: string, edit: boolean) {
     });
   };
   const authorize = async () => {
+    if (selection) {
+      if (!target.docId) throw Error();
+      resolveSelection(await documentController.getDocument(scope, target.docId), target);
+      return;
+    }
     if (!edit) {
       await documentController.resolveScope(scope);
       return;
@@ -253,7 +268,13 @@ export function createDocumentDrafts(props: ChatDispatchProps) {
   const calls = new Map<string, { name: string; state: ReturnType<typeof draft> }>();
   return {
     start(callId: string, name: string, first: string) {
-      if (!callId || (name !== 'doc_create' && name !== 'doc_edit')) return;
+      if (
+        !callId ||
+        (props.documentContext?.selection
+          ? name !== 'doc_rewrite_selection'
+          : name !== 'doc_create' && name !== 'doc_edit')
+      )
+        return;
       calls.get(callId)?.state.fail();
       const state = draft(
         props,

@@ -80,6 +80,74 @@ describe('会话文档', () => {
     await expect(editDocument(scope, edit(docId))).rejects.toThrow();
   });
 
+  it('按 UTF-16 精确改写重复句和跨块半句，重复调用不二次替换', async () => {
+    const { runDocumentTool } = await import('../../../core/workflow/dispatch/tools/documentEdit');
+    const { docId } = await createDocument(scope, {
+      ...draft,
+      markdown: '开头\n\n重复重复\n\n**格式**末尾\n\n结尾'
+    });
+    const selection = {
+      startBlockId: 2,
+      endBlockId: 3,
+      startOffset: 2,
+      endOffset: 6,
+      text: '重复\n\n**格式**'
+    };
+    const rewrite = (callId: string, markdown: string, change = {}) =>
+      runDocumentTool({
+        name: 'doc_rewrite_selection',
+        callId,
+        args: { markdown },
+        workflowProps: {
+          ...scope,
+          runningAppInfo: { teamId: scope.teamId, id: scope.appId },
+          responseChatItemId: 'r',
+          documentContext: {
+            enabled: true,
+            docId,
+            version: 1,
+            selection: { ...selection, ...change }
+          }
+        } as unknown as import('@fastgpt/global/core/workflow/runtime/type').ChatDispatchProps
+      });
+    for (const change of [
+      { startOffset: -1 },
+      { endOffset: 100 },
+      { endBlockId: 1 },
+      { text: '重复\n**格式**' },
+      { startBlockId: 9 }
+    ]) {
+      expect(await rewrite('bad', '错误', change)).toContain('失败');
+    }
+    const result = await Promise.all(['a', 'b'].map((id) => rewrite(id, '短\n\n新')));
+    expect(result.filter((r) => r.includes('saved'))).toHaveLength(1);
+    expect(await rewrite('c', '错误')).toContain('失败');
+    const snapshot = await getDocument(scope, docId);
+    expect(snapshot.version).toBe(2);
+    expect(snapshot.blocks.map((b) => [b.blockId, b.markdown])).toEqual([
+      [1, '开头'],
+      [2, '重复短'],
+      [5, '新末尾'],
+      [4, '结尾']
+    ]);
+  });
+
+  it('按 UTF-16 定位第二处重复文本，拒绝切开代理对和越界字段', async () => {
+    const { documentSelectionSchema } = await import('@fastgpt/global/core/chat/document');
+    const { selectionOps } = await import('../../../core/chat/document/selection');
+    const { docId } = await createDocument(scope, { ...draft, markdown: '**词词**\u{1F600}尾' });
+    const doc = await getDocument(scope, docId);
+    const selection = { startBlockId: 1, endBlockId: 1, startOffset: 3, endOffset: 4, text: '词' };
+    const target = { docId, version: 1, selection };
+    expect(documentSelectionSchema.safeParse({ ...selection, docId }).success).toBe(false);
+    expect(await selectionOps(doc, target, '新')).toEqual([
+      { action: 'replace', blockId: 1, markdown: '**词新**\u{1F600}尾' }
+    ]);
+    const split = { ...selection, startOffset: 6, endOffset: 7, text: '\uD83D' };
+    await expect(selectionOps(doc, { ...target, selection: split }, '新')).rejects.toThrow();
+    await expect(selectionOps(doc, { ...target, version: 2 }, '新')).rejects.toThrow();
+  });
+
   it('外链会话不能使用应用成员身份代替实际用户', async () => {
     await MongoChat.updateOne({ appId: scope.appId }, { $set: { outLinkUid: 'external' } });
     await expect(createDocument(scope, draft)).rejects.toThrow();

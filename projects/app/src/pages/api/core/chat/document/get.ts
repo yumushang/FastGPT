@@ -6,7 +6,7 @@ import z from 'zod';
 
 export async function handler(req: ApiRequestProps) {
   const docId = z.string().min(1).parse(req.query.docId);
-  return getDocument(await authChatDocument(req), docId);
+  return { ...(await getDocument(await authChatDocument(req), docId)), editorVersion: 1 };
 }
 
 export default NextAPI(handler);

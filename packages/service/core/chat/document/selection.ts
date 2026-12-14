@@ -1,0 +1,49 @@
+import type { DocumentSelection } from '@fastgpt/global/core/chat/document';
+import type { DocOp } from '@fastgpt/global/common/string/markdownBlocks';
+import type { DocumentSnapshot } from './type';
+
+type Target = { docId?: string; version?: number; selection?: DocumentSelection };
+
+function validOffset(text: string, offset: number) {
+  return Number.isSafeInteger(offset) && offset >= 0 && offset <= text.length &&
+    !/[\uD800-\uDBFF]/.test(text.charAt(offset - 1)) && !/[\uDC00-\uDFFF]/.test(text.charAt(offset));
+}
+
+export function resolveSelection(doc: DocumentSnapshot, target: Target) {
+  const { selection } = target;
+  if (!selection || doc.docId !== target.docId || doc.version !== target.version) {
+    throw new Error('选区文档或版本不匹配');
+  }
+  const { startBlockId, endBlockId, startOffset, endOffset, text } = selection;
+  const start = doc.blocks.findIndex((block) => block.blockId === startBlockId);
+  const end = doc.blocks.findIndex((block) => block.blockId === endBlockId);
+  if (start < 0 || end < start || (start === end && startOffset >= endOffset) ||
+      !validOffset(doc.blocks[start].markdown, startOffset) ||
+      !validOffset(doc.blocks[end].markdown, endOffset)) throw new Error('选区边界无效');
+  const blocks = doc.blocks.slice(start, end + 1);
+  const prefix = doc.blocks[start].markdown.slice(0, startOffset);
+  const suffix = doc.blocks[end].markdown.slice(endOffset);
+  const source = blocks.map((block) => block.markdown).join('\n\n');
+  if (!text.trim() || source.slice(startOffset, source.length - suffix.length) !== text) {
+    throw new Error('选区原文不匹配');
+  }
+  return { blocks, prefix, suffix };
+}
+
+export async function selectionOps(doc: DocumentSnapshot, target: Target, markdown: string): Promise<DocOp[]> {
+  const { blocks, prefix, suffix } = resolveSelection(doc, target);
+  if (!markdown.trim() || /[\uD800-\uDFFF]/u.test(markdown)) throw new Error('改写内容无效');
+  const [first, ...rest] = blocks;
+  const combined = prefix + markdown + suffix;
+  const { createDocBlocks, joinDocBlocks } = await import('@fastgpt/global/common/string/markdownBlocks');
+  const parsed = createDocBlocks(combined).blocks;
+  if (joinDocBlocks(parsed) !== combined ||
+    (prefix && parsed[0].type !== first.type) ||
+    (suffix && parsed[parsed.length - 1].type !== blocks[blocks.length - 1].type)) {
+    throw new Error('改写导致选区边界变化');
+  }
+  return [
+    { action: 'replace', blockId: first.blockId, markdown: combined },
+    ...rest.map(({ blockId }) => ({ action: 'delete' as const, blockId }))
+  ];
+}

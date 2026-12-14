@@ -1,3 +1,4 @@
+import edit from '@/pages/api/core/chat/document/edit';
 import list from '@/pages/api/core/chat/document/list';
 import get from '@/pages/api/core/chat/document/get';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
@@ -38,13 +39,42 @@ it('GET 返回摘要数组和单篇快照，不允许伪造 uid 或通过日志�
   expect((await Call(list, req)).data).toEqual([summary]);
   expect((await Call(get, req)).data).toEqual({
     ...summary,
+    editorVersion: 1,
     blocks: [{ blockId: 1, type: 'paragraph', markdown: '正文' }]
   });
   expect((await Call(get, { ...req, query: { ...query, docId: 'missing' } })).code).not.toBe(200);
   expect((await Call(list, { ...req, query: { ...query, chatId: 'missing' } })).code).not.toBe(200);
   expect((await Call(get, { ...req, method: 'POST' })).code).not.toBe(200);
+  const body = {
+    ...query,
+    expectedVersion: 1,
+    requestId: 'create',
+    ops: [{ action: 'replace', blockId: 1, markdown: '已改' }]
+  };
+  const post = { method: 'POST', auth, body };
+  expect((await Call(edit, { ...post, method: 'GET' })).code).not.toBe(200);
+  for (const invalid of [
+    { uid: appId },
+    { ops: [] },
+    { requestId: ' ' },
+    { docId: 'missing' },
+    { expectedVersion: 2 }
+  ]) {
+    expect((await Call(edit, { ...post, body: { ...body, ...invalid } })).code).not.toBe(200);
+  }
+  const saved = await Call(edit, post);
+  expect(saved.data).toEqual({
+    ...summary,
+    version: 2,
+    baseVersion: 1,
+    changes: [{ action: 'replace', block: { blockId: 1, type: 'paragraph', markdown: '已改' } }]
+  });
+  expect((await Call(edit, post)).data).toEqual(saved.data);
+  expect((await Call(edit, { ...post, body: { ...body, requestId: 'stale' } })).code).not.toBe(200);
   await MongoChat.updateOne({ _id: chat._id }, { $set: { deleteTime: new Date() } });
+  expect((await Call(edit, post)).code).not.toBe(200);
   expect((await Call(get, req)).code).not.toBe(200);
   await MongoChat.updateOne({ _id: chat._id }, { $set: { deleteTime: null, tmbId: appId } });
+  expect((await Call(edit, post)).code).not.toBe(200);
   expect((await Call(list, { ...req, query: { ...query, uid: appId } })).code).not.toBe(200);
 });
