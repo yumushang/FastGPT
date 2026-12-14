@@ -215,10 +215,15 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
       uId: props.uid
     });
 
+    const selection = props.documentContext?.selection;
+    const selectionPrompt = selection
+      ? `【本轮选区约束】用户在报告《${props.documentContext?.docId}》中选中了片段（blockId ${selection.startBlockId}~${selection.endBlockId}）：\n"""\n${selection.text}\n"""\n本轮只针对该选区回应或改写：改写时调用 doc_rewrite_selection 且只传替换片段；不要扩写、重写或总结其它章节，不要新建文档。若用户意图不明确，先围绕该选区澄清。`
+      : '';
     const concatenateSystemPrompt = [
       toolModel.defaultSystemChatPrompt,
       systemPrompt,
       catalog,
+      selectionPrompt,
       documentQuoteText
         ? replaceVariable(getDocumentQuotePrompt(version), {
             quote: documentQuoteText

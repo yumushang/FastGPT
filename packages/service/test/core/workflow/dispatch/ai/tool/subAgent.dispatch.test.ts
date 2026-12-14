@@ -146,6 +146,28 @@ describe('文档能力只来自本节点的工具连线', () => {
     expect(captured[0].toolNodes).toEqual([]);
     expect(captured[0].childToolPool).toEqual([]);
   });
+  it('带选区时系统提示注入选区约束与原文', async () => {
+    const docs = [rtTool('d1', '文档', FlowNodeTypeEnum.documentEdit)];
+    const selection = {
+      startBlockId: 3,
+      endBlockId: 3,
+      startOffset: 2,
+      endOffset: 6,
+      text: '工作建议'
+    };
+    await dispatchRunTools(
+      baseProps({
+        documentContext: { enabled: true, docId: 'doc1', version: 2, selection },
+        runtimeNodes: docs,
+        runtimeEdges: docs.map((doc) => toolEdge('node1', doc.nodeId))
+      }) as any
+    );
+    const sys = captured[0].messages.find((m: any) => m.role === 'system');
+    const content = JSON.stringify(sys);
+    expect(content).toContain('本轮选区约束');
+    expect(content).toContain('工作建议');
+    expect(content).toContain('doc_rewrite_selection');
+  });
 });
 
 describe('SubAgentNode template', () => {
