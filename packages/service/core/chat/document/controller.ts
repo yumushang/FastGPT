@@ -14,7 +14,7 @@ const maxBytes = 16 * 1024 * 1024;
 const conflict = () => new Error('文档版本冲突，请重新读取文档后再编辑');
 
 // 绑定真实记录，避免删除后复用同一 chatId 时读到旧文档。
-async function resolveScope({ teamId, appId, chatId, uid }: DocumentScope) {
+export async function resolveScope({ teamId, appId, chatId, uid }: DocumentScope) {
   if (![teamId, appId, chatId, uid].every((id) => typeof id === 'string' && id.trim())) {
     throw new Error('会话身份无效');
   }

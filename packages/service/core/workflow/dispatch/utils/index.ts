@@ -57,7 +57,7 @@ export const getWorkflowResponseWrite = ({
 
     const raw = `${event ? `event: ${event}\n` : ''}data: ${data}\n\n`;
 
-    void streamResumeMirror?.enqueueRaw?.(raw);
+    if (event !== SseResponseEventEnum.documentDraft) void streamResumeMirror?.enqueueRaw?.(raw);
 
     if (!res || res.closed || res.writableEnded || res.destroyed) return;
 

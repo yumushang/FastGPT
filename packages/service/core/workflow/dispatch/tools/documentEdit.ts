@@ -78,12 +78,16 @@ export async function runDocumentTool({
   workflowProps,
   name,
   args,
-  callId
+  callId,
+  draftId,
+  onSaved
 }: {
   workflowProps: ChatDispatchProps;
   name: string;
   args: unknown;
   callId: string;
+  draftId?: string;
+  onSaved?: () => void;
 }): Promise<string> {
   const { runningAppInfo, chatId, uid, responseChatItemId, documentContext } = workflowProps;
   if (
@@ -137,10 +141,11 @@ export async function runDocumentTool({
       return `参数错误：${error.issues.map((i) => i.path.join('.')).join(', ')}`;
     return '报告操作失败，请核实会话、版本、段落或内容长度，重新读取大纲后再操作。';
   }
+  onSaved?.();
   const { docId, title, version, baseVersion, changes } = update;
   workflowProps.workflowStreamResponse?.({
     event: SseResponseEventEnum.documentUpdate,
-    data: { docId, title, version, baseVersion, changes }
+    data: { docId, title, version, baseVersion, changes, ...(draftId && { draftId }) }
   });
   return JSON.stringify({ docId, title, version, saved: true });
 }

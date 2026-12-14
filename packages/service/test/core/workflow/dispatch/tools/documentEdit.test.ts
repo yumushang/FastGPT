@@ -72,4 +72,37 @@ describe('document tools', () => {
     expect(JSON.parse(await call('doc_read', { docId: 'A', blockId: 3 })).blocks).toEqual([block]);
     expect(emit).toHaveBeenCalledTimes(1);
   });
+  it('tags the formal update with draftId and only marks the draft saved on success', async () => {
+    const update = { docId: 'A', title: 'T', version: 4, baseVersion: 3, changes: [] };
+    const onSaved = vi.fn();
+    db.editDocument.mockResolvedValue(update);
+    await runDocumentTool({
+      workflowProps: props,
+      name: 'doc_edit',
+      args: edit,
+      callId: 'call1',
+      draftId: 'D',
+      onSaved
+    });
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls.at(-1)?.[0]).toMatchObject({
+      event: 'documentUpdate',
+      data: { ...update, draftId: 'D' }
+    });
+    expect(emit.mock.calls.at(-1)?.[0].data).not.toHaveProperty('phase');
+  });
+  it('does not mark the draft saved when the write fails', async () => {
+    const onSaved = vi.fn();
+    db.editDocument.mockRejectedValue(new Error('conflict'));
+    await runDocumentTool({
+      workflowProps: props,
+      name: 'doc_edit',
+      args: edit,
+      callId: 'call1',
+      draftId: 'D',
+      onSaved
+    });
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+  });
 });

@@ -46,7 +46,22 @@ export type DispatchFlowResponse = {
   durationSeconds: number;
 };
 
+export type DocumentDraftPayload = { draftId: string; seq: number } & (
+  | { phase: 'failed' }
+  | {
+      phase: 'delta';
+      action: 'create' | 'insert' | 'replace' | 'replace_text' | 'delete';
+      text: string;
+      title?: string;
+      docId?: string;
+      baseVersion?: number;
+      blockId?: number;
+      opIndex: number;
+    }
+);
+
 export type DocumentUpdatePayload = {
+  draftId?: string;
   docId: string;
   title: string;
   version: number;

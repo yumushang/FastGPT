@@ -56,6 +56,7 @@ import {
   buildReadSkillTool
 } from '@fastgpt/global/core/workflow/node/agent/readSkillTools';
 import { dispatchSkill } from '../../tools/skill';
+import { createDocumentDrafts } from './documentDraft';
 import { getDocumentTools, isDocumentToolName, runDocumentTool } from '../../tools/documentEdit';
 import { runAgentCall } from '../../../../ai/llm/agentCall';
 import type { ToolCallChildrenInteractive } from '@fastgpt/global/core/workflow/template/system/interactive/type';
@@ -263,6 +264,7 @@ export const runToolCall = async (
       ? getDocumentTools(workflowProps.documentContext)
       : [];
   const isDocumentCall = (name?: string) => documentTools.length > 0 && isDocumentToolName(name);
+  const drafts = documentTools.length && stream ? createDocumentDrafts(workflowProps) : undefined;
   const documentSummaries = new Map<string, string>();
   const usedAlias = new Set(documentTools.map((tool) => tool.function.name));
   for (const nodeId of nodeIdSet) {
@@ -612,6 +614,7 @@ export const runToolCall = async (
         workflowProps.streamTracker.count++;
     },
     onToolCall({ call }) {
+      drafts?.start(call.id, call.function.name, call.function.arguments);
       if (isPlanToolName(call.function.name)) {
         // 子代理计划不外发，避免污染主消息计划卡
         if (isSubAgentLoop) return;
@@ -663,6 +666,7 @@ export const runToolCall = async (
       }
     },
     onToolParam({ tool, params }) {
+      drafts?.append(tool.id, params);
       if (isPlanToolName(tool.function.name) || isDocumentCall(tool.function.name)) return;
       if (isSubAgentLoop) {
         emitProgress({ kind: 'toolParams', id: tool.id, tool: { id: tool.id, params } });
@@ -703,10 +707,19 @@ export const runToolCall = async (
           } catch {
             args = undefined;
           }
+          const draft = await drafts?.finish(call.id, name);
           const response =
             args && typeof args === 'object' && !Array.isArray(args)
-              ? await runDocumentTool({ workflowProps, name, args, callId: call.id })
+              ? await runDocumentTool({
+                  workflowProps,
+                  name,
+                  args,
+                  callId: call.id,
+                  draftId: draft?.id,
+                  onSaved: draft?.saved
+                })
               : '文档工具参数必须是完整的 JSON 对象。';
+          draft?.fail();
           // 写入返回保存回执；读取和大纲含正文，仅在本轮模型上下文中保留原值。
           const summary =
             name === 'doc_read' || name === 'doc_outline'
@@ -1216,7 +1229,7 @@ export const runToolCall = async (
         terminalResponse: isTerminal ? stringToolResponse : undefined
       };
     }
-  });
+  }).finally(() => drafts?.close());
 
   // 等模型循环结束再压缩读取结果；交互续跑快照也是持久化通道。
   if (interactiveResponse && documentSummaries.size) {
