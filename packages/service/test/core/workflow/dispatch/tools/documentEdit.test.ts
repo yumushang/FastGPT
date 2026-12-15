@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   getDocumentTools,
+  parseDocumentArguments,
   runDocumentTool
 } from '../../../../../core/workflow/dispatch/tools/documentEdit';
 import type { ChatDispatchProps } from '@fastgpt/global/core/workflow/runtime/type';
@@ -142,4 +143,22 @@ it('选区模式只允许读取目标和改写片段，拒绝额外参数与停�
     })
   );
   expect(emit).toHaveBeenCalledTimes(1);
+});
+
+describe('parseDocumentArguments 容错', () => {
+  it('字符串内裸换行/制表符可解析', () => {
+    const raw = '{"title":"报告","markdown":"# 甲\n\n乙\t丙"}';
+    expect(parseDocumentArguments(raw)).toEqual({
+      title: '报告',
+      markdown: '# 甲\n\n乙\t丙'
+    });
+  });
+  it('合法 JSON 与转义换行保持原样', () => {
+    expect(parseDocumentArguments('{"markdown":"a\\nb"}')).toEqual({
+      markdown: 'a\nb'
+    });
+  });
+  it('截断结构仍拒绝', () => {
+    expect(() => parseDocumentArguments('{"markdown":"甲')).toThrow();
+  });
 });

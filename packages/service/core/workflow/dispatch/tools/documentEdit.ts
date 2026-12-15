@@ -57,6 +57,45 @@ export function getDocumentTools(context: {
   });
 }
 
+// 弱模型常在 JSON 字符串内输出裸换行/制表符导致解析失败；仅转义字符串内控制字符，
+// 不补全截断结构，避免把未生成完的正文当成完整提交。
+export function parseDocumentArguments(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    let out = '';
+    let inString = false;
+    let escaped = false;
+    for (const ch of raw) {
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        } else if (ch === '\n') {
+          out += '\\n';
+          continue;
+        } else if (ch === '\r') {
+          out += '\\r';
+          continue;
+        } else if (ch === '\t') {
+          out += '\\t';
+          continue;
+        } else if (ch.charCodeAt(0) < 0x20) {
+          out += `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+          continue;
+        }
+      } else if (ch === '"') {
+        inString = true;
+      }
+      out += ch;
+    }
+    return JSON.parse(out);
+  }
+}
+
 export const dispatchDocumentEdit = (): DispatchNodeResultType => ({
   [DispatchNodeResponseKeyEnum.toolResponses]: '请将文档编辑节点连接到支持工具调用的智能体。'
 });

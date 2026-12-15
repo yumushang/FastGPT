@@ -57,7 +57,12 @@ import {
 } from '@fastgpt/global/core/workflow/node/agent/readSkillTools';
 import { dispatchSkill } from '../../tools/skill';
 import { createDocumentDrafts } from './documentDraft';
-import { getDocumentTools, isDocumentToolName, runDocumentTool } from '../../tools/documentEdit';
+import {
+  getDocumentTools,
+  isDocumentToolName,
+  parseDocumentArguments,
+  runDocumentTool
+} from '../../tools/documentEdit';
 import { runAgentCall } from '../../../../ai/llm/agentCall';
 import type { ToolCallChildrenInteractive } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import type { JsonSchemaPropertiesItemType } from '@fastgpt/global/core/app/jsonschema';
@@ -702,10 +707,10 @@ export const runToolCall = async (
       } = await (async () => {
         if (isDocumentCall(call.function.name)) {
           const { name } = call.function;
-          // 写操作不修复截断的 JSON，避免把未生成完的正文当成完整提交。
+          // 写操作不补全截断的 JSON，但容忍字符串内裸控制字符（弱模型常见）。
           let args;
           try {
-            args = JSON.parse(call.function.arguments);
+            args = parseDocumentArguments(call.function.arguments);
           } catch {
             args = undefined;
           }
