@@ -38,9 +38,9 @@ describe('会话文档', () => {
     ]);
     expect(x).toEqual(y);
     expect(x.changes.length).toBeGreaterThan(0);
-    expect(await listDocuments(scope)).toEqual([
-      { docId: a.docId, title: draft.title, version: 2 }
-    ]);
+    const list = await listDocuments(scope);
+    expect(list).toMatchObject([{ docId: a.docId, title: draft.title, version: 2 }]);
+    expect(list[0].updateTime).toBeTruthy();
     expect(await createDocument(scope, draft)).toEqual(a);
     await expect(editDocument(scope, { ...edit(a.docId), expectedVersion: 2 })).rejects.toThrow();
   });

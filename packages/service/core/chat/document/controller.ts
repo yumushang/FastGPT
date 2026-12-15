@@ -35,8 +35,11 @@ function checkSize(record: object) {
 }
 
 export async function listDocuments(scope: DocumentScope): Promise<DocumentSummary[]> {
-  return MongoChatDocument.find(await resolveScope(scope), 'docId title version -_id')
-    .sort({ createTime: 1, _id: 1 })
+  return MongoChatDocument.find(
+    await resolveScope(scope),
+    'docId title version updateTime -_id'
+  )
+    .sort({ updateTime: -1, _id: -1 })
     .lean();
 }
 
