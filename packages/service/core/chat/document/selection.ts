@@ -47,3 +47,40 @@ export async function selectionOps(doc: DocumentSnapshot, target: Target, markdo
     ...rest.map(({ blockId }) => ({ action: 'delete' as const, blockId }))
   ];
 }
+
+// 选区所在上下文：在拼接全文上定位选区起止字符，截取前后各 radius 字符（不越界、不改原文）。
+// 无法定位时退回目标块内的选区前后文本。
+export function selectionContext(
+  doc: DocumentSnapshot,
+  target: { docId: string; version: number; selection: DocumentSelection },
+  radius = 500
+): { before: string; selected: string; after: string } {
+  const { selection } = target;
+  const { startBlockId, endBlockId, startOffset, endOffset, text } = selection;
+  const index = (blockId: number) => doc.blocks.findIndex((block) => block.blockId === blockId);
+  const startIdx = index(startBlockId);
+  const endIdx = index(endBlockId);
+  const locate = (blockIdx: number) =>
+    doc.blocks.slice(0, blockIdx).reduce((sum, b) => sum + b.markdown.length + 2, 0);
+  const start = startIdx >= 0 ? locate(startIdx) + startOffset : -1;
+  const end = endIdx >= 0 ? locate(endIdx) + endOffset : -1;
+  const full = doc.blocks.map((b) => b.markdown).join('\n\n');
+  if (
+    start >= 0 &&
+    end >= start &&
+    end <= full.length &&
+    full.slice(start, end) === text
+  ) {
+    return {
+      before: full.slice(Math.max(0, start - radius), start),
+      selected: text,
+      after: full.slice(end, Math.min(full.length, end + radius))
+    };
+  }
+  const blockText = (i: number) => (i >= 0 ? doc.blocks[i].markdown : '');
+  return {
+    before: blockText(startIdx).slice(Math.max(0, startOffset - radius), startOffset),
+    selected: text,
+    after: blockText(endIdx).slice(endOffset, endOffset + radius)
+  };
+}

@@ -10,6 +10,7 @@ import {
   listDocuments,
   type DocumentScope
 } from '../../../core/chat/document/controller';
+import { selectionContext } from '../../../core/chat/document/selection';
 
 const id = () => String(new connectionMongo.Types.ObjectId());
 const draft = { title: '报告', markdown: '正文', requestId: 'response:create' };
@@ -152,5 +153,53 @@ describe('会话文档', () => {
     await MongoChat.updateOne({ appId: scope.appId }, { $set: { outLinkUid: 'external' } });
     await expect(createDocument(scope, draft)).rejects.toThrow();
     await createDocument({ ...scope, uid: 'external' }, draft);
+  });
+});
+
+describe('selectionContext 选区上下文', () => {
+  const doc = {
+    docId: 'D',
+    title: 't',
+    version: 1,
+    blocks: [
+      { blockId: 1, type: 'paragraph', markdown: '一二三' },
+      { blockId: 2, type: 'paragraph', markdown: '甲乙丙丁' },
+      { blockId: 3, type: 'paragraph', markdown: '戊己' }
+    ]
+  } as any;
+  it('跨块选区在全文上定位并截取前后 radius 字符（不越界）', () => {
+    const target = {
+      docId: 'D',
+      version: 1,
+      selection: {
+        startBlockId: 1,
+        endBlockId: 2,
+        startOffset: 1,
+        endOffset: 2,
+        text: '二三\n\n甲乙'
+      }
+    };
+    expect(selectionContext(doc, target, 500)).toEqual({
+      before: '一',
+      selected: '二三\n\n甲乙',
+      after: '丙丁\n\n戊己'
+    });
+    expect(selectionContext(doc, target, 1)).toEqual({
+      before: '一',
+      selected: '二三\n\n甲乙',
+      after: '丙'
+    });
+  });
+  it('选区无法定位时退回目标块内文本', () => {
+    const target = {
+      docId: 'D',
+      version: 1,
+      selection: { startBlockId: 2, endBlockId: 2, startOffset: 1, endOffset: 3, text: '不一致' }
+    };
+    expect(selectionContext(doc, target, 500)).toEqual({
+      before: '甲',
+      selected: '不一致',
+      after: '丁'
+    });
   });
 });

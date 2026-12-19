@@ -62,8 +62,17 @@ import {
   isDocumentToolName,
   parseDocumentArguments,
   runDocumentTool,
-  summarizeDocumentArgs
+  summarizeDocumentArgs,
+  executeDocumentTag
 } from '../../tools/documentEdit';
+import {
+  compactDocumentText,
+  createDocumentTagParser,
+  describeDocumentError,
+  isDocumentTagEnabled,
+  UNCLOSED_DOCUMENT_NOTICE,
+  type DocTagAttrs
+} from './documentStream';
 import { runAgentCall } from '../../../../ai/llm/agentCall';
 import type { ToolCallChildrenInteractive } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import type { JsonSchemaPropertiesItemType } from '@fastgpt/global/core/app/jsonschema';
@@ -182,14 +191,27 @@ const replayAssistantResponsesToProgress = (
 };
 
 // 只处理本次执行过的文档调用，避免误改旧流程中同名的普通工具。
+type DocumentTagReplacement = { receipt: string; comment?: string } | { error: string };
 const compactDocumentMessages = (
   messages: ChatCompletionMessageParam[],
-  summaries: Map<string, string>
+  summaries: Map<string, string>,
+  tagReplacements: DocumentTagReplacement[] = []
 ): ChatCompletionMessageParam[] => {
-  if (!summaries.size) return messages;
+  if (!summaries.size && !tagReplacements.length) return messages;
   return messages.map((message) => {
     if (message.role === 'tool' && summaries.has(message.tool_call_id)) {
       return { ...message, content: summaries.get(message.tool_call_id)! };
+    }
+    // 标记流写入：落库前把 <doc> 标签替换为回执与定位注释，正文不进历史。
+    if (
+      message.role === 'assistant' &&
+      typeof message.content === 'string' &&
+      message.content.includes('<doc')
+    ) {
+      return {
+        ...message,
+        content: compactDocumentText(message.content, tagReplacements)
+      };
     }
     if (message.role !== 'assistant' || !message.tool_calls) return message;
     return {
@@ -280,12 +302,232 @@ export const runToolCall = async (
   const nodeIdSet = new Set(toolNodes.map((item) => item.nodeId));
   const documentTools =
     documentNode && workflowProps.documentContext?.enabled
-      ? getDocumentTools(workflowProps.documentContext)
+      ? getDocumentTools(
+          workflowProps.documentContext,
+          (workflowProps as { docWriteMode?: 'json' | 'tag' }).docWriteMode ??
+            (isDocumentTagEnabled() ? 'tag' : 'json')
+        )
       : [];
   const isDocumentCall = (name?: string) =>
     documentTools.some((tool) => tool.function.name === name);
   const drafts = documentTools.length && stream ? createDocumentDrafts(workflowProps) : undefined;
   const documentSummaries = new Map<string, string>();
+  // 标记文本流写入：模型在回复正文中输出 <doc op=...>正文</doc>，这里解析、预览并执行。
+  const tagStream =
+    documentNode && workflowProps.documentContext?.enabled && isDocumentTagEnabled()
+      ? createDocumentTagParser()
+      : undefined;
+  type TagResult = { receipt?: string; comment?: string; error?: string };
+  const tagResults: TagResult[] = [];
+  const tagDraftSeq = new Map<number, number>();
+  const tagBuffer = new Map<number, string[]>();
+  const tagPrepared = new Map<
+    number,
+    { docId: string; baseVersion: number; blockId?: number } | { error: string }
+  >();
+  const tagIndexByDraft = new Map<string, number>();
+  let tagQueue: Promise<void> = Promise.resolve();
+  let pendingTagCount = 0;
+  let lastWrittenDocId: string | undefined;
+  let deferredText = '';
+  const tagDraftId = (index: number) => `${workflowProps.responseChatItemId}:doc:${index}`;
+  const emitTagText = (text: string) => {
+    if (!text || !isResponseAnswerText) return;
+    workflowStreamResponse?.({
+      event: SseResponseEventEnum.answer,
+      data: textAdaptGptResponse({ text })
+    });
+    if (workflowStreamResponse && workflowProps.streamTracker) workflowProps.streamTracker.count++;
+  };
+  const emitTagDraft = (
+    index: number,
+    action: string,
+    text: string,
+    extra: Record<string, unknown> = {}
+  ) => {
+    const seq = (tagDraftSeq.get(index) ?? 0) + 1;
+    tagDraftSeq.set(index, seq);
+    workflowStreamResponse?.({
+      event: SseResponseEventEnum.documentDraft,
+      data: {
+        draftId: tagDraftId(index),
+        seq,
+        phase: 'delta',
+        action,
+        text,
+        opIndex: 0,
+        ...extra
+      }
+    });
+  };
+  const emitTagFailed = (index: number) => {
+    const seq = tagDraftSeq.get(index);
+    if (!seq) return;
+    workflowStreamResponse?.({
+      event: SseResponseEventEnum.documentDraft,
+      data: { draftId: tagDraftId(index), seq: seq + 1, phase: 'failed' }
+    });
+    tagDraftSeq.set(index, seq + 1);
+  };
+  const flushTagBuffer = (index: number, action: string) => {
+    const prepared = tagPrepared.get(index);
+    const chunks = tagBuffer.get(index) ?? [];
+    tagBuffer.set(index, []);
+    if (!prepared || 'error' in prepared) return;
+    chunks.forEach((text) =>
+      emitTagDraft(index, action, text, {
+        docId: prepared.docId,
+        baseVersion: prepared.baseVersion,
+        ...(prepared.blockId !== undefined && { blockId: prepared.blockId })
+      })
+    );
+  };
+  // 打开标签：解析目标文档/版本/块，校验失败则不预览，闭合时按失败处理。
+  const openTag = async (index: number, attrs: DocTagAttrs) => {
+    const ctx = workflowProps.documentContext!;
+    if (attrs.op === 'create') {
+      tagPrepared.set(index, { docId: '', baseVersion: 0 });
+      return;
+    }
+    const docId = attrs.doc ?? lastWrittenDocId ?? ctx.docId;
+    if (!docId) {
+      tagPrepared.set(index, { error: '未指定目标报告，请先用 doc_outline 查看文档' });
+      return;
+    }
+    try {
+      const { getDocument } = await import('../../../../chat/document/controller');
+      const doc = await getDocument(
+        {
+          teamId: workflowProps.runningAppInfo.teamId,
+          appId: workflowProps.runningAppInfo.id,
+          chatId: workflowProps.chatId,
+          uid: workflowProps.uid
+        },
+        docId
+      );
+      let blockId = attrs.block;
+      if (attrs.op === 'insert')
+        blockId =
+          attrs.after === 'end' ? doc.blocks[doc.blocks.length - 1]?.blockId ?? 0 : attrs.after;
+      if (attrs.op === 'rewrite_selection') blockId = ctx.selection?.startBlockId;
+      if (
+        blockId !== undefined &&
+        !(attrs.op === 'insert' && blockId === 0) &&
+        !doc.blocks.some((b: { blockId: number }) => b.blockId === blockId)
+      ) {
+        tagPrepared.set(index, { error: '目标段落不存在，请重新读取大纲' });
+        return;
+      }
+      tagPrepared.set(index, {
+        docId,
+        baseVersion: attrs.version ?? doc.version,
+        ...(blockId !== undefined && { blockId })
+      });
+    } catch (error) {
+      tagPrepared.set(index, { error: describeDocumentError(error) });
+    }
+  };
+  // 闭合标签：串行执行写入；成功发 documentUpdate 并输出回执，失败输出说明。
+  const closeTag = (index: number) => {
+    pendingTagCount++;
+    tagQueue = tagQueue.then(async () => {
+      try {
+        const tag = tagStream!.tags[index];
+        const prepared = tagPrepared.get(index);
+        const preError = prepared && 'error' in prepared ? prepared.error : undefined;
+        const stopped = checkIsStopping();
+        const result: TagResult = preError
+          ? { error: `[文档写入失败：${preError}]` }
+          : stopped
+            ? { error: '[文档写入失败：生成已停止，正文未保存]' }
+            : await (async () => {
+                const res = await executeDocumentTag({
+                  workflowProps,
+                  attrs: tag.attrs,
+                  markdown: tag.body,
+                  requestId: JSON.stringify([workflowProps.responseChatItemId, `doc:${index}`]),
+                  defaultDocId: lastWrittenDocId
+                });
+                if (!res.ok) return { error: `[文档写入失败：${res.error}]` };
+                lastWrittenDocId = res.update.docId;
+                workflowStreamResponse?.({
+                  event: SseResponseEventEnum.documentUpdate,
+                  data: { draftId: tagDraftId(index), ...res.update }
+                });
+                return { receipt: res.receipt, comment: res.comment };
+              })();
+        tagResults[index] = result;
+        if (result.error) {
+          emitTagFailed(index);
+          emitTagText(`\n\n${result.error}`);
+        } else if (result.receipt) {
+          emitTagText(`\n\n${result.receipt}`);
+        }
+      } finally {
+        pendingTagCount--;
+        if (!pendingTagCount && deferredText) {
+          const text = deferredText;
+          deferredText = '';
+          emitTagText(text);
+        }
+      }
+    });
+  };
+  const pushTagStream = (text: string) => {
+    if (!tagStream) return text;
+    const events = tagStream.push(text);
+    let visible = '';
+    for (const event of events) {
+      if (event.type === 'text' || event.type === 'invalid') {
+        const chunk = event.text;
+        // 有标签在写入时暂缓其后的正文，保证回执先出现；避免用户看到乱序。
+        if (pendingTagCount) deferredText += chunk;
+        else visible += chunk;
+      } else if (event.type === 'open') {
+        // 与写入共用串行队列：保证同轮「新建后追加」时，后一个标签能看到前一个写入的文档。
+        tagQueue = tagQueue
+          .then(() => openTag(event.index, event.attrs))
+          .then(() => flushTagBuffer(event.index, event.attrs.op));
+      } else if (event.type === 'body') {
+        const attrs = tagStream.tags[event.index]?.attrs;
+        if (attrs?.op === 'create') {
+          emitTagDraft(
+            event.index,
+            'create',
+            event.text,
+            tagDraftSeq.get(event.index) ? {} : { title: attrs.title }
+          );
+          continue;
+        }
+        tagBuffer.set(event.index, [...(tagBuffer.get(event.index) ?? []), event.text]);
+        if (tagPrepared.has(event.index)) flushTagBuffer(event.index, attrs?.op ?? '');
+      } else if (event.type === 'close') {
+        closeTag(event.index);
+      }
+    }
+    return visible;
+  };
+  const documentTagReplacements = (): DocumentTagReplacement[] =>
+    tagResults.map((r) =>
+      r?.error ? { error: r.error } : { receipt: r?.receipt ?? '', comment: r?.comment }
+    );
+  const finishDocumentStream = async () => {
+    if (!tagStream) return;
+    const events = tagStream.end();
+    let tail = '';
+    for (const event of events) {
+      if (event.type === 'text' || event.type === 'invalid') tail += event.text;
+      else if (event.type === 'unclosed') {
+        const emitted = tagDraftSeq.get(event.index);
+        tagResults[event.index] = { error: UNCLOSED_DOCUMENT_NOTICE };
+        if (emitted) emitTagFailed(event.index);
+        tail += `\n\n${UNCLOSED_DOCUMENT_NOTICE}`;
+      }
+    }
+    await tagQueue;
+    emitTagText(tail + deferredText);
+    deferredText = '';
+  };
   const usedAlias = new Set(documentTools.map((tool) => tool.function.name));
   for (const nodeId of nodeIdSet) {
     if (isDocumentCall(nodeId)) throw new Error(`工具节点 ID 与文档工具名称冲突：${nodeId}`);
@@ -618,12 +860,13 @@ export const runToolCall = async (
       });
     },
     onStreaming({ text }) {
+      if (tagStream) text = pushTagStream(text);
       // 子代理正文归卡片，不计 streamTracker（保住父层 directOutput 补推去重）
       if (isSubAgentLoop) {
-        emitProgress({ kind: 'text', text });
+        if (text) emitProgress({ kind: 'text', text });
         return;
       }
-      if (!isResponseAnswerText) return;
+      if (!isResponseAnswerText || !text) return;
       workflowStreamResponse?.({
         event: SseResponseEventEnum.answer,
         data: textAdaptGptResponse({
@@ -1265,17 +1508,21 @@ export const runToolCall = async (
       };
     }
   }).finally(() => drafts?.close());
+  // 标签流收尾：处理未闭合标签、等待写入队列，并把回执/失败说明落入本轮文本。
+  await finishDocumentStream();
 
   // 等模型循环结束再压缩读取结果；交互续跑快照也是持久化通道。
-  if (interactiveResponse && documentSummaries.size) {
+  const tagReplacements = documentTagReplacements();
+  if (interactiveResponse && (documentSummaries.size || tagReplacements.length)) {
     const { toolParams } = interactiveResponse.params;
     toolParams.memoryRequestMessages = compactDocumentMessages(
       toolParams.memoryRequestMessages,
-      documentSummaries
+      documentSummaries,
+      tagReplacements
     );
   }
   const assistantResponses = GPTMessages2Chats({
-    messages: compactDocumentMessages(assistantMessages, documentSummaries),
+    messages: compactDocumentMessages(assistantMessages, documentSummaries, tagReplacements),
     reserveTool: true,
     reserveReason: aiChatReasoning,
     getToolInfo
@@ -1316,7 +1563,7 @@ export const runToolCall = async (
     toolCallInputTokens: inputTokens,
     toolCallOutputTokens: outputTokens,
     toolCallTotalPoints: llmTotalPoints,
-    completeMessages: compactDocumentMessages(completeMessages, documentSummaries),
+    completeMessages: compactDocumentMessages(completeMessages, documentSummaries, tagReplacements),
     assistantResponses: sealedAssistantResponses,
     finish_reason,
     toolWorkflowInteractiveResponse: interactiveResponse,

@@ -48,6 +48,18 @@ vi.mock('@fastgpt/service/core/chat/postTextCensor', () => ({
 vi.mock('@fastgpt/web/i18n/utils', () => ({
   i18nT: vi.fn((key: string) => key)
 }));
+vi.mock('@fastgpt/service/core/chat/document/controller', () => ({
+  getDocument: vi.fn(async () => ({
+    docId: 'doc1',
+    title: '季报',
+    version: 2,
+    blocks: [
+      { blockId: 2, type: 'paragraph', markdown: '甲'.repeat(600) },
+      { blockId: 3, type: 'paragraph', markdown: '前缀工作建议后缀' },
+      { blockId: 4, type: 'paragraph', markdown: '乙'.repeat(600) }
+    ]
+  }))
+}));
 
 import { dispatchRunTools } from '@fastgpt/service/core/workflow/dispatch/ai/tool/index';
 import { SubAgentNode } from '@fastgpt/global/core/workflow/template/system/subAgent';
@@ -126,6 +138,7 @@ const systemContent = (props: any) => {
 beforeEach(() => {
   captured.length = 0;
   scripted = {};
+  vi.unstubAllEnvs();
 });
 
 describe('文档能力只来自本节点的工具连线', () => {
@@ -146,7 +159,7 @@ describe('文档能力只来自本节点的工具连线', () => {
     expect(captured[0].toolNodes).toEqual([]);
     expect(captured[0].childToolPool).toEqual([]);
   });
-  it('带选区时系统提示注入选区约束与原文', async () => {
+  it('标签模式：系统提示含 <doc op= 协议，选区提示附带只读上下文', async () => {
     const docs = [rtTool('d1', '文档', FlowNodeTypeEnum.documentEdit)];
     const selection = {
       startBlockId: 3,
@@ -162,8 +175,80 @@ describe('文档能力只来自本节点的工具连线', () => {
         runtimeEdges: docs.map((doc) => toolEdge('node1', doc.nodeId))
       }) as any
     );
-    const sys = captured[0].messages.find((m: any) => m.role === 'system');
-    const content = JSON.stringify(sys);
+    const content = systemContent(captured[0]);
+    expect(content).toContain('<doc op="create"');
+    expect(content).toContain('rewrite_selection');
+    expect(content).toContain('只读数据');
+    const before = content.split('【选区前】')[1].split('\n【选区】')[0];
+    expect(before).toHaveLength(500);
+    expect(before.endsWith('前缀')).toBe(true);
+    expect(before.startsWith('甲')).toBe(true);
+    expect(content).toContain('【选区】工作建议');
+    const afterLines = content.split('【选区后】')[1].split('\n');
+    const after = afterLines[0] + '\n\n' + afterLines[2];
+    expect(after).toHaveLength(500);
+    expect(after.startsWith('后缀')).toBe(true);
+    expect(after.endsWith('乙')).toBe(true);
+    expect(content).not.toContain('甲'.repeat(501));
+    expect(content).not.toContain('乙'.repeat(501));
+    expect(captured[0].docWriteMode).toBe('tag');
+  });
+
+  it('标签模式：选区上下文读取失败时仅附选区原文', async () => {
+    const docs = [rtTool('d1', '文档', FlowNodeTypeEnum.documentEdit)];
+    const controller = await import('@fastgpt/service/core/chat/document/controller');
+    vi.mocked(controller.getDocument).mockRejectedValueOnce(new Error('db down'));
+    await dispatchRunTools(
+      baseProps({
+        documentContext: {
+          enabled: true,
+          docId: 'doc1',
+          version: 2,
+          selection: {
+            startBlockId: 3,
+            endBlockId: 3,
+            startOffset: 2,
+            endOffset: 6,
+            text: '工作建议'
+          }
+        },
+        runtimeNodes: docs,
+        runtimeEdges: docs.map((doc) => toolEdge('node1', doc.nodeId))
+      }) as any
+    );
+    const content = systemContent(captured[0]);
+    expect(content).toContain('【选区】工作建议');
+    expect(content).not.toContain('【选区前】');
+  });
+
+  it('文档上下文未启用时不注入标签协议', async () => {
+    await dispatchRunTools(baseProps() as any);
+    expect(systemContent(captured[0])).not.toContain('<doc op="');
+  });
+
+  it('带选区时系统提示注入选区约束与原文', async () => {
+    const docs = [rtTool('d1', '文档', FlowNodeTypeEnum.documentEdit)];
+    const selection = {
+      startBlockId: 3,
+      endBlockId: 3,
+      startOffset: 2,
+      endOffset: 6,
+      text: '工作建议'
+    };
+    vi.stubEnv('DOCUMENT_WRITE_MODE', 'json');
+    try {
+      await dispatchRunTools(
+        baseProps({
+          documentContext: { enabled: true, docId: 'doc1', version: 2, selection },
+          runtimeNodes: docs,
+          runtimeEdges: docs.map((doc) => toolEdge('node1', doc.nodeId))
+        }) as any
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const content = systemContent(captured[0]);
+    expect(content).not.toContain('<doc op="');
     expect(content).toContain('本轮选区约束');
     expect(content).toContain('工作建议');
     expect(content).toContain('doc_rewrite_selection');

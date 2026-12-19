@@ -1,0 +1,299 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import { z } from 'zod';
+import {
+  createDocumentTagParser,
+  parseDocOpenTag,
+  compactDocumentText,
+  describeDocumentError,
+  isDocumentTagEnabled,
+  UNCLOSED_DOCUMENT_NOTICE,
+  DEFAULT_DOCUMENT_FAILED_NOTICE,
+  type DocStreamEvent
+} from '../../../../../../core/workflow/dispatch/ai/tool/documentStream';
+
+const visible = (events: DocStreamEvent[]) =>
+  events
+    .filter((e) => e.type === 'text' || e.type === 'invalid')
+    .map((e) => (e as { text: string }).text)
+    .join('');
+
+const bodies = (events: DocStreamEvent[]) =>
+  events
+    .filter((e) => e.type === 'body')
+    .map((e) => (e as { text: string }).text)
+    .join('');
+
+const feedAll = (chunks: string[]) => {
+  const p = createDocumentTagParser();
+  const events: DocStreamEvent[] = [];
+  for (const c of chunks) events.push(...p.push(c));
+  events.push(...p.end());
+  return { events, tags: p.tags };
+};
+
+/** 确定性伪随机，保证可复现 */
+const rng = (seed: number) => () => {
+  seed = (seed * 9301 + 49297) % 233280;
+  return seed / 233280;
+};
+const randomSplit = (s: string, seed: number) => {
+  const r = rng(seed);
+  const out: string[] = [];
+  let i = 0;
+  while (i < s.length) {
+    const len = 1 + Math.floor(r() * 6);
+    out.push(s.slice(i, i + len));
+    i += len;
+  }
+  return out;
+};
+
+const sample = `前文说明
+<doc op="create" title="季度报告"># 第一节
+正文里有 <docx 不是标签，也有 <b>html</b>，还有 1<2。
+</doc>
+中间文本
+<doc op="replace" block="3" version="2">替换后的内容</doc >
+结尾`;
+
+describe('createDocumentTagParser', () => {
+  it('整体一次输入', () => {
+    const { events, tags } = feedAll([sample]);
+    expect(visible(events)).toBe('前文说明\n\n中间文本\n\n结尾');
+    expect(tags).toHaveLength(2);
+    expect(tags[0].attrs).toEqual({ op: 'create', title: '季度报告' });
+    expect(tags[0].body).toBe('# 第一节\n正文里有 <docx 不是标签，也有 <b>html</b>，还有 1<2。\n');
+    expect(tags[1].attrs).toEqual({ op: 'replace', block: 3, version: 2 });
+    expect(tags[1].body).toBe('替换后的内容');
+    expect(
+      events.filter((e) => e.type === 'open').map((e) => (e as { index: number }).index)
+    ).toEqual([0, 1]);
+    expect(events.filter((e) => e.type === 'close')).toHaveLength(2);
+  });
+
+  it('逐字符分包与随机切分结果一致', () => {
+    const whole = feedAll([sample]);
+    const perChar = feedAll(sample.split(''));
+    expect(visible(perChar.events)).toBe(visible(whole.events));
+    expect(perChar.tags).toEqual(whole.tags);
+    expect(bodies(perChar.events)).toBe(bodies(whole.events));
+
+    for (let seed = 1; seed <= 30; seed++) {
+      const r = feedAll(randomSplit(sample, seed));
+      expect(visible(r.events)).toBe(visible(whole.events));
+      expect(r.tags).toEqual(whole.tags);
+    }
+  });
+
+  it('body 事件为增量且拼起来等于完整正文', () => {
+    const p = createDocumentTagParser();
+    const ev = [
+      ...p.push('<doc op="create" title="t">第一段'),
+      ...p.push('第二段'),
+      ...p.push('</doc>')
+    ];
+    const bodyEv = ev.filter((e) => e.type === 'body');
+    expect(bodyEv.map((e) => (e as { text: string }).text)).toEqual(['第一段', '第二段']);
+    expect(ev.filter((e) => e.type === 'text')).toHaveLength(0);
+  });
+
+  it('<docx、裸 <、TEXT 态的 </doc> 原样回放', () => {
+    const { events, tags } = feedAll(['a<docx b<c</doc>d<docu']);
+    expect(visible(events)).toBe('a<docx b<c</doc>d<docu');
+    expect(tags).toHaveLength(0);
+    expect(events.some((e) => e.type === 'invalid')).toBe(false);
+  });
+
+  it('属性引号内允许 >，支持单引号', () => {
+    const { events, tags } = feedAll([`<doc op='create' title='a>b"c'>x</doc>`]);
+    expect(tags).toHaveLength(1);
+    expect(tags[0].attrs.title).toBe('a>b"c');
+    expect(tags[0].body).toBe('x');
+    expect(visible(events)).toBe('');
+  });
+
+  it('跨包的 <doc / </doc / </doc > 能正确闭合', () => {
+    const { events, tags } = feedAll(['<do', 'c op="delete" block="2"', '></do', 'c', ' >尾']);
+    expect(tags).toHaveLength(1);
+    expect(tags[0].attrs).toEqual({ op: 'delete', block: 2 });
+    expect(visible(events)).toBe('尾');
+  });
+
+  it('流结束回放待定尾部', () => {
+    const { events } = feedAll(['文本</do']);
+    expect(visible(events)).toBe('文本</do');
+  });
+
+  it('未闭合标签在 end 时产出 unclosed', () => {
+    const p = createDocumentTagParser();
+    p.push('<doc op="create" title="t">已输出的正文');
+    const ev = p.end();
+    expect(ev).toEqual([{ type: 'unclosed', index: 0 }]);
+    expect(p.tags[0].body).toBe('已输出的正文');
+    // end 后回到 TEXT 态
+    expect(p.push('<doc op="delete" block="1"></doc>')).toEqual([
+      { type: 'open', index: 1, attrs: { op: 'delete', block: 1 } },
+      { type: 'close', index: 1 }
+    ]);
+  });
+
+  it('未闭合的标签头在 end 时按文本回放', () => {
+    const { events, tags } = feedAll(['<doc op="create" title="t']);
+    expect(tags).toHaveLength(0);
+    expect(visible(events)).toBe('<doc op="create" title="t');
+  });
+
+  it('非法属性产出 invalid 并回放原文，后续标签不受影响', () => {
+    const { events, tags } = feedAll([
+      '<doc op="create">x</doc>A<doc op="insert" after="end">y</doc>'
+    ]);
+    expect(tags).toHaveLength(1);
+    expect(tags[0].attrs).toEqual({ op: 'insert', after: 'end' });
+    const inv = events.find((e) => e.type === 'invalid');
+    expect(inv).toEqual({ type: 'invalid', text: '<doc op="create">' });
+    expect(visible(events)).toBe('<doc op="create">x</doc>A');
+  });
+
+  it('标签头超过 1KB 按文本回放', () => {
+    const long = '<doc op="create" title="' + 'x'.repeat(1100) + '">body</doc>';
+    const { events, tags } = feedAll(randomSplit(long, 3));
+    expect(tags).toHaveLength(0);
+    expect(events.some((e) => e.type === 'invalid')).toBe(true);
+    expect(visible(events)).toBe(long);
+  });
+
+  it('空输入安全', () => {
+    const p = createDocumentTagParser();
+    expect(p.push('')).toEqual([]);
+    expect(p.end()).toEqual([]);
+  });
+});
+
+describe('parseDocOpenTag', () => {
+  it('create 需要非空 title，并截断 200 字', () => {
+    expect(parseDocOpenTag(' op="create" title="  " ')).toEqual({ error: 'create 需要非空 title' });
+    const r = parseDocOpenTag(' op="create" title="' + '标'.repeat(250) + '"');
+    expect('attrs' in r && Array.from(r.attrs.title!).length).toBe(200);
+  });
+
+  it('replace/delete 需要正整数 block', () => {
+    expect(parseDocOpenTag(' op="replace"')).toHaveProperty('error');
+    expect(parseDocOpenTag(' op="replace" block="0"')).toHaveProperty('error');
+    expect(parseDocOpenTag(' op="replace" block="-1"')).toHaveProperty('error');
+    expect(parseDocOpenTag(' op="replace" block="1.5"')).toHaveProperty('error');
+    expect(parseDocOpenTag(' op="delete" block="7" doc="d"')).toEqual({
+      attrs: { op: 'delete', block: 7, doc: 'd' }
+    });
+  });
+
+  it('insert 需要 after 为非负整数或 end', () => {
+    expect(parseDocOpenTag(' op="insert"')).toHaveProperty('error');
+    expect(parseDocOpenTag(' op="insert" after="-1"')).toHaveProperty('error');
+    expect(parseDocOpenTag(' op="insert" after="0"')).toEqual({
+      attrs: { op: 'insert', after: 0 }
+    });
+    expect(parseDocOpenTag(" op='insert' after='end'")).toEqual({
+      attrs: { op: 'insert', after: 'end' }
+    });
+  });
+
+  it('rewrite_selection 不得带 block/after/title', () => {
+    expect(parseDocOpenTag(' op="rewrite_selection"')).toEqual({
+      attrs: { op: 'rewrite_selection' }
+    });
+    expect(parseDocOpenTag(' op="rewrite_selection" block="1"')).toHaveProperty('error');
+    expect(parseDocOpenTag(' op="rewrite_selection" title="t"')).toHaveProperty('error');
+  });
+
+  it('version 若有为正整数，未知属性忽略，op 非法报错', () => {
+    expect(parseDocOpenTag(' op="delete" block="1" version="0"')).toHaveProperty('error');
+    expect(parseDocOpenTag(' op="delete" block="1" version="3" foo="bar"')).toEqual({
+      attrs: { op: 'delete', block: 1, version: 3 }
+    });
+    expect(parseDocOpenTag(' op="foo"')).toHaveProperty('error');
+    expect(parseDocOpenTag('')).toHaveProperty('error');
+  });
+});
+
+describe('compactDocumentText', () => {
+  it('无标签原样返回', () => {
+    const s = '普通文本 <docx 不是标签 </doc> 也不是';
+    expect(compactDocumentText(s)).toBe(s);
+  });
+
+  it('按顺序替换为回执 / 回执+注释 / 错误，缺省用失败文案', () => {
+    const s =
+      'A<doc op="create" title="t">1</doc>B<doc op="delete" block="1"></doc>C<doc op="delete" block="2"></doc>D<doc op="delete" block="3"></doc>E';
+    expect(
+      compactDocumentText(s, [
+        { receipt: '已创建报告（v1）', comment: ' <!--doc:a-->' },
+        { receipt: '已删除' },
+        { error: '写入失败：目标段落不存在' }
+      ])
+    ).toBe(
+      'A已创建报告（v1）\n\n<!--doc:a-->B已删除C写入失败：目标段落不存在D' +
+        DEFAULT_DOCUMENT_FAILED_NOTICE +
+        'E'
+    );
+  });
+
+  it('未闭合的尾部标签整体替换为中断提示', () => {
+    expect(compactDocumentText('前<doc op="create" title="t">正文没写完')).toBe(
+      '前' + UNCLOSED_DOCUMENT_NOTICE
+    );
+    expect(compactDocumentText('前<doc op="create" title="t"')).toBe(
+      '前' + UNCLOSED_DOCUMENT_NOTICE
+    );
+    expect(compactDocumentText('前<doc op="create" title="t">x</doc')).toBe(
+      '前' + UNCLOSED_DOCUMENT_NOTICE
+    );
+  });
+
+  it('非法属性的标签按普通文本保留，不占替换位', () => {
+    const s = '<doc op="create">x</doc>|<doc op="create" title="t">y</doc>';
+    expect(compactDocumentText(s, [{ receipt: 'R' }])).toBe('<doc op="create">x</doc>|R');
+  });
+});
+
+describe('describeDocumentError', () => {
+  it('各类错误映射', () => {
+    expect(describeDocumentError(new Error('文档版本冲突，请重新读取文档后再编辑'))).toBe(
+      '版本冲突，请重新读取大纲后再改'
+    );
+    expect(describeDocumentError(new Error('目标段落不存在'))).toBe(
+      '目标段落不存在，请重新读取大纲'
+    );
+    expect(describeDocumentError(new Error('选区原文不匹配'))).toBe(
+      '缺少选区或选区已失效，请重新选择文字'
+    );
+    expect(describeDocumentError(new Error('会话不存在或无权访问'))).toBe('没有该文档的写入权限');
+    expect(describeDocumentError(new Error('boom'))).toBe('写入失败，请重试');
+    expect(describeDocumentError(undefined)).toBe('写入失败，请重试');
+  });
+
+  it('ZodError 返回字段列表', () => {
+    const schema = z.object({ block: z.number(), docId: z.string() });
+    const r = schema.safeParse({ block: 'x', docId: 1 });
+    expect(r.success).toBe(false);
+    if (!r.success) {
+      expect(describeDocumentError(r.error)).toBe('文档写入参数错误：block、docId');
+    }
+  });
+});
+
+describe('isDocumentTagEnabled', () => {
+  const old = process.env.DOCUMENT_WRITE_MODE;
+  afterEach(() => {
+    if (old === undefined) delete process.env.DOCUMENT_WRITE_MODE;
+    else process.env.DOCUMENT_WRITE_MODE = old;
+  });
+
+  it('默认启用，json 回滚', () => {
+    delete process.env.DOCUMENT_WRITE_MODE;
+    expect(isDocumentTagEnabled()).toBe(true);
+    process.env.DOCUMENT_WRITE_MODE = 'tag';
+    expect(isDocumentTagEnabled()).toBe(true);
+    process.env.DOCUMENT_WRITE_MODE = 'json';
+    expect(isDocumentTagEnabled()).toBe(false);
+  });
+});
