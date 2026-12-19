@@ -2,7 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   getDocumentTools,
   parseDocumentArguments,
-  runDocumentTool
+  runDocumentTool,
+  summarizeDocumentArgs
 } from '../../../../../core/workflow/dispatch/tools/documentEdit';
 import type { ChatDispatchProps } from '@fastgpt/global/core/workflow/runtime/type';
 
@@ -160,5 +161,25 @@ describe('parseDocumentArguments 容错', () => {
   });
   it('截断结构仍拒绝', () => {
     expect(() => parseDocumentArguments('{"markdown":"甲')).toThrow();
+  });
+});
+
+describe('模型侧 schema 与日志摘要', () => {
+  it('doc_edit 对模型暴露扁平 ops，不含 anyOf', () => {
+    const tool = getDocumentTools({}).find((t) => t.function.name === 'doc_edit');
+    const json = JSON.stringify(tool?.function.parameters);
+    expect(json).not.toContain('anyOf');
+    expect(json).toContain('"insert"');
+    expect(json).toContain('blockId');
+  });
+  it('参数摘要不含整篇正文', () => {
+    const s = summarizeDocumentArgs('doc_edit', {
+      docId: 'd',
+      expectedVersion: 2,
+      ops: [{ action: 'replace', blockId: 3, markdown: '很长的正文'.repeat(100) }]
+    });
+    expect(s).toContain('"action":"replace"');
+    expect(s).toContain('markdownLength');
+    expect(s).not.toContain('很长的正文');
   });
 });

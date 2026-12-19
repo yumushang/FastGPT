@@ -61,7 +61,8 @@ import {
   getDocumentTools,
   isDocumentToolName,
   parseDocumentArguments,
-  runDocumentTool
+  runDocumentTool,
+  summarizeDocumentArgs
 } from '../../tools/documentEdit';
 import { runAgentCall } from '../../../../ai/llm/agentCall';
 import type { ToolCallChildrenInteractive } from '@fastgpt/global/core/workflow/template/system/interactive/type';
@@ -193,11 +194,24 @@ const compactDocumentMessages = (
     if (message.role !== 'assistant' || !message.tool_calls) return message;
     return {
       ...message,
-      tool_calls: message.tool_calls.map((call) =>
-        summaries.has(call.id) && isDocumentToolName(call.function.name)
-          ? { ...call, function: { ...call.function, arguments: '{}' } }
-          : call
-      )
+      tool_calls: message.tool_calls.map((call) => {
+        if (!summaries.has(call.id) || !isDocumentToolName(call.function.name)) return call;
+        // 历史只留紧凑引用（docId/版本/动作/块ID/长度），正文不落库；模型可按需 doc_read。
+        try {
+          return {
+            ...call,
+            function: {
+              ...call.function,
+              arguments: summarizeDocumentArgs(
+                call.function.name,
+                parseDocumentArguments(call.function.arguments)
+              )
+            }
+          };
+        } catch {
+          return { ...call, function: { ...call.function, arguments: '{}' } };
+        }
+      })
     };
   });
 };
@@ -715,6 +729,20 @@ export const runToolCall = async (
             args = undefined;
           }
           const draft = await drafts?.finish(call.id, name);
+          // 日志卡片显示参数摘要（标题/动作/块ID/长度），不写入整篇正文。
+          if (args && typeof args === 'object' && !Array.isArray(args))
+            workflowProps.workflowStreamResponse?.({
+              id: call.id,
+              event: SseResponseEventEnum.toolParams,
+              data: {
+                tool: {
+                  id: call.id,
+                  toolName: '',
+                  toolAvatar: '',
+                  params: summarizeDocumentArgs(name, args)
+                }
+              }
+            });
           const response =
             args && typeof args === 'object' && !Array.isArray(args)
               ? await runDocumentTool({

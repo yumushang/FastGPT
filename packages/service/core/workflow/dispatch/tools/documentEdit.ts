@@ -29,6 +29,64 @@ const schemas = {
   doc_rewrite_selection: z.strictObject({ markdown })
 };
 
+// 模型侧 doc_edit 用扁平 schema：anyOf 判别联合常被弱模型漏填 action/blockId。
+// 服务端仍用上面的严格 schema 逐项校验。
+const llmSchemas = {
+  ...schemas,
+  doc_edit: z.strictObject({
+    docId,
+    expectedVersion: z.number().int().positive(),
+    ops: z
+      .array(
+        z.strictObject({
+          action: z.enum(['insert', 'replace', 'delete', 'replace_text']),
+          blockId: z.number().int().nonnegative(),
+          markdown: z.string().optional(),
+          oldContent: z.string().optional(),
+          newContent: z.string().optional()
+        })
+      )
+      .min(1)
+      .max(100)
+  })
+};
+
+const actionHint =
+  'ops 每项需含 action（insert/replace/delete/replace_text）与 blockId（insert 的 0 表示开头）；replace/insert 需 markdown，replace_text 需 oldContent、newContent。';
+
+export function documentArgError(error: z.ZodError): string {
+  const paths = error.issues.map((i) => i.path.join('.'));
+  if (paths.some((p) => p.startsWith('ops')))
+    return `参数错误：${actionHint}（字段：${paths.join(', ')}）`;
+  return `参数错误：${paths.join(', ')}`;
+}
+
+export function summarizeDocumentArgs(name: string, args: unknown): string {
+  try {
+    const a = args as Record<string, any>;
+    const len = (s: unknown) => (typeof s === 'string' ? s.length : 0);
+    if (name === 'doc_create')
+      return JSON.stringify({ title: a.title, markdownLength: len(a.markdown) });
+    if (name === 'doc_edit')
+      return JSON.stringify({
+        docId: a.docId,
+        expectedVersion: a.expectedVersion,
+        ops: Array.isArray(a.ops)
+          ? a.ops.map((op: any) => ({
+              action: op?.action,
+              blockId: op?.blockId,
+              markdownLength: len(op?.markdown)
+            }))
+          : []
+      });
+    if (name === 'doc_rewrite_selection')
+      return JSON.stringify({ markdownLength: len(a.markdown) });
+    return JSON.stringify({ docId: a.docId, blockId: a.blockId, offset: a.offset, limit: a.limit });
+  } catch {
+    return '{}';
+  }
+}
+
 type ToolName = keyof typeof schemas;
 export const isDocumentToolName = (name?: string): name is ToolName =>
   !!name && Object.prototype.hasOwnProperty.call(schemas, name);
@@ -51,7 +109,7 @@ export function getDocumentTools(context: {
     ? ['doc_outline', 'doc_read', 'doc_rewrite_selection']
     : ['doc_create', 'doc_outline', 'doc_read', 'doc_edit'];
   return names.map((name) => {
-    const parameters = z.toJSONSchema(schemas[name], { target: 'draft-7' });
+    const parameters = z.toJSONSchema(llmSchemas[name], { target: 'draft-7' });
     delete parameters.$schema;
     return { type: 'function', function: { name, description: descriptions[name], parameters } };
   });
@@ -174,8 +232,7 @@ export async function runDocumentTool({
       });
     }
   } catch (error) {
-    if (error instanceof z.ZodError)
-      return `参数错误：${error.issues.map((i) => i.path.join('.')).join(', ')}`;
+    if (error instanceof z.ZodError) return documentArgError(error);
     return '报告操作失败，请核实会话、版本、段落或内容长度，重新读取大纲后再操作。';
   }
   onSaved?.();
