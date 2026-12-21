@@ -35,7 +35,7 @@ describe('documentAnnotationsSchema', () => {
     ).toBe(false);
   });
 
-  it('拒绝重复的 id/order/blockId', () => {
+  it('拒绝重复的 id/order，允许同块多条批注', () => {
     expect(
       documentAnnotationsSchema.safeParse([
         annotation({ id: 'a1', order: 1, blockId: 1 }),
@@ -53,7 +53,7 @@ describe('documentAnnotationsSchema', () => {
         annotation({ id: 'a1', order: 1, blockId: 1 }),
         annotation({ id: 'a2', order: 2, blockId: 1 })
       ]).success
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it('限制条数、意见合计与原文合计上限', () => {

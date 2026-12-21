@@ -632,7 +632,7 @@ describe('documentTagSystemPrompt', () => {
     expect(prompt).toContain('先按 order 逐条处理批注');
     expect(prompt).toContain('按 order 逐条处理批注');
     expect(prompt).toContain('未提及的段落不要改动');
-    expect(prompt).toContain('不新建报告');
+    expect(prompt).toContain('用户要求时可用 create');
     expect(prompt).toContain('不使用 rewrite_selection');
     expect(prompt).toContain('标签可省略 version');
     expect(prompt).not.toContain('【选区上下文】');

@@ -801,11 +801,7 @@ export const runToolCall = async (
         if (attrs?.op === 'create') {
           // 批注模式禁止新建报告，且预检失败时不发预览
           const prepared = tagPrepared.get(event.index);
-          if (
-            workflowProps.documentContext?.annotations?.length ||
-            (prepared && 'error' in prepared)
-          )
-            continue;
+          if (prepared && 'error' in prepared) continue;
           emitTagDraft(
             event.index,
             'create',

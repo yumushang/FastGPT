@@ -553,10 +553,9 @@ describe('document tag stream', () => {
       }
     });
 
-    it('仍拒绝 create、rewrite_selection 与其他文档，且不发预览', async () => {
+    it('仍拒绝 rewrite_selection 与其他文档，且不发预览', async () => {
       db.getFullDocument.mockResolvedValue(fullDoc());
       const cases: [string, string][] = [
-        ['<doc op="create" title="新报告">正文</doc>', '按批注修改时不能新建报告'],
         ['<doc op="rewrite_selection">改写</doc>', '按批注修改时不支持选区改写'],
         ['<doc op="replace" block="5" doc="B">改</doc>', '按批注修改时只能修改当前报告']
       ];
@@ -624,6 +623,28 @@ describe('document tag stream', () => {
       );
     });
 
+    it('批注模式允许按用户要求 create 新建报告并发出预览', async () => {
+      db.createDocument.mockResolvedValue({
+        docId: 'NEW',
+        title: '新报告',
+        version: 1,
+        baseVersion: 0,
+        changes: []
+      });
+      await run(['<doc op="create" title="新报告">正文</doc>'], ctx);
+      expect(events(SseResponseEventEnum.documentUpdate)[0].data).toMatchObject({
+        docId: 'NEW',
+        version: 1
+      });
+      expect(db.createDocument).toHaveBeenCalled();
+      expect(events(SseResponseEventEnum.documentDraft)[0].data).toMatchObject({
+        action: 'create',
+        title: '新报告',
+        text: '正文'
+      });
+      expect(answerText()).not.toContain('按批注修改时不能新建报告');
+    });
+
     it('review=on 时批注门控同样生效但走修订建议', async () => {
       vi.stubEnv('DOCUMENT_TAG_REVIEW', 'on');
       db.getFullDocument.mockResolvedValue(fullDoc());
@@ -633,9 +654,9 @@ describe('document tag stream', () => {
         version: opts.expectedVersion,
         changes: [{ action: 'replace', block: { blockId: 5, type: 'paragraph', markdown: '新' } }]
       }));
-      await run(['<doc op="create" title="新报告">正文</doc>'], ctx);
+      await run(['<doc op="rewrite_selection">改写</doc>'], ctx);
       expect(events(SseResponseEventEnum.documentProposal)).toHaveLength(0);
-      expect(answerText()).toContain('按批注修改时不能新建报告');
+      expect(answerText()).toContain('按批注修改时不支持选区改写');
       emit.mockClear();
       await run(['<doc op="replace" block="3">改未批注段</doc>'], ctx);
       expect(events(SseResponseEventEnum.documentProposal)).toHaveLength(1);

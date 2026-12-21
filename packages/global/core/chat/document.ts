@@ -27,7 +27,7 @@ export const ANNOTATION_MAX_COUNT = 50;
 export const ANNOTATION_NOTE_MAX_TOTAL = 20000;
 export const ANNOTATION_ANCHOR_MAX_TOTAL = 100000;
 
-/** 批注数组：条数/长度上限，id、order、blockId 不可重复 */
+/** 批注数组：条数/长度上限，id、order 不可重复；同一块允许多条批注 */
 export const documentAnnotationsSchema = z
   .array(documentAnnotationSchema)
   .min(1)
@@ -35,7 +35,6 @@ export const documentAnnotationsSchema = z
   .superRefine((list, ctx) => {
     const ids = new Set<string>();
     const orders = new Set<number>();
-    const blockIds = new Set<number>();
     let noteLength = 0;
     let anchorLength = 0;
     list.forEach((annotation, index) => {
@@ -45,13 +44,6 @@ export const documentAnnotationsSchema = z
       if (orders.has(annotation.order))
         ctx.addIssue({ code: 'custom', path: [index, 'order'], message: '批注 order 重复' });
       orders.add(annotation.order);
-      if (blockIds.has(annotation.blockId))
-        ctx.addIssue({
-          code: 'custom',
-          path: [index, 'blockId'],
-          message: '批注 blockId 重复'
-        });
-      blockIds.add(annotation.blockId);
       noteLength += annotation.note.length;
       anchorLength += annotation.anchorText.length;
     });

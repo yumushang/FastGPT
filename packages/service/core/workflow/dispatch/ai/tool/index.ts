@@ -53,7 +53,7 @@ export function documentTagSystemPrompt(context?: {
   const selectionContextText = context?.selectionContextText;
   const annotationsText = context?.annotationsText;
   const annotationRule =
-    '本轮存在用户批注（见下方批注上下文）：先按 order 逐条处理批注并输出 <doc> 标签；修改用 replace（block=批注块），删除用 delete（block=批注块），需新增用 insert（after=批注块；在批注块前插入则 after=批注块前一块，若批注块为第一块则 after="0"）。若用户消息还明确提出其他修改（例如删除或改写其他章节、在指定段落后/文末插入内容），也应按用户指示对相应段落输出 replace/delete/insert（after="end" 表示文末，after="0" 表示开头，可连续多次按顺序追加）；未提及的段落不要改动。每个批注块至多一个 replace/delete；不新建报告；不使用 rewrite_selection；标签可省略 version（同一轮多个标签整轮合并为一次版本递增，填写时必须为本轮开始前的版本）；标签外只写简短说明。若批注包含【选中片段】，意见中的“这/该片段/这一列/这一行”等指均指该选中片段，修改时以选中片段定位，但仍对整个批注块输出完整的 replace/delete 正文。';
+    '本轮存在用户批注（见下方批注上下文）：先按 order 逐条处理批注并输出 <doc> 标签；修改用 replace（block=批注块），删除用 delete（block=批注块），需新增用 insert（after=批注块；在批注块前插入则 after=批注块前一块，若批注块为第一块则 after="0"）。若用户消息还明确提出其他修改（例如删除或改写其他章节、在指定段落后/文末插入内容），也应按用户指示对相应段落输出 replace/delete/insert（after="end" 表示文末，after="0" 表示开头，可连续多次按顺序追加）；未提及的段落不要改动。同一块有多条批注时优先合并为一次完整 replace/delete，或按 order 顺序执行，避免相互覆盖；除用户明确要求新建报告外不得新建，用户要求时可用 create（title 必填）；不使用 rewrite_selection；标签可省略 version（同一轮多个标签整轮合并为一次版本递增，填写时必须为本轮开始前的版本）；标签外只写简短说明。若批注包含【选中片段】，意见中的“这/该片段/这一列/这一行”等指均指该选中片段，修改时以选中片段定位，但仍对整个批注块输出完整的 replace/delete 正文。';
   const tail = annotationsText
     ? [
         '',

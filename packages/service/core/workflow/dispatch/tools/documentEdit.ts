@@ -276,7 +276,7 @@ export type DocumentTagResult =
 const fail = (error: string): { ok: false; error: string } => ({ ok: false, error });
 
 /** 批注模式基础约束：
- * - 禁止 create / rewrite_selection / 修改其他文档；
+ * - 禁止 rewrite_selection / 修改其他文档；create 仅在用户明确要求新建时由提示词约束；
  * - replace/delete/insert 可作用于任意既有段落（用户可能在批注之外另行要求增删改章节）；
  *   是否改动未提及段落由提示词约束，不再按批注块硬拦截。
  * 非批注模式（annotations 为空）直接放行。
@@ -293,7 +293,7 @@ export function annotationGateError({
 }): string | undefined {
   if (!annotations?.length) return undefined;
   const op = attrs.op;
-  if (op === 'create') return '按批注修改时不能新建报告';
+  if (op === 'create') return undefined;
   if (op === 'rewrite_selection') return '按批注修改时不支持选区改写';
   if (attrs.doc !== undefined && attrs.doc !== contextDocId) return '按批注修改时只能修改当前报告';
   if (op !== 'replace' && op !== 'insert' && op !== 'delete') return '未知的文档操作';
