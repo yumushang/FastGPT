@@ -629,9 +629,9 @@ describe('documentTagSystemPrompt', () => {
     expect(prompt).toContain('[2] blockId=30');
     expect(prompt).toContain('原文：原始段落');
     expect(prompt).toContain('意见：补充数据依据');
-    expect(prompt).toContain('仅批注以下段落');
-    expect(prompt).toContain('逐条按批注处理');
-    expect(prompt).toContain('不得修改未批注的段落');
+    expect(prompt).toContain('先按 order 逐条处理批注');
+    expect(prompt).toContain('按 order 逐条处理批注');
+    expect(prompt).toContain('未提及的段落不要改动');
     expect(prompt).toContain('不新建报告');
     expect(prompt).toContain('不使用 rewrite_selection');
     expect(prompt).toContain('标签可省略 version');

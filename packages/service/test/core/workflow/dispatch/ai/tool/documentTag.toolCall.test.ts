@@ -539,7 +539,10 @@ describe('document tag stream', () => {
         ['<doc op="delete" block="5"></doc>'],
         ['<doc op="insert" after="5">段后插入</doc>'],
         ['<doc op="insert" after="3">段前插入</doc>'],
-        ['<doc op="insert" after="end">文末插入</doc>']
+        ['<doc op="insert" after="end">文末插入</doc>'],
+        ['<doc op="replace" block="3">改未批注段</doc>'],
+        ['<doc op="delete" block="3"></doc>'],
+        ['<doc op="insert" after="0">开头插入</doc>']
       ]) {
         emit.mockClear();
         db.editDocument.mockClear();
@@ -550,14 +553,11 @@ describe('document tag stream', () => {
       }
     });
 
-    it('拒绝非批注块、create、rewrite_selection、非法 insert 与其他文档，且不发预览', async () => {
+    it('仍拒绝 create、rewrite_selection 与其他文档，且不发预览', async () => {
       db.getFullDocument.mockResolvedValue(fullDoc());
       const cases: [string, string][] = [
-        ['<doc op="replace" block="3">改未批注段</doc>', '仅允许修改批注涉及的段落'],
-        ['<doc op="delete" block="3"></doc>', '仅允许修改批注涉及的段落'],
         ['<doc op="create" title="新报告">正文</doc>', '按批注修改时不能新建报告'],
         ['<doc op="rewrite_selection">改写</doc>', '按批注修改时不支持选区改写'],
-        ['<doc op="insert" after="0">开头插入</doc>', '仅允许在批注段落附近插入'],
         ['<doc op="replace" block="5" doc="B">改</doc>', '按批注修改时只能修改当前报告']
       ];
       for (const [tag, error] of cases) {
@@ -633,9 +633,12 @@ describe('document tag stream', () => {
         version: opts.expectedVersion,
         changes: [{ action: 'replace', block: { blockId: 5, type: 'paragraph', markdown: '新' } }]
       }));
-      await run(['<doc op="replace" block="3">改未批注段</doc>'], ctx);
+      await run(['<doc op="create" title="新报告">正文</doc>'], ctx);
       expect(events(SseResponseEventEnum.documentProposal)).toHaveLength(0);
-      expect(answerText()).toContain('仅允许修改批注涉及的段落');
+      expect(answerText()).toContain('按批注修改时不能新建报告');
+      emit.mockClear();
+      await run(['<doc op="replace" block="3">改未批注段</doc>'], ctx);
+      expect(events(SseResponseEventEnum.documentProposal)).toHaveLength(1);
       emit.mockClear();
       await run(['<doc op="replace" block="5">改批注段</doc>'], ctx);
       expect(events(SseResponseEventEnum.documentProposal)).toHaveLength(1);

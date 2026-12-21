@@ -832,13 +832,10 @@ describe('批注门控（executeDocumentTag / prepareDocumentTagProposal 共用�
 
   beforeEach(() => vi.resetAllMocks());
 
-  it('executeDocumentTag：拒绝 create/rewrite_selection/非批注块/非法 insert/其他文档', async () => {
+  it('executeDocumentTag：批注模式禁 create/rewrite/其他文档，允许修改其他段落与任意位置插入', async () => {
     db.getDocument.mockResolvedValue(baseline);
     expect((await exec({ op: 'create', title: 'T' }, 'x')).error).toBe('按批注修改时不能新建报告');
     expect((await exec({ op: 'rewrite_selection' }, 'x')).error).toBe('按批注修改时不支持选区改写');
-    expect((await exec({ op: 'replace', block: 3 }, 'x')).error).toBe('仅允许修改批注涉及的段落');
-    expect((await exec({ op: 'delete', block: 3 }, '')).error).toBe('仅允许修改批注涉及的段落');
-    expect((await exec({ op: 'insert', after: 3 }, 'x')).error).toBe('仅允许在批注段落附近插入');
     expect((await exec({ op: 'replace', block: 5, doc: 'B' }, 'x')).error).toBe(
       '按批注修改时只能修改当前报告'
     );
@@ -846,10 +843,14 @@ describe('批注门控（executeDocumentTag / prepareDocumentTagProposal 共用�
     expect(db.editDocument).not.toHaveBeenCalled();
 
     db.editDocument.mockResolvedValue({ ...meta, version: 3, baseVersion: 2, changes: [] });
+    // 用户可在批注之外要求删除/改写其他章节或在任意位置插入
     expect((await exec({ op: 'replace', block: 5 }, '新内容')).ok).toBe(true);
+    expect((await exec({ op: 'replace', block: 3 }, '未批注段改写')).ok).toBe(true);
+    expect((await exec({ op: 'delete', block: 3 }, '')).ok).toBe(true);
     expect((await exec({ op: 'insert', after: 8 }, '段前')).ok).toBe(true);
     expect((await exec({ op: 'insert', after: 5 }, '段后')).ok).toBe(true);
-    expect(db.editDocument).toHaveBeenCalledTimes(3);
+    expect((await exec({ op: 'insert', after: 0 }, '开头')).ok).toBe(true);
+    expect(db.editDocument).toHaveBeenCalledTimes(6);
 
     // 文末追加不修改既有段落：最后一块未批注也允许 insert after=end（含连续追加）
     db.editDocument.mockClear();
@@ -866,22 +867,19 @@ describe('批注门控（executeDocumentTag / prepareDocumentTagProposal 共用�
     expect(db.editDocument).toHaveBeenCalledTimes(2);
   });
 
-  it('prepareDocumentTagProposal：同一套批注门控', async () => {
+  it('prepareDocumentTagProposal：同一套批注门控，允许未批注段落与任意位置插入', async () => {
     expect((await prepare({ op: 'create', title: 'T' }, 'x')).error).toBe(
       '按批注修改时不能新建报告'
     );
     expect((await prepare({ op: 'rewrite_selection' }, 'x')).error).toBe(
       '按批注修改时不支持选区改写'
     );
-    expect((await prepare({ op: 'replace', block: 3 }, 'x')).error).toBe(
-      '仅允许修改批注涉及的段落'
-    );
-    expect((await prepare({ op: 'insert', after: 3 }, 'x')).error).toBe('仅允许在批注段落附近插入');
     expect((await prepare({ op: 'replace', block: 5, doc: 'B' }, 'x')).error).toBe(
       '按批注修改时只能修改当前报告'
     );
-    const ok = await prepare({ op: 'replace', block: 5 }, '新内容');
-    expect(ok.ok).toBe(true);
+    expect((await prepare({ op: 'replace', block: 5 }, '新内容')).ok).toBe(true);
+    expect((await prepare({ op: 'replace', block: 3 }, '未批注改写')).ok).toBe(true);
+    expect((await prepare({ op: 'insert', after: 3 }, '任意位置插入')).ok).toBe(true);
     expect(db.editDocument).not.toHaveBeenCalled();
   });
 });

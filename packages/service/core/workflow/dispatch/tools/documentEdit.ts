@@ -275,19 +275,16 @@ export type DocumentTagResult =
 
 const fail = (error: string): { ok: false; error: string } => ({ ok: false, error });
 
-/**
- * 批注模式门控（openTag 预检与 closeTag 执行共用）：返回中文错误文案，通过返回 undefined。
- * - 禁止 create / rewrite_selection / 修改目标文档
- * - replace/delete 的目标块必须在批注块集合内
- * - insert 的 after 必须是批注块、某个批注块的前一块（批注块为第一块时为 0），
- *   或 after='end' 且最后一块是批注块
+/** 批注模式基础约束：
+ * - 禁止 create / rewrite_selection / 修改其他文档；
+ * - replace/delete/insert 可作用于任意既有段落（用户可能在批注之外另行要求增删改章节）；
+ *   是否改动未提及段落由提示词约束，不再按批注块硬拦截。
  * 非批注模式（annotations 为空）直接放行。
  */
 export function annotationGateError({
   annotations,
   contextDocId,
-  attrs,
-  snapshot
+  attrs
 }: {
   annotations?: DocumentAnnotation[];
   contextDocId?: string;
@@ -300,28 +297,7 @@ export function annotationGateError({
   if (op === 'rewrite_selection') return '按批注修改时不支持选区改写';
   if (attrs.doc !== undefined && attrs.doc !== contextDocId) return '按批注修改时只能修改当前报告';
   if (op !== 'replace' && op !== 'insert' && op !== 'delete') return '未知的文档操作';
-  const annotated = new Set(annotations.map((item) => item.blockId));
-  if (op === 'replace' || op === 'delete') {
-    const blockId = Number(attrs.block);
-    if (!Number.isSafeInteger(blockId) || !annotated.has(blockId))
-      return '仅允许修改批注涉及的段落';
-    return undefined;
-  }
-  // insert：文末追加属于纯新增，不修改既有段落，批注同时要求追加/扩写内容时允许；
-  // 其余锚点限制在批注块、批注块前一块（首块为 0）。
-  const blocks = snapshot?.blocks ?? [];
-  if (attrs.after === 'end') return undefined;
-  const after = Number(attrs.after);
-  if (!Number.isSafeInteger(after) || after < 0) return '仅允许在批注段落附近插入';
-  if (after === 0) {
-    const first = blocks[0]?.blockId;
-    return first !== undefined && annotated.has(first) ? undefined : '仅允许在批注段落附近插入';
-  }
-  if (annotated.has(after)) return undefined;
-  const index = blocks.findIndex((block) => block.blockId === after);
-  if (index < 0) return '仅允许在批注段落附近插入';
-  const next = blocks[index + 1];
-  return next && annotated.has(next.blockId) ? undefined : '仅允许在批注段落附近插入';
+  return undefined;
 }
 
 // 执行回复中 <doc> 标签对应的写入；与 runDocumentTool 共用同一套写入函数、门控与幂等。
