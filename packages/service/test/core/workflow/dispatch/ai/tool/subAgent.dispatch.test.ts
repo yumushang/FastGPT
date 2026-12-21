@@ -61,7 +61,10 @@ vi.mock('@fastgpt/service/core/chat/document/controller', () => ({
   }))
 }));
 
-import { dispatchRunTools } from '@fastgpt/service/core/workflow/dispatch/ai/tool/index';
+import {
+  dispatchRunTools,
+  documentTagSystemPrompt
+} from '@fastgpt/service/core/workflow/dispatch/ai/tool/index';
 import { SubAgentNode } from '@fastgpt/global/core/workflow/template/system/subAgent';
 import { getToolConfigStatus } from '@fastgpt/global/core/app/formEdit/utils';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -588,5 +591,67 @@ describe('dispatchRunTools read_skill catalog mode', () => {
     );
     expect(captured[0].skillNodes.map((t: any) => t.nodeId)).toEqual(['sk1']);
     expect(captured[0].toolNodes).toEqual([]);
+  });
+});
+
+describe('documentTagSystemPrompt', () => {
+  const annotationsText =
+    '[1] blockId=25\n原文：原始段落\n意见：补充数据依据\n\n[2] blockId=30\n原文：另一段\n意见：精简表述';
+
+  it('review 关闭（默认）：提示直接写入报告，不含修订建议文案', () => {
+    vi.unstubAllEnvs();
+    const prompt = documentTagSystemPrompt();
+    expect(prompt).toContain('直接写入报告');
+    expect(prompt).not.toContain('生成建议');
+    expect(prompt).not.toContain('待用户接受');
+    expect(prompt).not.toContain('应用');
+  });
+
+  it('review 开启：保留修订建议文案', () => {
+    vi.stubEnv('DOCUMENT_TAG_REVIEW', 'on');
+    try {
+      const prompt = documentTagSystemPrompt();
+      expect(prompt).toContain('修订建议');
+      expect(prompt).toContain('需用户逐条接受');
+      expect(prompt).toContain('生成修订建议');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('批注模式：含批注序号/原文/意见与仅批注意规则，且优先于选区文案', () => {
+    vi.unstubAllEnvs();
+    const prompt = documentTagSystemPrompt({
+      annotationsText,
+      selectionContextText: '选区内容'
+    });
+    expect(prompt).toContain('[1] blockId=25');
+    expect(prompt).toContain('[2] blockId=30');
+    expect(prompt).toContain('原文：原始段落');
+    expect(prompt).toContain('意见：补充数据依据');
+    expect(prompt).toContain('仅批注以下段落');
+    expect(prompt).toContain('逐条按批注处理');
+    expect(prompt).toContain('不得修改未批注的段落');
+    expect(prompt).toContain('不新建报告');
+    expect(prompt).toContain('不使用 rewrite_selection');
+    expect(prompt).toContain('标签可省略 version');
+    expect(prompt).not.toContain('【选区上下文】');
+    expect(prompt).not.toContain('选区内容');
+    expect(prompt).not.toContain('生成建议');
+    expect(prompt).not.toContain('待用户接受');
+  });
+
+  it('review 开启时批注模式仍保留修订建议文案且附批注上下文', () => {
+    vi.stubEnv('DOCUMENT_TAG_REVIEW', 'on');
+    try {
+      const prompt = documentTagSystemPrompt({ annotationsText });
+      expect(prompt).toContain('修订建议');
+      expect(prompt).toContain('需用户逐条接受');
+      expect(prompt).toContain('[1] blockId=25');
+      expect(prompt).toContain('不使用 rewrite_selection');
+      expect(prompt).not.toContain('<doc op="rewrite_selection">');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

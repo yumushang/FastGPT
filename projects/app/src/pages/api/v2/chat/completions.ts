@@ -1,6 +1,9 @@
-import { documentSelectionSchema } from '@fastgpt/global/core/chat/document';
+import { documentTargetSchema } from '@fastgpt/global/core/chat/document';
 import { getDocument } from '@fastgpt/service/core/chat/document/controller';
-import { resolveSelection } from '@fastgpt/service/core/chat/document/selection';
+import {
+  resolveAnnotations,
+  resolveSelection
+} from '@fastgpt/service/core/chat/document/selection';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { authApp } from '@fastgpt/service/support/permission/app/auth';
 import { authCert, clearCookie } from '@fastgpt/service/support/permission/auth/common';
@@ -107,19 +110,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const documentContext: import('@fastgpt/global/core/workflow/runtime/type').ChatDispatchProps['documentContext'] =
     metadata?.document?.enabled === true && stream && detail && chatId
       ? z
-          .union([
-            z.strictObject({ enabled: z.literal(true) }),
-            z.strictObject({
-              enabled: z.literal(true),
-              docId: z.string().regex(/^[\w-]{1,128}$/),
-              version: z.number().int().positive(),
-              selection: documentSelectionSchema.optional()
-            })
-          ])
+          .union([z.strictObject({ enabled: z.literal(true) }), documentTargetSchema])
           .parse(metadata.document)
       : undefined;
   if (metadata?.document?.selection !== undefined && !documentContext)
     throw new Error('选区需要有效的流式文档会话');
+  if (metadata?.document?.annotations !== undefined && !documentContext)
+    throw new Error('批注需要有效的流式文档会话');
   if (documentContext && metadata) {
     metadata = { ...metadata };
     delete metadata.document;
@@ -222,6 +219,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const scope = { teamId: String(teamId), appId: String(app._id), chatId, uid: String(tmbId) };
       const snapshot = await getDocument(scope, documentContext.docId);
       resolveSelection(snapshot, documentContext);
+    }
+    if (documentContext?.annotations) {
+      if (!documentContext.docId || !chatId || customUid || authType !== AuthUserTypeEnum.token)
+        throw new Error('批注需要本人登录会话');
+      const scope = { teamId: String(teamId), appId: String(app._id), chatId, uid: String(tmbId) };
+      const snapshot = await getDocument(scope, documentContext.docId);
+      resolveAnnotations(snapshot, documentContext);
     }
 
     pushTrack.teamChatQPM({ teamId });

@@ -14,6 +14,8 @@ import type {
 } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import { type RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import type { ChatNodeUsageType } from '@fastgpt/global/support/wallet/bill/type';
+import type { DocOp } from '@fastgpt/global/common/string/markdownBlocks';
+import type { DocumentSelection } from '@fastgpt/global/core/chat/document';
 import z from 'zod';
 
 export type WorkflowDebugResponse = {
@@ -59,6 +61,21 @@ export type DocumentDraftPayload = { draftId: string; seq: number } & (
       opIndex: number;
     }
 );
+
+export type DocumentProposalPayload = {
+  proposalSetId: string;
+  proposalId: string;
+  draftId: string;
+  docId: string;
+  title: string;
+  baseVersion: number;
+  order: number;
+  action: string;
+  ops: DocOp[];
+  before: { blockId: number; type: string; markdown: string }[];
+  after: { type: string; markdown: string }[];
+  selection: DocumentSelection | null;
+};
 
 export type DocumentUpdatePayload = {
   draftId?: string;

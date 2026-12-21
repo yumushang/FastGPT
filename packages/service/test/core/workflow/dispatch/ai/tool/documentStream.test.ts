@@ -6,6 +6,7 @@ import {
   compactDocumentText,
   describeDocumentError,
   isDocumentTagEnabled,
+  isDocumentTagReviewEnabled,
   UNCLOSED_DOCUMENT_NOTICE,
   DEFAULT_DOCUMENT_FAILED_NOTICE,
   type DocStreamEvent
@@ -295,5 +296,20 @@ describe('isDocumentTagEnabled', () => {
     expect(isDocumentTagEnabled()).toBe(true);
     process.env.DOCUMENT_WRITE_MODE = 'json';
     expect(isDocumentTagEnabled()).toBe(false);
+  });
+});
+
+describe('isDocumentTagReviewEnabled', () => {
+  afterEach(() => {
+    delete process.env.DOCUMENT_TAG_REVIEW;
+  });
+
+  it('默认关闭直写，仅 on 启用修订建议', () => {
+    delete process.env.DOCUMENT_TAG_REVIEW;
+    expect(isDocumentTagReviewEnabled()).toBe(false);
+    process.env.DOCUMENT_TAG_REVIEW = 'off';
+    expect(isDocumentTagReviewEnabled()).toBe(false);
+    process.env.DOCUMENT_TAG_REVIEW = 'on';
+    expect(isDocumentTagReviewEnabled()).toBe(true);
   });
 });

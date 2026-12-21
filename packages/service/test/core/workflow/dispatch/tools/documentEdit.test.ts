@@ -4,7 +4,8 @@ import {
   parseDocumentArguments,
   runDocumentTool,
   summarizeDocumentArgs,
-  executeDocumentTag
+  executeDocumentTag,
+  prepareDocumentTagProposal
 } from '../../../../../core/workflow/dispatch/tools/documentEdit';
 import type { ChatDispatchProps } from '@fastgpt/global/core/workflow/runtime/type';
 
@@ -12,6 +13,7 @@ const db = vi.hoisted(() => ({
   createDocument: vi.fn(),
   editDocument: vi.fn(),
   getDocument: vi.fn(),
+  getFullDocument: vi.fn(),
   listDocuments: vi.fn()
 }));
 vi.mock('../../../../../core/chat/document/controller', () => db);
@@ -279,6 +281,39 @@ describe('executeDocumentTag：标签写入执行器', () => {
     );
   });
 
+  it('create 去掉正文开头字面量转义换行，不落成普通文本块', async () => {
+    db.createDocument.mockResolvedValue({ ...meta, version: 1, baseVersion: 0, changes: [] });
+    const res = await run({ op: 'create', title: '季度测试说明' }, '\\n# 季度测试说明\n\n正文');
+    expect(res.ok).toBe(true);
+    expect(db.createDocument).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ markdown: '# 季度测试说明\n\n正文' })
+    );
+    // 正常开头换行与缩进保持不变
+    db.createDocument.mockClear();
+    await run({ op: 'create', title: 'T' }, '\n- 一\n- 二');
+    expect(db.createDocument).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ markdown: '\n- 一\n- 二' })
+    );
+    // 正文中间的字面量转义换行还原为真实换行；代码块与行内代码里的字面量保留
+    db.createDocument.mockClear();
+    const escaped = '# 标题\\n\\n正文\\n\\n| A | B |\\n| --- | --- |\\n| 1 | 2 |';
+    await run({ op: 'create', title: 'T' }, escaped);
+    expect(db.createDocument).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        markdown: '# 标题\n\n正文\n\n| A | B |\n| --- | --- |\n| 1 | 2 |'
+      })
+    );
+    db.createDocument.mockClear();
+    await run({ op: 'create', title: 'T' }, '说明 `\\n`\n\n```\na\\nb\n```');
+    expect(db.createDocument).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ markdown: '说明 `\\n`\n\n```\na\\nb\n```' })
+    );
+  });
+
   it('replace/delete 读取最新版本并写入单条 op', async () => {
     db.getDocument.mockResolvedValue({ ...meta, blocks: [block] });
     db.editDocument.mockResolvedValue({ ...update(3), changes: [{ action: 'replace', block }] });
@@ -384,6 +419,13 @@ describe('executeDocumentTag：标签写入执行器', () => {
   });
 
   it('缺目标报告、选区模式禁止 create/replace、停止后不写', async () => {
+    const actualSelection = await vi.importActual<
+      typeof import('../../../../../core/chat/document/selection')
+    >('../../../../../core/chat/document/selection');
+    vi.doMock('../../../../../core/chat/document/selection', () => ({
+      ...actualSelection,
+      selectionOps: vi.fn()
+    }));
     expect(
       await run(
         { op: 'replace', block: 3 },
@@ -396,11 +438,34 @@ describe('executeDocumentTag：标签写入执行器', () => {
       error: '未指定目标报告，请先用 doc_outline 查看文档'
     });
     expect((await run({ op: 'create', title: 'T' }, 'x', selectedProps)).error).toBe(
-      '选区模式下仅允许改写选区'
+      '选区模式下不能新建报告'
     );
-    expect((await run({ op: 'replace', block: 3 }, 'x', selectedProps)).error).toBe(
-      '选区模式下仅允许改写选区'
+    db.getDocument.mockResolvedValue({ ...meta, blocks: [block] });
+    // 选区已对齐覆盖块 3：允许 delete/replace；范围外的块拒绝。
+    expect((await run({ op: 'replace', block: 2 }, 'x', selectedProps)).error).toContain(
+      '仅允许修改选中范围'
     );
+    db.editDocument.mockResolvedValue({
+      ...update(3),
+      changes: [{ action: 'delete', blockId: 3 }]
+    });
+    // 部分选区（仅覆盖块 3 的前 2 字）不允许整块删除；完整覆盖才允许。
+    expect((await run({ op: 'delete', block: 3 }, '', selectedProps)).ok).toBe(false);
+    const fullProps = {
+      ...selectedProps,
+      documentContext: {
+        ...(selectedProps as any).documentContext,
+        selection: {
+          startBlockId: 3,
+          endBlockId: 3,
+          startOffset: 0,
+          endOffset: block.markdown.length,
+          text: block.markdown
+        }
+      }
+    } as any;
+    expect((await run({ op: 'delete', block: 3 }, '', fullProps)).ok).toBe(true);
+    db.editDocument.mockClear();
     expect(db.createDocument).not.toHaveBeenCalled();
     expect((await run({ op: 'rewrite_selection' }, 'x')).error).toBe('缺少有效选区');
 
@@ -454,5 +519,369 @@ describe('getDocumentTools 标签模式', () => {
     const json = getDocumentTools(meta);
     expect(json.map((t) => t.function.name)).toContain('doc_edit');
     expect(json[1].function.description).not.toContain('<doc>');
+  });
+});
+
+describe('prepareDocumentTagProposal：修订建议构造（dry-run）', () => {
+  const baseline = {
+    docId: 'A',
+    title: '报告',
+    version: 2,
+    blocks: [
+      { blockId: 3, type: 'paragraph', markdown: '原文一' },
+      { blockId: 5, type: 'paragraph', markdown: '原文二' }
+    ],
+    blockSeq: 5
+  };
+  const prepare = (
+    attrs: Record<string, unknown>,
+    markdown = '正文',
+    extra: Record<string, unknown> = {}
+  ) =>
+    prepareDocumentTagProposal({
+      workflowProps: props,
+      attrs: attrs as any,
+      markdown,
+      requestId: '["turn1","doc:0"]',
+      defaultDocId: 'A',
+      baseline,
+      ...extra
+    });
+  const selection = {
+    startBlockId: 3,
+    endBlockId: 5,
+    startOffset: 0,
+    endOffset: 3,
+    text: '原文一\n\n原文二'
+  };
+  const selectedProps = {
+    ...props,
+    documentContext: { enabled: true, ...meta, selection }
+  } as unknown as ChatDispatchProps;
+
+  beforeEach(async () => {
+    vi.resetAllMocks();
+    // 还原真实 selectionOps（本文件前序用例用过 vi.doMock）
+    const actualSelection = await vi.importActual<
+      typeof import('../../../../../core/chat/document/selection')
+    >('../../../../../core/chat/document/selection');
+    vi.doMock('../../../../../core/chat/document/selection', () => actualSelection);
+  });
+
+  it('replace：单 op，before 为原块，after 为试算新块（支持多段），不写库', async () => {
+    const res = await prepare({ op: 'replace', block: 3, version: 2 }, '新内容');
+    expect(res).toEqual({
+      ok: true,
+      proposal: {
+        docId: 'A',
+        title: '报告',
+        baseVersion: 2,
+        action: 'replace',
+        ops: [{ action: 'replace', blockId: 3, markdown: '新内容' }],
+        before: [{ blockId: 3, type: 'paragraph', markdown: '原文一' }],
+        after: [{ type: 'paragraph', markdown: '新内容' }],
+        selection: null
+      },
+      receipt: '已生成替换第 3 段的修订建议（基于 v2，待用户接受）',
+      comment: '<!-- doc:proposal op=replace doc=A block=3 baseVersion=2 -->'
+    });
+    expect(db.getFullDocument).not.toHaveBeenCalled();
+    expect(db.editDocument).not.toHaveBeenCalled();
+
+    const multi = await prepare({ op: 'replace', block: 5 }, '新一\n\n新二');
+    expect(multi.ok && multi.proposal.after).toEqual([
+      { type: 'paragraph', markdown: '新一' },
+      { type: 'paragraph', markdown: '新二' }
+    ]);
+    expect(multi.ok && multi.proposal.ops).toEqual([
+      { action: 'replace', blockId: 5, markdown: '新一\n\n新二' }
+    ]);
+  });
+
+  it('delete：单 delete op，after 为空', async () => {
+    const res = await prepare({ op: 'delete', block: 5, doc: 'A' }, '');
+    expect(res).toEqual({
+      ok: true,
+      proposal: {
+        docId: 'A',
+        title: '报告',
+        baseVersion: 2,
+        action: 'delete',
+        ops: [{ action: 'delete', blockId: 5 }],
+        before: [{ blockId: 5, type: 'paragraph', markdown: '原文二' }],
+        after: [],
+        selection: null
+      },
+      receipt: '已生成删除第 5 段的修订建议（基于 v2，待用户接受）',
+      comment: '<!-- doc:proposal op=delete doc=A block=5 baseVersion=2 -->'
+    });
+  });
+
+  it('insert：after=end 解析最后块/0，after 为新增块，before 为空', async () => {
+    const end = await prepare({ op: 'insert', after: 'end' }, '追加');
+    expect(end).toMatchObject({
+      ok: true,
+      proposal: {
+        ops: [{ action: 'insert', blockId: 5, markdown: '追加' }],
+        before: [],
+        after: [{ type: 'paragraph', markdown: '追加' }],
+        selection: null
+      },
+      receipt: '已生成追加到文末的修订建议（基于 v2，待用户接受）',
+      comment: '<!-- doc:proposal op=insert doc=A block= baseVersion=2 -->'
+    });
+
+    const start = await prepare({ op: 'insert', after: 0 }, '开头');
+    expect(start).toMatchObject({
+      ok: true,
+      proposal: {
+        ops: [{ action: 'insert', blockId: 0, markdown: '开头' }],
+        before: [],
+        after: [{ type: 'paragraph', markdown: '开头' }]
+      },
+      receipt: '已生成在第 0 段后插入的修订建议（基于 v2，待用户接受）'
+    });
+
+    const afterBlock = await prepare({ op: 'insert', after: 3 }, '两段一\n\n两段二');
+    expect(afterBlock).toMatchObject({
+      ok: true,
+      proposal: {
+        ops: [{ action: 'insert', blockId: 3, markdown: '两段一\n\n两段二' }],
+        after: [
+          { type: 'paragraph', markdown: '两段一' },
+          { type: 'paragraph', markdown: '两段二' }
+        ]
+      }
+    });
+
+    const empty = await prepare({ op: 'insert', after: 0 }, '空文档', {
+      baseline: { ...baseline, blocks: [], blockSeq: 0 }
+    });
+    expect(empty.ok && empty.proposal.ops).toEqual([
+      { action: 'insert', blockId: 0, markdown: '空文档' }
+    ]);
+  });
+
+  it('rewrite_selection：跨段选区生成 replace+delete 多 ops 并携带 selection', async () => {
+    const res = await prepareDocumentTagProposal({
+      workflowProps: selectedProps,
+      attrs: { op: 'rewrite_selection' },
+      markdown: '改写一\n\n改写二',
+      requestId: '["turn1","doc:0"]',
+      defaultDocId: 'A',
+      baseline
+    });
+    expect(res).toEqual({
+      ok: true,
+      proposal: {
+        docId: 'A',
+        title: '报告',
+        baseVersion: 2,
+        action: 'rewrite_selection',
+        ops: [
+          { action: 'replace', blockId: 3, markdown: '改写一\n\n改写二' },
+          { action: 'delete', blockId: 5 }
+        ],
+        before: [
+          { blockId: 3, type: 'paragraph', markdown: '原文一' },
+          { blockId: 5, type: 'paragraph', markdown: '原文二' }
+        ],
+        after: [
+          { type: 'paragraph', markdown: '改写一' },
+          { type: 'paragraph', markdown: '改写二' }
+        ],
+        selection
+      },
+      receipt: '已生成改写选中段落的修订建议（基于 v2，待用户接受）',
+      comment: '<!-- doc:proposal op=rewrite_selection doc=A block=3 baseVersion=2 -->'
+    });
+    expect(db.getFullDocument).not.toHaveBeenCalled();
+    expect(db.editDocument).not.toHaveBeenCalled();
+  });
+
+  it('未传 baseline 时读取完整文档，失败复用中文错误文案', async () => {
+    db.getFullDocument.mockResolvedValue(baseline);
+    const res = await prepare({ op: 'replace', block: 3 }, '新内容', { baseline: undefined });
+    expect(res.ok).toBe(true);
+    expect(db.getFullDocument).toHaveBeenCalledWith(
+      { teamId: 'team', appId: 'app', chatId: 'chat', uid: 'user' },
+      'A'
+    );
+
+    db.getFullDocument.mockRejectedValue(new Error('会话不存在或无权访问'));
+    expect((await prepare({ op: 'delete', block: 3 }, '', { baseline: undefined })).error).toBe(
+      '没有该文档的写入权限'
+    );
+    expect((await prepare({ op: 'delete', block: 99 }, '')).error).toBe(
+      '目标段落不存在，请重新读取大纲'
+    );
+    expect((await prepare({ op: 'delete', block: 3, version: 1 }, '')).error).toBe(
+      '版本冲突，请重新读取大纲后再改'
+    );
+    expect((await prepare({ op: 'replace', block: 3 }, '   ')).error).toBe('替换内容为空');
+    expect(
+      (await prepare({ op: 'replace', block: 3 }, 'x', { defaultDocId: undefined })).error
+    ).toBe('未指定目标报告，请先用 doc_outline 查看文档');
+    expect((await prepare({ op: 'create', title: 'T' }, 'x')).error).toBe('新建报告不支持修订建议');
+    expect(
+      (
+        await prepare({ op: 'replace', block: 3 }, 'x', {
+          workflowProps: { ...props, checkIsStopping: () => true }
+        })
+      ).error
+    ).toBe('已停止写入');
+  });
+
+  it('选区门控复用 selectionCoversBlock：仅允许选区内完整段落', async () => {
+    const partial = {
+      startBlockId: 3,
+      endBlockId: 3,
+      startOffset: 0,
+      endOffset: 2,
+      text: '原文'
+    };
+    const partialProps = {
+      ...props,
+      documentContext: { enabled: true, ...meta, selection: partial }
+    } as unknown as ChatDispatchProps;
+    expect(
+      (
+        await prepareDocumentTagProposal({
+          workflowProps: partialProps,
+          attrs: { op: 'replace', block: 3 },
+          markdown: '新',
+          requestId: 'r',
+          defaultDocId: 'A',
+          baseline
+        })
+      ).error
+    ).toContain('仅允许修改选中范围');
+    expect(
+      (
+        await prepareDocumentTagProposal({
+          workflowProps: partialProps,
+          attrs: { op: 'replace', block: 5 },
+          markdown: '新',
+          requestId: 'r',
+          defaultDocId: 'A',
+          baseline
+        })
+      ).error
+    ).toContain('仅允许修改选中范围');
+    // 选区覆盖完整块 3 时可替换
+    const full = await prepareDocumentTagProposal({
+      workflowProps: selectedProps,
+      attrs: { op: 'replace', block: 3 },
+      markdown: '新',
+      requestId: 'r',
+      defaultDocId: 'A',
+      baseline
+    });
+    expect(full.ok).toBe(true);
+    // 缺少选区时 rewrite_selection 失败
+    const noSelection = await prepareDocumentTagProposal({
+      workflowProps: props,
+      attrs: { op: 'rewrite_selection' },
+      markdown: '新',
+      requestId: 'r',
+      defaultDocId: 'A',
+      baseline
+    });
+    expect(noSelection.error).toBe('缺少有效选区');
+  });
+});
+
+describe('批注门控（executeDocumentTag / prepareDocumentTagProposal 共用）', () => {
+  const annotations = [{ id: 'a1', blockId: 5, anchorText: '原文二', note: '补充数据', order: 1 }];
+  const annotationProps = {
+    ...props,
+    documentContext: { enabled: true, docId: 'A', version: 2, annotations }
+  } as unknown as ChatDispatchProps;
+  const baseline = {
+    docId: 'A',
+    title: '报告',
+    version: 2,
+    blocks: [
+      { blockId: 3, type: 'paragraph', markdown: '原文一' },
+      { blockId: 8, type: 'paragraph', markdown: '原文八' },
+      { blockId: 5, type: 'paragraph', markdown: '原文二' }
+    ],
+    blockSeq: 8
+  };
+  const exec = (
+    attrs: Record<string, unknown>,
+    markdown = '正文',
+    workflowProps = annotationProps
+  ) =>
+    executeDocumentTag({
+      workflowProps,
+      attrs: attrs as any,
+      markdown,
+      requestId: '["turn1","doc:0"]',
+      defaultDocId: 'A'
+    });
+  const prepare = (attrs: Record<string, unknown>, markdown = '正文') =>
+    prepareDocumentTagProposal({
+      workflowProps: annotationProps,
+      attrs: attrs as any,
+      markdown,
+      requestId: '["turn1","doc:0"]',
+      defaultDocId: 'A',
+      baseline
+    });
+
+  beforeEach(() => vi.resetAllMocks());
+
+  it('executeDocumentTag：拒绝 create/rewrite_selection/非批注块/非法 insert/其他文档', async () => {
+    db.getDocument.mockResolvedValue(baseline);
+    expect((await exec({ op: 'create', title: 'T' }, 'x')).error).toBe('按批注修改时不能新建报告');
+    expect((await exec({ op: 'rewrite_selection' }, 'x')).error).toBe('按批注修改时不支持选区改写');
+    expect((await exec({ op: 'replace', block: 3 }, 'x')).error).toBe('仅允许修改批注涉及的段落');
+    expect((await exec({ op: 'delete', block: 3 }, '')).error).toBe('仅允许修改批注涉及的段落');
+    expect((await exec({ op: 'insert', after: 3 }, 'x')).error).toBe('仅允许在批注段落附近插入');
+    expect((await exec({ op: 'replace', block: 5, doc: 'B' }, 'x')).error).toBe(
+      '按批注修改时只能修改当前报告'
+    );
+    expect(db.createDocument).not.toHaveBeenCalled();
+    expect(db.editDocument).not.toHaveBeenCalled();
+
+    db.editDocument.mockResolvedValue({ ...meta, version: 3, baseVersion: 2, changes: [] });
+    expect((await exec({ op: 'replace', block: 5 }, '新内容')).ok).toBe(true);
+    expect((await exec({ op: 'insert', after: 8 }, '段前')).ok).toBe(true);
+    expect((await exec({ op: 'insert', after: 5 }, '段后')).ok).toBe(true);
+    expect(db.editDocument).toHaveBeenCalledTimes(3);
+
+    // 文末追加不修改既有段落：最后一块未批注也允许 insert after=end（含连续追加）
+    db.editDocument.mockClear();
+    db.getDocument.mockResolvedValue({
+      ...baseline,
+      blocks: [
+        { blockId: 3, type: 'paragraph', markdown: '原文一' },
+        { blockId: 5, type: 'paragraph', markdown: '原文二' },
+        { blockId: 9, type: 'paragraph', markdown: '尾段' }
+      ]
+    });
+    expect((await exec({ op: 'insert', after: 'end' }, '追加一')).ok).toBe(true);
+    expect((await exec({ op: 'insert', after: 'end' }, '追加二')).ok).toBe(true);
+    expect(db.editDocument).toHaveBeenCalledTimes(2);
+  });
+
+  it('prepareDocumentTagProposal：同一套批注门控', async () => {
+    expect((await prepare({ op: 'create', title: 'T' }, 'x')).error).toBe(
+      '按批注修改时不能新建报告'
+    );
+    expect((await prepare({ op: 'rewrite_selection' }, 'x')).error).toBe(
+      '按批注修改时不支持选区改写'
+    );
+    expect((await prepare({ op: 'replace', block: 3 }, 'x')).error).toBe(
+      '仅允许修改批注涉及的段落'
+    );
+    expect((await prepare({ op: 'insert', after: 3 }, 'x')).error).toBe('仅允许在批注段落附近插入');
+    expect((await prepare({ op: 'replace', block: 5, doc: 'B' }, 'x')).error).toBe(
+      '按批注修改时只能修改当前报告'
+    );
+    const ok = await prepare({ op: 'replace', block: 5 }, '新内容');
+    expect(ok.ok).toBe(true);
+    expect(db.editDocument).not.toHaveBeenCalled();
   });
 });

@@ -5,8 +5,10 @@ import { MongoChat } from '../../../core/chat/chatSchema';
 import { MongoChatDocument } from '../../../core/chat/document/schema';
 import {
   createDocument,
+  dryRunDocumentEdit,
   editDocument,
   getDocument,
+  getFullDocument,
   listDocuments,
   type DocumentScope
 } from '../../../core/chat/document/controller';
@@ -153,6 +155,66 @@ describe('会话文档', () => {
     await MongoChat.updateOne({ appId: scope.appId }, { $set: { outLinkUid: 'external' } });
     await expect(createDocument(scope, draft)).rejects.toThrow();
     await createDocument({ ...scope, uid: 'external' }, draft);
+  });
+
+  it('dryRunDocumentEdit 只试运行：用真实 blockSeq 返回变化，不改变 version/updateTime/requestIds', async () => {
+    const { docId } = await createDocument(scope, { ...draft, markdown: '开头\n\n第二段\n\n结尾' });
+    const beforeRaw = await MongoChatDocument.findOne({ docId }).lean();
+    const result = await dryRunDocumentEdit(scope, {
+      docId,
+      expectedVersion: 1,
+      ops: [{ action: 'replace', blockId: 2, markdown: '改写一\n\n改写二' }]
+    });
+    expect(result).toMatchObject({ docId, title: draft.title, version: 1, blockSeq: 4 });
+    expect(result.blocks.map((b) => [b.blockId, b.markdown])).toEqual([
+      [1, '开头'],
+      [2, '改写一'],
+      [4, '改写二'],
+      [3, '结尾']
+    ]);
+    expect(result.changes).toHaveLength(2);
+    const afterRaw = await MongoChatDocument.findOne({ docId }).lean();
+    expect(afterRaw).toEqual(beforeRaw);
+    expect(afterRaw?.version).toBe(1);
+    expect(afterRaw?.requestIds).toEqual(['response:create']);
+    expect(afterRaw?.updateTime).toEqual(beforeRaw?.updateTime);
+
+    // 传入同一基线可跳过再次读库做组合校验
+    const full = await getFullDocument(scope, docId);
+    expect(full.blockSeq).toBe(3);
+    const combo = await dryRunDocumentEdit(scope, {
+      docId,
+      expectedVersion: 1,
+      ops: [
+        { action: 'replace', blockId: 2, markdown: '改写' },
+        { action: 'insert', blockId: 2, markdown: '新增' }
+      ],
+      baselineDoc: full
+    });
+    expect(combo.blocks.map((b) => b.markdown)).toEqual(['开头', '改写', '新增', '结尾']);
+    expect(combo.blockSeq).toBe(4);
+    // 版本不符、非法 block、越权 scope 均抛错且不写库
+    await expect(
+      dryRunDocumentEdit(scope, {
+        docId,
+        expectedVersion: 2,
+        ops: [{ action: 'delete', blockId: 1 }]
+      })
+    ).rejects.toThrow(/版本冲突/);
+    await expect(
+      dryRunDocumentEdit(scope, {
+        docId,
+        expectedVersion: 1,
+        ops: [{ action: 'delete', blockId: 99 }]
+      })
+    ).rejects.toThrow();
+    await expect(
+      dryRunDocumentEdit(
+        { ...scope, uid: id() },
+        { docId, expectedVersion: 1, ops: [{ action: 'delete', blockId: 1 }] }
+      )
+    ).rejects.toThrow();
+    expect(await MongoChatDocument.findOne({ docId }).lean()).toEqual(beforeRaw);
   });
 });
 

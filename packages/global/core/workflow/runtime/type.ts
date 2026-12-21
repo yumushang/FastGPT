@@ -1,4 +1,4 @@
-import type { DocumentSelection } from '../../chat/document';
+import type { DocumentAnnotation, DocumentSelection } from '../../chat/document';
 import type { ChatNodeUsageType } from '../../../support/wallet/bill/type';
 import type {
   ChatItemMiniType,
@@ -97,6 +97,7 @@ export type ChatDispatchProps = {
     docId?: string;
     version?: number;
     selection?: DocumentSelection;
+    annotations?: DocumentAnnotation[];
   };
   histories: ChatItemMiniType[];
   variableState: WorkflowVariableStateLike; // global variable state

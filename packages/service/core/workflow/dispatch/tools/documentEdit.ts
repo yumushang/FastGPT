@@ -1,6 +1,7 @@
 import {
   documentEditSchema,
   documentIdSchema as docId,
+  type DocumentAnnotation,
   type DocumentSelection
 } from '@fastgpt/global/core/chat/document';
 import { z } from 'zod';
@@ -13,7 +14,7 @@ import type {
   ChatDispatchProps,
   DispatchNodeResultType
 } from '@fastgpt/global/core/workflow/runtime/type';
-import type { DocOp } from '@fastgpt/global/common/string/markdownBlocks';
+import type { DocBlock, DocOp } from '@fastgpt/global/common/string/markdownBlocks';
 import type { DocumentUpdatePayload } from '../type';
 import { describeDocumentError, type DocTagAttrs } from '../ai/tool/documentStream';
 
@@ -274,7 +275,186 @@ export type DocumentTagResult =
 
 const fail = (error: string): { ok: false; error: string } => ({ ok: false, error });
 
+/**
+ * 批注模式门控（openTag 预检与 closeTag 执行共用）：返回中文错误文案，通过返回 undefined。
+ * - 禁止 create / rewrite_selection / 修改目标文档
+ * - replace/delete 的目标块必须在批注块集合内
+ * - insert 的 after 必须是批注块、某个批注块的前一块（批注块为第一块时为 0），
+ *   或 after='end' 且最后一块是批注块
+ * 非批注模式（annotations 为空）直接放行。
+ */
+export function annotationGateError({
+  annotations,
+  contextDocId,
+  attrs,
+  snapshot
+}: {
+  annotations?: DocumentAnnotation[];
+  contextDocId?: string;
+  attrs: DocTagAttrs;
+  snapshot?: { blocks: { blockId: number }[] };
+}): string | undefined {
+  if (!annotations?.length) return undefined;
+  const op = attrs.op;
+  if (op === 'create') return '按批注修改时不能新建报告';
+  if (op === 'rewrite_selection') return '按批注修改时不支持选区改写';
+  if (attrs.doc !== undefined && attrs.doc !== contextDocId) return '按批注修改时只能修改当前报告';
+  if (op !== 'replace' && op !== 'insert' && op !== 'delete') return '未知的文档操作';
+  const annotated = new Set(annotations.map((item) => item.blockId));
+  if (op === 'replace' || op === 'delete') {
+    const blockId = Number(attrs.block);
+    if (!Number.isSafeInteger(blockId) || !annotated.has(blockId))
+      return '仅允许修改批注涉及的段落';
+    return undefined;
+  }
+  // insert：文末追加属于纯新增，不修改既有段落，批注同时要求追加/扩写内容时允许；
+  // 其余锚点限制在批注块、批注块前一块（首块为 0）。
+  const blocks = snapshot?.blocks ?? [];
+  if (attrs.after === 'end') return undefined;
+  const after = Number(attrs.after);
+  if (!Number.isSafeInteger(after) || after < 0) return '仅允许在批注段落附近插入';
+  if (after === 0) {
+    const first = blocks[0]?.blockId;
+    return first !== undefined && annotated.has(first) ? undefined : '仅允许在批注段落附近插入';
+  }
+  if (annotated.has(after)) return undefined;
+  const index = blocks.findIndex((block) => block.blockId === after);
+  if (index < 0) return '仅允许在批注段落附近插入';
+  const next = blocks[index + 1];
+  return next && annotated.has(next.blockId) ? undefined : '仅允许在批注段落附近插入';
+}
+
 // 执行回复中 <doc> 标签对应的写入；与 runDocumentTool 共用同一套写入函数、门控与幂等。
+// 模型偶发把换行写成字面量 \n（JSON 习惯）：去掉开头的这类转义，并把非代码区里的
+// 字面量 \r\n / \n / \t 还原为真实字符，避免整篇正文挤成一块或落成普通文本块。
+export function normalizeTagMarkdown(markdown: string) {
+  const leading = markdown.replace(/^(?:\s|\\[nrt])+/, (matched) =>
+    /\\[nrt]/.test(matched) ? '' : matched
+  );
+  let fence = false;
+  return leading
+    .split('\n')
+    .map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        fence = !fence;
+        return line;
+      }
+      if (fence) return line;
+      return line
+        .split(/(`+[^`]*`+)/g)
+        .map((segment, index) => {
+          if (index % 2 === 1) return segment;
+          return segment
+            .replace(/(?<!\\)\\r\\n/g, '\n')
+            .replace(/(?<!\\)\\n/g, '\n')
+            .replace(/(?<!\\)\\t/g, '\t');
+        })
+        .join('');
+    })
+    .join('\n');
+}
+
+export type DirectTagPlanResult =
+  | { ok: true; docId: string; ops: DocOp[]; blockId?: number }
+  | { ok: false; error: string };
+
+// 直写批量模式：只做单条标签的参数/门控校验并产出规范 ops，不写库；由调用方聚合后一次提交。
+export async function planDocumentTag({
+  workflowProps,
+  attrs,
+  markdown,
+  docId: targetDocId,
+  snapshot
+}: {
+  workflowProps: ChatDispatchProps;
+  attrs: DocTagAttrs;
+  markdown: string;
+  docId: string;
+  snapshot: { docId: string; title: string; version: number; blocks: DocBlock[] };
+}): Promise<DirectTagPlanResult> {
+  const { runningAppInfo, chatId, uid, responseChatItemId, documentContext } = workflowProps;
+  if (!documentContext?.enabled || !chatId || !uid || !responseChatItemId)
+    return { ok: false, error: '文档工具不可用' };
+  markdown = normalizeTagMarkdown(markdown);
+  const { selection, docId: contextDocId, version: contextVersion } = documentContext;
+  const annotations = documentContext.annotations ?? [];
+  const op = attrs.op;
+  try {
+    const gateError = annotationGateError({
+      annotations,
+      contextDocId,
+      attrs,
+      snapshot: snapshot as never
+    });
+    if (gateError) return { ok: false, error: gateError };
+    if (op === 'rewrite_selection') {
+      if (!selection || !contextDocId || !contextVersion)
+        return { ok: false, error: '缺少有效选区' };
+      if (attrs.doc && attrs.doc !== contextDocId)
+        return { ok: false, error: '请指定当前选区的文档 ID' };
+      if (!markdown.trim())
+        return {
+          ok: false,
+          error: '缺少改写正文：请在 <doc op="rewrite_selection"> 标签内只输出替换后的片段'
+        };
+      if (contextDocId !== targetDocId)
+        return { ok: false, error: '选区模式下只能修改当前选中的报告' };
+      const { selectionOps } = await import('../../../chat/document/selection');
+      const ops = await selectionOps(
+        snapshot as never,
+        { docId: contextDocId, version: contextVersion, selection },
+        markdown
+      );
+      return { ok: true, docId: contextDocId, ops };
+    }
+    if (op !== 'replace' && op !== 'insert' && op !== 'delete')
+      return { ok: false, error: '未知的文档操作' };
+    let blockId: number;
+    let one: DocOp;
+    if (op === 'insert') {
+      let after: number;
+      if (attrs.after === 'end') {
+        after = snapshot.blocks.length ? snapshot.blocks[snapshot.blocks.length - 1].blockId : 0;
+      } else {
+        after = Number(attrs.after);
+      }
+      if (!Number.isSafeInteger(after) || after < 0)
+        return { ok: false, error: '插入位置无效：after 需为块 ID、0（开头）或 end' };
+      if (!markdown.trim()) return { ok: false, error: '插入内容为空' };
+      blockId = after;
+      one = { action: 'insert', blockId: after, markdown };
+    } else {
+      blockId = Number(attrs.block);
+      if (!Number.isSafeInteger(blockId) || blockId < 1)
+        return { ok: false, error: '缺少有效的目标段落 block' };
+      if (op === 'replace' && !markdown.trim()) return { ok: false, error: '替换内容为空' };
+      if (!snapshot.blocks.some((b) => b.blockId === blockId))
+        return { ok: false, error: '目标段落不存在，请重新读取大纲' };
+      one =
+        op === 'delete' ? { action: 'delete', blockId } : { action: 'replace', blockId, markdown };
+    }
+    if (selection) {
+      if (targetDocId !== contextDocId)
+        return { ok: false, error: '选区模式下只能修改当前选中的报告' };
+      const { selectionCoversBlock } = await import('../../../chat/document/selection');
+      const allowed =
+        op === 'insert'
+          ? selectionCoversBlock(snapshot as never, selection, blockId) ||
+            (blockId === 0 && selection.startOffset === 0) ||
+            blockId === selection.endBlockId
+          : selectionCoversBlock(snapshot as never, selection, blockId);
+      if (!allowed)
+        return {
+          ok: false,
+          error: `仅允许修改选中范围（第 ${selection.startBlockId}~${selection.endBlockId} 段）内的完整段落，或改用 rewrite_selection 改写选中内容`
+        };
+    }
+    return { ok: true, docId: targetDocId, ops: [one], blockId };
+  } catch (error) {
+    return { ok: false, error: describeDocumentError(error) };
+  }
+}
+
 export async function executeDocumentTag({
   workflowProps,
   attrs,
@@ -292,8 +472,10 @@ export async function executeDocumentTag({
   if (!documentContext?.enabled || !chatId || !uid || !responseChatItemId)
     return fail('文档工具不可用');
   if (!requestId?.trim()) return fail('文档写入请求无效');
+  markdown = normalizeTagMarkdown(markdown);
   const scope = { teamId: runningAppInfo.teamId, appId: runningAppInfo.id, chatId, uid };
   const { selection, docId: contextDocId, version: contextVersion } = documentContext;
+  const annotations = documentContext.annotations ?? [];
   const op = attrs.op;
   try {
     const { createDocument, editDocument, getDocument } = await import(
@@ -301,7 +483,9 @@ export async function executeDocumentTag({
     );
     const title = (attrs.title ?? '').trim();
     if (op === 'create') {
-      if (selection) return fail('选区模式下仅允许改写选区');
+      const gateError = annotationGateError({ annotations, contextDocId, attrs });
+      if (gateError) return fail(gateError);
+      if (selection) return fail('选区模式下不能新建报告');
       if (!title) return fail('新建报告缺少标题');
       if (!markdown.trim()) return fail('新建报告缺少正文');
       const update = await createDocument(scope, { title, markdown, requestId });
@@ -313,6 +497,8 @@ export async function executeDocumentTag({
       };
     }
     if (op === 'rewrite_selection') {
+      const gateError = annotationGateError({ annotations, contextDocId, attrs });
+      if (gateError) return fail(gateError);
       if (!selection || !contextDocId || !contextVersion) return fail('缺少有效选区');
       if (attrs.doc && attrs.doc !== contextDocId) return fail('请指定当前选区的文档 ID');
       if (!markdown.trim())
@@ -339,16 +525,24 @@ export async function executeDocumentTag({
       };
     }
     if (op !== 'replace' && op !== 'insert' && op !== 'delete') return fail('未知的文档操作');
-    if (selection) return fail('选区模式下仅允许改写选区');
-    const docId = attrs.doc ?? defaultDocId ?? contextDocId;
+    const docId = annotations.length
+      ? attrs.doc ?? contextDocId ?? ''
+      : attrs.doc ?? defaultDocId ?? contextDocId;
     if (!docId) return fail('未指定目标报告，请先用 doc_outline 查看文档');
+    const snapshot = await getDocument(scope, docId);
+    const gateError = annotationGateError({
+      annotations,
+      contextDocId,
+      attrs,
+      snapshot
+    });
+    if (gateError) return fail(gateError);
     let blockId: number | undefined;
     let one: Record<string, unknown>;
     if (op === 'insert') {
       let after: number;
       if (attrs.after === 'end') {
-        const doc = await getDocument(scope, docId);
-        after = doc.blocks.length ? doc.blocks[doc.blocks.length - 1].blockId : 0;
+        after = snapshot.blocks.length ? snapshot.blocks[snapshot.blocks.length - 1].blockId : 0;
       } else {
         after = Number(attrs.after);
       }
@@ -364,7 +558,22 @@ export async function executeDocumentTag({
       one =
         op === 'delete' ? { action: 'delete', blockId } : { action: 'replace', blockId, markdown };
     }
-    const expectedVersion = attrs.version ?? (await getDocument(scope, docId)).version;
+    if (selection) {
+      // 选区模式下允许修改选区覆盖到的完整块（替换/删除该块，或在选区范围内插入），其余一律拒绝。
+      if (docId !== contextDocId) return fail('选区模式下只能修改当前选中的报告');
+      const { selectionCoversBlock } = await import('../../../chat/document/selection');
+      const allowed =
+        op === 'insert'
+          ? selectionCoversBlock(snapshot, selection, Number(blockId)) ||
+            (blockId === 0 && selection.startOffset === 0) ||
+            blockId === selection.endBlockId
+          : selectionCoversBlock(snapshot, selection, Number(blockId));
+      if (!allowed)
+        return fail(
+          `仅允许修改选中范围（第 ${selection.startBlockId}~${selection.endBlockId} 段）内的完整段落，或改用 rewrite_selection 改写选中内容`
+        );
+    }
+    const expectedVersion = attrs.version ?? snapshot.version;
     if (workflowProps.checkIsStopping?.()) return fail('已停止写入');
     const update = await editDocument(scope, {
       docId,
@@ -392,6 +601,227 @@ export async function executeDocumentTag({
       comment: `<!-- doc:${op} doc=${update.docId} block=${newBlockId ?? blockId ?? ''} version=${update.version} -->`
     };
   } catch (error) {
+    return fail(describeDocumentError(error));
+  }
+}
+
+export type DocumentTagProposalBaseline = {
+  docId: string;
+  title: string;
+  version: number;
+  blocks: DocBlock[];
+  blockSeq: number;
+};
+
+export type DocumentTagProposal = {
+  docId: string;
+  title: string;
+  baseVersion: number;
+  action: Exclude<DocTagAttrs['op'], 'create'>;
+  ops: DocOp[];
+  before: DocBlock[];
+  after: { type: string; markdown: string }[];
+  selection: DocumentSelection | null;
+};
+
+export type DocumentTagProposalResult =
+  | {
+      ok: true;
+      proposal: DocumentTagProposal;
+      receipt: string;
+      comment: string;
+    }
+  | { ok: false; error: string };
+
+class TagProposalError extends Error {}
+
+/** 非 insert 操作消费的原始块 ID（用于同轮冲突检测） */
+export function proposalConsumedBlockIds(ops: DocOp[]): number[] {
+  return ops.filter((op) => op.action !== 'insert').map((op) => op.blockId);
+}
+
+/** 构造 replace/insert/delete 单条规范 op；insert after=end 解析为最后块或 0 */
+function buildSingleTagOps(attrs: DocTagAttrs, markdown: string, blocks: DocBlock[]): DocOp[] {
+  const op = attrs.op;
+  if (op === 'insert') {
+    let after: number;
+    if (attrs.after === 'end') {
+      after = blocks.length ? blocks[blocks.length - 1].blockId : 0;
+    } else {
+      after = Number(attrs.after);
+    }
+    if (!Number.isSafeInteger(after) || after < 0)
+      throw new TagProposalError('插入位置无效：after 需为块 ID、0（开头）或 end（文末）');
+    if (!markdown.trim()) throw new TagProposalError('插入内容为空');
+    return [{ action: 'insert', blockId: after, markdown }];
+  }
+  if (op !== 'replace' && op !== 'delete') throw new TagProposalError('未知的文档操作');
+  const blockId = Number(attrs.block);
+  if (!Number.isSafeInteger(blockId) || blockId < 1)
+    throw new TagProposalError('缺少有效的目标段落 block');
+  if (op === 'replace' && !markdown.trim()) throw new TagProposalError('替换内容为空');
+  return op === 'delete'
+    ? [{ action: 'delete', blockId }]
+    : [{ action: 'replace', blockId, markdown }];
+}
+
+/** 用 applyDocBlockOps 对基线试算本次 ops 产生的新块（仅展示字段，不含临时 blockId） */
+async function previewProposalAfter(
+  baseline: DocumentTagProposalBaseline,
+  ops: DocOp[]
+): Promise<{ type: string; markdown: string }[]> {
+  const { applyDocBlockOps } = await import('@fastgpt/global/common/string/markdownBlocks');
+  const { changes } = applyDocBlockOps(baseline, ops);
+  return changes.flatMap((change) =>
+    'block' in change ? [{ type: change.block.type, markdown: change.block.markdown }] : []
+  );
+}
+
+/**
+ * 为 <doc> 标签生成修订建议（dry-run，不写库）：规范 ops、受影响原始块 before、
+ * 试算新块 after、基线版本与回执注释。create 不走此函数，仍直接创建报告。
+ */
+export async function prepareDocumentTagProposal({
+  workflowProps,
+  attrs,
+  markdown,
+  requestId,
+  defaultDocId,
+  docId: explicitDocId,
+  baseline
+}: {
+  workflowProps: ChatDispatchProps;
+  attrs: DocTagAttrs;
+  markdown: string;
+  requestId: string;
+  defaultDocId?: string;
+  docId?: string;
+  baseline?: DocumentTagProposalBaseline;
+}): Promise<DocumentTagProposalResult> {
+  const { runningAppInfo, chatId, uid, responseChatItemId, documentContext } = workflowProps;
+  if (!documentContext?.enabled || !chatId || !uid || !responseChatItemId)
+    return fail('文档工具不可用');
+  if (!requestId?.trim()) return fail('文档写入请求无效');
+  markdown = normalizeTagMarkdown(markdown);
+  const scope = { teamId: runningAppInfo.teamId, appId: runningAppInfo.id, chatId, uid };
+  const { selection, docId: contextDocId, version: contextVersion } = documentContext;
+  const annotations = documentContext.annotations ?? [];
+  const op = attrs.op;
+  if (op === 'create') {
+    const gateError = annotationGateError({ annotations, contextDocId, attrs });
+    if (gateError) return fail(gateError);
+    return fail('新建报告不支持修订建议');
+  }
+  try {
+    const { getFullDocument } = await import('../../../chat/document/controller');
+    const loadBaseline = async (targetDocId: string): Promise<DocumentTagProposalBaseline> => {
+      if (baseline && baseline.docId === targetDocId) return baseline;
+      return getFullDocument(scope, targetDocId);
+    };
+    let doc: DocumentTagProposalBaseline;
+    let targetDocId: string;
+    let baseVersion: number;
+    let ops: DocOp[];
+    let selectionForProposal: DocumentSelection | null = null;
+    let receipt: string;
+    if (op === 'rewrite_selection') {
+      const gateError = annotationGateError({ annotations, contextDocId, attrs });
+      if (gateError) return fail(gateError);
+      if (!selection || !contextDocId || !contextVersion) return fail('缺少有效选区');
+      if (attrs.doc && attrs.doc !== contextDocId) return fail('请指定当前选区的文档 ID');
+      if (!markdown.trim())
+        return fail('缺少改写正文：请在 <doc op="rewrite_selection"> 标签内只输出替换后的片段');
+      if (attrs.version !== undefined && attrs.version !== contextVersion)
+        return fail('版本冲突，请重新读取大纲后再改');
+      targetDocId = contextDocId;
+      doc = await loadBaseline(targetDocId);
+      const { selectionOps } = await import('../../../chat/document/selection');
+      ops = await selectionOps(
+        doc,
+        { docId: targetDocId, version: contextVersion, selection },
+        markdown
+      );
+      baseVersion = contextVersion;
+      selectionForProposal = selection;
+      if (workflowProps.checkIsStopping?.()) return fail('已停止改写');
+      receipt = `已生成改写选中段落的修订建议（基于 v${baseVersion}，待用户接受）`;
+    } else {
+      targetDocId = annotations.length
+        ? attrs.doc ?? contextDocId ?? explicitDocId ?? ''
+        : explicitDocId ?? attrs.doc ?? defaultDocId ?? contextDocId ?? '';
+      if (!targetDocId) return fail('未指定目标报告，请先用 doc_outline 查看文档');
+      doc = await loadBaseline(targetDocId);
+      const gateError = annotationGateError({
+        annotations,
+        contextDocId,
+        attrs,
+        snapshot: doc
+      });
+      if (gateError) return fail(gateError);
+      ops = buildSingleTagOps(attrs, markdown, doc.blocks);
+      if (selection) {
+        if (targetDocId !== contextDocId) return fail('选区模式下只能修改当前选中的报告');
+        const { selectionCoversBlock } = await import('../../../chat/document/selection');
+        const blockId = Number(ops[0].blockId);
+        const allowed =
+          op === 'insert'
+            ? selectionCoversBlock(doc, selection, blockId) ||
+              (blockId === 0 && selection.startOffset === 0) ||
+              blockId === selection.endBlockId
+            : selectionCoversBlock(doc, selection, blockId);
+        if (!allowed)
+          return fail(
+            `仅允许修改选中范围（第 ${selection.startBlockId}~${selection.endBlockId} 段）内的完整段落，或改用 rewrite_selection 改写选中内容`
+          );
+      }
+      const targetBlockId = ops[0].blockId;
+      if (op === 'insert') {
+        if (targetBlockId !== 0 && !doc.blocks.some((b) => b.blockId === targetBlockId))
+          return fail('目标段落不存在，请重新读取大纲');
+      } else if (!doc.blocks.some((b) => b.blockId === targetBlockId)) {
+        return fail('目标段落不存在，请重新读取大纲');
+      }
+      if (attrs.version !== undefined && attrs.version !== doc.version)
+        return fail('版本冲突，请重新读取大纲后再改');
+      baseVersion = doc.version;
+      if (workflowProps.checkIsStopping?.()) return fail('已停止写入');
+      receipt =
+        op === 'insert'
+          ? attrs.after === 'end'
+            ? `已生成追加到文末的修订建议（基于 v${baseVersion}，待用户接受）`
+            : `已生成在第 ${targetBlockId} 段后插入的修订建议（基于 v${baseVersion}，待用户接受）`
+          : op === 'replace'
+            ? `已生成替换第 ${targetBlockId} 段的修订建议（基于 v${baseVersion}，待用户接受）`
+            : `已生成删除第 ${targetBlockId} 段的修订建议（基于 v${baseVersion}，待用户接受）`;
+    }
+    const affectedIds = new Set(proposalConsumedBlockIds(ops));
+    const before = doc.blocks
+      .filter((block) => affectedIds.has(block.blockId))
+      .map(({ blockId, type, markdown: blockMarkdown }) => ({
+        blockId,
+        type,
+        markdown: blockMarkdown
+      }));
+    const after = await previewProposalAfter(doc, ops);
+    const firstBlockId = before[0]?.blockId;
+    const comment = `<!-- doc:proposal op=${op} doc=${targetDocId} block=${firstBlockId ?? ''} baseVersion=${baseVersion} -->`;
+    return {
+      ok: true,
+      proposal: {
+        docId: targetDocId,
+        title: doc.title,
+        baseVersion,
+        action: op,
+        ops,
+        before,
+        after,
+        selection: selectionForProposal
+      },
+      receipt,
+      comment
+    };
+  } catch (error) {
+    if (error instanceof TagProposalError) return fail(error.message);
     return fail(describeDocumentError(error));
   }
 }

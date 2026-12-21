@@ -12,7 +12,8 @@ import {
   replaceEditorVariable
 } from '@fastgpt/global/core/workflow/runtime/utils';
 import { runWorkflow } from '../../index';
-import type { WorkflowResponseType } from '../../type';
+import type { DocumentProposalPayload, WorkflowResponseType } from '../../type';
+import type { DocOp } from '@fastgpt/global/common/string/markdownBlocks';
 import type { ChildResponseItemType, DispatchToolModuleProps, ToolNodeItemType } from './type';
 import {
   chats2GPTMessages,
@@ -63,13 +64,19 @@ import {
   parseDocumentArguments,
   runDocumentTool,
   summarizeDocumentArgs,
-  executeDocumentTag
+  executeDocumentTag,
+  planDocumentTag,
+  prepareDocumentTagProposal,
+  proposalConsumedBlockIds,
+  annotationGateError,
+  type DocumentTagProposalBaseline
 } from '../../tools/documentEdit';
 import {
   compactDocumentText,
   createDocumentTagParser,
   describeDocumentError,
   isDocumentTagEnabled,
+  isDocumentTagReviewEnabled,
   UNCLOSED_DOCUMENT_NOTICE,
   type DocTagAttrs
 } from './documentStream';
@@ -317,15 +324,55 @@ export const runToolCall = async (
     documentNode && workflowProps.documentContext?.enabled && isDocumentTagEnabled()
       ? createDocumentTagParser()
       : undefined;
-  type TagResult = { receipt?: string; comment?: string; error?: string };
+  type TagResult = { receipt?: string; comment?: string; error?: string; pending?: boolean };
   const tagResults: TagResult[] = [];
-  const tagDraftSeq = new Map<number, number>();
+  const draftSeq = new Map<string, number>();
+  const tagDraftIds = new Map<number, string>();
   const tagBuffer = new Map<number, string[]>();
   const tagPrepared = new Map<
     number,
-    { docId: string; baseVersion: number; blockId?: number } | { error: string }
+    | {
+        docId: string;
+        baseVersion: number;
+        blockId?: number;
+        insertBlockId?: number;
+        draftId?: string;
+        opIndex?: number;
+      }
+    | { error: string }
   >();
   const tagIndexByDraft = new Map<string, number>();
+  // 修订建议模式：同一轮、同一文档共享首次读取的基线与提案集
+  const reviewMode = isDocumentTagEnabled() && isDocumentTagReviewEnabled();
+  type ProposalSet = {
+    docId: string;
+    title: string;
+    baseVersion: number;
+    baseDoc: DocumentTagProposalBaseline;
+    ops: DocOp[];
+    consumedBlocks: Set<number>;
+    setId: string;
+  };
+  const proposalSets = new Map<string, ProposalSet>();
+  // 直写模式：同一轮对同一文档的所有标签先在内存按顺序试算，整轮结束只写一次、版本只 +1
+  type DirectBatchEntry = {
+    index: number;
+    attrs: DocTagAttrs;
+    action: DocTagAttrs['op'];
+    blockId?: number;
+    changes: { action: string; block?: { blockId: number } }[];
+  };
+  type DirectBatch = {
+    docId: string;
+    title: string;
+    baseVersion: number;
+    baseDoc: DocumentTagProposalBaseline;
+    working: { blocks: DocumentTagProposalBaseline['blocks']; blockSeq: number };
+    ops: DocOp[];
+    draftId: string;
+    tags: DirectBatchEntry[];
+  };
+  const directBatches = new Map<string, DirectBatch>();
   let tagQueue: Promise<void> = Promise.resolve();
   let pendingTagCount = 0;
   let lastWrittenDocId: string | undefined;
@@ -343,31 +390,38 @@ export const runToolCall = async (
     index: number,
     action: string,
     text: string,
-    extra: Record<string, unknown> = {}
+    extra: Record<string, unknown> = {},
+    draftId = tagDraftId(index),
+    opIndex = 0
   ) => {
-    const seq = (tagDraftSeq.get(index) ?? 0) + 1;
-    tagDraftSeq.set(index, seq);
+    const seq = (draftSeq.get(draftId) ?? 0) + 1;
+    draftSeq.set(draftId, seq);
+    tagDraftIds.set(index, draftId);
     workflowStreamResponse?.({
       event: SseResponseEventEnum.documentDraft,
       data: {
-        draftId: tagDraftId(index),
+        draftId,
         seq,
         phase: 'delta',
         action,
         text,
-        opIndex: 0,
+        opIndex,
         ...extra
       }
     });
   };
-  const emitTagFailed = (index: number) => {
-    const seq = tagDraftSeq.get(index);
+  const emitDraftFailed = (draftId: string) => {
+    const seq = draftSeq.get(draftId);
     if (!seq) return;
     workflowStreamResponse?.({
       event: SseResponseEventEnum.documentDraft,
-      data: { draftId: tagDraftId(index), seq: seq + 1, phase: 'failed' }
+      data: { draftId, seq: seq + 1, phase: 'failed' }
     });
-    tagDraftSeq.set(index, seq + 1);
+    draftSeq.set(draftId, seq + 1);
+  };
+  const emitTagFailed = (index: number) => {
+    const draftId = tagDraftIds.get(index);
+    if (draftId) emitDraftFailed(draftId);
   };
   const flushTagBuffer = (index: number, action: string) => {
     const prepared = tagPrepared.get(index);
@@ -375,36 +429,129 @@ export const runToolCall = async (
     tagBuffer.set(index, []);
     if (!prepared || 'error' in prepared) return;
     chunks.forEach((text) =>
-      emitTagDraft(index, action, text, {
-        docId: prepared.docId,
-        baseVersion: prepared.baseVersion,
-        ...(prepared.blockId !== undefined && { blockId: prepared.blockId })
-      })
+      emitTagDraft(
+        index,
+        action,
+        text,
+        {
+          docId: prepared.docId,
+          baseVersion: prepared.baseVersion,
+          ...(prepared.blockId !== undefined && { blockId: prepared.blockId }),
+          ...(prepared.insertBlockId !== undefined && {
+            insertBlockId: prepared.insertBlockId
+          })
+        },
+        prepared.draftId,
+        prepared.opIndex ?? 0
+      )
     );
   };
   // 打开标签：解析目标文档/版本/块，校验失败则不预览，闭合时按失败处理。
   const openTag = async (index: number, attrs: DocTagAttrs) => {
     const ctx = workflowProps.documentContext!;
+    const annotations = ctx.annotations ?? [];
     if (attrs.op === 'create') {
+      const gateError = annotationGateError({
+        annotations,
+        contextDocId: ctx.docId,
+        attrs
+      });
+      if (gateError) {
+        tagPrepared.set(index, { error: gateError });
+        return;
+      }
       tagPrepared.set(index, { docId: '', baseVersion: 0 });
       return;
     }
-    const docId = attrs.doc ?? lastWrittenDocId ?? ctx.docId;
+    if (attrs.op === 'rewrite_selection') {
+      const gateError = annotationGateError({
+        annotations,
+        contextDocId: ctx.docId,
+        attrs
+      });
+      if (gateError) {
+        tagPrepared.set(index, { error: gateError });
+        return;
+      }
+    }
+    if (annotations.length && attrs.doc !== undefined && attrs.doc !== ctx.docId) {
+      tagPrepared.set(index, { error: '按批注修改时只能修改当前报告' });
+      return;
+    }
+    const docId = annotations.length ? ctx.docId : attrs.doc ?? lastWrittenDocId ?? ctx.docId;
     if (!docId) {
       tagPrepared.set(index, { error: '未指定目标报告，请先用 doc_outline 查看文档' });
       return;
     }
     try {
-      const { getDocument } = await import('../../../../chat/document/controller');
-      const doc = await getDocument(
-        {
-          teamId: workflowProps.runningAppInfo.teamId,
-          appId: workflowProps.runningAppInfo.id,
-          chatId: workflowProps.chatId,
-          uid: workflowProps.uid
-        },
-        docId
-      );
+      const scope = {
+        teamId: workflowProps.runningAppInfo.teamId,
+        appId: workflowProps.runningAppInfo.id,
+        chatId: workflowProps.chatId,
+        uid: workflowProps.uid
+      };
+      const existing = reviewMode ? proposalSets.get(docId) : undefined;
+      const batch = reviewMode ? undefined : directBatches.get(docId);
+      let doc: DocumentTagProposalBaseline;
+      if (existing) {
+        doc = existing.baseDoc;
+      } else if (batch) {
+        doc = {
+          ...batch.baseDoc,
+          version: batch.baseVersion,
+          blocks: batch.working.blocks,
+          blockSeq: batch.working.blockSeq
+        };
+      } else if (reviewMode) {
+        const { getFullDocument } = await import('../../../../chat/document/controller');
+        doc = await getFullDocument(scope, docId);
+      } else {
+        const { getFullDocument } = await import('../../../../chat/document/controller');
+        const full = await getFullDocument(scope, docId);
+        doc = {
+          ...full,
+          blockSeq:
+            full.blockSeq ?? full.blocks.reduce((max, block) => Math.max(max, block.blockId), 0)
+        };
+      }
+      // 同一轮多个标签共享轮初版本；填写 version 时必须等于本轮基线版本
+      if (
+        attrs.version !== undefined &&
+        attrs.version !== (existing?.baseVersion ?? batch?.baseVersion ?? doc.version)
+      ) {
+        tagPrepared.set(index, { error: '版本冲突，请重新读取大纲后再改' });
+        return;
+      }
+      const snapshot = {
+        docId,
+        title: doc.title ?? '',
+        version: batch ? batch.baseVersion : doc.version,
+        blocks: doc.blocks
+      };
+      const gateError = annotationGateError({
+        annotations,
+        contextDocId: ctx.docId,
+        attrs,
+        snapshot
+      });
+      if (gateError) {
+        tagPrepared.set(index, { error: gateError });
+        return;
+      }
+      const baseVersion = existing?.baseVersion ?? batch?.baseVersion ?? doc.version;
+      if (reviewMode) {
+        if (!existing) {
+          proposalSets.set(docId, {
+            docId,
+            title: doc.title ?? '',
+            baseVersion,
+            baseDoc: doc as DocumentTagProposalBaseline,
+            ops: [],
+            consumedBlocks: new Set(),
+            setId: `${workflowProps.responseChatItemId}:${docId}:${baseVersion}`
+          });
+        }
+      }
       let blockId = attrs.block;
       if (attrs.op === 'insert')
         blockId =
@@ -413,21 +560,48 @@ export const runToolCall = async (
       if (
         blockId !== undefined &&
         !(attrs.op === 'insert' && blockId === 0) &&
-        !doc.blocks.some((b: { blockId: number }) => b.blockId === blockId)
+        !doc.blocks.some((b) => b.blockId === blockId)
       ) {
         tagPrepared.set(index, { error: '目标段落不存在，请重新读取大纲' });
         return;
       }
+      if (!reviewMode) {
+        let currentBatch = batch;
+        if (!currentBatch) {
+          currentBatch = {
+            docId,
+            title: doc.title ?? '',
+            baseVersion,
+            baseDoc: doc as DocumentTagProposalBaseline,
+            working: { blocks: doc.blocks, blockSeq: doc.blockSeq ?? 0 },
+            ops: [],
+            draftId: `${workflowProps.responseChatItemId}:doc:${docId}`,
+            tags: []
+          };
+          directBatches.set(docId, currentBatch);
+        }
+        tagPrepared.set(index, {
+          docId,
+          baseVersion,
+          ...(blockId !== undefined && { blockId }),
+          ...(attrs.op === 'insert' && {
+            insertBlockId: currentBatch.working.blockSeq + 1
+          }),
+          draftId: currentBatch.draftId,
+          opIndex: index
+        });
+        return;
+      }
       tagPrepared.set(index, {
         docId,
-        baseVersion: attrs.version ?? doc.version,
+        baseVersion,
         ...(blockId !== undefined && { blockId })
       });
     } catch (error) {
       tagPrepared.set(index, { error: describeDocumentError(error) });
     }
   };
-  // 闭合标签：串行执行写入；成功发 documentUpdate 并输出回执，失败输出说明。
+  // 闭合标签：修订建议模式直接产出建议；直写模式先按序试算并累计，流结束时统一提交。
   const closeTag = (index: number) => {
     pendingTagCount++;
     tagQueue = tagQueue.then(async () => {
@@ -441,6 +615,138 @@ export const runToolCall = async (
           : stopped
             ? { error: '[文档写入失败：生成已停止，正文未保存]' }
             : await (async () => {
+                const attrs = tag.attrs;
+                if (reviewMode && attrs.op !== 'create') {
+                  const preparedTag =
+                    prepared && !('error' in prepared)
+                      ? (prepared as { docId: string; baseVersion: number })
+                      : undefined;
+                  const set = preparedTag ? proposalSets.get(preparedTag.docId) : undefined;
+                  if (!preparedTag || !set)
+                    return { error: '[文档写入失败：缺少修订建议基线，请重新读取大纲]' };
+                  const res = await prepareDocumentTagProposal({
+                    workflowProps,
+                    attrs,
+                    markdown: tag.body,
+                    requestId: JSON.stringify([workflowProps.responseChatItemId, `doc:${index}`]),
+                    defaultDocId: lastWrittenDocId,
+                    docId: preparedTag.docId,
+                    baseline: set.baseDoc
+                  });
+                  if (!res.ok) return { error: `[文档写入失败：${res.error}]` };
+                  const { proposal } = res;
+                  if (proposal.baseVersion !== set.baseVersion)
+                    return { error: '[文档写入失败：版本冲突，请重新读取大纲后再改]' };
+                  const consumed = proposalConsumedBlockIds(proposal.ops);
+                  if (consumed.some((id) => set.consumedBlocks.has(id)))
+                    return {
+                      error: '[文档写入失败：同一段落本轮已有修订建议，请勿重复修改]'
+                    };
+                  try {
+                    const { dryRunDocumentEdit } = await import(
+                      '../../../../chat/document/controller'
+                    );
+                    await dryRunDocumentEdit(
+                      {
+                        teamId: workflowProps.runningAppInfo.teamId,
+                        appId: workflowProps.runningAppInfo.id,
+                        chatId: workflowProps.chatId!,
+                        uid: workflowProps.uid!
+                      },
+                      {
+                        docId: set.docId,
+                        expectedVersion: set.baseVersion,
+                        ops: [...set.ops, ...proposal.ops],
+                        baselineDoc: set.baseDoc
+                      }
+                    );
+                  } catch (error) {
+                    return { error: `[文档写入失败：${describeDocumentError(error)}]` };
+                  }
+                  set.ops.push(...proposal.ops);
+                  consumed.forEach((id) => set.consumedBlocks.add(id));
+                  const draftId = tagDraftId(index);
+                  const payload: DocumentProposalPayload = {
+                    proposalSetId: set.setId,
+                    proposalId: draftId,
+                    draftId,
+                    docId: set.docId,
+                    title: set.title,
+                    baseVersion: set.baseVersion,
+                    order: index,
+                    action: attrs.op,
+                    ops: proposal.ops,
+                    before: proposal.before.map(({ blockId, type, markdown: text }) => ({
+                      blockId,
+                      type,
+                      markdown: text
+                    })),
+                    after: proposal.after,
+                    selection: proposal.selection
+                  };
+                  workflowStreamResponse?.({
+                    event: SseResponseEventEnum.documentProposal,
+                    data: payload
+                  });
+                  return { receipt: res.receipt, comment: res.comment };
+                }
+                // 直写：非 create 标签进入按轮聚合，不在此处落库
+                if (
+                  attrs.op !== 'create' &&
+                  prepared &&
+                  !('error' in prepared) &&
+                  prepared.draftId
+                ) {
+                  const batch = directBatches.get(prepared.docId);
+                  if (!batch) return { error: '[文档写入失败：文档写入批次缺失，请重新读取大纲]' };
+                  if (attrs.version !== undefined && attrs.version !== batch.baseVersion)
+                    return { error: '[文档写入失败：版本冲突，请重新读取大纲后再改]' };
+                  const plan = await planDocumentTag({
+                    workflowProps,
+                    attrs,
+                    markdown: tag.body,
+                    docId: prepared.docId,
+                    snapshot: {
+                      docId: batch.docId,
+                      title: batch.title,
+                      version: batch.baseVersion,
+                      blocks: batch.working.blocks
+                    }
+                  });
+                  if (!plan.ok) return { error: `[文档写入失败：${plan.error}]` };
+                  const { dryRunDocumentEdit } = await import(
+                    '../../../../chat/document/controller'
+                  );
+                  const scope = {
+                    teamId: workflowProps.runningAppInfo.teamId,
+                    appId: workflowProps.runningAppInfo.id,
+                    chatId: workflowProps.chatId!,
+                    uid: workflowProps.uid!
+                  };
+                  const baseline = {
+                    ...batch.baseDoc,
+                    version: batch.baseVersion,
+                    blocks: batch.working.blocks,
+                    blockSeq: batch.working.blockSeq
+                  };
+                  const dry = await dryRunDocumentEdit(scope, {
+                    docId: batch.docId,
+                    expectedVersion: batch.baseVersion,
+                    ops: plan.ops,
+                    baselineDoc: baseline
+                  });
+                  batch.working = { blocks: dry.blocks, blockSeq: dry.blockSeq };
+                  batch.ops.push(...plan.ops);
+                  batch.tags.push({
+                    index,
+                    attrs,
+                    action: attrs.op,
+                    blockId: plan.blockId,
+                    changes: dry.changes as DirectBatchEntry['changes']
+                  });
+                  tagResults[index] = { receipt: '', comment: '' };
+                  return { pending: true };
+                }
                 const res = await executeDocumentTag({
                   workflowProps,
                   attrs: tag.attrs,
@@ -456,12 +762,14 @@ export const runToolCall = async (
                 });
                 return { receipt: res.receipt, comment: res.comment };
               })();
-        tagResults[index] = result;
-        if (result.error) {
-          emitTagFailed(index);
-          emitTagText(`\n\n${result.error}`);
-        } else if (result.receipt) {
-          emitTagText(`\n\n${result.receipt}`);
+        if (!result.pending) {
+          tagResults[index] = result;
+          if (result.error) {
+            emitTagFailed(index);
+            emitTagText(`\n\n${result.error}`);
+          } else if (result.receipt) {
+            emitTagText(`\n\n${result.receipt}`);
+          }
         }
       } finally {
         pendingTagCount--;
@@ -484,18 +792,25 @@ export const runToolCall = async (
         if (pendingTagCount) deferredText += chunk;
         else visible += chunk;
       } else if (event.type === 'open') {
-        // 与写入共用串行队列：保证同轮「新建后追加」时，后一个标签能看到前一个写入的文档。
+        // 与写入共用串行队列：保证同轮多标签按顺序试算/看到前序结果。
         tagQueue = tagQueue
           .then(() => openTag(event.index, event.attrs))
           .then(() => flushTagBuffer(event.index, event.attrs.op));
       } else if (event.type === 'body') {
         const attrs = tagStream.tags[event.index]?.attrs;
         if (attrs?.op === 'create') {
+          // 批注模式禁止新建报告，且预检失败时不发预览
+          const prepared = tagPrepared.get(event.index);
+          if (
+            workflowProps.documentContext?.annotations?.length ||
+            (prepared && 'error' in prepared)
+          )
+            continue;
           emitTagDraft(
             event.index,
             'create',
             event.text,
-            tagDraftSeq.get(event.index) ? {} : { title: attrs.title }
+            draftSeq.get(tagDraftId(event.index)) ? {} : { title: attrs.title }
           );
           continue;
         }
@@ -511,6 +826,106 @@ export const runToolCall = async (
     tagResults.map((r) =>
       r?.error ? { error: r.error } : { receipt: r?.receipt ?? '', comment: r?.comment }
     );
+  // 汇总直写批次：每个文档整轮只提交一次，版本 +1，发送唯一的正式 documentUpdate。
+  const commitDirectBatches = async () => {
+    if (!directBatches.size) return;
+    const { editDocument } = await import('../../../../chat/document/controller');
+    const scope = {
+      teamId: workflowProps.runningAppInfo.teamId,
+      appId: workflowProps.runningAppInfo.id,
+      chatId: workflowProps.chatId!,
+      uid: workflowProps.uid!
+    };
+    for (const batch of directBatches.values()) {
+      if (!batch.ops.length) continue;
+      try {
+        const update = await editDocument(scope, {
+          docId: batch.docId,
+          expectedVersion: batch.baseVersion,
+          ops: batch.ops,
+          requestId: JSON.stringify([workflowProps.responseChatItemId, `doc:${batch.docId}`])
+        });
+        workflowStreamResponse?.({
+          event: SseResponseEventEnum.documentUpdate,
+          data: { draftId: batch.draftId, ...update }
+        });
+        const version = update.version;
+        const groupKey = (entry: DirectBatchEntry) => {
+          if (entry.action === 'insert')
+            return entry.attrs.after === 'end' ? 'append-end' : `insert:${entry.attrs.after}`;
+          if (entry.action === 'replace') return 'replace';
+          if (entry.action === 'delete') return 'delete';
+          return 'rewrite';
+        };
+        // 同类操作合并为一条回执，避免连续追加/替换产生大段重复“已追加到文末（vN）”
+        const groups: { key: string; entries: DirectBatchEntry[] }[] = [];
+        for (const entry of batch.tags) {
+          const key = groupKey(entry);
+          const last = groups[groups.length - 1];
+          if (last && last.key === key) last.entries.push(entry);
+          else groups.push({ key, entries: [entry] });
+        }
+        for (const group of groups) {
+          const entries = group.entries;
+          const ids = entries
+            .map((entry) => entry.blockId)
+            .filter((id): id is number => id !== undefined);
+          const count = entries.length;
+          let receipt: string;
+          if (group.key === 'append-end') {
+            receipt =
+              count > 1 ? `已追加到文末 ${count} 段（v${version}）` : `已追加到文末（v${version}）`;
+          } else if (group.key.startsWith('insert:')) {
+            const after = entries[0].attrs.after;
+            receipt =
+              count > 1
+                ? `已在第 ${after} 段后插入 ${count} 段（v${version}）`
+                : `已在第 ${after} 段后插入（v${version}）`;
+          } else if (group.key === 'replace') {
+            receipt =
+              ids.length > 1
+                ? `已替换第 ${ids.join('、')} 段（v${version}）`
+                : `已替换第 ${ids[0]} 段（v${version}）`;
+          } else if (group.key === 'delete') {
+            receipt =
+              ids.length > 1
+                ? `已删除第 ${ids.join('、')} 段（v${version}）`
+                : `已删除第 ${ids[0]} 段（v${version}）`;
+          } else {
+            receipt =
+              count > 1
+                ? `已改写选中段落 ${count} 处（v${version}）`
+                : `已改写选中段落（v${version}）`;
+          }
+          emitTagText(`\n\n${receipt}`);
+          entries.forEach((entry, i) => {
+            const newBlockId =
+              entry.action === 'insert'
+                ? entry.changes.find((c) => c.action === 'insert')?.block?.blockId
+                : undefined;
+            const commentBlock =
+              entry.action === 'rewrite_selection'
+                ? ''
+                : entry.action === 'insert'
+                  ? newBlockId ?? ''
+                  : entry.blockId ?? '';
+            tagResults[entry.index] = {
+              receipt: i === 0 ? receipt : '',
+              comment: `<!-- doc:${entry.action} doc=${batch.docId} block=${commentBlock} version=${version} -->`
+            };
+          });
+        }
+        lastWrittenDocId = batch.docId;
+      } catch (error) {
+        const message = `[文档写入失败：${describeDocumentError(error)}]`;
+        emitDraftFailed(batch.draftId);
+        for (const entry of batch.tags) {
+          tagResults[entry.index] = { error: message };
+          emitTagText(`\n\n${message}`);
+        }
+      }
+    }
+  };
   const finishDocumentStream = async () => {
     if (!tagStream) return;
     const events = tagStream.end();
@@ -518,13 +933,14 @@ export const runToolCall = async (
     for (const event of events) {
       if (event.type === 'text' || event.type === 'invalid') tail += event.text;
       else if (event.type === 'unclosed') {
-        const emitted = tagDraftSeq.get(event.index);
+        const emitted = tagDraftIds.has(event.index);
         tagResults[event.index] = { error: UNCLOSED_DOCUMENT_NOTICE };
         if (emitted) emitTagFailed(event.index);
         tail += `\n\n${UNCLOSED_DOCUMENT_NOTICE}`;
       }
     }
     await tagQueue;
+    await commitDirectBatches();
     emitTagText(tail + deferredText);
     deferredText = '';
   };

@@ -225,6 +225,11 @@ describe('document draft', () => {
       data: { draftId: 'd', seq: 1, phase: 'failed' }
     });
     expect(enqueueRaw).not.toHaveBeenCalled();
+    write({
+      event: SseResponseEventEnum.documentProposal,
+      data: { proposalSetId: 's', proposalId: 'p' }
+    });
+    expect(enqueueRaw).not.toHaveBeenCalled();
     write({ event: SseResponseEventEnum.documentUpdate, data: { docId: 'A' } });
     expect(enqueueRaw).toHaveBeenCalledTimes(1);
   });

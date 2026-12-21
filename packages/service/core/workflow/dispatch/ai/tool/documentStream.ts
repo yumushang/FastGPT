@@ -112,6 +112,11 @@ export function isDocumentTagEnabled(): boolean {
   return process.env.DOCUMENT_WRITE_MODE !== 'json';
 }
 
+/** 是否启用标签修订建议模式（只生成建议不落库）；默认关闭=闭合直写，仅显式 DOCUMENT_TAG_REVIEW=on 启用 */
+export function isDocumentTagReviewEnabled(): boolean {
+  return process.env.DOCUMENT_TAG_REVIEW === 'on';
+}
+
 type Replacement = { receipt: string; comment?: string } | { error: string };
 
 /** 从 from 起查找合法起始（`<doc` 后紧跟空白或 `>`）的下标 */

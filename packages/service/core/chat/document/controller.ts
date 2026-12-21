@@ -1,12 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import type { DocOp } from '@fastgpt/global/common/string/markdownBlocks';
+import type { DocBlock, DocOp } from '@fastgpt/global/common/string/markdownBlocks';
 
 // remark 系依赖为 ESM-only，懒加载避免拖入启动 chunk
 const loadMarkdownBlocks = () => import('@fastgpt/global/common/string/markdownBlocks');
 import { connectionMongo } from '../../../common/mongo';
 import { MongoChat } from '../chatSchema';
 import { MongoChatDocument } from './schema';
-import type { DocumentScope, DocumentSnapshot, DocumentSummary, DocumentUpdate } from './type';
+import type {
+  ChatDocument,
+  DocumentScope,
+  DocumentSnapshot,
+  DocumentSummary,
+  DocumentUpdate
+} from './type';
 
 export type { DocumentScope } from './type';
 
@@ -51,6 +57,68 @@ export async function getDocument(scope: DocumentScope, docId: string): Promise<
   ).lean();
   if (!doc) throw new Error('文档不存在');
   return doc;
+}
+
+/** 读取完整 Mongo 文档（含真实 blockSeq / requestIds 等），供 dry-run 与修订建议基线使用 */
+export async function getFullDocument(scope: DocumentScope, docId: string): Promise<ChatDocument> {
+  if (typeof docId !== 'string' || !docId) throw new Error('文档不存在');
+  const doc = await MongoChatDocument.findOne({ ...(await resolveScope(scope)), docId }).lean();
+  if (!doc) throw new Error('文档不存在');
+  return doc;
+}
+
+export type DryRunDocumentResult = {
+  docId: string;
+  title: string;
+  version: number;
+  blocks: DocBlock[];
+  blockSeq: number;
+  changes: ReturnType<
+    typeof import('@fastgpt/global/common/string/markdownBlocks').applyDocBlockOps
+  >['changes'];
+};
+
+/**
+ * 试运行文档编辑：鉴权、版本校验、applyDocBlockOps 与大小校验，绝不写库。
+ * 传入 baselineDoc（同一基线快照）时跳过再次读库，供同轮多条建议组合校验。
+ */
+export async function dryRunDocumentEdit(
+  scope: DocumentScope,
+  {
+    docId,
+    expectedVersion,
+    ops,
+    baselineDoc
+  }: {
+    docId: string;
+    expectedVersion: number;
+    ops: DocOp[];
+    baselineDoc?: Pick<ChatDocument, 'docId' | 'title' | 'version' | 'blocks' | 'blockSeq'>;
+  }
+): Promise<DryRunDocumentResult> {
+  if (typeof docId !== 'string' || !docId) throw new Error('文档不存在');
+  const match = { ...(await resolveScope(scope)), docId };
+  if (
+    !Array.isArray(ops) ||
+    !ops.length ||
+    ops.length > 100 ||
+    !Number.isSafeInteger(expectedVersion) ||
+    expectedVersion < 1
+  ) {
+    throw new Error('文档编辑参数无效');
+  }
+  const doc =
+    baselineDoc && baselineDoc.docId === docId
+      ? baselineDoc
+      : await MongoChatDocument.findOne(match).lean();
+  if (!doc) throw new Error('文档不存在');
+  if (doc.version !== expectedVersion) throw conflict();
+  checkSize({ ops });
+  const { applyDocBlockOps } = await loadMarkdownBlocks();
+  const { blocks, blockSeq, changes } = applyDocBlockOps(doc, ops);
+  const version = doc.version + 1;
+  checkSize({ ...doc, blocks, blockSeq, version });
+  return { docId, title: doc.title, version: doc.version, blocks, blockSeq, changes };
 }
 
 export async function createDocument(
