@@ -40,7 +40,8 @@ const isProperPrefix = (s: string, target: string) =>
 export function parseDocOpenTag(head: string): { attrs: DocTagAttrs } | { error: string } {
   const raw: Record<string, string> = {};
   // 兼容多种模型失误：中文弯引号、无引号值、大小写属性名、首尾空白
-  const attrRe = /(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)'|“([^”]*)”|‘([^’]*)’|([^\s"'“”‘’<>/=]+))/g;
+  const attrRe =
+    /(\w+)\s*(?:=|＝|:|：)\s*(?:"([^"]*)"|'([^']*)'|“([^”]*)”|‘([^’]*)’|([^\s"'“”‘’<>/=]+))/g;
   let m: RegExpExecArray | null;
   while ((m = attrRe.exec(head))) {
     const key = m[1].toLowerCase();
@@ -149,6 +150,8 @@ function findHeadEnd(content: string, from: number): number {
     if (quote) {
       if (c === quote) quote = null;
     } else if (c === '"' || c === "'") quote = c;
+    else if (c === '“') quote = '”';
+    else if (c === '‘') quote = '’';
     else if (c === '>') return i;
   }
   return -1;
@@ -172,7 +175,7 @@ function findClose(content: string, from: number): number {
 function normalizeWrappedTagText(content: string): string {
   return content
     .replace(
-      /<!--\s*doc:(create|replace|insert|delete|rewrite_selection)\b([^>]*)>([\s\S]*?)<\/doc\s*>\s*-->/gi,
+      /<!--\s*doc:\s*(create|replace|insert|delete|rewrite_selection)\b([^>]*)>([\s\S]*?)<\/doc\s*>\s*-->/gi,
       (_full, op: string, attrs: string, body: string) =>
         `<doc op="${op.toLowerCase()}"${attrs}>${body}</doc>`
     )
@@ -181,7 +184,7 @@ function normalizeWrappedTagText(content: string): string {
       (_full, inner: string) => `<doc${inner}</doc>`
     )
     .replace(
-      /<!--\s*doc:(create|replace|insert|delete|rewrite_selection)\b([^>]*?)\/\s*>\s*-->/gi,
+      /<!--\s*doc:\s*(create|replace|insert|delete|rewrite_selection)\b([^>]*?)\/\s*>\s*-->/gi,
       (_full, op: string, attrs: string) => `<doc op="${op.toLowerCase()}"${attrs}/>`
     )
     .replace(/<!--\s*<doc\b([^>]*?)\/\s*>\s*-->/gi, (_full, attrs: string) => `<doc${attrs}/>`);
@@ -347,7 +350,9 @@ export function createDocumentTagParser() {
             continue;
           }
         }
-        const dm = /^doc:(create|replace|insert|delete|rewrite_selection)(?=\s|\/|>|$)/i.exec(rest);
+        const dm = /^doc:\s*(create|replace|insert|delete|rewrite_selection)(?=\s|\/|>|$)/i.exec(
+          rest
+        );
         if (dm) {
           const op = dm[1].toLowerCase();
           buf = rest.slice(dm[0].length);
@@ -435,7 +440,8 @@ export function createDocumentTagParser() {
         }
         headParts = [];
         if ('error' in parsed) {
-          events.push({ type: 'invalid', text: OPEN + head });
+          // 注释包装里的非法/空标签属于 HTML 注释本身，不把变形后的标签外显
+          if (!currentWrapped) events.push({ type: 'invalid', text: OPEN + head });
           wrappedNextOpen = false;
           currentWrapped = false;
           state = State.Text;

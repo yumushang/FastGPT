@@ -409,3 +409,27 @@ describe('HTML 注释包装的 doc 标签容错', () => {
     expect(out2).toBe('A已删除第 3 段（v7）B');
   });
 });
+
+describe('再补充：全角赋值符与注释包装空白', () => {
+  it('支持全角冒号/等号赋值与 doc: 后空白', () => {
+    expect(parseDocOpenTag(' op：replace block＝“5” ')).toEqual({
+      attrs: { op: 'replace', block: 5 }
+    });
+    const p = createDocumentTagParser();
+    const events = [...p.push('A<!-- doc: replace block="5">正文</doc> -->B'), ...p.end()];
+    expect(events.some((e) => e.type === 'open')).toBe(true);
+    expect(bodies(events)).toBe('正文');
+    expect(visible(events)).toBe('AB');
+    expect(
+      compactDocumentText('A<!-- doc: replace block="5">正文</doc> -->B', [
+        { receipt: '已替换第 5 段（v2）' }
+      ])
+    ).toBe('A已替换第 5 段（v2）B');
+  });
+
+  it('空注释包装不外显变形标签', () => {
+    const p = createDocumentTagParser();
+    const events = [...p.push('A<!-- doc:replace block="5" -->B'), ...p.end()];
+    expect(visible(events)).toBe('AB');
+  });
+});
