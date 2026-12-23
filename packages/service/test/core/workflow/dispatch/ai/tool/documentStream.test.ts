@@ -313,3 +313,35 @@ describe('isDocumentTagReviewEnabled', () => {
     expect(isDocumentTagReviewEnabled()).toBe(true);
   });
 });
+
+describe('兼容模型偶发不规范的 <doc> 标签', () => {
+  it('支持中文弯引号属性、双尖括号 <<doc ...>> 与 </doc>>', () => {
+    const p = createDocumentTagParser();
+    const events: DocStreamEvent[] = [
+      ...p.push('前文\n<<doc op=“create” title=“标题”>>\n正文内容\n</doc>>\n后文'),
+      ...p.end()
+    ];
+    const opens = events.filter((e) => e.type === 'open');
+    expect(opens).toHaveLength(1);
+    expect((opens[0] as { attrs: { op: string; title: string } }).attrs).toMatchObject({
+      op: 'create',
+      title: '标题'
+    });
+    expect(bodies(events)).toBe('\n正文内容\n');
+    expect(visible(events)).toBe('前文\n\n后文');
+    expect(events.some((e) => e.type === 'close')).toBe(true);
+  });
+
+  it('parseDocOpenTag 与 compactDocumentText 同样兼容弯引号和双尖括号', () => {
+    expect(parseDocOpenTag(' op=“replace” block=“3” ')).toEqual({
+      attrs: { op: 'replace', block: 3 }
+    });
+    const out = compactDocumentText('说明\n<<doc op=“replace” block=“3”>>新正文</doc>>结束', [
+      { receipt: '已替换第 3 段（v2）', comment: '<!-- doc:replace doc=A block=3 version=2 -->' }
+    ]);
+    expect(out).toContain('已替换第 3 段（v2）');
+    expect(out).not.toContain('<doc');
+    expect(out).toContain('说明');
+    expect(out).toContain('结束');
+  });
+});

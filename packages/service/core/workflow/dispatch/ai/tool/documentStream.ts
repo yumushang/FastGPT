@@ -38,12 +38,13 @@ const isProperPrefix = (s: string, target: string) =>
  */
 export function parseDocOpenTag(head: string): { attrs: DocTagAttrs } | { error: string } {
   const raw: Record<string, string> = {};
-  const attrRe = /(\w+)\s*=\s*("([^"]*)"|'([^']*)')/g;
+  // 兼容模型偶发使用的中文弯引号属性值
+  const attrRe = /(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)'|“([^”]*)”|‘([^’]*)’)/g;
   let m: RegExpExecArray | null;
   while ((m = attrRe.exec(head))) {
     const key = m[1];
     if (key in raw) return { error: `属性重复：${key}` };
-    raw[key] = m[3] !== undefined ? m[3] : m[4];
+    raw[key] = m[2] ?? m[3] ?? m[4] ?? m[5] ?? '';
   }
 
   const op = raw.op as DocTagAttrs['op'] | undefined;
@@ -198,12 +199,14 @@ export function compactDocumentText(
     if (closeIdx === -1) {
       return out + content.slice(pos, start) + UNCLOSED_DOCUMENT_NOTICE;
     }
-    out += content.slice(pos, start) + replacementOf(tagIndex);
+    const extraLt = start > pos && content[start - 1] === '<' ? 1 : 0;
+    out += content.slice(pos, start - extraLt) + replacementOf(tagIndex);
     tagIndex++;
-    // 跳到闭合 `>` 之后
+    // 跳到闭合 `>` 之后（容忍模型多写的 `>`）
     pos = closeIdx + CLOSE.length;
     while (isWhitespace(content[pos])) pos++;
     pos += 1;
+    while (content[pos] === '>') pos++;
   }
 }
 
@@ -290,6 +293,15 @@ export function createDocumentTagParser() {
         buf = buf.slice(OPEN.length);
         continue;
       }
+      // 模型偶发写成 `<<doc ...>>`：吞掉多余的 `<` 后按正常标签解析
+      if (buf.startsWith('<' + OPEN)) {
+        const next = buf[OPEN.length + 1];
+        if (next === undefined) return false;
+        if (next === '>' || isWhitespace(next)) {
+          buf = buf.slice(1);
+          continue;
+        }
+      }
 
       // 可能是跨包的 `<doc`/`</doc` 前缀（`<`、`<d`、`</`、`</d`…）
       // 仅当剩余输入整体就是前缀时才待定（后面还有字符则说明不是标签）
@@ -323,10 +335,18 @@ export function createDocumentTagParser() {
         headQuote = c;
         continue;
       }
+      if (c === '“' || c === '‘') {
+        headQuote = c === '“' ? '”' : '’';
+        continue;
+      }
       if (c === '>') {
         const head = headParts.join('');
         const parsed = parseDocOpenTag(head.slice(0, -1));
         buf = buf.slice(i + 1);
+        // 容忍模型写成 `<<doc ...>>`：吞掉紧跟换行的多余 `>`
+        if (buf[0] === '>' && (buf[1] === '\n' || buf[1] === '\r')) {
+          buf = buf.slice(1);
+        }
         headParts = [];
         if ('error' in parsed) {
           events.push({ type: 'invalid', text: OPEN + head });
@@ -378,7 +398,9 @@ export function createDocumentTagParser() {
         events.push({ type: 'close', index: curIndex });
         bodyParts = [];
         curIndex = -1;
-        buf = buf.slice(j + 1);
+        let end = j + 1;
+        while (buf[end] === '>') end++;
+        buf = buf.slice(end);
         state = State.Text;
         return true;
       }
