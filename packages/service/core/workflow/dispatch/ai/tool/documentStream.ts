@@ -34,6 +34,20 @@ const isDigits = (s: string) => /^\d+$/.test(s);
 const isProperPrefix = (s: string, target: string) =>
   s.length > 0 && s.length < target.length && target.startsWith(s);
 
+// 与 LobeChat 的 XML 属性解码思路一致：支持命名实体与数字实体，避免模型误转义属性值。
+const unescapeXmlText = (value: string) =>
+  value
+    .replace(/&#x([\da-fA-F]+);/g, (_full, hex: string) =>
+      String.fromCodePoint(Number.parseInt(hex, 16))
+    )
+    .replace(/&#(\d+);/g, (_full, decimal: string) =>
+      String.fromCodePoint(Number.parseInt(decimal, 10))
+    )
+    .replaceAll('&quot;', '"')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&amp;', '&');
+
 /**
  * 解析并校验起始标签头。head 为 `<doc` 与 `>` 之间的文本（不含两端）。
  */
@@ -46,7 +60,7 @@ export function parseDocOpenTag(head: string): { attrs: DocTagAttrs } | { error:
   while ((m = attrRe.exec(head))) {
     const key = m[1].toLowerCase();
     if (key in raw) return { error: `属性重复：${key}` };
-    raw[key] = (m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? '').trim();
+    raw[key] = unescapeXmlText(m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? '').trim();
   }
 
   const op = (raw.op || '').toLowerCase() as DocTagAttrs['op'] | undefined;
@@ -228,7 +242,7 @@ export function compactDocumentText(
       pos = headEnd + 1;
       continue;
     }
-    const selfClosing = /\/\s*$/.test(head);
+    const selfClosing = /\/\s*$/.test(head.trimEnd());
     const closeIdx = selfClosing ? -1 : findClose(content, headEnd + 1);
     if (!selfClosing && closeIdx === -1) {
       return out + content.slice(pos, start) + UNCLOSED_DOCUMENT_NOTICE;
@@ -450,7 +464,7 @@ export function createDocumentTagParser() {
           bodyParts = [];
           tags.push({ index: curIndex, attrs: parsed.attrs, body: '' });
           events.push({ type: 'open', index: curIndex, attrs: parsed.attrs });
-          if (/\/\s*$/.test(headText)) {
+          if (/\/\s*$/.test(headText.trimEnd())) {
             // 自闭合标签（常见于 delete）：立即按空正文闭合
             events.push({ type: 'close', index: curIndex });
             curIndex = -1;

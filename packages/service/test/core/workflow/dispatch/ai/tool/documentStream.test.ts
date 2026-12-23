@@ -433,3 +433,22 @@ describe('再补充：全角赋值符与注释包装空白', () => {
     expect(visible(events)).toBe('AB');
   });
 });
+
+describe('属性实体解码与带空格自闭合', () => {
+  it('解析 title 中的 XML 实体与带空格自闭合标签', () => {
+    expect(parseDocOpenTag(' op=create title="A &lt;B&gt; &amp; C"')).toEqual({
+      attrs: { op: 'create', title: 'A <B> & C' }
+    });
+    expect(parseDocOpenTag(' op=delete block=3 / ')).toEqual({
+      attrs: { op: 'delete', block: 3 }
+    });
+    const p = createDocumentTagParser();
+    const events = [...p.push('<doc op="delete" block="3" />tail'), ...p.end()];
+    expect(events.map((e) => e.type)).toEqual(['open', 'close', 'text']);
+    expect(visible(events)).toBe('tail');
+    const out = compactDocumentText('<doc op="delete" block="3" />tail', [
+      { receipt: '已删除第 3 段（v2）' }
+    ]);
+    expect(out).toBe('已删除第 3 段（v2）tail');
+  });
+});
