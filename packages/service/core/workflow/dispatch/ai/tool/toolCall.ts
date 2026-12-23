@@ -199,6 +199,19 @@ const replayAssistantResponsesToProgress = (
 
 // 只处理本次执行过的文档调用，避免误改旧流程中同名的普通工具。
 type DocumentTagReplacement = { receipt: string; comment?: string } | { error: string };
+const DOC_COMMENT_RE = /<!--\s*doc:[\s\S]*?-->\s*/g;
+const stripDocComments = (content: string) => content.replace(DOC_COMMENT_RE, '');
+const stripHistoryDocComments = (
+  messages: ChatCompletionMessageParam[]
+): ChatCompletionMessageParam[] =>
+  messages.map((message) =>
+    message.role === 'assistant' &&
+    typeof message.content === 'string' &&
+    /<!--\s*doc:/.test(message.content)
+      ? { ...message, content: stripDocComments(message.content) }
+      : message
+  );
+
 const compactDocumentMessages = (
   messages: ChatCompletionMessageParam[],
   summaries: Map<string, string>,
@@ -996,7 +1009,7 @@ export const runToolCall = async (
   });
 
   // 注入 sandbox_shell 工具和提示词
-  let finalMessages = messages;
+  let finalMessages = stripHistoryDocComments(messages);
   if (useAgentSandbox && global.feConfigs?.show_agent_sandbox) {
     // 注入 sandbox_shell 工具
     tools.push(...SANDBOX_TOOLS);
@@ -1924,6 +1937,31 @@ export const runToolCall = async (
   // 标签流收尾：处理未闭合标签、等待写入队列，并把回执/失败说明落入本轮文本。
   await finishDocumentStream();
 
+  // 模型可能模仿历史里的定位注释直接输出 <!-- doc:... --> 而未写 <doc> 标签；
+  // 这种情况解析器不会执行任何写入，需明确提示未修改，并清理可见正文里的注释。
+  const lastAssistantMessage = [...assistantMessages]
+    .reverse()
+    .find((m) => m.role === 'assistant' && typeof m.content === 'string');
+  if (
+    lastAssistantMessage &&
+    typeof lastAssistantMessage.content === 'string' &&
+    /<!--\s*doc:(?:create|replace|insert|delete|rewrite_selection)\b/.test(
+      lastAssistantMessage.content
+    ) &&
+    (!tagStream || tagStream.tags.length === 0)
+  ) {
+    const notice = '\n\n[文档写入未执行：回复中没有有效的 <doc> 标签，报告未修改]';
+    lastAssistantMessage.content += notice;
+    emitTagText(notice);
+  }
+  const visibleAssistantMessages = assistantMessages.map((message) =>
+    message.role === 'assistant' &&
+    typeof message.content === 'string' &&
+    /<!--\s*doc:/.test(message.content)
+      ? { ...message, content: stripDocComments(message.content) }
+      : message
+  );
+
   // 等模型循环结束再压缩读取结果；交互续跑快照也是持久化通道。
   const tagReplacements = documentTagReplacements();
   if (interactiveResponse && (documentSummaries.size || tagReplacements.length)) {
@@ -1936,9 +1974,12 @@ export const runToolCall = async (
   }
   const assistantResponses = GPTMessages2Chats({
     // 用户可见/落库的助手正文不带定位注释；注释仅保留给后续模型上下文
-    messages: compactDocumentMessages(assistantMessages, documentSummaries, tagReplacements, {
-      includeComments: false
-    }),
+    messages: compactDocumentMessages(
+      visibleAssistantMessages,
+      documentSummaries,
+      tagReplacements,
+      { includeComments: false }
+    ),
     reserveTool: true,
     reserveReason: aiChatReasoning,
     getToolInfo

@@ -649,6 +649,41 @@ describe('document tag stream', () => {
       expect(answerText()).not.toContain('按批注修改时不能新建报告');
     });
 
+    it('模型直接输出定位注释而不是 <doc> 标签时：不写库并提示未修改，可见正文无注释', async () => {
+      db.getFullDocument.mockResolvedValue(fullDoc());
+      const res = await run(
+        [
+          '<!-- doc:replace doc=A block=3 -->\n改后的段落\n\n',
+          '<!-- doc:replace doc=A block=5 -->\n另一段'
+        ],
+        ctx
+      );
+      expect(db.editDocument).not.toHaveBeenCalled();
+      expect(events(SseResponseEventEnum.documentUpdate)).toHaveLength(0);
+      expect(answerText()).toContain('文档写入未执行');
+      const visible = JSON.stringify(res.assistantResponses);
+      expect(visible).not.toContain('<!-- doc:');
+      expect(visible).toContain('改后的段落');
+      expect(visible).toContain('文档写入未执行');
+    });
+
+    it('模型历史中的旧定位注释不会进入本轮请求上下文', async () => {
+      const res = await run(['<doc op="replace" block="5">改批注段</doc>'], {
+        ...ctx,
+        messages: [
+          {
+            role: 'assistant',
+            content: '已替换第 3 段（v2）\n\n<!-- doc:replace doc=A block=3 version=2 -->'
+          },
+          { role: 'user', content: '再改一次' }
+        ]
+      });
+      expect(res.toolDispatchFlowResponses).toBeDefined();
+      const history = JSON.stringify(agentCaptured.body?.messages || agentCaptured.messages || []);
+      expect(history).not.toContain('<!-- doc:');
+      expect(history).toContain('已替换第 3 段');
+    });
+
     it('review=on 时批注门控同样生效但走修订建议', async () => {
       vi.stubEnv('DOCUMENT_TAG_REVIEW', 'on');
       db.getFullDocument.mockResolvedValue(fullDoc());
