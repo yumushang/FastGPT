@@ -167,6 +167,26 @@ function findClose(content: string, from: number): number {
   }
 }
 
+// 兼容模型把标签包进 HTML 注释的写法：
+// `<!-- doc:replace block="5">正文</doc> -->`、`<!-- <doc op="replace" block="5">正文</doc> -->`
+function normalizeWrappedTagText(content: string): string {
+  return content
+    .replace(
+      /<!--\s*doc:(create|replace|insert|delete|rewrite_selection)\b([^>]*)>([\s\S]*?)<\/doc\s*>\s*-->/gi,
+      (_full, op: string, attrs: string, body: string) =>
+        `<doc op="${op.toLowerCase()}"${attrs}>${body}</doc>`
+    )
+    .replace(
+      /<!--\s*<doc\b([\s\S]*?)<\/doc\s*>\s*-->/gi,
+      (_full, inner: string) => `<doc${inner}</doc>`
+    )
+    .replace(
+      /<!--\s*doc:(create|replace|insert|delete|rewrite_selection)\b([^>]*?)\/\s*>\s*-->/gi,
+      (_full, op: string, attrs: string) => `<doc op="${op.toLowerCase()}"${attrs}/>`
+    )
+    .replace(/<!--\s*<doc\b([^>]*?)\/\s*>\s*-->/gi, (_full, attrs: string) => `<doc${attrs}/>`);
+}
+
 /**
  * 把 content 中按顺序出现的完整 `<doc …>…</doc>` 替换为紧凑回执（或失败说明）；
  * 未闭合的尾部 `<doc…` 整体替换为中断提示；无标签原样返回。
@@ -176,6 +196,7 @@ export function compactDocumentText(
   replacements: Replacement[] = [],
   options: { includeComments?: boolean } = {}
 ): string {
+  content = normalizeWrappedTagText(content);
   let out = '';
   let pos = 0;
   let tagIndex = 0;
@@ -267,6 +288,10 @@ export function createDocumentTagParser() {
   // BODY 态
   let curIndex = -1;
   let bodyParts: string[] = [];
+  // HTML 注释包装兼容
+  let wrappedNextOpen = false;
+  let currentWrapped = false;
+  let commentSuffixPending = false;
 
   const tags: Array<{ index: number; attrs: DocTagAttrs; body: string }> = [];
 
@@ -283,6 +308,19 @@ export function createDocumentTagParser() {
   const stepText = (events: DocStreamEvent[]): boolean => {
     let i = 0;
     while (i < buf.length) {
+      if (commentSuffixPending) {
+        let j = 0;
+        while (j < buf.length && isWhitespace(buf[j])) j++;
+        if (j >= buf.length) return false;
+        const restSuffix = buf.slice(j);
+        if (restSuffix.startsWith('-->')) {
+          buf = buf.slice(j + 3);
+          commentSuffixPending = false;
+          continue;
+        }
+        if (isProperPrefix(restSuffix, '-->')) return false;
+        commentSuffixPending = false;
+      }
       const lt = buf.indexOf('<', i);
       if (lt === -1) {
         pushText(events, buf.slice(i));
@@ -293,11 +331,40 @@ export function createDocumentTagParser() {
       buf = buf.slice(lt);
       i = 0;
 
+      if (isProperPrefix(buf, '<!--')) return false;
+      if (buf.startsWith('<!--')) {
+        let j = 4;
+        while (j < buf.length && isWhitespace(buf[j])) j++;
+        if (j >= buf.length) return false;
+        const rest = buf.slice(j);
+        const lower = rest.toLowerCase();
+        if (lower.startsWith(OPEN)) {
+          const next = rest[OPEN.length];
+          if (next === undefined) return false;
+          if (next === '>' || isWhitespace(next)) {
+            buf = rest;
+            wrappedNextOpen = true;
+            continue;
+          }
+        }
+        const dm = /^doc:(create|replace|insert|delete|rewrite_selection)(?=\s|\/|>|$)/i.exec(rest);
+        if (dm) {
+          const op = dm[1].toLowerCase();
+          buf = rest.slice(dm[0].length);
+          state = State.TagHead;
+          headParts = Array.from(` op="${op}"`);
+          headQuote = null;
+          currentWrapped = true;
+          return true;
+        }
+      }
       if (isProperPrefix(buf, OPEN)) return false;
       if (buf.slice(0, OPEN.length).toLowerCase() === OPEN) {
         const next = buf[OPEN.length];
         if (next === undefined) return false; // `<doc` 跨包，待定
         if (next === '>' || isWhitespace(next)) {
+          currentWrapped = wrappedNextOpen;
+          wrappedNextOpen = false;
           buf = buf.slice(OPEN.length);
           state = State.TagHead;
           headParts = [];
@@ -358,7 +425,9 @@ export function createDocumentTagParser() {
       if (c === '>') {
         const head = headParts.join('');
         const headText = head.slice(0, -1);
-        const parsed = parseDocOpenTag(headText);
+        const parsed = /\s--\s*$/.test(headText)
+          ? ({ error: 'HTML 注释未包含有效 <doc> 标签' } as const)
+          : parseDocOpenTag(headText);
         buf = buf.slice(i + 1);
         // 容忍模型写成 `<<doc ...>>`：吞掉紧跟换行的多余 `>`
         if (buf[0] === '>' && (buf[1] === '\n' || buf[1] === '\r')) {
@@ -367,6 +436,8 @@ export function createDocumentTagParser() {
         headParts = [];
         if ('error' in parsed) {
           events.push({ type: 'invalid', text: OPEN + head });
+          wrappedNextOpen = false;
+          currentWrapped = false;
           state = State.Text;
         } else {
           curIndex = tags.length;
@@ -425,6 +496,10 @@ export function createDocumentTagParser() {
         let end = j + 1;
         while (buf[end] === '>') end++;
         buf = buf.slice(end);
+        if (currentWrapped) {
+          commentSuffixPending = true;
+          currentWrapped = false;
+        }
         state = State.Text;
         return true;
       }

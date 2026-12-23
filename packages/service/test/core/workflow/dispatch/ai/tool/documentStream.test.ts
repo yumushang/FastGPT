@@ -374,3 +374,38 @@ describe('模型失误容错补充', () => {
     expect(out).toBe('A已删除第 3 段（v2）B已替换第 5 段（v2）C');
   });
 });
+
+describe('HTML 注释包装的 doc 标签容错', () => {
+  it('兼容 <!-- doc:replace block="54">正文</doc> --> 与 <!-- <doc ...>正文</doc> -->', () => {
+    for (const [input, attrs] of [
+      ['A<!-- doc:replace block="54">新正文</doc> -->B', { op: 'replace', block: 54 }],
+      ['A<!-- <doc op="insert" after="end">追加</doc> -->B', { op: 'insert', after: 'end' }]
+    ] as const) {
+      const p = createDocumentTagParser();
+      const events = [...p.push(input), ...p.end()];
+      const opens = events.filter((e) => e.type === 'open');
+      expect(opens).toHaveLength(1);
+      expect((opens[0] as { attrs: Record<string, unknown> }).attrs).toMatchObject(attrs);
+      expect(visible(events)).toBe('AB');
+      expect(events.some((e) => e.type === 'close')).toBe(true);
+    }
+  });
+
+  it('空注释 <!-- doc:replace block="54" --> 不会被当成写入', () => {
+    const p = createDocumentTagParser();
+    const events = [...p.push('A<!-- doc:replace block="54" -->B'), ...p.end()];
+    expect(events.some((e) => e.type === 'open')).toBe(false);
+    expect(events.some((e) => e.type === 'close')).toBe(false);
+  });
+
+  it('compactDocumentText 兼容注释包装并替换为回执', () => {
+    const out = compactDocumentText('A<!-- doc:replace block="54">新正文</doc> -->B', [
+      { receipt: '已替换第 54 段（v7）' }
+    ]);
+    expect(out).toBe('A已替换第 54 段（v7）B');
+    const out2 = compactDocumentText('A<!-- <doc op="delete" block="3"/> -->B', [
+      { receipt: '已删除第 3 段（v7）' }
+    ]);
+    expect(out2).toBe('A已删除第 3 段（v7）B');
+  });
+});
