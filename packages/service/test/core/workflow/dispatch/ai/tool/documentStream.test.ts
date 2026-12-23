@@ -345,3 +345,32 @@ describe('兼容模型偶发不规范的 <doc> 标签', () => {
     expect(out).toContain('结束');
   });
 });
+
+describe('模型失误容错补充', () => {
+  it('解析无引号属性、大小写、#编号、v版本、中文 end 与自闭合 delete', () => {
+    expect(parseDocOpenTag(' OP=replace BLOCK=#5 version=V2 doc = A ')).toEqual({
+      attrs: { op: 'replace', block: 5, version: 2, doc: 'A' }
+    });
+    expect(parseDocOpenTag(' op=insert after=文末 ')).toEqual({
+      attrs: { op: 'insert', after: 'end' }
+    });
+    expect(parseDocOpenTag(' op=delete block= 3 / ')).toEqual({
+      attrs: { op: 'delete', block: 3 }
+    });
+  });
+
+  it('流式解析自闭合 <doc op="delete" block="3"/> 直接开闭且不吞后文', () => {
+    const p = createDocumentTagParser();
+    const events = [...p.push('前文<doc op="delete" block="3"/>后文'), ...p.end()];
+    expect(events.map((e) => e.type)).toEqual(['text', 'open', 'close', 'text']);
+    expect(visible(events)).toBe('前文后文');
+  });
+
+  it('compactDocumentText 支持自闭合与无引号 replace', () => {
+    const out = compactDocumentText('A<doc op=delete block=3/>B<doc op=replace block=5>新</doc>C', [
+      { receipt: '已删除第 3 段（v2）' },
+      { receipt: '已替换第 5 段（v2）' }
+    ]);
+    expect(out).toBe('A已删除第 3 段（v2）B已替换第 5 段（v2）C');
+  });
+});

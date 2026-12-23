@@ -27,7 +27,8 @@ const MAX_HEAD_LENGTH = 1024;
 export const UNCLOSED_DOCUMENT_NOTICE = '[文档写入中断：输出未完成，正文未保存]';
 export const DEFAULT_DOCUMENT_FAILED_NOTICE = '[文档写入失败：正文未保存]';
 
-const isWhitespace = (c: string | undefined) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
+const isWhitespace = (c: string | undefined) =>
+  c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\u00a0' || c === '\u3000';
 const isDigits = (s: string) => /^\d+$/.test(s);
 /** s 是否为 target 的真前缀（不完整） */
 const isProperPrefix = (s: string, target: string) =>
@@ -38,24 +39,25 @@ const isProperPrefix = (s: string, target: string) =>
  */
 export function parseDocOpenTag(head: string): { attrs: DocTagAttrs } | { error: string } {
   const raw: Record<string, string> = {};
-  // 兼容模型偶发使用的中文弯引号属性值
-  const attrRe = /(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)'|“([^”]*)”|‘([^’]*)’)/g;
+  // 兼容多种模型失误：中文弯引号、无引号值、大小写属性名、首尾空白
+  const attrRe = /(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)'|“([^”]*)”|‘([^’]*)’|([^\s"'“”‘’<>/=]+))/g;
   let m: RegExpExecArray | null;
   while ((m = attrRe.exec(head))) {
-    const key = m[1];
+    const key = m[1].toLowerCase();
     if (key in raw) return { error: `属性重复：${key}` };
-    raw[key] = m[2] ?? m[3] ?? m[4] ?? m[5] ?? '';
+    raw[key] = (m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? '').trim();
   }
 
-  const op = raw.op as DocTagAttrs['op'] | undefined;
+  const op = (raw.op || '').toLowerCase() as DocTagAttrs['op'] | undefined;
   if (!op || !DOC_OPS.includes(op)) {
     return { error: `op 无效，应为 ${DOC_OPS.join('/')}` };
   }
   const attrs: DocTagAttrs = { op };
 
   if (raw.version !== undefined) {
-    const version = Number(raw.version);
-    if (!isDigits(raw.version) || !Number.isSafeInteger(version) || version < 1) {
+    const versionText = raw.version.replace(/^v/i, '');
+    const version = Number(versionText);
+    if (!isDigits(versionText) || !Number.isSafeInteger(version) || version < 1) {
       return { error: 'version 必须是正整数' };
     }
     attrs.version = version;
@@ -71,10 +73,11 @@ export function parseDocOpenTag(head: string): { attrs: DocTagAttrs } | { error:
     }
     case 'replace':
     case 'delete': {
-      const block = Number(raw.block);
+      const blockText = (raw.block ?? '').replace(/^#/, '');
+      const block = Number(blockText);
       if (
         raw.block === undefined ||
-        !isDigits(raw.block) ||
+        !isDigits(blockText) ||
         !Number.isSafeInteger(block) ||
         block < 1
       ) {
@@ -85,11 +88,12 @@ export function parseDocOpenTag(head: string): { attrs: DocTagAttrs } | { error:
       break;
     }
     case 'insert': {
-      if (raw.after === 'end') {
+      const afterText = (raw.after ?? '').replace(/^#/, '');
+      if (/^(end|last|文末|末尾)$/i.test(afterText)) {
         attrs.after = 'end';
       } else {
-        const after = Number(raw.after);
-        if (raw.after === undefined || !isDigits(raw.after) || !Number.isSafeInteger(after)) {
+        const after = Number(afterText);
+        if (raw.after === undefined || !isDigits(afterText) || !Number.isSafeInteger(after)) {
           return { error: "insert 需要 after 为非负整数或 'end'" };
         }
         attrs.after = after;
@@ -121,10 +125,14 @@ export function isDocumentTagReviewEnabled(): boolean {
 type Replacement = { receipt: string; comment?: string } | { error: string };
 
 /** 从 from 起查找合法起始（`<doc` 后紧跟空白或 `>`）的下标 */
+function findIndexCI(content: string, target: string, from: number): number {
+  return content.toLowerCase().indexOf(target.toLowerCase(), from);
+}
+
 function findOpen(content: string, from: number): number {
   let i = from;
   while (true) {
-    const idx = content.indexOf(OPEN, i);
+    const idx = findIndexCI(content, OPEN, i);
     if (idx === -1) return -1;
     if (isWhitespace(content[idx + OPEN.length]) || content[idx + OPEN.length] === '>') {
       return idx;
@@ -150,7 +158,7 @@ function findHeadEnd(content: string, from: number): number {
 function findClose(content: string, from: number): number {
   let i = from;
   while (true) {
-    const idx = content.indexOf(CLOSE, i);
+    const idx = findIndexCI(content, CLOSE, i);
     if (idx === -1) return -1;
     let j = idx + CLOSE.length;
     while (isWhitespace(content[j])) j++;
@@ -188,24 +196,30 @@ export function compactDocumentText(
     if (headEnd === -1) {
       return out + content.slice(pos, start) + UNCLOSED_DOCUMENT_NOTICE;
     }
-    const parsed = parseDocOpenTag(content.slice(start + OPEN.length, headEnd));
+    const head = content.slice(start + OPEN.length, headEnd);
+    const parsed = parseDocOpenTag(head);
     if ('error' in parsed) {
       // 属性非法：不是有效标签，按普通文本保留，继续向后找
       out += content.slice(pos, headEnd + 1);
       pos = headEnd + 1;
       continue;
     }
-    const closeIdx = findClose(content, headEnd + 1);
-    if (closeIdx === -1) {
+    const selfClosing = /\/\s*$/.test(head);
+    const closeIdx = selfClosing ? -1 : findClose(content, headEnd + 1);
+    if (!selfClosing && closeIdx === -1) {
       return out + content.slice(pos, start) + UNCLOSED_DOCUMENT_NOTICE;
     }
     const extraLt = start > pos && content[start - 1] === '<' ? 1 : 0;
     out += content.slice(pos, start - extraLt) + replacementOf(tagIndex);
     tagIndex++;
-    // 跳到闭合 `>` 之后（容忍模型多写的 `>`）
-    pos = closeIdx + CLOSE.length;
-    while (isWhitespace(content[pos])) pos++;
-    pos += 1;
+    if (selfClosing) {
+      pos = headEnd + 1;
+    } else {
+      // 跳到闭合 `>` 之后（容忍模型多写的 `>`）
+      pos = closeIdx + CLOSE.length;
+      while (isWhitespace(content[pos])) pos++;
+      pos += 1;
+    }
     while (content[pos] === '>') pos++;
   }
 }
@@ -279,7 +293,8 @@ export function createDocumentTagParser() {
       buf = buf.slice(lt);
       i = 0;
 
-      if (buf.startsWith(OPEN)) {
+      if (isProperPrefix(buf, OPEN)) return false;
+      if (buf.slice(0, OPEN.length).toLowerCase() === OPEN) {
         const next = buf[OPEN.length];
         if (next === undefined) return false; // `<doc` 跨包，待定
         if (next === '>' || isWhitespace(next)) {
@@ -294,7 +309,7 @@ export function createDocumentTagParser() {
         continue;
       }
       // 模型偶发写成 `<<doc ...>>`：吞掉多余的 `<` 后按正常标签解析
-      if (buf.startsWith('<' + OPEN)) {
+      if (buf.slice(1, OPEN.length + 1).toLowerCase() === OPEN) {
         const next = buf[OPEN.length + 1];
         if (next === undefined) return false;
         if (next === '>' || isWhitespace(next)) {
@@ -305,7 +320,8 @@ export function createDocumentTagParser() {
 
       // 可能是跨包的 `<doc`/`</doc` 前缀（`<`、`<d`、`</`、`</d`…）
       // 仅当剩余输入整体就是前缀时才待定（后面还有字符则说明不是标签）
-      if (isProperPrefix(buf, OPEN) || isProperPrefix(buf, CLOSE)) return false;
+      if (isProperPrefix(buf.toLowerCase(), OPEN) || isProperPrefix(buf.toLowerCase(), CLOSE))
+        return false;
 
       pushText(events, '<');
       buf = buf.slice(1);
@@ -341,7 +357,8 @@ export function createDocumentTagParser() {
       }
       if (c === '>') {
         const head = headParts.join('');
-        const parsed = parseDocOpenTag(head.slice(0, -1));
+        const headText = head.slice(0, -1);
+        const parsed = parseDocOpenTag(headText);
         buf = buf.slice(i + 1);
         // 容忍模型写成 `<<doc ...>>`：吞掉紧跟换行的多余 `>`
         if (buf[0] === '>' && (buf[1] === '\n' || buf[1] === '\r')) {
@@ -356,7 +373,14 @@ export function createDocumentTagParser() {
           bodyParts = [];
           tags.push({ index: curIndex, attrs: parsed.attrs, body: '' });
           events.push({ type: 'open', index: curIndex, attrs: parsed.attrs });
-          state = State.Body;
+          if (/\/\s*$/.test(headText)) {
+            // 自闭合标签（常见于 delete）：立即按空正文闭合
+            events.push({ type: 'close', index: curIndex });
+            curIndex = -1;
+            state = State.Text;
+          } else {
+            state = State.Body;
+          }
         }
         return true;
       }
@@ -370,12 +394,12 @@ export function createDocumentTagParser() {
     const n = buf.length;
     let i = 0;
     while (i < n) {
-      const idx = buf.indexOf(CLOSE, i);
+      const idx = buf.toLowerCase().indexOf(CLOSE, i);
       if (idx === -1) {
         // 保留可能是 `</doc` 前缀的尾部
         let keep = 0;
         for (let k = Math.min(MAX_PENDING, n - i); k >= 1; k--) {
-          if (isProperPrefix(buf.slice(n - k), CLOSE)) {
+          if (isProperPrefix(buf.slice(n - k).toLowerCase(), CLOSE)) {
             keep = k;
             break;
           }
