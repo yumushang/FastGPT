@@ -202,7 +202,8 @@ type DocumentTagReplacement = { receipt: string; comment?: string } | { error: s
 const compactDocumentMessages = (
   messages: ChatCompletionMessageParam[],
   summaries: Map<string, string>,
-  tagReplacements: DocumentTagReplacement[] = []
+  tagReplacements: DocumentTagReplacement[] = [],
+  options: { includeComments?: boolean } = {}
 ): ChatCompletionMessageParam[] => {
   if (!summaries.size && !tagReplacements.length) return messages;
   return messages.map((message) => {
@@ -217,7 +218,7 @@ const compactDocumentMessages = (
     ) {
       return {
         ...message,
-        content: compactDocumentText(message.content, tagReplacements)
+        content: compactDocumentText(message.content, tagReplacements, options)
       };
     }
     if (message.role !== 'assistant' || !message.tool_calls) return message;
@@ -1934,7 +1935,10 @@ export const runToolCall = async (
     );
   }
   const assistantResponses = GPTMessages2Chats({
-    messages: compactDocumentMessages(assistantMessages, documentSummaries, tagReplacements),
+    // 用户可见/落库的助手正文不带定位注释；注释仅保留给后续模型上下文
+    messages: compactDocumentMessages(assistantMessages, documentSummaries, tagReplacements, {
+      includeComments: false
+    }),
     reserveTool: true,
     reserveReason: aiChatReasoning,
     getToolInfo

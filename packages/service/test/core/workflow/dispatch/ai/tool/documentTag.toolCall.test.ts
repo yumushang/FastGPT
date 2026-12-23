@@ -158,6 +158,10 @@ describe('document tag stream', () => {
     expect(history).not.toContain('第一段正文');
     expect(history).toContain('已新建报告');
     expect(history).toContain('<!-- doc:');
+    // 用户可见的助手正文只留回执，不含内部定位注释
+    const visible = JSON.stringify(res.assistantResponses);
+    expect(visible).toContain('已新建报告');
+    expect(visible).not.toContain('<!-- doc:');
   });
 
   it('整段替换（DOCUMENT_TAG_REVIEW=on 建议模式）：只发修订建议，不写库不发更新；块不存在则失败且不发建议', async () => {

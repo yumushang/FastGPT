@@ -162,7 +162,11 @@ function findClose(content: string, from: number): number {
  * 把 content 中按顺序出现的完整 `<doc …>…</doc>` 替换为紧凑回执（或失败说明）；
  * 未闭合的尾部 `<doc…` 整体替换为中断提示；无标签原样返回。
  */
-export function compactDocumentText(content: string, replacements: Replacement[] = []): string {
+export function compactDocumentText(
+  content: string,
+  replacements: Replacement[] = [],
+  options: { includeComments?: boolean } = {}
+): string {
   let out = '';
   let pos = 0;
   let tagIndex = 0;
@@ -171,7 +175,7 @@ export function compactDocumentText(content: string, replacements: Replacement[]
     const r = replacements[index];
     if (!r) return DEFAULT_DOCUMENT_FAILED_NOTICE;
     if ('error' in r) return r.error;
-    const comment = r.comment?.trim();
+    const comment = options.includeComments === false ? '' : r.comment?.trim();
     return comment ? `${r.receipt}\n\n${comment}` : r.receipt;
   };
 
