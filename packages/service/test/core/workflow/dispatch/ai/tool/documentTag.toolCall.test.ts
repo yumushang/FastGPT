@@ -833,7 +833,7 @@ describe('document tag stream', () => {
       expect(visible).toContain('文档写入未执行');
     });
 
-    it('模型历史中的旧定位注释不会进入本轮请求上下文', async () => {
+    it('模型历史中的服务端回执与旧定位注释不会进入本轮请求上下文', async () => {
       const res = await run(['<doc op="replace" block="5">改批注段</doc>'], {
         ...ctx,
         messages: [
@@ -847,7 +847,7 @@ describe('document tag stream', () => {
       expect(res.toolDispatchFlowResponses).toBeDefined();
       const history = JSON.stringify(agentCaptured.body?.messages || agentCaptured.messages || []);
       expect(history).not.toContain('<!-- doc:');
-      expect(history).toContain('已替换第 3 段');
+      expect(history).not.toContain('已替换第 3 段');
     });
 
     it('review=on 时批注门控同样生效但走修订建议', async () => {
@@ -2397,5 +2397,96 @@ describe('第七轮修复回归（Q-1/Q-5）', () => {
     expect(visible).toContain('后续说明文字');
     expect(visible).not.toContain('</doc>');
     expect(answerText()).toContain('后续说明文字');
+  });
+});
+
+describe('正文保留标签与模型历史裁剪', () => {
+  const tag = (body: string) => `<doc op="replace" block="3">${body}</doc>`;
+  const documentContext = { enabled: true, docId: 'A', version: 2 };
+  const storedText = (res: any) =>
+    res.assistantResponses
+      .filter((value: any) => value.text?.content)
+      .map((value: any) => value.text.content)
+      .join('\n');
+
+  it('开关关闭时回答流与落库正文都不含标签，行为与改造前一致', async () => {
+    const res = await run([`按批注修改。\n${tag('新内容')}\n完成。`], { documentContext });
+    expect(answerText()).not.toContain('<doc op=');
+    expect(storedText(res)).not.toContain('<doc op=');
+    expect(storedText(res)).toContain('已替换第 3 段');
+  });
+
+  it('开关开启后标签原文进入回答流，回执在标签之后，落库正文顺序一致', async () => {
+    vi.stubEnv('DOCUMENT_TAG_INLINE', 'on');
+    const res = await run([`按批注修改。\n${tag('新内容')}\n完成。`], { documentContext });
+    const text = answerText();
+    expect(text).toContain(tag('新内容'));
+    expect(text.indexOf('按批注修改。')).toBeLessThan(text.indexOf('<doc op='));
+    expect(text.indexOf('</doc>')).toBeLessThan(text.indexOf('已替换第 3 段'));
+    expect(text.indexOf('已替换第 3 段')).toBeLessThan(text.indexOf('完成。'));
+    const stored = storedText(res);
+    expect(stored).toContain(tag('新内容'));
+    expect(stored.indexOf('</doc>')).toBeLessThan(stored.indexOf('已替换第 3 段'));
+    expect(stored.indexOf('已替换第 3 段')).toBeLessThan(stored.indexOf('完成。'));
+    // 编辑器的草稿预览不受影响
+    expect(events(SseResponseEventEnum.documentDraft).length).toBeGreaterThan(0);
+  });
+
+  it('开关开启后标签写入失败时，失败提示同样放在标签之后', async () => {
+    vi.stubEnv('DOCUMENT_TAG_INLINE', 'on');
+    const res = await run(['改一段。\n<doc op="replace" block="99">新内容</doc>\n说明。'], {
+      documentContext
+    });
+    const text = answerText();
+    expect(text).toContain('[文档写入失败');
+    expect(text.indexOf('</doc>')).toBeLessThan(text.indexOf('[文档写入失败'));
+    const stored = storedText(res);
+    expect(stored.indexOf('</doc>')).toBeLessThan(stored.indexOf('[文档写入失败'));
+  });
+
+  it('开关开启时修订建议模式同样保留标签，服务端说明放在标签之后', async () => {
+    vi.stubEnv('DOCUMENT_TAG_REVIEW', 'on');
+    vi.stubEnv('DOCUMENT_TAG_INLINE', 'on');
+    const res = await run(['<doc op="replace" block="3">改写旧段</doc>\n'], { documentContext });
+    expect(events(SseResponseEventEnum.documentProposal)).toHaveLength(1);
+    const stored = storedText(res);
+    expect(answerText().trimEnd().startsWith(tag('改写旧段'))).toBe(true);
+    expect(stored.startsWith(tag('改写旧段'))).toBe(true);
+  });
+
+  it('发给模型的历史去掉服务端回执，只保留最近两个写入轮次的标签', async () => {
+    const history = [1, 2, 3].flatMap((round) => [
+      { role: 'user', content: `第 ${round} 次要求` },
+      {
+        role: 'assistant',
+        content: `第 ${round} 次说明\n${tag(`正文${round}`)}\n已替换第 3 段（v${round + 1}）`
+      }
+    ]);
+    await run([`按批注修改。\n${tag('新内容')}`], {
+      messages: [...history, { role: 'user', content: '现在' }],
+      documentContext
+    });
+    const sent = JSON.stringify(h.snapshots[0].body.messages);
+    expect(sent).not.toContain('已替换第 3 段');
+    expect(sent).toContain('正文3');
+    expect(sent).toContain('正文2');
+    expect(sent).not.toContain('正文1');
+  });
+
+  it('DOCUMENT_HISTORY_TRIM=off 时历史不裁剪，只去掉定位注释', async () => {
+    vi.stubEnv('DOCUMENT_HISTORY_TRIM', 'off');
+    await run([`按批注修改。\n${tag('新内容')}`], {
+      messages: [
+        {
+          role: 'assistant',
+          content: '说明\n<!-- doc:replace doc=A block=3 -->\n已替换第 3 段（v3）'
+        },
+        { role: 'user', content: '现在' }
+      ],
+      documentContext
+    });
+    const sent = JSON.stringify(h.snapshots[0].body.messages);
+    expect(sent).not.toContain('<!-- doc:');
+    expect(sent).toContain('已替换第 3 段');
   });
 });

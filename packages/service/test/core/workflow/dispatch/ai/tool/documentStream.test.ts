@@ -12,6 +12,9 @@ import {
   createReceiptClaimFilter,
   stripReceiptClaims,
   hasReceiptClaim,
+  trimDocumentHistoryText,
+  trimDocumentHistoryMessages,
+  inlineDocumentText,
   stripReceiptClaimsOutsideTags,
   type DocStreamEvent
 } from '../../../../../../core/workflow/dispatch/ai/tool/documentStream';
@@ -137,8 +140,13 @@ describe('createDocumentTagParser', () => {
     expect(p.tags[0].body).toBe('已输出的正文');
     // end 后回到 TEXT 态
     expect(p.push('<doc op="delete" block="1"></doc>')).toEqual([
-      { type: 'open', index: 1, attrs: { op: 'delete', block: 1 } },
-      { type: 'close', index: 1 }
+      {
+        type: 'open',
+        index: 1,
+        attrs: { op: 'delete', block: 1 },
+        raw: '<doc op="delete" block="1">'
+      },
+      { type: 'close', index: 1, raw: '</doc>' }
     ]);
   });
 
@@ -953,5 +961,86 @@ describe('第七轮修复（Q-2/F-P2/Q-3/Q-4）', () => {
     const longTitle = `已创建报告《${'标题内容'.repeat(450)}》`;
     expect(stripReceiptClaims(longTitle)).toBe('');
     expect(perChar(longTitle)).toBe('');
+  });
+});
+
+describe('模型历史裁剪与正文保留标签', () => {
+  const tag = (block: number, body: string) => `<doc op="replace" block="${block}">${body}</doc>`;
+
+  it('trimDocumentHistoryText 去掉服务端回执与方括号形式的写入提示', () => {
+    expect(
+      trimDocumentHistoryText(
+        '按批注修改。\n\n已替换第 3、5 段（v3）\n\n[文档写入未执行：回复中没有有效的 <doc> 标签，报告未修改]\n\n完成。',
+        { keepTags: false, maxTagBodyChars: 4000 }
+      )
+    ).toBe('按批注修改。\n\n完成。');
+  });
+
+  it('不保留标签时只留说明文字，保留标签时标签原文不动且回执被去掉', () => {
+    const content = `改两段。\n\n${tag(3, '新三段')}\n${tag(5, '新五段')}\n\n已替换第 3、5 段（v3）`;
+    expect(trimDocumentHistoryText(content, { keepTags: false, maxTagBodyChars: 4000 })).toBe(
+      '改两段。'
+    );
+    expect(trimDocumentHistoryText(content, { keepTags: true, maxTagBodyChars: 4000 })).toBe(
+      `改两段。\n\n${tag(3, '新三段')}\n\n${tag(5, '新五段')}`
+    );
+  });
+
+  it('标签正文超过上限时截断在换行处', () => {
+    const out = trimDocumentHistoryText(tag(3, '第一行\n第二行\n第三行'), {
+      keepTags: true,
+      maxTagBodyChars: 5
+    });
+    expect(out).toBe('<doc op="replace" block="3">第一行</doc>');
+  });
+
+  it('被注释包装的标签先还原再处理，剩余的定位注释被去掉', () => {
+    const wrapped = `说明\n<!-- ${tag(3, '新三段')} -->\n<!-- doc:replace doc=A block=3 version=2 -->`;
+    expect(trimDocumentHistoryText(wrapped, { keepTags: true, maxTagBodyChars: 4000 })).toBe(
+      `说明\n\n${tag(3, '新三段')}`
+    );
+  });
+
+  it('trimDocumentHistoryMessages 只保留最近两个写入轮次的标签', () => {
+    const messages = [1, 2, 3, 4].flatMap((round) => [
+      { role: 'user', content: `第 ${round} 次要求` },
+      {
+        role: 'assistant',
+        content: `第 ${round} 次说明\n${tag(round + 2, `正文${round}`)}\n已替换第 ${round + 2} 段（v${round + 1}）`
+      }
+    ]);
+    const out = trimDocumentHistoryMessages(messages as any);
+    expect(out[1].content).toBe('第 1 次说明');
+    expect(out[3].content).toBe('第 2 次说明');
+    expect(out[5].content).toBe(`第 3 次说明\n\n${tag(5, '正文3')}`);
+    expect(out[7].content).toBe(`第 4 次说明\n\n${tag(6, '正文4')}`);
+  });
+
+  it('trimDocumentHistoryMessages 只处理助手消息，工具调用保持不变', () => {
+    const messages = [
+      { role: 'system', content: '已替换第 3 段（v3）' },
+      { role: 'user', content: '已替换第 3 段（v3）' },
+      {
+        role: 'assistant',
+        tool_calls: [
+          { id: 'c1', type: 'function', function: { name: 'doc_read', arguments: '{}' } }
+        ],
+        content: '说明\n\n已替换第 3 段（v3）'
+      }
+    ];
+    const out = trimDocumentHistoryMessages(messages as any);
+    expect(out[0]).toBe(messages[0]);
+    expect(out[1]).toBe(messages[1]);
+    expect(out[2].content).toBe('说明');
+    expect(out[2].tool_calls).toHaveLength(1);
+  });
+
+  it('inlineDocumentText 把服务端文本放在最后一个标签之后', () => {
+    const content = `说明\n\n${tag(3, '新三段')}\n${tag(5, '新五段')}\n\n总结`;
+    expect(inlineDocumentText(content, ['已替换第 3、5 段（v3）'])).toBe(
+      `说明\n\n${tag(3, '新三段')}\n${tag(5, '新五段')}\n\n已替换第 3、5 段（v3）\n\n总结`
+    );
+    expect(inlineDocumentText(content, [])).toBe(content);
+    expect(inlineDocumentText('没有标签', ['已替换第 3 段（v3）'])).toBe('没有标签');
   });
 });

@@ -114,6 +114,38 @@ describe('document tools', () => {
   });
 });
 
+describe('doc_read 的 docId 缺省', () => {
+  beforeEach(() => vi.resetAllMocks());
+  it('未传 docId 时读取当前选中的报告', async () => {
+    db.getDocument.mockResolvedValue({ ...meta, blocks: [block] });
+    const current = { ...props, documentContext: { enabled: true, ...meta } } as typeof props;
+    const res = JSON.parse(await call('doc_read', { blockId: 3 }, current));
+    expect(res.docId).toBe('A');
+    expect(res.blocks).toEqual([block]);
+    expect(db.getDocument).toHaveBeenCalledWith(expect.anything(), 'A');
+  });
+  it('没有选中报告时提示先查看报告列表', async () => {
+    expect(await call('doc_read', { blockId: 3 })).toContain('未指定目标报告');
+    expect(db.getDocument).not.toHaveBeenCalled();
+  });
+  it('选区模式下省略 docId 读取当前报告，传入其他文档仍被拒绝', async () => {
+    db.getDocument.mockResolvedValue({ ...meta, blocks: [block] });
+    const selected = {
+      ...props,
+      documentContext: { enabled: true as const, ...meta, selection: { text: '内容' } }
+    } as unknown as typeof props;
+    expect(JSON.parse(await call('doc_read', { blockId: 3 }, selected)).docId).toBe('A');
+    expect(await call('doc_read', { docId: 'B' }, selected)).toContain('当前选区');
+  });
+  it('工具描述说明 docId 可省略，schema 不再要求必填', () => {
+    const tools = getDocumentTools(meta);
+    const read = tools.find((t) => t.function.name === 'doc_read')!;
+    expect(read.function.description).toContain('docId 可省略');
+    expect(read.function.description).toContain('docId=A');
+    expect(read.function.parameters?.required ?? []).not.toContain('docId');
+  });
+});
+
 it('选区模式只允许读取目标和改写片段，拒绝额外参数与停止后的写入', async () => {
   vi.resetAllMocks();
   const selection = { startBlockId: 3, endBlockId: 3, startOffset: 2, endOffset: 4, text: '内容' };

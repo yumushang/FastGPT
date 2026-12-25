@@ -1,4 +1,5 @@
 import { ZodError } from 'zod';
+import type { ChatCompletionMessageParam } from '@fastgpt/global/core/ai/llm/type';
 
 export type DocTagAttrs = {
   op: 'create' | 'replace' | 'insert' | 'delete' | 'rewrite_selection';
@@ -11,9 +12,9 @@ export type DocTagAttrs = {
 
 export type DocStreamEvent =
   | { type: 'text'; text: string } // 应外发给用户的可见文本
-  | { type: 'open'; index: number; attrs: DocTagAttrs }
+  | { type: 'open'; index: number; attrs: DocTagAttrs; raw: string } // raw 为标签头原文
   | { type: 'body'; index: number; text: string } // 标签体增量（不外发）
-  | { type: 'close'; index: number }
+  | { type: 'close'; index: number; raw: string } // raw 为闭合标签原文，自闭合时为空
   | { type: 'invalid'; text: string } // 判定不是标签，按可见文本原样回放
   | { type: 'unclosed'; index: number };
 
@@ -573,9 +574,11 @@ function normalizeWrappedTagText(content: string): string {
 export function compactDocumentText(
   content: string,
   replacements: Replacement[] = [],
-  options: { includeComments?: boolean; omitText?: boolean } = {}
+  options: { includeComments?: boolean; omitText?: boolean; keepTags?: boolean } = {}
 ): string {
   content = normalizeWrappedTagText(content);
+  // 正文保留标签：只还原注释包装的写法，标签原文与正文都不替换
+  if (options.keepTags) return content;
   let out = '';
   let pos = 0;
   let tagIndex = 0;
@@ -623,6 +626,145 @@ export function compactDocumentText(
     }
     while (content[pos] === '>') pos++;
   }
+}
+
+/** 正文内联标签（DOCUMENT_TAG_INLINE=on）：回答流与落库正文保留 <doc> 标签原文，由前端渲染为卡片 */
+export function isDocumentTagInlineEnabled(): boolean {
+  return process.env.DOCUMENT_TAG_INLINE === 'on';
+}
+
+/** 发给模型前裁剪文档历史（去掉服务端回执，只保留最近几轮的标签）；DOCUMENT_HISTORY_TRIM=off 为回滚开关 */
+export function isDocumentHistoryTrimEnabled(): boolean {
+  return process.env.DOCUMENT_HISTORY_TRIM !== 'off';
+}
+
+export const DOCUMENT_HISTORY_RECENT_WRITE_ROUNDS = 2;
+export const DOCUMENT_HISTORY_MAX_TAG_BODY_CHARS = 4000;
+
+const DOC_HISTORY_COMMENT_RE = /<!--\s*doc:[\s\S]*?-->\s*/g;
+const DOC_SERVER_NOTICE_RE = /\s*\[文档写入[^\]\n]*\]/g;
+const DOC_TAG_PLACEHOLDER = '\u0000doc-tag\u0000';
+
+type DocTagSpan = { start: number; end: number; bodyStart: number; bodyEnd: number };
+
+/** 正文里有效 <doc> 标签的位置；未闭合的标签延伸到正文末尾 */
+function findDocTagSpans(content: string): DocTagSpan[] {
+  const spans: DocTagSpan[] = [];
+  let pos = 0;
+  while (pos < content.length) {
+    const start = findOpen(content, pos);
+    if (start === -1) break;
+    const headEnd = findHeadEnd(content, start + OPEN.length);
+    if (headEnd === -1) break;
+    const head = content.slice(start + OPEN.length, headEnd);
+    if ('error' in parseDocOpenTag(head)) {
+      pos = headEnd + 1;
+      continue;
+    }
+    const bodyStart = headEnd + 1;
+    if (/\/\s*$/.test(head.trimEnd())) {
+      spans.push({ start, end: bodyStart, bodyStart, bodyEnd: bodyStart });
+      pos = bodyStart;
+      continue;
+    }
+    const closeIdx = findClose(content, bodyStart);
+    if (closeIdx === -1) {
+      spans.push({ start, end: content.length, bodyStart, bodyEnd: content.length });
+      break;
+    }
+    let end = closeIdx + CLOSE.length;
+    while (isWhitespace(content[end])) end++;
+    if (content[end] === '>') end++;
+    spans.push({ start, end, bodyStart, bodyEnd: closeIdx });
+    pos = end;
+  }
+  return spans;
+}
+
+/** 模型历史里的标签正文超过上限时截断，优先截在换行处 */
+function limitDocTagBody(raw: string, span: DocTagSpan, maxChars: number): string {
+  const bodyStart = span.bodyStart - span.start;
+  const bodyEnd = span.bodyEnd - span.start;
+  const body = raw.slice(bodyStart, bodyEnd);
+  if (body.length <= maxChars) return raw;
+  let cut = body.slice(0, maxChars).lastIndexOf('\n');
+  if (cut < maxChars / 2) cut = maxChars;
+  return raw.slice(0, bodyStart) + body.slice(0, cut).trimEnd() + raw.slice(bodyEnd);
+}
+
+/**
+ * 裁剪一条助手历史：去掉服务端回执与方括号形式的写入提示；
+ * keepTags 为 true 时保留 <doc> 标签原文（正文过长则截断），否则去掉标签只留标签外的文字。
+ */
+export function trimDocumentHistoryText(
+  content: string,
+  options: { keepTags: boolean; maxTagBodyChars: number }
+): string {
+  // 先还原被注释包装的标签，再去掉剩余的定位注释，避免把包装里的标签一并删掉
+  let text = normalizeWrappedTagText(content).replace(DOC_HISTORY_COMMENT_RE, '');
+  const spans = findDocTagSpans(text);
+  if (!spans.length) {
+    return stripReceiptClaims(text.replace(DOC_SERVER_NOTICE_RE, ''))
+      .replace(/\n{3,}/g, '\n\n')
+      .trimEnd();
+  }
+  const kept: string[] = [];
+  let out = '';
+  let cursor = 0;
+  for (const span of spans) {
+    out += text.slice(cursor, span.start);
+    if (options.keepTags) {
+      kept.push(limitDocTagBody(text.slice(span.start, span.end), span, options.maxTagBodyChars));
+      out += DOC_TAG_PLACEHOLDER;
+    }
+    cursor = span.end;
+  }
+  out += text.slice(cursor);
+  // 文本清理在标签正文之外进行，清理后再把保留的标签放回
+  out = stripReceiptClaims(out.replace(DOC_SERVER_NOTICE_RE, '')).replace(/\n{3,}/g, '\n\n');
+  let index = 0;
+  out = out.replace(/\n*\u0000doc-tag\u0000\n*/g, () => {
+    const tag = kept[index++];
+    return tag ? `\n\n${tag}\n\n` : '\n\n';
+  });
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * 发给模型前裁剪文档历史：助手消息里不保留服务端回执；
+ * 只有最近几个写入轮次（含 <doc> 标签的助手消息）保留标签原文，更早的写入轮次只留说明文字。
+ */
+export function trimDocumentHistoryMessages(
+  messages: ChatCompletionMessageParam[],
+  options: { recentWriteRounds?: number; maxTagBodyChars?: number } = {}
+): ChatCompletionMessageParam[] {
+  const recentWriteRounds = options.recentWriteRounds ?? DOCUMENT_HISTORY_RECENT_WRITE_ROUNDS;
+  const maxTagBodyChars = options.maxTagBodyChars ?? DOCUMENT_HISTORY_MAX_TAG_BODY_CHARS;
+  const isAssistantText = (message: ChatCompletionMessageParam) =>
+    message.role === 'assistant' && typeof message.content === 'string';
+  const writeRounds = messages.filter(
+    (message) =>
+      isAssistantText(message) &&
+      findDocTagSpans(normalizeWrappedTagText(message.content as string)).length > 0
+  );
+  const keepTags = new Set(writeRounds.slice(-recentWriteRounds));
+  return messages.map((message) => {
+    if (!isAssistantText(message)) return message;
+    const content = trimDocumentHistoryText(message.content as string, {
+      keepTags: keepTags.has(message),
+      maxTagBodyChars
+    });
+    return content === message.content ? message : { ...message, content };
+  });
+}
+
+/** 正文保留标签：服务端回执与失败提示统一放在最后一个标签之后，与回答流的输出顺序一致 */
+export function inlineDocumentText(content: string, serverTexts: string[] = []): string {
+  const text = normalizeWrappedTagText(content);
+  const spans = findDocTagSpans(text);
+  if (!spans.length || !serverTexts.length) return text;
+  const lastTagEnd = spans[spans.length - 1].end;
+  return text.slice(0, lastTagEnd) + '\n\n' + serverTexts.join('\n\n') + text.slice(lastTagEnd);
 }
 
 /** 把写入异常转成给模型/用户看的简短中文说明 */
@@ -849,10 +991,10 @@ export function createDocumentTagParser() {
           curIndex = tags.length;
           bodyParts = [];
           tags.push({ index: curIndex, attrs: parsed.attrs, body: '' });
-          events.push({ type: 'open', index: curIndex, attrs: parsed.attrs });
+          events.push({ type: 'open', index: curIndex, attrs: parsed.attrs, raw: OPEN + head });
           if (/\/\s*$/.test(headText.trimEnd())) {
             // 自闭合标签（常见于 delete）：立即按空正文闭合
-            events.push({ type: 'close', index: curIndex });
+            events.push({ type: 'close', index: curIndex, raw: '' });
             curIndex = -1;
             state = State.Text;
           } else {
@@ -896,7 +1038,7 @@ export function createDocumentTagParser() {
       }
       if (buf[j] === '>') {
         tags[curIndex].body = bodyParts.join('');
-        events.push({ type: 'close', index: curIndex });
+        events.push({ type: 'close', index: curIndex, raw: '</doc>' });
         bodyParts = [];
         curIndex = -1;
         let end = j + 1;

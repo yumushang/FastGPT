@@ -85,8 +85,12 @@ import {
   hasReceiptClaim,
   isDocumentTagEnabled,
   isDocumentTagReviewEnabled,
+  isDocumentTagInlineEnabled,
+  isDocumentHistoryTrimEnabled,
+  inlineDocumentText,
   stripReceiptClaims,
   stripReceiptClaimsOutsideTags,
+  trimDocumentHistoryMessages,
   UNCLOSED_DOCUMENT_NOTICE,
   type DocTagAttrs
 } from './documentStream';
@@ -121,6 +125,9 @@ import {
 } from './plan';
 import { compactToolCallPlanResponses } from './plan/assistantResponses';
 import { readDirectOutput, restoreToolStartParams } from './subAgentUtils';
+import { getLogger, LogCategories } from '../../../../../common/logger';
+
+const logger = getLogger(LogCategories.MODULE.WORKFLOW.DISPATCH);
 
 type ResponseType = {
   requestIds: string[];
@@ -228,6 +235,7 @@ const compactDocumentMessages = (
   tagReplacements: DocumentTagReplacement[] = [],
   options: {
     includeComments?: boolean;
+    keepTags?: boolean;
     omitTextFor?: WeakSet<object>;
     filterClaimsFor?: WeakSet<object>;
     stripTagNoiseFor?: WeakMap<object, boolean>;
@@ -529,6 +537,10 @@ export const runToolCall = async (
     documentNode && workflowProps.documentContext?.enabled && isDocumentTagEnabled()
       ? createDocumentTagParser()
       : undefined;
+  // 正文内联标签：标签原文随回答流输出并保留在落库正文里，回执与失败提示统一放到标签之后
+  const inlineTags = !!tagStream && isDocumentTagInlineEnabled();
+  const inlineServerTexts: string[] = [];
+  let inlineCollecting = inlineTags;
   type TagResult = {
     receipt?: string;
     comment?: string;
@@ -613,6 +625,11 @@ export const runToolCall = async (
   const tagDraftId = (index: number) => `${workflowProps.responseChatItemId}:doc:${index}`;
   const emitTagText = (text: string) => {
     if (!text || !isResponseAnswerText) return;
+    // 内联标签模式：写入期间的回执与失败提示先收集，流结束时统一追加到标签之后
+    if (inlineCollecting) {
+      inlineServerTexts.push(text.replace(/^\n+/, ''));
+      return;
+    }
     workflowStreamResponse?.({
       event: SseResponseEventEnum.answer,
       data: textAdaptGptResponse({ text })
@@ -1121,6 +1138,8 @@ export const runToolCall = async (
         else visible += chunk;
       } else if (event.type === 'open') {
         tagOpened = true;
+        // 内联标签：标签头原文随回答流输出
+        if (inlineTags && event.raw) visible += event.raw;
         // 与写入共用串行队列：保证同轮多标签按顺序试算/看到前序结果。
         const openIndex = event.index;
         tagQueue = tagQueue
@@ -1140,6 +1159,8 @@ export const runToolCall = async (
             emitTagText(`\n\n[文档写入失败：${message}]`);
           });
       } else if (event.type === 'body') {
+        // 内联标签：标签正文随回答流输出
+        if (inlineTags && event.text) visible += event.text;
         const attrs = tagStream.tags[event.index]?.attrs;
         if (attrs?.op === 'create') {
           // 批注模式禁止新建报告，且预检失败时不发预览
@@ -1156,6 +1177,7 @@ export const runToolCall = async (
         tagBuffer.set(event.index, [...(tagBuffer.get(event.index) ?? []), event.text]);
         if (tagPrepared.has(event.index)) flushTagBuffer(event.index, attrs?.op ?? '');
       } else if (event.type === 'close') {
+        if (inlineTags && event.raw) visible += event.raw;
         closeTag(event.index);
       }
     }
@@ -1775,13 +1797,19 @@ export const runToolCall = async (
           message: target ? `输出截断，${target}未生成完整标签，未执行` : UNCLOSED_DOCUMENT_NOTICE
         });
         if (emitted) emitTagFailed(event.index);
-        serverTail += `\n\n${notice}`;
+        if (inlineTags) emitTagText(`\n\n${notice}`);
+        else serverTail += `\n\n${notice}`;
       }
     }
     const flushed = tagTextFilter?.flush();
     if (flushed) tail += flushed;
     await tagQueue.catch(() => undefined);
     await commitDirectBatches();
+    if (inlineTags) {
+      // 收集到的回执与失败提示按输出顺序统一追加
+      inlineCollecting = false;
+      serverTail = inlineServerTexts.length ? `\n\n${inlineServerTexts.join('\n\n')}` : '';
+    }
     if (serverTail) emitTagText(serverTail);
     const trailing = deferredText + tail;
     if (trailing) emitTagText(trailing);
@@ -1842,19 +1870,23 @@ export const runToolCall = async (
   });
 
   // 注入 sandbox_shell 工具和提示词
-  let finalMessages = stripHistoryDocComments(messages);
+  // 文档标签模式：发给模型前裁剪历史，助手消息里不保留服务端回执，只保留最近几轮的 <doc> 标签
+  let finalMessages =
+    tagStream && isDocumentHistoryTrimEnabled()
+      ? trimDocumentHistoryMessages(messages)
+      : stripHistoryDocComments(messages);
   if (useAgentSandbox && global.feConfigs?.show_agent_sandbox) {
     // 注入 sandbox_shell 工具
     tools.push(...SANDBOX_TOOLS);
 
-    // 追加提示词
-    const systemMessage = messages.find((m) => m.role === 'system');
+    // 追加提示词（基于裁剪后的历史，避免覆盖历史裁剪的结果）
+    const systemMessage = finalMessages.find((m) => m.role === 'system');
     if (systemMessage) {
-      finalMessages = messages.map((m) =>
+      finalMessages = finalMessages.map((m) =>
         m.role === 'system' ? { ...m, content: `${m.content}\n\n${SANDBOX_SYSTEM_PROMPT}` } : m
       );
     } else {
-      finalMessages = [{ role: 'system', content: SANDBOX_SYSTEM_PROMPT }, ...messages];
+      finalMessages = [{ role: 'system', content: SANDBOX_SYSTEM_PROMPT }, ...finalMessages];
     }
   }
 
@@ -3061,6 +3093,11 @@ export const runToolCall = async (
     .reverse()
     .find((m) => m.role === 'assistant' && typeof m.content === 'string');
   const hasValidTags = successfulTagIndices.size > 0;
+  // 异常收尾时标签流可能没有走到统一输出，这里补发已收集的回执与失败提示
+  if (inlineCollecting) {
+    inlineCollecting = false;
+    if (inlineServerTexts.length) emitTagText(`\n\n${inlineServerTexts.join('\n\n')}`);
+  }
   const hasClaimOrCommentWithoutTags =
     !!tagStream &&
     !hasValidTags &&
@@ -3079,6 +3116,20 @@ export const runToolCall = async (
     const notice = '\n\n[文档写入未执行：回复中没有有效的 <doc> 标签，报告未修改]';
     lastAssistantMessage.content += notice;
     emitTagText(notice);
+  }
+  // 一次成功率统计：带写入意图的轮次里，模型是否一次就输出了有效标签
+  if (tagStream) {
+    logger.info('Document tag turn summary', {
+      annotations:
+        (workflowProps.documentContext as { annotations?: unknown[] } | undefined)?.annotations
+          ?.length ?? 0,
+      tags: tagStream.tags.length,
+      applied: successfulTagIndices.size,
+      claimWithoutTags: hasClaimOrCommentWithoutTags && !hasValidTags,
+      readCalls: documentSummaries.size,
+      inline: inlineTags,
+      finish_reason
+    });
   }
   const currentTurnMainAssistantMessages = new WeakSet<object>(
     assistantMessages.filter(
@@ -3117,13 +3168,14 @@ export const runToolCall = async (
       { filterClaimsFor: isClaimFilterEnabled ? currentTurnMainAssistantMessages : undefined }
     );
   }
-  const assistantResponses = GPTMessages2Chats({
+  const storedValues: AIChatItemValueItemType[] = GPTMessages2Chats({
     // 用户可见/落库的助手正文不带定位注释；注释仅保留给后续模型上下文
     messages: compactDocumentMessages(
       visibleAssistantMessages,
       documentSummaries,
       tagReplacements,
-      { includeComments: false }
+      // 正文保留标签时标签原文先不动，合并后的正文才包含续写轮补全的完整标签
+      { includeComments: false, keepTags: inlineTags }
     ),
     reserveTool: true,
     reserveReason: aiChatReasoning,
@@ -3131,6 +3183,15 @@ export const runToolCall = async (
   })
     .map((item) => item.value as AIChatItemValueItemType[])
     .flat();
+  if (inlineTags && inlineServerTexts.length) {
+    // 回执与失败提示放在合并后正文的最后一个标签之后，与回答流的顺序一致
+    for (const value of storedValues) {
+      if (value?.text?.content?.includes('<doc')) {
+        value.text.content = inlineDocumentText(value.text.content, inlineServerTexts);
+      }
+    }
+  }
+  const assistantResponses = storedValues;
 
   // 干净结束（含直出成品答复）才收尾残留 in_progress；中断/挂起/出错/toolStop 保持原状
   const cleanFinish =
