@@ -41,14 +41,29 @@ export function joinDocBlocks(blocks: DocBlock[]) {
   return blocks.map((block) => block.markdown).join('\n\n');
 }
 
+// HTML 块（如合并单元格表格）的大纲预览去标签取纯文本，避免向模型展示源码。
+function htmlPreviewText(markdown: string) {
+  return markdown
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<\/(tr|p|div|h[1-6]|li)>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'");
+}
+
 export function getDocOutline(blocks: DocBlock[]) {
   return blocks.map(({ blockId, type, markdown }) => {
     const node = type === 'heading' ? parser.parse(markdown).children[0] : undefined;
+    const text = type === 'html' ? htmlPreviewText(markdown) : markdown;
     return {
       blockId,
       type,
       level: node?.type === 'heading' ? node.depth : 0,
-      preview: markdown.trim().replace(/\s+/g, ' ').slice(0, 80)
+      preview: text.trim().replace(/\s+/g, ' ').slice(0, 80)
     };
   });
 }

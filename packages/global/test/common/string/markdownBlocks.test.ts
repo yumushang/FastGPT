@@ -126,3 +126,54 @@ describe('块内文本替换', () => {
     expect(() => replaceInBlockText(text, target, '新')).toThrow();
   });
 });
+
+describe('HTML 合并表格块', () => {
+  const compactTable =
+    '<table><thead><tr><th colspan="2">项目</th><th>金额</th></tr></thead><tbody><tr><td rowspan="2">收入</td><td>工资</td><td>100</td></tr><tr><td>奖金</td><td>20</td></tr></tbody></table>';
+
+  it('无空行 HTML 表格是单个 html 块，与相邻段落共存且原样往返', () => {
+    const markdown = `前文\n\n${compactTable}\n\n后文`;
+    const state = createDocBlocks(markdown);
+    expect(state.blocks.map((b) => b.type)).toEqual(['paragraph', 'html', 'paragraph']);
+    expect(state.blocks[1].markdown).toBe(compactTable);
+    expect(joinDocBlocks(state.blocks)).toBe(markdown);
+    const edited = applyDocBlockOps(state, [
+      { action: 'replace_text', blockId: 2, oldContent: '工资', newContent: '基本工资' }
+    ]);
+    expect(edited.blocks[1].markdown).toBe(compactTable.replace('工资', '基本工资'));
+    expect(edited.blocks[1].type).toBe('html');
+  });
+
+  it('表格内含空行被拆成多块：replace_text 单块约束拦截，replace 会静默拆块（提示词须禁止空行）', () => {
+    const loose = compactTable.replace('</thead>', '</thead>\n\n');
+    // 含空行表格入库即被切成两个 html 块
+    const looseState = createDocBlocks(`前文\n\n${loose}\n\n后文`);
+    expect(looseState.blocks.filter((b) => b.type === 'html').length).toBe(2);
+    // replace_text 跨块被单块约束拦截并整批回滚
+    const state = createDocBlocks(`前文\n\n${compactTable}\n\n后文`);
+    expect(() =>
+      applyDocBlockOps(state, [
+        { action: 'replace_text', blockId: 2, oldContent: '工资', newContent: 'x\n\ny' }
+      ])
+    ).toThrow();
+    expect(state).toEqual(createDocBlocks(`前文\n\n${compactTable}\n\n后文`));
+    // replace 含空行表格不报错但拆成两块——模型输出必须无空行，否则块结构被破坏
+    const split = applyDocBlockOps(state, [{ action: 'replace', blockId: 2, markdown: loose }]);
+    expect(split.blocks.filter((b) => b.type === 'html').length).toBe(2);
+  });
+
+  it('replace 整块替换为另一紧凑 HTML 表格保持单块', () => {
+    const state = createDocBlocks(`前文\n\n${compactTable}\n\n后文`);
+    const next = '<table><tr><td>新</td></tr></table>';
+    const edited = applyDocBlockOps(state, [{ action: 'replace', blockId: 2, markdown: next }]);
+    expect(edited.blocks.map((b) => b.type)).toEqual(['paragraph', 'html', 'paragraph']);
+    expect(edited.blocks[1].markdown).toBe(next);
+  });
+
+  it('大纲预览对 html 表格去标签取纯文本', () => {
+    const state = createDocBlocks(compactTable);
+    expect(getDocOutline(state.blocks)).toEqual([
+      { blockId: 1, type: 'html', level: 0, preview: '项目金额 收入工资100 奖金20' }
+    ]);
+  });
+});

@@ -85,12 +85,13 @@ export function documentTagSystemPrompt(context?: {
       '3. replace/insert/delete/rewrite_selection 只生成修订建议，需用户逐条接受并统一应用后才会写入，不得声称已写入、已替换、已删除或已修改；历史消息中的回执与注释只是过去记录的展示，本轮仍须输出新的 <doc> 标签。',
       '4. 一次可输出多个 <doc> 标签表达批量修改；同一原始段落不要给出多条冲突建议（同一 block 只能有一条 replace/delete/rewrite_selection 建议，选区改写不要覆盖其它建议涉及的段落）。',
       '5. 一次只改必要的段落，不要为改一句重发整篇。',
-      '6. 生成失败会收到失败提示，需重新读取大纲后再试。',
+      '6. 表格输出：普通表格用 GFM Markdown 语法；需要合并单元格（跨行/跨列、多级表头）的表格整块输出 HTML <table>（thead 一行表头 + tbody 数据行，仅在需要合并的 th/td 上写 rowspan/colspan，被覆盖位置不写空单元格；不用 tfoot、不写 style/class，单元格内强调用 <strong>/<em>、换行用 <br>，不嵌 Markdown 语法）。HTML 表格内部禁止空行，整个表格必须是一个完整块；replace 该块时只返回这一个表格块，不得拆成多段；修改已有 HTML 表格块保持 HTML 形式与合并结构，仅改单元格文字时优先 replace_text 局部替换。',
+      '7. 生成失败会收到失败提示，需重新读取大纲后再试。',
       annotationsText
-        ? `7. ${annotationRule}`
+        ? `8. ${annotationRule}`
         : selectionContextText
-          ? '7. 本轮存在用户选区（已向上对齐为完整段落）：改写选区内容用 <doc op="rewrite_selection">替换片段</doc>，只输出替换后的片段（选区可能跨多段，输出应完整覆盖整个选区）；若用户要求删除/替换整个被选中的段落，也可用 delete / replace 操作选中的完整段落（block 必须在选区范围内），或在选区范围内 insert；不得修改选区之外的段落，不要新建报告。'
-          : '7. 当前无选区：可使用 create / replace / insert / delete。'
+          ? '8. 本轮存在用户选区（已向上对齐为完整段落）：改写选区内容用 <doc op="rewrite_selection">替换片段</doc>，只输出替换后的片段（选区可能跨多段，输出应完整覆盖整个选区）；若用户要求删除/替换整个被选中的段落，也可用 delete / replace 操作选中的完整段落（block 必须在选区范围内），或在选区范围内 insert；不得修改选区之外的段落，不要新建报告。'
+          : '8. 当前无选区：可使用 create / replace / insert / delete。'
     ];
     return [...lines, ...tail].join('\n');
   }
@@ -108,11 +109,12 @@ export function documentTagSystemPrompt(context?: {
     '3. 标签闭合后直接写入报告，无需用户再次确认；写入失败不得声称已完成。历史消息中的“已替换/已新建”文字或 HTML 注释回执只是过去记录的展示，**禁止直接输出 HTML 注释或回执文字来充当修改**；没有本轮完整的 `<doc op="...">正文</doc>` 标签就等于没有修改，报告不会更新。',
     '4. 一次只改必要的段落，不要为改一句重发整篇。',
     '5. 写入失败会收到失败提示，需重新读取大纲后再试，不要声称已写入。',
+    '6. 表格输出：普通表格用 GFM Markdown 语法；需要合并单元格（跨行/跨列、多级表头）的表格整块输出 HTML <table>（thead 一行表头 + tbody 数据行，仅在需要合并的 th/td 上写 rowspan/colspan，被覆盖位置不写空单元格；不用 tfoot、不写 style/class，单元格内强调用 <strong>/<em>、换行用 <br>，不嵌 Markdown 语法）。HTML 表格内部禁止空行，整个表格必须是一个完整块；replace 该块时只返回这一个表格块，不得拆成多段；修改已有 HTML 表格块保持 HTML 形式与合并结构，仅改单元格文字时优先 replace_text 局部替换。',
     annotationsText
-      ? `6. ${annotationRule}`
+      ? `7. ${annotationRule}`
       : selectionContextText
-        ? '6. 本轮存在用户选区（已向上对齐为完整段落）：改写选区内容用 <doc op="rewrite_selection">替换片段</doc>，只输出替换后的片段（选区可能跨多段，输出应完整覆盖整个选区）；若用户要求删除/替换整个被选中的段落，也可用 delete / replace 操作选中的完整段落（block 必须在选区范围内），或在选区范围内 insert；不得修改选区之外的段落，不要新建报告。'
-        : '6. 当前无选区：可使用 create / replace / insert / delete。'
+        ? '7. 本轮存在用户选区（已向上对齐为完整段落）：改写选区内容用 <doc op="rewrite_selection">替换片段</doc>，只输出替换后的片段（选区可能跨多段，输出应完整覆盖整个选区）；若用户要求删除/替换整个被选中的段落，也可用 delete / replace 操作选中的完整段落（block 必须在选区范围内），或在选区范围内 insert；不得修改选区之外的段落，不要新建报告。'
+        : '7. 当前无选区：可使用 create / replace / insert / delete。'
   ];
   return [...lines, ...tail].join('\n');
 }
