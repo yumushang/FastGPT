@@ -1922,6 +1922,7 @@ export const runToolCall = async (
   }
   const planValueId = getNanoid();
   let activePlan = props.activePlan;
+  let planStatusEmitted = false;
   let pendingInteractive = false;
   const isPlanToolName = (name?: string) =>
     !!useAgentPlan && (name === setPlanToolName || name === updatePlanToolName);
@@ -2198,6 +2199,9 @@ export const runToolCall = async (
         if (isPlanToolName(call.function.name)) {
           // 子代理计划不外发，避免污染主消息计划卡
           if (isSubAgentLoop) return;
+          // update_plan 无 activePlan 必失败且不会产出 plan 卡片，推骨架只会永驻
+          if (call.function.name === updatePlanToolName && !activePlan) return;
+          planStatusEmitted = true;
           workflowStreamResponse?.({
             id: planValueId,
             event: SseResponseEventEnum.planStatus,
@@ -2359,12 +2363,28 @@ export const runToolCall = async (
                 message: result.message
               })
             );
-            if (result.success && !isSubAgentLoop) {
-              workflowStreamResponse?.({
-                id: planValueId,
-                event: SseResponseEventEnum.plan,
-                data: { plan: result.plan }
-              });
+            if (!isSubAgentLoop) {
+              if (result.success) {
+                workflowStreamResponse?.({
+                  id: planValueId,
+                  event: SseResponseEventEnum.plan,
+                  data: { plan: result.plan }
+                });
+              } else if (activePlan) {
+                // 失败（参数非法/步骤 id 不存在）：补推当前真实 plan，收掉骨架并恢复卡片
+                workflowStreamResponse?.({
+                  id: planValueId,
+                  event: SseResponseEventEnum.plan,
+                  data: { plan: activePlan }
+                });
+              } else if (planStatusEmitted) {
+                // set_plan 失败且无 activePlan：推终止态收掉 generating 骨架
+                workflowStreamResponse?.({
+                  id: planValueId,
+                  event: SseResponseEventEnum.planStatus,
+                  data: { planStatus: { status: 'failed' } }
+                });
+              }
             }
             return { response: result.message };
           }

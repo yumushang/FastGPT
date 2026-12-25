@@ -11,7 +11,8 @@ export const AgentPlanStepStatusSchema = z.enum([
 export type AgentPlanStepStatusType = z.infer<typeof AgentPlanStepStatusSchema>;
 
 export const AgentPlanStatusSchema = z.object({
-  status: z.enum(['generating', 'updating'])
+  // failed 为终止态：plan 工具失败且无真实 plan 可展示时收掉骨架，前端见 failed 即移除骨架值
+  status: z.enum(['generating', 'updating', 'failed'])
 });
 export type AgentPlanStatusType = z.infer<typeof AgentPlanStatusSchema>;
 

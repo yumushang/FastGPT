@@ -116,4 +116,30 @@ describe('mergePlanSSEValue', () => {
     });
     expect(values.length).toBe(2);
   });
+
+  it('failed terminal status removes the skeleton value', () => {
+    let values: AIChatItemValueItemType[] = mergePlanSSEValue([], {
+      planStatus: { status: 'generating' },
+      responseValueId: 'v1'
+    });
+    values = mergePlanSSEValue(values, {
+      planStatus: { status: 'failed' },
+      responseValueId: 'v1'
+    });
+    expect(values.length).toBe(0);
+  });
+
+  it('failed keeps unrelated values and plan cards', () => {
+    const values = mergePlanSSEValue(
+      [
+        { id: 'v1', planStatus: { status: 'updating' } },
+        { id: 'v2', plan: toolCallPlan },
+        { text: { content: '答' } }
+      ],
+      { planStatus: { status: 'failed' }, responseValueId: 'v1' }
+    );
+    expect(values.length).toBe(2);
+    expect(values.some((v) => v.planStatus)).toBe(false);
+    expect(values.some((v) => v.plan?.planId === 'p1')).toBe(true);
+  });
 });

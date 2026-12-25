@@ -29,6 +29,12 @@ export const mergePlanSSEValue = (
     stepId?: string;
   }
 ): AIChatItemValueItemType[] => {
+  // failed 终止态：移除骨架值，不新增（骨架与 plan 共用同 id，此时该值仅含 planStatus）
+  if (e.planStatus?.status === 'failed') {
+    return values.filter(
+      (v) => !(v.planStatus && (!e.responseValueId || v.id === e.responseValueId))
+    );
+  }
   const patch: Partial<AIChatItemValueItemType> = e.plan
     ? { plan: e.plan, planStatus: undefined }
     : { planStatus: e.planStatus };
