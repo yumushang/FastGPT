@@ -18,6 +18,152 @@ import type { DocBlock, DocOp } from '@fastgpt/global/common/string/markdownBloc
 import type { DocumentUpdatePayload } from '../type';
 import { describeDocumentError, type DocTagAttrs } from '../ai/tool/documentStream';
 
+/** 结构化写入结果：可见回执与模型续轮只以服务端实际应用的操作为准 */
+export type DocumentAppliedOpResult = {
+  action: string;
+  blockId?: number;
+  newBlockId?: number;
+  tagIndex?: number;
+};
+export type DocumentFailedOpResult = {
+  action?: string;
+  blockId?: number;
+  code:
+    | 'invalid'
+    | 'not_found'
+    | 'conflict'
+    | 'unclosed'
+    | 'stopped'
+    | 'apply_failed'
+    | 'version_conflict'
+    | 'forbidden'
+    | 'storage'
+    | 'unknown';
+  message: string;
+  tagIndex?: number;
+};
+export type DocumentSkippedOpResult = {
+  action?: string;
+  blockId?: number;
+  message: string;
+  tagIndex?: number;
+};
+export type DocumentWriteResult = {
+  status: 'applied' | 'partial' | 'failed';
+  docId: string;
+  versionBefore: number;
+  versionAfter: number;
+  appliedOps: DocumentAppliedOpResult[];
+  failedOps: DocumentFailedOpResult[];
+  skippedOps?: DocumentSkippedOpResult[];
+  latestOutline?: ReturnType<
+    typeof import('@fastgpt/global/common/string/markdownBlocks').getDocOutline
+  >;
+  latestOutlineNote?: string;
+};
+
+/** 把 doc_outline/doc_read 的完整返回值压成落库/历史用的结构化摘要（保留版本、块 ID 与短预览） */
+export function summarizeDocumentToolResponse(name: string, response: string): string {
+  if (name !== 'doc_outline' && name !== 'doc_read') return response;
+  try {
+    const data = JSON.parse(response);
+    if (!data || typeof data !== 'object') return response;
+    if (Array.isArray(data.documents)) {
+      return JSON.stringify({
+        total: data.total,
+        documents: data.documents.map((doc: Record<string, unknown>) => ({
+          docId: doc.docId,
+          title: doc.title,
+          version: doc.version
+        }))
+      });
+    }
+    const blocks = Array.isArray(data.blocks) ? data.blocks : [];
+    const preview = (text: unknown) =>
+      typeof text === 'string' ? text.trim().replace(/\s+/g, ' ').slice(0, 80) : '';
+    return JSON.stringify({
+      docId: data.docId,
+      title: data.title,
+      version: data.version,
+      total: data.total,
+      ...(data.pendingCommit !== undefined && { pendingCommit: data.pendingCommit }),
+      blocks: blocks.map((block: Record<string, unknown>) => ({
+        blockId: block.blockId,
+        type: block.type,
+        ...(block.level !== undefined && { level: block.level }),
+        preview: typeof block.preview === 'string' ? block.preview : preview(block.markdown)
+      }))
+    });
+  } catch {
+    return response;
+  }
+}
+
+export const MAX_DOCUMENT_SNAPSHOT_BLOCKS = 50;
+export const MAX_DOCUMENT_SNAPSHOT_CHARS = 4000;
+
+/** 生成每轮注入的当前文档权威快照提示（docId/标题/版本/总块数 + 每块 ID/类型/短摘要）；超出块数/字符上限时截断并提示分页读取 */
+export async function buildDocumentSnapshotPrompt(doc: {
+  docId: string;
+  title: string;
+  version: number;
+  blocks: DocBlock[];
+}): Promise<string> {
+  const { getDocOutline } = await import('@fastgpt/global/common/string/markdownBlocks');
+  const outline = getDocOutline(doc.blocks);
+  const header = [
+    '【当前文档快照】以下是服务端读取的最新文档状态，以此为准，勿凭历史记忆引用版本号或段落 ID：',
+    `docId=${doc.docId} title=${doc.title} version=${doc.version} total=${doc.blocks.length}`
+  ];
+  const footer =
+    '标签中的 version 可省略（服务端以本轮基线为准）；写入后以服务端返回的写入结果为准。';
+  const lines: string[] = [];
+  let chars = header.join('\n').length + footer.length;
+  let shown = 0;
+  for (const item of outline) {
+    if (shown >= MAX_DOCUMENT_SNAPSHOT_BLOCKS) break;
+    const line = `#${item.blockId} ${item.type}${item.level ? ` H${item.level}` : ''}: ${item.preview}`;
+    if (shown > 0 && chars + line.length + 1 > MAX_DOCUMENT_SNAPSHOT_CHARS) break;
+    lines.push(line);
+    chars += line.length + 1;
+    shown++;
+  }
+  const omitted = outline.length - shown;
+  return [
+    ...header,
+    ...lines,
+    ...(omitted > 0
+      ? [
+          `……已省略 ${omitted} 块（快照仅展示前 ${shown} 块，共 ${outline.length} 块），请用 doc_outline 分页查看完整大纲与段落 ID。`
+        ]
+      : []),
+    footer
+  ].join('\n');
+}
+
+/** 限制大纲体积（复用快照上限）：超出时截断并给出分页提示 */
+export function limitDocumentOutline<
+  T extends { blockId: number; type: string; level: number; preview: string }
+>(outline: T[]): { outline: T[]; omitted: number; note?: string } {
+  const kept: T[] = [];
+  let chars = 0;
+  for (const item of outline) {
+    if (kept.length >= MAX_DOCUMENT_SNAPSHOT_BLOCKS) break;
+    const line = `#${item.blockId} ${item.type}${item.level ? ` H${item.level}` : ''}: ${item.preview}`;
+    if (kept.length > 0 && chars + line.length + 1 > MAX_DOCUMENT_SNAPSHOT_CHARS) break;
+    kept.push(item);
+    chars += line.length + 1;
+  }
+  const omitted = outline.length - kept.length;
+  return {
+    outline: kept,
+    omitted,
+    ...(omitted > 0 && {
+      note: `最新大纲仅展示前 ${kept.length} 块（共 ${outline.length} 块，已省略 ${omitted} 块），请用 doc_outline 分页查看完整大纲。`
+    })
+  };
+}
+
 const blockId = z.number().int().positive();
 const markdown = z.string().min(1);
 const page = {
@@ -182,7 +328,8 @@ export async function runDocumentTool({
   args,
   callId,
   draftId,
-  onSaved
+  onSaved,
+  getWorkingDocument
 }: {
   workflowProps: ChatDispatchProps;
   name: string;
@@ -190,6 +337,15 @@ export async function runDocumentTool({
   callId: string;
   draftId?: string;
   onSaved?: () => void;
+  /** 同轮已有标签写入批次时，读取基于批次工作副本（写后读可见） */
+  getWorkingDocument?: (docId: string) =>
+    | {
+        title: string;
+        version: number;
+        blocks: DocBlock[];
+        pendingCommit: boolean;
+      }
+    | undefined;
 }): Promise<string> {
   const { runningAppInfo, chatId, uid, responseChatItemId, documentContext } = workflowProps;
   if (
@@ -240,7 +396,8 @@ export async function runDocumentTool({
           documents: docs.slice(offset, offset + limit)
         });
       }
-      const { title, version, blocks } = await getDocument(scope, input.docId);
+      const working = getWorkingDocument?.(input.docId);
+      const { title, version, blocks } = working ?? (await getDocument(scope, input.docId));
       const part =
         'blockId' in input && input.blockId !== undefined
           ? blocks.filter((block) => block.blockId === input.blockId)
@@ -250,6 +407,7 @@ export async function runDocumentTool({
         title,
         version,
         total: blocks.length,
+        ...(working?.pendingCommit && { pendingCommit: true }),
         blocks:
           name === 'doc_outline'
             ? (await import('@fastgpt/global/common/string/markdownBlocks')).getDocOutline(part)
@@ -431,6 +589,11 @@ export async function planDocumentTag({
   }
 }
 
+/**
+ * 模型 <doc> 标签直写执行器（create / rewrite_selection 等非批量直写路径）。
+ * 版本权威在服务端：忽略模型填写的 attrs.version，以刚读取的最新版本为基线；
+ * JSON 工具调用模式（doc_edit）仍由 runDocumentTool/controller 校验 expectedVersion 防覆盖。
+ */
 export async function executeDocumentTag({
   workflowProps,
   attrs,
@@ -549,7 +712,8 @@ export async function executeDocumentTag({
           `仅允许修改选中范围（第 ${selection.startBlockId}~${selection.endBlockId} 段）内的完整段落，或改用 rewrite_selection 改写选中内容`
         );
     }
-    const expectedVersion = attrs.version ?? snapshot.version;
+    // 版本权威在服务端：忽略模型填写的 version，以刚读取的最新版本为基线
+    const expectedVersion = snapshot.version;
     if (workflowProps.checkIsStopping?.()) return fail('已停止写入');
     const update = await editDocument(scope, {
       docId,
@@ -707,8 +871,6 @@ export async function prepareDocumentTagProposal({
       if (attrs.doc && attrs.doc !== contextDocId) return fail('请指定当前选区的文档 ID');
       if (!markdown.trim())
         return fail('缺少改写正文：请在 <doc op="rewrite_selection"> 标签内只输出替换后的片段');
-      if (attrs.version !== undefined && attrs.version !== contextVersion)
-        return fail('版本冲突，请重新读取大纲后再改');
       targetDocId = contextDocId;
       doc = await loadBaseline(targetDocId);
       const { selectionOps } = await import('../../../chat/document/selection');
@@ -757,8 +919,7 @@ export async function prepareDocumentTagProposal({
       } else if (!doc.blocks.some((b) => b.blockId === targetBlockId)) {
         return fail('目标段落不存在，请重新读取大纲');
       }
-      if (attrs.version !== undefined && attrs.version !== doc.version)
-        return fail('版本冲突，请重新读取大纲后再改');
+      // 版本权威在服务端：忽略模型填写的 version
       baseVersion = doc.version;
       if (workflowProps.checkIsStopping?.()) return fail('已停止写入');
       receipt =

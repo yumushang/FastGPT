@@ -5,7 +5,9 @@ import {
   runDocumentTool,
   summarizeDocumentArgs,
   executeDocumentTag,
-  prepareDocumentTagProposal
+  prepareDocumentTagProposal,
+  summarizeDocumentToolResponse,
+  buildDocumentSnapshotPrompt
 } from '../../../../../core/workflow/dispatch/tools/documentEdit';
 import type { ChatDispatchProps } from '@fastgpt/global/core/workflow/runtime/type';
 
@@ -346,9 +348,10 @@ describe('executeDocumentTag：标签写入执行器', () => {
         comment: '<!-- doc:delete doc=A block=3 version=4 -->'
       })
     );
+    // 版本权威在服务端：模型填写旧 version 被忽略，以最新读取版本为 expectedVersion
     expect(db.editDocument).toHaveBeenLastCalledWith(
       expect.anything(),
-      expect.objectContaining({ expectedVersion: 3, ops: [{ action: 'delete', blockId: 3 }] })
+      expect.objectContaining({ expectedVersion: 2, ops: [{ action: 'delete', blockId: 3 }] })
     );
   });
 
@@ -715,9 +718,10 @@ describe('prepareDocumentTagProposal：修订建议构造（dry-run）', () => {
     expect((await prepare({ op: 'delete', block: 99 }, '')).error).toBe(
       '目标段落不存在，请重新读取大纲'
     );
-    expect((await prepare({ op: 'delete', block: 3, version: 1 }, '')).error).toBe(
-      '版本冲突，请重新读取大纲后再改'
-    );
+    // 模型带旧 version 不再被拒绝，基线固定取当前读取版本
+    const stale = await prepare({ op: 'delete', block: 3, version: 1 }, '');
+    expect(stale.ok).toBe(true);
+    expect(stale.ok && stale.proposal.baseVersion).toBe(2);
     expect((await prepare({ op: 'replace', block: 3 }, '   ')).error).toBe('替换内容为空');
     expect(
       (await prepare({ op: 'replace', block: 3 }, 'x', { defaultDocId: undefined })).error
@@ -887,5 +891,138 @@ describe('批注门控（executeDocumentTag / prepareDocumentTagProposal 共用�
     expect((await prepare({ op: 'replace', block: 3 }, '未批注改写')).ok).toBe(true);
     expect((await prepare({ op: 'insert', after: 3 }, '任意位置插入')).ok).toBe(true);
     expect(db.editDocument).not.toHaveBeenCalled();
+  });
+});
+
+describe('读取摘要、快照与同轮写后读', () => {
+  it('summarizeDocumentToolResponse 保留版本/块ID/短预览，去除长正文与占位句', () => {
+    const long = '很长的正文'.repeat(50);
+    const outline = summarizeDocumentToolResponse(
+      'doc_outline',
+      JSON.stringify({
+        docId: 'A',
+        title: '报告',
+        version: 4,
+        total: 2,
+        blocks: [
+          { blockId: 3, type: 'heading', level: 2, preview: '标题' },
+          { blockId: 5, type: 'paragraph', preview: '摘要' }
+        ]
+      })
+    );
+    const parsed = JSON.parse(outline);
+    expect(parsed).toMatchObject({ docId: 'A', version: 4, total: 2 });
+    expect(parsed.blocks[0]).toMatchObject({ blockId: 3, type: 'heading', level: 2 });
+    expect(outline).not.toContain('请重新读取');
+
+    const read = JSON.parse(
+      summarizeDocumentToolResponse(
+        'doc_read',
+        JSON.stringify({
+          docId: 'A',
+          title: '报告',
+          version: 4,
+          total: 1,
+          pendingCommit: true,
+          blocks: [{ blockId: 7, type: 'paragraph', markdown: long }]
+        })
+      )
+    );
+    expect(read.pendingCommit).toBe(true);
+    expect(read.blocks[0].blockId).toBe(7);
+    expect(read.blocks[0].preview.length).toBe(80);
+    expect(JSON.stringify(read)).not.toContain(long);
+
+    const list = JSON.parse(
+      summarizeDocumentToolResponse(
+        'doc_outline',
+        JSON.stringify({ total: 1, documents: [{ docId: 'A', title: '报告', version: 4 }] })
+      )
+    );
+    expect(list.documents[0]).toEqual({ docId: 'A', title: '报告', version: 4 });
+  });
+
+  it('buildDocumentSnapshotPrompt 注入权威版本、段落 ID 与短摘要', async () => {
+    const prompt = await buildDocumentSnapshotPrompt({
+      docId: 'A',
+      title: '报告',
+      version: 5,
+      blocks: [
+        { blockId: 3, type: 'heading', markdown: '## 标题内容' },
+        { blockId: 5, type: 'paragraph', markdown: '第一段正文'.repeat(30) }
+      ]
+    });
+    expect(prompt).toContain('version=5');
+    expect(prompt).toContain('total=2');
+    expect(prompt).toContain('#3 heading H2: ## 标题内容');
+    expect(prompt).toContain('#5 paragraph:');
+    expect(prompt).toContain('version 可省略');
+  });
+
+  it('runDocumentTool 同轮写后读优先返回批次工作副本与待提交版本', async () => {
+    vi.resetAllMocks();
+    const workingBlocks = [
+      { blockId: 3, type: 'paragraph', markdown: '旧' },
+      { blockId: 6, type: 'paragraph', markdown: '本轮新增' }
+    ];
+    const getWorkingDocument = vi.fn(() => ({
+      title: '报告',
+      version: 3,
+      blocks: workingBlocks,
+      pendingCommit: true
+    }));
+    const res = await runDocumentTool({
+      workflowProps: props,
+      name: 'doc_read',
+      args: { docId: 'A' },
+      callId: 'c1',
+      getWorkingDocument
+    });
+    expect(db.getDocument).not.toHaveBeenCalled();
+    const data = JSON.parse(res);
+    expect(data.version).toBe(3);
+    expect(data.pendingCommit).toBe(true);
+    expect(data.blocks.map((b: any) => b.blockId)).toEqual([3, 6]);
+    expect(data.blocks[1].markdown).toBe('本轮新增');
+  });
+});
+
+describe('M6 文档快照上限', () => {
+  it('块数超限时截断并提示用 doc_outline 分页，总长度受控', async () => {
+    const blocks = Array.from({ length: 90 }, (_, i) => ({
+      blockId: i + 1,
+      type: 'paragraph',
+      markdown: `内容${i + 1}-${'长'.repeat(70)}`
+    }));
+    const prompt = await buildDocumentSnapshotPrompt({
+      docId: 'A',
+      title: '长报告',
+      version: 9,
+      blocks
+    });
+    expect(prompt).toContain('version=9');
+    expect(prompt).toContain('total=90');
+    expect(prompt).toContain('已省略');
+    expect(prompt).toContain('doc_outline 分页');
+    const blockLines = prompt.split('\n').filter((line) => /^#\d+ /.test(line));
+    expect(blockLines.length).toBeGreaterThan(0);
+    expect(blockLines.length).toBeLessThanOrEqual(50);
+    expect(prompt.length).toBeLessThanOrEqual(4500);
+  });
+
+  it('块数较少但字符数超限时同样按字符上限截断', async () => {
+    const blocks = Array.from({ length: 60 }, (_, i) => ({
+      blockId: i + 1,
+      type: 'heading',
+      markdown: `## 标题${i + 1} ${'题'.repeat(90)}`
+    }));
+    const prompt = await buildDocumentSnapshotPrompt({
+      docId: 'A',
+      title: '长报告',
+      version: 3,
+      blocks
+    });
+    expect(prompt.length).toBeLessThanOrEqual(4500);
+    expect(prompt).toContain('doc_outline 分页');
   });
 });

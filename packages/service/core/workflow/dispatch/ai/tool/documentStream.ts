@@ -27,6 +27,368 @@ const MAX_HEAD_LENGTH = 1024;
 export const UNCLOSED_DOCUMENT_NOTICE = '[文档写入中断：输出未完成，正文未保存]';
 export const DEFAULT_DOCUMENT_FAILED_NOTICE = '[文档写入失败：正文未保存]';
 
+/** 模型自写的写入成功回执（含版本/无版本/数量/成功修饰变体）：只能由服务端按实际写入结果生成 */
+const CLAIM_NUM = '[0-9０-９]+';
+const CLAIM_VERB_WORDS = [
+  '替换',
+  '删除',
+  '追加到文末',
+  '追加',
+  '插入',
+  '新建',
+  '创建',
+  '修改',
+  '改写',
+  '更新',
+  '保存',
+  '写入报告',
+  '处理'
+];
+const CLAIM_SUBJECT_WORDS = ['本段', '该段', '此段', '这一段', '本报告', '本文档'];
+const CLAIM_LEAD_WORDS = [
+  '已经成功',
+  '经成功',
+  '经',
+  '成功',
+  '顺利',
+  '为您',
+  '帮你',
+  '给您的',
+  '给您',
+  '为用户',
+  '替您',
+  '替你',
+  '替用户'
+];
+const CLAIM_VERB = CLAIM_VERB_WORDS.join('|');
+const CLAIM_SEG_LIST = `第\\s*${CLAIM_NUM}(?:\\s*(?:[、,，和及]|至|到|~|-)\\s*(?:第\\s*)?${CLAIM_NUM})*\\s*段(?:\\s*(?:[、,，和及]|至|到|~|-)\\s*(?:第\\s*)?${CLAIM_NUM}\\s*段)*`;
+const CLAIM_QUANTITY = `(?:\\s*${CLAIM_NUM}\\s*(?:个段落|段落|段|处|个|条))?`;
+const CLAIM_ANNOTATION = '(?:\\s*【[^】\\n]*】)?';
+const CLAIM_TARGET =
+  `${CLAIM_SEG_LIST}` +
+  '|选中段落' +
+  '|到文末' +
+  '|文末' +
+  '|报告(?:《[^》\\n]*》)?' +
+  '|文档(?:《[^》\\n]*》)?';
+const CLAIM_SUBJECT = `(?:本段|该段|此段|这一段|本报告|本文档|第\\s*${CLAIM_NUM}\\s*段)?`;
+const CLAIM_LEAD = `已(?:经成功|经|成功|顺利)?(?:为您|帮你|给您|为您|为用户|替您|替你|替用户)?`;
+const CLAIM_JOIN_TAIL = '(?:\\s*(?:并|且|然后)\\s*(?:成功)?(?:保存|提交|生效)(?:完成|成功)?)?';
+const CLAIM_ACTION_CORE = `(?:${CLAIM_VERB})(?:了)?(?:${CLAIM_TARGET})?${CLAIM_QUANTITY}${CLAIM_ANNOTATION}`;
+const CLAIM_REPLACE_CONTENT = '[^\\n。；;！!？?，,]{1,50}';
+const CLAIM_BODY_STRUCTURED =
+  `(?:${CLAIM_SUBJECT}(?:` +
+  `${CLAIM_LEAD}${CLAIM_ACTION_CORE}(?:完毕|完成|成功|好了)?${CLAIM_JOIN_TAIL}` +
+  `|已完成(?:对)?(?:${CLAIM_TARGET})?的?(?:${CLAIM_VERB})(?:了)?${CLAIM_QUANTITY}${CLAIM_ANNOTATION}(?:完毕|完成|成功)?${CLAIM_JOIN_TAIL}` +
+  `|${CLAIM_ACTION_CORE}(?:已完成|已成功|已完毕)${CLAIM_JOIN_TAIL}` +
+  `))`;
+const CLAIM_BODY =
+  `(?:${CLAIM_BODY_STRUCTURED}` +
+  `|已(?:经|成功)?(?:将|把)(?:${CLAIM_TARGET})(?:${CLAIM_VERB})(?:为|成)${CLAIM_REPLACE_CONTENT}` +
+  `|已(?:经|成功)?(?:${CLAIM_VERB})(?:${CLAIM_TARGET})(?:为|成)${CLAIM_REPLACE_CONTENT}` +
+  `)`;
+const CLAIM_VERSION =
+  '(?:\\s*[（(]\\s*(?:v|ｖ|version|版本)?\\s*[0-9０-９]+\\s*[）)]|\\s*(?:v|ｖ|version|版本)\\s*[0-9０-９]+)';
+const CLAIM_INSERTED_AT = `已在第\\s*${CLAIM_NUM}\\s*段[后前]插入(?:\\s*${CLAIM_NUM}\\s*段)?`;
+const CLAIM_NOT_ATTRIBUTIVE = '(?![的的吗呢吧？?])';
+const VERSIONED_CLAIM_SOURCE = `(?:${CLAIM_BODY_STRUCTURED}${CLAIM_VERSION}${CLAIM_NOT_ATTRIBUTIVE}|${CLAIM_INSERTED_AT}${CLAIM_VERSION}${CLAIM_NOT_ATTRIBUTIVE})`;
+const BARE_CLAIM_SOURCE = `(?:${CLAIM_BODY}(?![的0-9０-９a-zA-ZＡ-Ｚａ-ｚ吗呢吧？?])(?=[，,。；;！!\\s]|$)|${CLAIM_INSERTED_AT}(?![的的吗呢吧？?])(?=[，,。；;！!\\s]|$))`;
+export const DOC_RECEIPT_CLAIM_RE = new RegExp(
+  `(?:${VERSIONED_CLAIM_SOURCE}|${BARE_CLAIM_SOURCE})`,
+  'gi'
+);
+
+// ---------- Q-2/Q-3/Q-4：回执候选精确前缀判定 + 分句疑问状态 ----------
+const CLOSING_PUNCT_RE = /[\n。；;！!？?]/;
+const CLAUSE_BOUNDARY_RE = /[，,。；;！!？?\n]/;
+const QUESTION_CUE_RE = /是否|有没有|有无|是不是|能否|能不能|可否|是否要|是否已经|是否已/;
+const allWordPrefixes = (words: string[]) =>
+  Array.from(
+    new Set(
+      words.flatMap((word) => Array.from({ length: word.length }, (_, i) => word.slice(0, i + 1)))
+    )
+  )
+    .sort((a, b) => b.length - a.length)
+    .map((prefix) => prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+const CLAIM_TARGET_PREFIX =
+  '(?:' +
+  '第(?:\\s*[0-9０-９]*(?:\\s*(?:[、,，和及]|至|到|~\\-)\\s*(?:第\\s*)?[0-9０-９]*)*\\s*段?)?(?:\\s*(?:[、,，和及]|至|到|~\\-)\\s*(?:第\\s*)?[0-9０-９]*\\s*段?)*' +
+  '|选(?:中(?:段(?:落)?)?)?' +
+  '|到(?:文(?:末)?)?' +
+  '|文末?' +
+  '|报(?:告(?:《[^》\\n]*》?)?)?' +
+  '|文(?:档(?:《[^》\\n]*》?)?)?' +
+  ')';
+const CLAIM_COMPLETION_PREFIX_ALT = allWordPrefixes([
+  '完毕',
+  '完成',
+  '成功',
+  '好了',
+  '已完成',
+  '已成功',
+  '已完毕'
+]);
+const CLAIM_TAIL_PREFIX_RE = new RegExp(
+  '^' +
+    `(?:${CLAIM_TARGET_PREFIX})?` +
+    '(?:\\s*[0-9０-９]+\\s*(?:个(?:段(?:落)?)?|段|处|个|条)?)?' +
+    '(?:\\s*【[^】\\n]*】?)?' +
+    `(?:${CLAIM_COMPLETION_PREFIX_ALT})?` +
+    '(?:[并且]\\s*(?:成(?:功)?\\s*)?(?:保(?:存)?|提(?:交)?|生(?:效)?)?|然(?:后)?)?' +
+    '(?:\\s*(?:[（(]\\s*(?:v|ｖ|version|版本)?\\s*[0-9０-９]*\\s*[）)]?|(?:v|ｖ|version|版本)\\s*[0-9０-９]*))?' +
+    '$'
+);
+const CLAIM_TARGET_START_RE = new RegExp(`^${CLAIM_TARGET_PREFIX}`);
+const longestWord = (text: string, words: string[]) =>
+  words.filter((word) => text.startsWith(word)).sort((a, b) => b.length - a.length)[0];
+const CLAIM_LEAD_WORDS_FOR_PREFIX = CLAIM_LEAD_WORDS;
+const isPrefixOfAnyWord = (text: string, words: string[]) =>
+  text.length > 0 && words.some((word) => word.startsWith(text));
+const parseTailAfterVerb = (tail: string): boolean => {
+  const targetMatch = CLAIM_TARGET_START_RE.exec(tail);
+  if (targetMatch && targetMatch[0]) {
+    const afterTarget = tail.slice(targetMatch[0].length);
+    // 已修改第 3 段为/成…
+    if (/^(?:为|成)/.test(afterTarget)) return true;
+  }
+  return CLAIM_TAIL_PREFIX_RE.test(tail);
+};
+const parseAfterOnceDone = (rest: string): boolean => {
+  if (!rest) return true;
+  if (rest.startsWith('对')) rest = rest.slice(1);
+  else if ('对'.startsWith(rest)) return true;
+  if (!rest) return true;
+  const targetMatch = CLAIM_TARGET_START_RE.exec(rest);
+  if (targetMatch && targetMatch[0]) rest = rest.slice(targetMatch[0].length);
+  if (!rest) return true;
+  if (rest.startsWith('的')) rest = rest.slice(1);
+  else if ('的'.startsWith(rest)) return true;
+  if (!rest) return true;
+  const verb = longestWord(rest, CLAIM_VERB_WORDS);
+  if (verb) return parseTailAfterVerb(rest.slice(verb.length));
+  if (isPrefixOfAnyWord(rest, CLAIM_VERB_WORDS)) return true;
+  return false;
+};
+const isPotentialClaimPrefix = (text: string): boolean => {
+  if (!text) return false;
+  if (text.startsWith('已')) {
+    const rest = text.slice(1);
+    if (!rest) return true;
+    if (rest.startsWith('将') || rest.startsWith('把')) return true;
+    if ('将'.startsWith(rest) || '把'.startsWith(rest)) return true;
+    if (rest.startsWith('完成')) return parseAfterOnceDone(rest.slice(2));
+    if ('完成'.startsWith(rest)) return true;
+    if (
+      CLAIM_LEAD_WORDS_FOR_PREFIX.some((word) => word.startsWith(rest) && word.length > rest.length)
+    ) {
+      return true;
+    }
+    let afterLead = rest;
+    const lead = longestWord(rest, CLAIM_LEAD_WORDS_FOR_PREFIX);
+    if (lead) afterLead = rest.slice(lead.length);
+    else if (isPrefixOfAnyWord(rest, CLAIM_LEAD_WORDS_FOR_PREFIX)) return true;
+    if (!afterLead) return true;
+    const verb = longestWord(afterLead, CLAIM_VERB_WORDS);
+    if (verb) return parseTailAfterVerb(afterLead.slice(verb.length));
+    if (isPrefixOfAnyWord(afterLead, CLAIM_VERB_WORDS)) return true;
+    return false;
+  }
+  const verb = longestWord(text, CLAIM_VERB_WORDS);
+  if (verb) return parseTailAfterVerb(text.slice(verb.length));
+  if (isPrefixOfAnyWord(text, CLAIM_VERB_WORDS)) return true;
+  return false;
+};
+
+type ClauseState = { question: boolean; tail: string };
+const createClauseState = (): ClauseState => ({ question: false, tail: '' });
+const advanceClauseState = (state: ClauseState, text: string) => {
+  for (const ch of text) {
+    if (CLAUSE_BOUNDARY_RE.test(ch)) {
+      state.question = false;
+      state.tail = '';
+      continue;
+    }
+    state.tail = (state.tail + ch).slice(-4);
+    if (QUESTION_CUE_RE.test(state.tail)) state.question = true;
+  }
+};
+
+export const hasReceiptClaim = (text: string) => {
+  const state = createClauseState();
+  DOC_RECEIPT_CLAIM_RE.lastIndex = 0;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = DOC_RECEIPT_CLAIM_RE.exec(text))) {
+    advanceClauseState(state, text.slice(cursor, match.index));
+    const end = match.index + match[0].length;
+    if (!state.question) {
+      DOC_RECEIPT_CLAIM_RE.lastIndex = 0;
+      return true;
+    }
+    advanceClauseState(state, text.slice(match.index, end));
+    cursor = end;
+    DOC_RECEIPT_CLAIM_RE.lastIndex = end;
+  }
+  DOC_RECEIPT_CLAIM_RE.lastIndex = 0;
+  return false;
+};
+
+const consumeTrailingPunctuation = (text: string, end: number) => {
+  let i = end;
+  while (i < text.length && /[，,。；;、]/.test(text[i])) i++;
+  return i;
+};
+const CLAIM_CONTINUATION_START_RE = new RegExp(
+  `^(?:\\s*(?:$|[（(]|《|【|(?:v|ｖ|version|版本)|[0-9０-９]|第|段|处|个|条|[、和及至到~\\-]|完毕|完成|成功|好了|的|[${Array.from(
+    new Set([
+      ...CLAIM_VERB_WORDS.map((word) => word[0]),
+      '选',
+      '到',
+      '文',
+      '报',
+      '告',
+      '对',
+      '并',
+      '且',
+      '然'
+    ])
+  ).join('')}]|[，,]\\s*(?:第\\s*)?[0-9０-９]))`,
+  'i'
+);
+const isExtendableClaimTail = (rest: string) => CLAIM_CONTINUATION_START_RE.test(rest);
+const CLAIM_TARGET_START_CHARS = '已将把替删追插新创修改更保写处';
+const CLAIM_PREFIX_CHAR_RE = /[^\n。；;！!？?]/;
+
+/** 从原始文本中提取完整回执并剥离；按分句维护疑问状态（流式跨 chunk 一致），普通文本不缓冲不改写 */
+const processClaimText = (
+  raw: string,
+  final: boolean,
+  initialClauseState: ClauseState = createClauseState()
+) => {
+  const clauseState: ClauseState = { ...initialClauseState };
+  DOC_RECEIPT_CLAIM_RE.lastIndex = 0;
+  let out = '';
+  let pos = 0;
+  let cursor = 0;
+  let holdFrom = raw.length;
+  let match: RegExpExecArray | null;
+  while ((match = DOC_RECEIPT_CLAIM_RE.exec(raw))) {
+    const start = match.index;
+    const end = start + match[0].length;
+    advanceClauseState(clauseState, raw.slice(cursor, start));
+    cursor = start;
+    // Q-3：按当前分句（最近逗号/句末标点之后）的疑问状态判定，真实回执不被前段疑问误豁免
+    if (clauseState.question) {
+      advanceClauseState(clauseState, raw.slice(start, end));
+      cursor = end;
+      DOC_RECEIPT_CLAIM_RE.lastIndex = end;
+      continue;
+    }
+    if (!final && isExtendableClaimTail(raw.slice(end))) {
+      holdFrom = start;
+      break;
+    }
+    const cutEnd = consumeTrailingPunctuation(raw, end);
+    advanceClauseState(clauseState, raw.slice(start, cutEnd));
+    cursor = cutEnd;
+    out += raw.slice(pos, start);
+    pos = cutEnd;
+    DOC_RECEIPT_CLAIM_RE.lastIndex = cutEnd;
+  }
+  if (final || holdFrom < raw.length) {
+    const emitEnd = final ? raw.length : holdFrom;
+    out += raw.slice(pos, emitEnd);
+    advanceClauseState(clauseState, raw.slice(cursor, emitEnd));
+    return { out, rest: final ? '' : raw.slice(holdFrom), clauseState };
+  }
+  // 未命中完整回执：仅当尾部存在真实回执起始 token（且可能仍处于书名号/标注结构内）时延迟持有
+  const suffix = raw.slice(pos);
+  if (suffix.length <= 2100) {
+    let runStart = raw.length;
+    let bookDiff = 0;
+    let noteDiff = 0;
+    for (let k = pos; k < raw.length; k++) {
+      const c = raw[k];
+      if (c === '《') bookDiff++;
+      else if (c === '》') bookDiff--;
+      else if (c === '【') noteDiff++;
+      else if (c === '】') noteDiff--;
+    }
+    while (runStart > pos && raw.length - runStart < 2000) {
+      const ch = raw[runStart - 1];
+      // 先将当前字符移出前缀再判断此前缀是否仍处于未配对的《》/【】结构内（Q-4 正向未闭合）
+      if (ch === '《') bookDiff--;
+      else if (ch === '》') bookDiff++;
+      else if (ch === '【') noteDiff--;
+      else if (ch === '】') noteDiff++;
+      const inBracket = bookDiff > 0 || noteDiff > 0;
+      if (!CLAIM_PREFIX_CHAR_RE.test(ch) && !inBracket) break;
+      runStart--;
+    }
+    for (let i = runStart; i < raw.length; i++) {
+      if (!CLAIM_TARGET_START_CHARS.includes(raw[i])) continue;
+      if (isPotentialClaimPrefix(raw.slice(i))) {
+        out += raw.slice(pos, i);
+        advanceClauseState(clauseState, raw.slice(cursor, i));
+        return { out, rest: raw.slice(i), clauseState };
+      }
+    }
+  }
+  out += raw.slice(pos);
+  advanceClauseState(clauseState, raw.slice(cursor));
+  return { out, rest: '', clauseState };
+};
+
+export const stripReceiptClaims = (text: string) => processClaimText(text, true).out;
+
+export function createReceiptClaimFilter() {
+  let pending = '';
+  let clauseState = createClauseState();
+  return {
+    push: (text: string) => {
+      pending += text;
+      const res = processClaimText(pending, false, clauseState);
+      pending = res.rest;
+      clauseState = res.clauseState;
+      return res.out;
+    },
+    flush: () => {
+      const res = processClaimText(pending, true, clauseState);
+      pending = '';
+      clauseState = createClauseState();
+      return res.out;
+    }
+  };
+}
+
+/** 过滤标签外文本里的模型自写回执，保留标签及其正文原样 */
+export function stripReceiptClaimsOutsideTags(content: string): string {
+  let out = '';
+  let pos = 0;
+  while (pos < content.length) {
+    const start = findOpen(content, pos);
+    if (start === -1) return out + stripReceiptClaims(content.slice(pos));
+    const headEnd = findHeadEnd(content, start + OPEN.length);
+    if (headEnd === -1) return out + stripReceiptClaims(content.slice(pos));
+    const head = content.slice(start + OPEN.length, headEnd);
+    const selfClosing = /\/\s*$/.test(head.trimEnd());
+    if (selfClosing) {
+      out += stripReceiptClaims(content.slice(pos, headEnd + 1));
+      pos = headEnd + 1;
+      continue;
+    }
+    const closeIdx = findClose(content, headEnd + 1);
+    if (closeIdx === -1) return out + stripReceiptClaims(content.slice(pos));
+    let end = closeIdx + CLOSE.length;
+    while (isWhitespace(content[end])) end++;
+    if (content[end] === '>') end++;
+    out += stripReceiptClaims(content.slice(pos, start)) + content.slice(start, end);
+    pos = end;
+  }
+  return out + stripReceiptClaims(content.slice(pos));
+}
+
 const isWhitespace = (c: string | undefined) =>
   c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\u00a0' || c === '\u3000';
 const isDigits = (s: string) => /^\d+$/.test(s);
@@ -211,12 +573,13 @@ function normalizeWrappedTagText(content: string): string {
 export function compactDocumentText(
   content: string,
   replacements: Replacement[] = [],
-  options: { includeComments?: boolean } = {}
+  options: { includeComments?: boolean; omitText?: boolean } = {}
 ): string {
   content = normalizeWrappedTagText(content);
   let out = '';
   let pos = 0;
   let tagIndex = 0;
+  const textOf = (text: string) => (options.omitText ? '' : text);
 
   const replacementOf = (index: number): string => {
     const r = replacements[index];
@@ -228,27 +591,27 @@ export function compactDocumentText(
 
   while (true) {
     const start = findOpen(content, pos);
-    if (start === -1) return out + content.slice(pos);
+    if (start === -1) return out + textOf(content.slice(pos));
 
     const headEnd = findHeadEnd(content, start + OPEN.length);
     if (headEnd === -1) {
-      return out + content.slice(pos, start) + UNCLOSED_DOCUMENT_NOTICE;
+      return out + textOf(content.slice(pos, start)) + UNCLOSED_DOCUMENT_NOTICE;
     }
     const head = content.slice(start + OPEN.length, headEnd);
     const parsed = parseDocOpenTag(head);
     if ('error' in parsed) {
       // 属性非法：不是有效标签，按普通文本保留，继续向后找
-      out += content.slice(pos, headEnd + 1);
+      out += textOf(content.slice(pos, headEnd + 1));
       pos = headEnd + 1;
       continue;
     }
     const selfClosing = /\/\s*$/.test(head.trimEnd());
     const closeIdx = selfClosing ? -1 : findClose(content, headEnd + 1);
     if (!selfClosing && closeIdx === -1) {
-      return out + content.slice(pos, start) + UNCLOSED_DOCUMENT_NOTICE;
+      return out + textOf(content.slice(pos, start)) + UNCLOSED_DOCUMENT_NOTICE;
     }
     const extraLt = start > pos && content[start - 1] === '<' ? 1 : 0;
-    out += content.slice(pos, start - extraLt) + replacementOf(tagIndex);
+    out += textOf(content.slice(pos, start - extraLt)) + replacementOf(tagIndex);
     tagIndex++;
     if (selfClosing) {
       pos = headEnd + 1;
@@ -272,6 +635,22 @@ export function describeDocumentError(error: unknown): string {
     return fields.length ? `文档写入参数错误：${fields.join('、')}` : '文档写入参数错误';
   }
 
+  const code = (error as { code?: string } | null)?.code;
+  switch (code) {
+    case 'DOC_VERSION_CONFLICT':
+      return '版本冲突，请重新读取大纲后再改';
+    case 'DOC_NOT_FOUND':
+      return '文档不存在，请重新读取大纲';
+    case 'DOC_INVALID_ARGS':
+      return '文档操作参数无效，请检查后重试';
+    case 'DOC_FORBIDDEN':
+      return '没有该文档的写入权限';
+    case 'DOC_TOO_LARGE':
+      return '文档超过 MongoDB 大小限制，请拆分后重试';
+    case 'DOC_STORAGE_ERROR':
+      return '文档存储读写异常，请稍后重试';
+  }
+
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
 
   if (/版本冲突|version conflict/i.test(message)) return '版本冲突，请重新读取大纲后再改';
@@ -280,6 +659,13 @@ export function describeDocumentError(error: unknown): string {
   }
   if (/选区/.test(message)) return '缺少选区或选区已失效，请重新选择文字';
   if (/无权访问|权限|身份无效/.test(message)) return '没有该文档的写入权限';
+  if (/超过.*(?:大小|大小限制)|MongoDB.*限制|too large/i.test(message)) {
+    return '文档超过 MongoDB 大小限制，请拆分后重试';
+  }
+  if (/参数无效|无效参数/.test(message)) return '文档操作参数无效，请检查后重试';
+  if (/ECONN|ETIMEDOUT|timeout|超时|MongoNetwork|MongoServerError/i.test(message)) {
+    return '文档存储读写异常，请稍后重试';
+  }
 
   return '写入失败，请重试';
 }
@@ -569,6 +955,8 @@ export function createDocumentTagParser() {
       state = State.Text;
       return events;
     },
+    /** 当前是否有尚未闭合的标签（截断续写判定） */
+    isOpen: () => state !== State.Text,
     tags
   };
 }

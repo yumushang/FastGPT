@@ -17,53 +17,119 @@ import type {
 export type { DocumentScope } from './type';
 
 const maxBytes = 16 * 1024 * 1024;
-const conflict = () => new Error('文档版本冲突，请重新读取文档后再编辑');
+export type DocumentErrorCode =
+  | 'DOC_VERSION_CONFLICT'
+  | 'DOC_NOT_FOUND'
+  | 'DOC_INVALID_ARGS'
+  | 'DOC_FORBIDDEN'
+  | 'DOC_TOO_LARGE'
+  | 'DOC_STORAGE_ERROR';
+export type DocumentControllerError = Error & { code: DocumentErrorCode; type: 'document' };
+const docError = (message: string, code: DocumentErrorCode): DocumentControllerError =>
+  Object.assign(new Error(message), { code, type: 'document' as const });
+const notFound = () => docError('文档不存在', 'DOC_NOT_FOUND');
+const invalidArgs = (message: string) => docError(message, 'DOC_INVALID_ARGS');
+const forbidden = () => docError('会话不存在或无权访问', 'DOC_FORBIDDEN');
+const tooLarge = () => docError('文档超过 MongoDB 大小限制', 'DOC_TOO_LARGE');
+const conflict = () => docError('文档版本冲突，请重新读取文档后再编辑', 'DOC_VERSION_CONFLICT');
+const validationErrorNames = new Set([
+  'ValidationError',
+  'CastError',
+  'BSONTypeError',
+  'DocumentInvalidError'
+]);
+const asDocumentError = (error: unknown): DocumentControllerError => {
+  const existing = error as Partial<DocumentControllerError> & { name?: string } | null;
+  if (existing && typeof existing.code === 'string' && existing.code.startsWith('DOC_')) {
+    return existing as DocumentControllerError;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  // L-4/L-10：Mongoose/BSON 校验类错误归为参数错误；BSONError 仅连接/网络类归存储，其余序列化错误归参数
+  if (existing?.name && validationErrorNames.has(existing.name)) {
+    return docError(`文档内容校验失败：${message}`, 'DOC_INVALID_ARGS');
+  }
+  if (
+    existing?.name === 'BSONError' &&
+    !/connect|network|timeout|closed|topology|socket/i.test(message)
+  ) {
+    return docError(`文档内容校验失败：${message}`, 'DOC_INVALID_ARGS');
+  }
+  return Object.assign(new Error(message), {
+    code: 'DOC_STORAGE_ERROR' as const,
+    type: 'document' as const,
+    cause: error
+  });
+};
+const runApplyOps = (
+  applyDocBlockOps: (
+    doc: Pick<ChatDocument, 'docId' | 'title' | 'version' | 'blocks' | 'blockSeq'>,
+    ops: DocOp[]
+  ) => ReturnType<
+    typeof import('@fastgpt/global/common/string/markdownBlocks').applyDocBlockOps
+  >,
+  doc: Pick<ChatDocument, 'docId' | 'title' | 'version' | 'blocks' | 'blockSeq'>,
+  ops: DocOp[]
+) => {
+  try {
+    return applyDocBlockOps(doc, ops);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '文档编辑参数无效';
+    throw invalidArgs(message);
+  }
+};
+const withStorage = async <T>(run: () => Promise<T>): Promise<T> => {
+  try {
+    return await run();
+  } catch (error) {
+    throw asDocumentError(error);
+  }
+};
 
 // 绑定真实记录，避免删除后复用同一 chatId 时读到旧文档。
 export async function resolveScope({ teamId, appId, chatId, uid }: DocumentScope) {
   if (![teamId, appId, chatId, uid].every((id) => typeof id === 'string' && id.trim())) {
-    throw new Error('会话身份无效');
+    throw invalidArgs('会话身份无效');
   }
-  const chat = await MongoChat.findOne(
-    { teamId, appId, chatId, deleteTime: null },
-    'tmbId outLinkUid'
-  ).lean();
+  const chat = await withStorage(() =>
+    MongoChat.findOne({ teamId, appId, chatId, deleteTime: null }, 'tmbId outLinkUid').lean()
+  );
   if (!chat || !uid || String(chat.outLinkUid ?? chat.tmbId) !== uid) {
-    throw new Error('会话不存在或无权访问');
+    throw forbidden();
   }
   return { teamId, appId, chatId, uid, chatRecordId: String(chat._id) };
 }
 
 function checkSize(record: object) {
   if (connectionMongo.mongo.BSON.calculateObjectSize(record) > maxBytes) {
-    throw new Error('文档超过 MongoDB 大小限制');
+    throw tooLarge();
   }
 }
 
 export async function listDocuments(scope: DocumentScope): Promise<DocumentSummary[]> {
-  return MongoChatDocument.find(
-    await resolveScope(scope),
-    'docId title version updateTime -_id'
-  )
-    .sort({ updateTime: -1, _id: -1 })
-    .lean();
+  const match = await resolveScope(scope);
+  return withStorage(() =>
+    MongoChatDocument.find(match, 'docId title version updateTime -_id')
+      .sort({ updateTime: -1, _id: -1 })
+      .lean()
+  );
 }
 
 export async function getDocument(scope: DocumentScope, docId: string): Promise<DocumentSnapshot> {
-  if (typeof docId !== 'string' || !docId) throw new Error('文档不存在');
-  const doc = await MongoChatDocument.findOne(
-    { ...(await resolveScope(scope)), docId },
-    'docId title version blocks -_id'
-  ).lean();
-  if (!doc) throw new Error('文档不存在');
+  if (typeof docId !== 'string' || !docId) throw notFound();
+  const match = { ...(await resolveScope(scope)), docId };
+  const doc = await withStorage(() =>
+    MongoChatDocument.findOne(match, 'docId title version blocks -_id').lean()
+  );
+  if (!doc) throw notFound();
   return doc;
 }
 
 /** 读取完整 Mongo 文档（含真实 blockSeq / requestIds 等），供 dry-run 与修订建议基线使用 */
 export async function getFullDocument(scope: DocumentScope, docId: string): Promise<ChatDocument> {
-  if (typeof docId !== 'string' || !docId) throw new Error('文档不存在');
-  const doc = await MongoChatDocument.findOne({ ...(await resolveScope(scope)), docId }).lean();
-  if (!doc) throw new Error('文档不存在');
+  if (typeof docId !== 'string' || !docId) throw notFound();
+  const match = { ...(await resolveScope(scope)), docId };
+  const doc = await withStorage(() => MongoChatDocument.findOne(match).lean());
+  if (!doc) throw notFound();
   return doc;
 }
 
@@ -96,7 +162,7 @@ export async function dryRunDocumentEdit(
     baselineDoc?: Pick<ChatDocument, 'docId' | 'title' | 'version' | 'blocks' | 'blockSeq'>;
   }
 ): Promise<DryRunDocumentResult> {
-  if (typeof docId !== 'string' || !docId) throw new Error('文档不存在');
+  if (typeof docId !== 'string' || !docId) throw notFound();
   const match = { ...(await resolveScope(scope)), docId };
   if (
     !Array.isArray(ops) ||
@@ -105,17 +171,17 @@ export async function dryRunDocumentEdit(
     !Number.isSafeInteger(expectedVersion) ||
     expectedVersion < 1
   ) {
-    throw new Error('文档编辑参数无效');
+    throw invalidArgs('文档编辑参数无效');
   }
   const doc =
     baselineDoc && baselineDoc.docId === docId
       ? baselineDoc
-      : await MongoChatDocument.findOne(match).lean();
-  if (!doc) throw new Error('文档不存在');
+      : await withStorage(() => MongoChatDocument.findOne(match).lean());
+  if (!doc) throw notFound();
   if (doc.version !== expectedVersion) throw conflict();
   checkSize({ ops });
   const { applyDocBlockOps } = await loadMarkdownBlocks();
-  const { blocks, blockSeq, changes } = applyDocBlockOps(doc, ops);
+  const { blocks, blockSeq, changes } = runApplyOps(applyDocBlockOps, doc, ops);
   const version = doc.version + 1;
   checkSize({ ...doc, blocks, blockSeq, version });
   return { docId, title: doc.title, version: doc.version, blocks, blockSeq, changes };
@@ -127,9 +193,11 @@ export async function createDocument(
 ): Promise<DocumentUpdate> {
   const match = await resolveScope(scope);
   if (!requestId?.trim() || !title?.trim() || !markdown?.trim())
-    throw new Error('缺少文档创建参数');
+    throw invalidArgs('缺少文档创建参数');
   const lookup = () =>
-    MongoChatDocument.findOne({ ...match, 'requestIds.0': requestId }, 'docId title').lean();
+    withStorage(() =>
+      MongoChatDocument.findOne({ ...match, 'requestIds.0': requestId }, 'docId title').lean()
+    );
   const result = (doc: { docId: string; title: string }) => ({
     docId: doc.docId,
     title: doc.title,
@@ -157,7 +225,7 @@ export async function createDocument(
       const winner = await lookup();
       if (winner) return result(winner);
     }
-    throw error;
+    throw asDocumentError(error);
   }
   return result(doc);
 }
@@ -176,7 +244,7 @@ export async function editDocument(
     requestId: string;
   }
 ): Promise<DocumentUpdate> {
-  if (typeof docId !== 'string' || !docId) throw new Error('文档不存在');
+  if (typeof docId !== 'string' || !docId) throw notFound();
   const match = { ...(await resolveScope(scope)), docId };
   if (
     !requestId?.trim() ||
@@ -184,10 +252,10 @@ export async function editDocument(
     !Number.isSafeInteger(expectedVersion) ||
     expectedVersion < 1
   ) {
-    throw new Error('文档编辑参数无效');
+    throw invalidArgs('文档编辑参数无效');
   }
-  const doc = await MongoChatDocument.findOne(match).lean();
-  if (!doc) throw new Error('文档不存在');
+  const doc = await withStorage(() => MongoChatDocument.findOne(match).lean());
+  if (!doc) throw notFound();
   const version = expectedVersion + 1;
   const result = { docId, title: doc.title, version, baseVersion: expectedVersion };
   // 只保留最近一次增量。更早的请求不能重放到新版，必须重新读取。
@@ -197,18 +265,22 @@ export async function editDocument(
   if (doc.version !== expectedVersion || doc.requestIds.includes(requestId)) throw conflict();
   checkSize({ ops });
   const { applyDocBlockOps } = await loadMarkdownBlocks();
-  const { blocks, blockSeq, changes } = applyDocBlockOps(doc, ops);
+  const { blocks, blockSeq, changes } = runApplyOps(applyDocBlockOps, doc, ops);
   const update = { blocks, blockSeq, version, lastChanges: changes, updateTime: new Date() };
   checkSize({ ...doc, ...update, requestIds: [...doc.requestIds, requestId] });
-  const written = await MongoChatDocument.updateOne(
-    { ...match, version: expectedVersion, requestIds: { $ne: requestId } },
-    { $set: update, $push: { requestIds: requestId } }
+  const written = await withStorage(() =>
+    MongoChatDocument.updateOne(
+      { ...match, version: expectedVersion, requestIds: { $ne: requestId } },
+      { $set: update, $push: { requestIds: requestId } }
+    )
   );
   if (!written.matchedCount) {
-    const winner = await MongoChatDocument.findOne(
-      { ...match, version, [`requestIds.${expectedVersion}`]: requestId },
-      'lastChanges'
-    ).lean();
+    const winner = await withStorage(() =>
+      MongoChatDocument.findOne(
+        { ...match, version, [`requestIds.${expectedVersion}`]: requestId },
+        'lastChanges'
+      ).lean()
+    );
     if (!winner) throw conflict();
     return { ...result, changes: winner.lastChanges };
   }

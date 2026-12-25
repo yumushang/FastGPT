@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatSourceEnum } from '@fastgpt/global/core/chat/constants';
 import { connectionMongo } from '../../../common/mongo';
 import { MongoChat } from '../../../core/chat/chatSchema';
@@ -263,5 +263,83 @@ describe('selectionContext 选区上下文', () => {
       selected: '不一致',
       after: '丁'
     });
+  });
+});
+
+describe('M-4 文档存储异常结构化错误码', () => {
+  it('Mongo 写入异常包装为 DOC_STORAGE_ERROR，业务错误码与消息保持不变', async () => {
+    const scope: DocumentScope = { appId: id(), teamId: id(), uid: id(), chatId: id() };
+    await MongoChatDocument.init();
+    await MongoChat.create({ ...scope, tmbId: scope.uid, source: ChatSourceEnum.test });
+    const created = await createDocument(scope, { ...draft, requestId: 'storage:create' });
+    const spy = vi
+      .spyOn(MongoChatDocument, 'updateOne')
+      .mockRejectedValueOnce(new Error('MongoNetworkError: connection reset'));
+    try {
+      const error = await editDocument(scope, edit(created.docId, 'storage:edit')).catch((e) => e);
+      expect(error).toMatchObject({ code: 'DOC_STORAGE_ERROR', type: 'document' });
+    } finally {
+      spy.mockRestore();
+    }
+    // 业务校验错误仍保持各自错误码，不被误包装为存储错误
+    const conflictErr = await editDocument(scope, {
+      ...edit(created.docId, 'storage:edit-2'),
+      expectedVersion: 9
+    }).catch((e) => e);
+    expect(conflictErr).toMatchObject({ code: 'DOC_VERSION_CONFLICT', type: 'document' });
+  });
+});
+
+describe('L-4 校验/非法操作错误码归类', () => {
+  it('createDocument 的 Mongoose 校验错误归为 DOC_INVALID_ARGS，非法 ops 归为 DOC_INVALID_ARGS', async () => {
+    const scope: DocumentScope = { appId: id(), teamId: id(), uid: id(), chatId: id() };
+    await MongoChatDocument.init();
+    await MongoChat.create({ ...scope, tmbId: scope.uid, source: ChatSourceEnum.test });
+    const saveSpy = vi
+      .spyOn(MongoChatDocument.prototype, 'save')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('title is required'), { name: 'ValidationError' })
+      );
+    try {
+      const err = await createDocument(scope, { ...draft, requestId: 'val:create' }).catch(
+        (e) => e
+      );
+      expect(err).toMatchObject({ code: 'DOC_INVALID_ARGS', type: 'document' });
+    } finally {
+      saveSpy.mockRestore();
+    }
+    const created = await createDocument(scope, { ...draft, requestId: 'val:create-2' });
+    const badOpsErr = await editDocument(scope, {
+      ...edit(created.docId, 'val:edit'),
+      ops: [{ action: 'delete', blockId: 999 }]
+    }).catch((e) => e);
+    expect(badOpsErr).toMatchObject({ code: 'DOC_INVALID_ARGS', type: 'document' });
+  });
+});
+
+describe('P-5 BSONError 错误码分流', () => {
+  it('序列化类 BSONError 归 DOC_INVALID_ARGS，connection closed 归 DOC_STORAGE_ERROR', async () => {
+    const scope: DocumentScope = { appId: id(), teamId: id(), uid: id(), chatId: id() };
+    await MongoChatDocument.init();
+    await MongoChat.create({ ...scope, tmbId: scope.uid, source: ChatSourceEnum.test });
+    const created = await createDocument(scope, { ...draft, requestId: 'bson:create' });
+    const spy = vi.spyOn(MongoChatDocument, 'updateOne');
+    spy.mockRejectedValueOnce(
+      Object.assign(new Error('Invalid BSON serialization field'), { name: 'BSONError' })
+    );
+    spy.mockRejectedValueOnce(Object.assign(new Error('connection closed'), { name: 'BSONError' }));
+    try {
+      const serializationErr = await editDocument(scope, edit(created.docId, 'bson:edit-1')).catch(
+        (e) => e
+      );
+      expect(serializationErr).toMatchObject({ code: 'DOC_INVALID_ARGS', type: 'document' });
+      const connectionErr = await editDocument(scope, {
+        ...edit(created.docId, 'bson:edit-2'),
+        expectedVersion: 1
+      }).catch((e) => e);
+      expect(connectionErr).toMatchObject({ code: 'DOC_STORAGE_ERROR', type: 'document' });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

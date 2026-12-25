@@ -101,6 +101,36 @@ describe('Markdown 文档块', () => {
     ).toThrow();
     expect(state).toEqual(createDocBlocks('原文\n\n- 列表'));
   });
+  it('表格替换为图片，以及先插图后删表两条路径均保持图片段落且无表格残留', () => {
+    const markdown = '| A | B |\n| --- | --- |\n| 1 | 2 |\n\n尾段';
+    const image = '![图](https://example.com/a.png)';
+    const state = createDocBlocks(markdown);
+    expect(state.blocks.map((b) => b.type)).toEqual(['table', 'paragraph']);
+
+    const replaced = applyDocBlockOps(state, [{ action: 'replace', blockId: 1, markdown: image }]);
+    expect(replaced.blocks.map((b) => b.type)).toEqual(['paragraph', 'paragraph']);
+    expect(replaced.blocks[0].markdown).toBe(image);
+    expect(joinDocBlocks(replaced.blocks)).toContain(image);
+    expect(replaced.blocks.some((b) => b.type === 'table')).toBe(false);
+    // 前端以 paragraph 块内的 Markdown 图片语法渲染
+    expect(getDocOutline(replaced.blocks)[0]).toMatchObject({
+      blockId: 1,
+      type: 'paragraph',
+      preview: image
+    });
+
+    const insertedThenDeleted = applyDocBlockOps(state, [
+      { action: 'insert', blockId: 1, markdown: image },
+      { action: 'delete', blockId: 1 }
+    ]);
+    expect(insertedThenDeleted.blocks.map((b) => b.blockId)).toEqual([3, 2]);
+    expect(insertedThenDeleted.blocks[0]).toMatchObject({
+      type: 'paragraph',
+      markdown: image
+    });
+    expect(insertedThenDeleted.blocks.some((b) => b.type === 'table')).toBe(false);
+    expect(joinDocBlocks(insertedThenDeleted.blocks)).toBe(`${image}\n\n尾段`);
+  });
 });
 
 describe('块内文本替换', () => {

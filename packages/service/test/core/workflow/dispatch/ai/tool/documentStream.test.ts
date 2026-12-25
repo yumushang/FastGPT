@@ -9,6 +9,10 @@ import {
   isDocumentTagReviewEnabled,
   UNCLOSED_DOCUMENT_NOTICE,
   DEFAULT_DOCUMENT_FAILED_NOTICE,
+  createReceiptClaimFilter,
+  stripReceiptClaims,
+  hasReceiptClaim,
+  stripReceiptClaimsOutsideTags,
   type DocStreamEvent
 } from '../../../../../../core/workflow/dispatch/ai/tool/documentStream';
 
@@ -450,5 +454,504 @@ describe('属性实体解码与带空格自闭合', () => {
       { receipt: '已删除第 3 段（v2）' }
     ]);
     expect(out).toBe('已删除第 3 段（v2）tail');
+  });
+});
+
+describe('B1 模型自写写入回执过滤（流式不重复）', () => {
+  const runFilter = (chunks: string[]) => {
+    const filter = createReceiptClaimFilter();
+    const out = chunks.map((chunk) => filter.push(chunk)).join('') + filter.flush();
+    return out;
+  };
+
+  it('B1 普通文本含“已”跨 chunk 不重复输出，不再平方级累积', () => {
+    expect(runFilter(['好的，已为您', '整理说明。', '接下来说明', '第二点'])).toBe(
+      '好的，已为您整理说明。接下来说明第二点'
+    );
+    expect(runFilter(['第一段。', '第二段。', '第三段。'])).toBe('第一段。第二段。第三段。');
+  });
+
+  it('B1 超长“已…”尾部会在超限时一次性吐出且不残留重复', () => {
+    const long = `已${'甲'.repeat(70)}。`;
+    const out = runFilter([long.slice(0, 30), long.slice(30), '尾巴']);
+    expect(out).toBe(`${long}尾巴`);
+    expect(out.split('已').length).toBe(2);
+  });
+
+  it('B1 回执跨 chunk 拆分、大小写/全角数字/无括号变体均被过滤', () => {
+    expect(runFilter(['已替换第 3 ', '段（v2）', '\n说明'])).toBe('\n说明');
+    expect(runFilter(['已替换第 ３ 段（Ｖ２）'])).toBe('');
+    expect(runFilter(['已替换第 3 段 v2'])).toBe('');
+    expect(runFilter(['已替换第 3 段', '，这是普通说明'])).toBe('这是普通说明');
+    expect(runFilter(['已保存。说明'])).toBe('说明');
+    expect(runFilter(['已修改完成，'])).toBe('');
+  });
+
+  it('L2 回执与普通文本同 chunk、正常说明不被误删、标签正文不被修改', () => {
+    expect(stripReceiptClaims('已替换第 3 段（v2）\n这是说明')).toBe('\n这是说明');
+    expect(stripReceiptClaims('已替换的内容如下：\n- 条目')).toBe('已替换的内容如下：\n- 条目');
+    expect(stripReceiptClaims('已追加到文末（V3）。正常文本')).toBe('正常文本');
+    expect(hasReceiptClaim('已保存')).toBe(true);
+    expect(hasReceiptClaim('已替换第 5 段')).toBe(true);
+    expect(hasReceiptClaim('已替换的内容如下')).toBe(false);
+    expect(
+      stripReceiptClaimsOutsideTags('<doc op="replace" block="3">正文含已保存</doc>已保存')
+    ).toBe('<doc op="replace" block="3">正文含已保存</doc>');
+  });
+
+  it('omitText 仅保留服务端回执，不保留模型正文', () => {
+    const out = compactDocumentText(
+      '主轮说明\n<doc op="replace" block="3">新正文</doc>\n尾注',
+      [{ receipt: '已替换第 3 段（v3）' }],
+      { omitText: true, includeComments: false }
+    );
+    expect(out).toBe('已替换第 3 段（v3）');
+  });
+});
+
+describe('F1/F2/H-1 回执过滤逐字符与边界', () => {
+  const perChar = (text: string) => {
+    const filter = createReceiptClaimFilter();
+    return [...text].map((c) => filter.push(c)).join('') + filter.flush();
+  };
+
+  it('F1 逐字符/单标点/独立换行 chunk 原样保序输出，不丢标点或换行', () => {
+    const sentence = '好的，已为您整理说明。接下来说明第二点';
+    expect(perChar(sentence)).toBe(sentence);
+    expect(perChar('Hello, world!')).toBe('Hello, world!');
+    const filter = createReceiptClaimFilter();
+    expect(['Hello', ',', ' world', '!'].map((c) => filter.push(c)).join('') + filter.flush()).toBe(
+      'Hello, world!'
+    );
+    const filter2 = createReceiptClaimFilter();
+    expect(
+      ['第一段。', '\n', '第二段。'].map((c) => filter2.push(c)).join('') + filter2.flush()
+    ).toBe('第一段。\n第二段。');
+    const filter3 = createReceiptClaimFilter();
+    expect(
+      ['好的', '，', '已', '为', '您', '整', '理', '说', '明', '。', '接', '下', '来']
+        .map((c) => filter3.push(c))
+        .join('') + filter3.flush()
+    ).toBe('好的，已为您整理说明。接下来');
+  });
+
+  it('H-1 回执在“段/保存/字母 v”后断包仍整体过滤，不残留 （v2）/ v2', () => {
+    expect(perChar('已替换第 3 段（v2）\n说明')).toBe('\n说明');
+    const filter = createReceiptClaimFilter();
+    expect(['已替换第 3 段', '（v2）'].map((c) => filter.push(c)).join('') + filter.flush()).toBe(
+      ''
+    );
+    const filter2 = createReceiptClaimFilter();
+    expect(['已替换第 3 段 v', '2'].map((c) => filter2.push(c)).join('') + filter2.flush()).toBe(
+      ''
+    );
+    const filter3 = createReceiptClaimFilter();
+    expect(['内容已', '保存'].map((c) => filter3.push(c)).join('') + filter3.flush()).toBe('内容');
+    expect(perChar('内容已保存')).toBe('内容');
+    const filter4 = createReceiptClaimFilter();
+    expect(
+      ['已替换第 3 段', '（v2）', '。', '正常文本'].map((c) => filter4.push(c)).join('') +
+        filter4.flush()
+    ).toBe('正常文本');
+  });
+
+  it('F2 定语/名词性正常说明不被误删，裸成功声明可覆盖', () => {
+    for (const prose of [
+      '已保存的版本是 v2',
+      '已保存的设置可以在历史记录中查看',
+      '已追加到文末的内容',
+      '已保存（v2）的配置说明',
+      '已替换的内容如下：\n- 条目'
+    ]) {
+      expect(stripReceiptClaims(prose)).toBe(prose);
+      expect(hasReceiptClaim(prose)).toBe(false);
+      expect(perChar(prose)).toBe(prose);
+    }
+    expect(stripReceiptClaims('已替换第3段v12')).toBe('');
+    expect(perChar('已替换第3段v12')).toBe('');
+    for (const claim of [
+      '已修改。',
+      '已替换',
+      '已删除，',
+      '已更新。',
+      '已完成修改。',
+      '已写入报告。'
+    ]) {
+      expect(stripReceiptClaims(claim)).toBe('');
+      expect(hasReceiptClaim(claim)).toBe(true);
+    }
+    expect(stripReceiptClaims('已替换第 3 段（v2）\n这是说明')).toBe('\n这是说明');
+    expect(stripReceiptClaims('已保存（v2）')).toBe('');
+  });
+
+  it('M-1 裸成功声明与版本声明在同一判定中，正常叙述保留', () => {
+    expect(stripReceiptClaims('已修改后的内容保持不变')).toBe('已修改后的内容保持不变');
+    expect(stripReceiptClaims('已写入报告后请查看')).toBe('已写入报告后请查看');
+    expect(stripReceiptClaims('已完成修改，这是后续说明')).toBe('这是后续说明');
+    expect(hasReceiptClaim('已完成修改')).toBe(true);
+    expect(hasReceiptClaim('已写入报告')).toBe(true);
+  });
+
+  it('M-4 describeDocumentError 优先输出结构化 code 的可操作原因', () => {
+    const err = (code: string, message = 'x') =>
+      Object.assign(new Error(message), { code, type: 'document' });
+    expect(describeDocumentError(err('DOC_TOO_LARGE'))).toContain('大小限制');
+    expect(describeDocumentError(err('DOC_INVALID_ARGS'))).toContain('参数无效');
+    expect(describeDocumentError(err('DOC_STORAGE_ERROR'))).toContain('存储读写异常');
+    expect(describeDocumentError(err('DOC_NOT_FOUND'))).toContain('文档不存在');
+    expect(describeDocumentError(err('DOC_FORBIDDEN'))).toContain('写入权限');
+    expect(describeDocumentError(new Error('文档超过 MongoDB 大小限制'))).toContain('大小限制');
+  });
+});
+
+describe('G-1/G-2/L-6 成功声明变体与数量回执断包', () => {
+  const perChar = (text: string) => {
+    const filter = createReceiptClaimFilter();
+    return [...text].map((c) => filter.push(c)).join('') + filter.flush();
+  };
+  const chunksRun = (chunks: string[]) => {
+    const filter = createReceiptClaimFilter();
+    return chunks.map((c) => filter.push(c)).join('') + filter.flush();
+  };
+
+  it('G-1 成功声明变体（已成功/已经/已完成/为您/本段）均被识别，疑问/定语/教程不误删', () => {
+    const claims = [
+      '已成功修改第 3 段',
+      '已成功修改第 3 段（v3）',
+      '已经修改',
+      '已经成功修改第 3 段',
+      '修改已完成',
+      '修改已完成（v2）',
+      '已完成第 3 段修改',
+      '已完成修改',
+      '已为您修改完毕',
+      '已成功保存',
+      '已经替换第 2 段'
+    ];
+    for (const claim of claims) {
+      expect(stripReceiptClaims(claim).trim()).toBe('');
+      expect(perChar(claim).trim()).toBe('');
+      expect(hasReceiptClaim(claim)).toBe(true);
+    }
+    // 整句为回执时带主语整句删除
+    expect(stripReceiptClaims('本段已修改。')).toBe('');
+    expect(stripReceiptClaims('第 3 段已修改。')).toBe('');
+    const prose = [
+      '已保存的版本是 v2',
+      '本段已修改的内容如下',
+      '是否已修改第 3 段？',
+      '是否会修改第 3 段？',
+      '可以修改第 3 段的设置',
+      '可以修改已完成的内容',
+      '会修改已完成的内容',
+      '已修改第 3 段吗？',
+      '已修改第 3 段？',
+      '已完成第 3 段修改的说明',
+      '已修改第 3 段（v2）吗？'
+    ];
+    for (const text of prose) {
+      expect(stripReceiptClaims(text)).toBe(text);
+      expect(perChar(text)).toBe(text);
+    }
+  });
+
+  it('G-2 数量/连接表达完整识别，逐字/断包与整句 strip 一致', () => {
+    const claims = [
+      '已追加到文末 2 段（v3）',
+      '已插入 2 段（v2）',
+      '已替换 2 段（v3）',
+      '已删除 2 段（v2）',
+      '已改写选中段落 2 处（v3）',
+      '已修改第 3、4 段（v2）',
+      '已修改第 3 段和 5 段（v2）',
+      '已成功修改第 3、4 段'
+    ];
+    for (const claim of claims) {
+      expect(stripReceiptClaims(claim)).toBe('');
+      expect(perChar(claim)).toBe('');
+    }
+    const splitCases: string[][] = [
+      ['已追加到文末 2', ' 段（v', '3）', '\n说明'],
+      ['已插入 ', '2', ' 段', '（v', '2）'],
+      ['已替换 2', ' 段', '（v3）'],
+      ['已删除', ' 2 段', '（v2）'],
+      ['已改写选中段落 2', ' 处（v3）'],
+      ['已修改第 3', '、', '4 段（v2）'],
+      ['已修改第 3 段和 ', '5', ' 段（v2）'],
+      ['已追加到文末', ' ', '2', ' 段', '（v3）', '\n说明']
+    ];
+    for (const chunks of splitCases) {
+      const joined = chunks.join('');
+      expect(chunksRun(chunks)).toBe(stripReceiptClaims(joined));
+    }
+  });
+
+  it('G-2 流式断包不遗留数量/版本尾（数字后、量词后、括号前、v 后）', () => {
+    expect(chunksRun(['已追加到文末 2', ' 段（v3）'])).toBe('');
+    expect(chunksRun(['已追加到文末 2 段', '（v3）'])).toBe('');
+    expect(chunksRun(['已追加到文末 2 段（v', '3）'])).toBe('');
+    expect(chunksRun(['已插入 2', '0 段（v2）'])).toBe('');
+    expect(chunksRun(['已修改第 3 段和 5', ' 段（v2）'])).toBe('');
+  });
+});
+
+describe('第五轮精修（N-1/N-2/N-3）', () => {
+  const perChar = (text: string) => {
+    const filter = createReceiptClaimFilter();
+    return [...text].map((c) => filter.push(c)).join('') + filter.flush();
+  };
+  const tokenRun = (text: string) => {
+    const filter = createReceiptClaimFilter();
+    const tokens = text.split(/(\s+|[，。；;！!？?])/).filter(Boolean);
+    return tokens.map((t) => filter.push(t)).join('') + filter.flush();
+  };
+
+  it('N-1 无问号疑问句与带问号疑问句均保持原样（流式逐字/token 与整句一致）', () => {
+    const questions = [
+      '是否已经修改第 3 段。',
+      '是否已修改第 3 段。',
+      '是否已保存',
+      '是不是已完成修改',
+      '有没有修改第 3 段。',
+      '能否完成修改。',
+      '是否已经修改第 3 段？',
+      '是否已修改第 3 段？',
+      '是否已保存？',
+      '是不是已完成修改？',
+      '有没有修改第 3 段？',
+      '能否完成修改？'
+    ];
+    for (const q of questions) {
+      expect(stripReceiptClaims(q)).toBe(q);
+      expect(perChar(q)).toBe(q);
+      expect(tokenRun(q)).toBe(q);
+      expect(hasReceiptClaim(q)).toBe(false);
+    }
+    // 前后拼接正常文本仍保持
+    const sentence = '请确认是否已经修改第 3 段。';
+    expect(perChar(sentence)).toBe(sentence);
+  });
+
+  it('N-2 文法派生前缀：报告标题/标注等字符不遗漏，流式==整句 strip', () => {
+    const claims = [
+      '已写入报告',
+      '已成功创建报告《测试》',
+      '已创建报告《年度总结》',
+      '已删除第 3 段【草稿】',
+      '已替换第 3 段【草稿】（v2）'
+    ];
+    for (const claim of claims) {
+      expect(stripReceiptClaims(claim)).toBe('');
+      expect(perChar(claim)).toBe('');
+      expect(tokenRun(claim)).toBe('');
+    }
+    const mixed = '已创建报告《2024 年度总结》\n请查收。';
+    expect(stripReceiptClaims(mixed)).toBe('\n请查收。');
+    expect(perChar(mixed)).toBe('\n请查收。');
+  });
+
+  it('N-3 并保存/改为/已完成对/处理/替您 等变体过滤，正常说明不误删', () => {
+    const claims = [
+      '已成功修改第 3 段并保存',
+      '已修改第 3 段并提交',
+      '已修改第 3 段并生效。',
+      '已修改第 3 段为新内容',
+      '已替换第 3 段为新内容。',
+      '已将第 3 段修改为（v2）新内容',
+      '已将第 3 段修改为（v2）新内容。',
+      '已完成对第 3 段的修改',
+      '已处理完成',
+      '已替您处理'
+    ];
+    for (const claim of claims) {
+      expect(stripReceiptClaims(claim)).toBe('');
+      expect(perChar(claim)).toBe('');
+    }
+    const prose = [
+      '已保存的版本是 v2',
+      '已处理的内容保持不变',
+      '已完成对第 3 段的修改的说明',
+      '已按你的要求处理。',
+      '已修改后的内容保持不变',
+      '已保存（v2）的配置说明'
+    ];
+    for (const text of prose) {
+      expect(stripReceiptClaims(text)).toBe(text);
+      expect(perChar(text)).toBe(text);
+    }
+  });
+});
+
+describe('第六轮精修（P-2/P-3/P-4）', () => {
+  const perChar = (text: string) => {
+    const filter = createReceiptClaimFilter();
+    const outs = [...text].map((c) => filter.push(c));
+    outs.push(filter.flush());
+    return outs;
+  };
+  const joined = (text: string) => perChar(text).join('');
+  const tokenRun = (text: string) => {
+    const filter = createReceiptClaimFilter();
+    const tokens = text.split(/(\s+|[，。；;！!？?：:])/).filter(Boolean);
+    return tokens.map((t) => filter.push(t)).join('') + filter.flush();
+  };
+
+  it('P-2 普通文本逐字即时输出（无句末滞留），不因任意起始字触发 hold', () => {
+    for (const text of ['这是最终结论', '请查收以下内容：第 3 段的说明']) {
+      const outs = perChar(text);
+      expect(outs.slice(0, -1)).toEqual([...text].map((c) => c));
+      expect(outs.at(-1)).toBe('');
+      expect(joined(text)).toBe(text);
+      expect(tokenRun(text)).toBe(text);
+    }
+    // 分块普通文本：每块立即完整输出，无延迟留存
+    const filter = createReceiptClaimFilter();
+    const chunks = ['这是', '最终', '结论'];
+    const results = chunks.map((chunk) => filter.push(chunk));
+    expect(results).toEqual(chunks);
+    expect(filter.flush()).toBe('');
+    // 含动词但非回执的普通说明也不滞留整句
+    const filter2 = createReceiptClaimFilter();
+    expect(filter2.push('修改方案见下页。')).toBe('修改方案见下页。');
+  });
+
+  it('P-2 真实回执仍完整过滤（逐字/token）', () => {
+    const claims = [
+      '已写入报告',
+      '已成功创建报告《测试》',
+      '已创建报告《年度总结》',
+      '已删除第 3 段【草稿】',
+      '已成功修改第 3 段并保存',
+      '已将第 3 段修改为（v2）新内容',
+      '已处理完成',
+      '修改已完成'
+    ];
+    for (const claim of claims) {
+      expect(stripReceiptClaims(claim)).toBe('');
+      expect(joined(claim)).toBe('');
+    }
+  });
+
+  it('P-3 非紧邻疑问词按当前分句判定，整句与逐字/token 一致', () => {
+    const questions = [
+      '是否在昨天这次操作里已经修改第 3 段。',
+      '有无已经修改第 3 段。',
+      '能不能已经修改第 3 段。',
+      '可否已保存',
+      '是否要修改第 3 段。',
+      '请确认是否在昨天这次操作里已经修改第 3 段。'
+    ];
+    for (const q of questions) {
+      expect(stripReceiptClaims(q)).toBe(q);
+      expect(joined(q)).toBe(q);
+      expect(tokenRun(q)).toBe(q);
+    }
+    // 同一文本后续句子的回执仍可剥离
+    const mixed = '是否在昨天这次操作里已经修改第 3 段。已保存。';
+    expect(stripReceiptClaims(mixed)).toBe('是否在昨天这次操作里已经修改第 3 段。');
+    expect(joined(mixed)).toBe('是否在昨天这次操作里已经修改第 3 段。');
+    expect(tokenRun(mixed)).toBe('是否在昨天这次操作里已经修改第 3 段。');
+  });
+
+  it('P-4 长标题/长标注不拆半回执，流式与整句 strip 一致', () => {
+    const longTitle = `已创建报告《${'年度总结内容'.repeat(20)}》`;
+    const longNote = `已替换第 3 段【${'批注说明内容'.repeat(20)}】`;
+    const punctTitle = `已创建报告《年度总结。第二版；终稿》`;
+    for (const claim of [longTitle, longNote, punctTitle]) {
+      expect(stripReceiptClaims(claim)).toBe('');
+      expect(joined(claim)).toBe('');
+      expect(tokenRun(claim)).toBe('');
+    }
+    const mixed = `${longTitle}\n请查收。`;
+    expect(stripReceiptClaims(mixed)).toBe('\n请查收。');
+    expect(joined(mixed)).toBe('\n请查收。');
+  });
+});
+
+describe('第七轮修复（Q-2/F-P2/Q-3/Q-4）', () => {
+  const perCharOutputs = (text: string) => {
+    const filter = createReceiptClaimFilter();
+    const outs = [...text].map((c) => filter.push(c));
+    outs.push(filter.flush());
+    return outs;
+  };
+  const perChar = (text: string) => perCharOutputs(text).join('');
+  const tokenRun = (text: string) => {
+    const filter = createReceiptClaimFilter();
+    const tokens = text.split(/(\s+|[，。；;！!？?：:])/).filter(Boolean);
+    return tokens.map((t) => filter.push(t)).join('') + filter.flush();
+  };
+
+  it('Q-2/F-P2 普通说明句逐字推送提前释放，不再滞留到句末/整句', () => {
+    const prose = [
+      '已保存的版本是 v2。接下来是说明。',
+      '已处理的内容保持不变。',
+      '已追加到文末的内容。',
+      '已保存（v2）的配置说明。',
+      '已修改第 3 段吗？请确认。',
+      '已为您整理说明',
+      '已按你的要求处理'
+    ];
+    for (const text of prose) {
+      expect(stripReceiptClaims(text)).toBe(text);
+      const outs = perCharOutputs(text);
+      expect(outs.join('')).toBe(text);
+      expect(tokenRun(text)).toBe(text);
+      const firstNonEmpty = outs.findIndex((o) => o.length > 0);
+      // 必须在句末之前开始释放，且不应滞留到最后一个字符才输出整句
+      expect(firstNonEmpty).toBeGreaterThanOrEqual(0);
+      expect(firstNonEmpty).toBeLessThanOrEqual(9);
+      expect(firstNonEmpty).toBeLessThan(text.length - 1);
+      expect(outs.filter((o) => o.length > 0).length).toBeGreaterThanOrEqual(3);
+    }
+    // “已保存的”“已处理的”“已追加到文末的”“已保存（v2）的”在遇“的”即可判定并释放对应前缀
+    const saved = perCharOutputs('已保存的版本是 v2。');
+    expect(saved[3]).toBe('已保存的');
+    const modifiedQuestion = perCharOutputs('已修改第 3 段吗？请确认。');
+    expect(modifiedQuestion.slice(0, 9).join('')).toBe('已修改第 3 段吗');
+  });
+
+  it('Q-2 真实回执仍完整过滤（含版本/并保存/改为/数量/长括号）', () => {
+    const claims = [
+      '已保存（v2）',
+      '已修改第 3 段（v2）',
+      '已成功修改第 3 段并保存',
+      '已追加到文末 2 段（v3）',
+      '已将第 3 段修改为（v2）新内容',
+      '已创建报告《' + '长'.repeat(700) + '》'
+    ];
+    for (const claim of claims) {
+      expect(stripReceiptClaims(claim)).toBe('');
+      expect(perChar(claim)).toBe('');
+    }
+  });
+
+  it('Q-3 逗号分句疑问不误豁免后续回执；超 512 字句内疑问状态流式一致', () => {
+    const mixed = '请确认是否满足条件，已修改第 3 段。';
+    expect(stripReceiptClaims(mixed)).toBe('请确认是否满足条件，');
+    expect(perChar(mixed)).toBe('请确认是否满足条件，');
+    expect(tokenRun(mixed)).toBe('请确认是否满足条件，');
+
+    const longQuestion = `是否${'甲'.repeat(600)}已经修改第 3 段。`;
+    expect(stripReceiptClaims(longQuestion)).toBe(longQuestion);
+    expect(perChar(longQuestion)).toBe(longQuestion);
+    expect(tokenRun(longQuestion)).toBe(longQuestion);
+
+    const longQuestionThenClaim = `是否${'甲'.repeat(600)}已经修改第 3 段。已保存。`;
+    const expected = `是否${'甲'.repeat(600)}已经修改第 3 段。`;
+    expect(stripReceiptClaims(longQuestionThenClaim)).toBe(expected);
+    expect(perChar(longQuestionThenClaim)).toBe(expected);
+    expect(tokenRun(longQuestionThenClaim)).toBe(expected);
+  });
+
+  it('Q-4 多余闭括号不触发括号内持有；超长标题按上限取舍一致', () => {
+    const strayClose = '》已保存。普通说明';
+    expect(stripReceiptClaims(strayClose)).toBe('》普通说明');
+    expect(perChar(strayClose)).toBe('》普通说明');
+    expect(tokenRun(strayClose)).toBe('》普通说明');
+    // 2000 字以内长标题流式与整句一致
+    const longTitle = `已创建报告《${'标题内容'.repeat(450)}》`;
+    expect(stripReceiptClaims(longTitle)).toBe('');
+    expect(perChar(longTitle)).toBe('');
   });
 });
