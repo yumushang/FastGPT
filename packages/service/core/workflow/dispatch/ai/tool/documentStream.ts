@@ -628,9 +628,9 @@ export function compactDocumentText(
   }
 }
 
-/** 正文内联标签（DOCUMENT_TAG_INLINE=on）：回答流与落库正文保留 <doc> 标签原文，由前端渲染为卡片 */
+/** 正文内联标签（默认开启，DOCUMENT_TAG_INLINE=off 可关闭）：回答流与落库正文保留 <doc> 标签原文，由前端渲染为卡片 */
 export function isDocumentTagInlineEnabled(): boolean {
-  return process.env.DOCUMENT_TAG_INLINE === 'on';
+  return process.env.DOCUMENT_TAG_INLINE !== 'off';
 }
 
 /** 发给模型前裁剪文档历史（去掉服务端回执，只保留最近几轮的标签）；DOCUMENT_HISTORY_TRIM=off 为回滚开关 */
@@ -642,7 +642,7 @@ export const DOCUMENT_HISTORY_RECENT_WRITE_ROUNDS = 2;
 export const DOCUMENT_HISTORY_MAX_TAG_BODY_CHARS = 4000;
 
 const DOC_HISTORY_COMMENT_RE = /<!--\s*doc:[\s\S]*?-->\s*/g;
-const DOC_SERVER_NOTICE_RE = /\s*\[文档写入[^\]\n]*\]/g;
+const DOC_SERVER_NOTICE_RE = /\s*(?:\[文档写入[^\]\n]*\]|文档已更新到 v\d+)/g;
 const DOC_TAG_PLACEHOLDER = '\u0000doc-tag\u0000';
 
 type DocTagSpan = { start: number; end: number; bodyStart: number; bodyEnd: number };

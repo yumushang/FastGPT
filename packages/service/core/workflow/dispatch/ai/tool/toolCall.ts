@@ -1767,6 +1767,15 @@ export const runToolCall = async (
       // 跳过以可见提示与续轮结果消息为主，有对应 doc 结果时合并其 skippedOps。
     }
   };
+  // 开启正文保留标签时，成功的回执与卡片标题重复，合并为一行版本确认；没有写入成功时保留原有说明
+  const inlineServerSummary = (texts: string[]) => {
+    if (reviewMode) return texts;
+    const notices = texts.filter((text) => text.startsWith('['));
+    const applied = writeResults.reduce((sum, result) => sum + result.appliedOps.length, 0);
+    const last = writeResults[writeResults.length - 1];
+    if (!applied || !last) return texts;
+    return [...notices, `文档已更新到 v${last.versionAfter}`];
+  };
   const finishDocumentStream = async () => {
     if (!tagStream) return;
     const events = tagStream.end();
@@ -1806,8 +1815,13 @@ export const runToolCall = async (
     await tagQueue.catch(() => undefined);
     await commitDirectBatches();
     if (inlineTags) {
-      // 收集到的回执与失败提示按输出顺序统一追加
+      // 正文保留标签时，卡片标题已经说明每项操作：成功时只保留一行版本确认，失败提示逐条保留
       inlineCollecting = false;
+      inlineServerTexts.splice(
+        0,
+        inlineServerTexts.length,
+        ...inlineServerSummary(inlineServerTexts)
+      );
       serverTail = inlineServerTexts.length ? `\n\n${inlineServerTexts.join('\n\n')}` : '';
     }
     if (serverTail) emitTagText(serverTail);
@@ -1961,6 +1975,10 @@ export const runToolCall = async (
 
   const getToolInfo = (name: string) => {
     if (documentNode && isDocumentCall(name)) {
+      // 读取调用与写入调用共用同一个文档节点，界面卡片按用途区分名称
+      if (name === 'doc_outline' || name === 'doc_read') {
+        return { name: '文档读取', avatar: documentNode.avatar ?? '' };
+      }
       return { name: documentNode.name, avatar: documentNode.avatar ?? '' };
     }
     const systemTool = systemSubInfo[name];

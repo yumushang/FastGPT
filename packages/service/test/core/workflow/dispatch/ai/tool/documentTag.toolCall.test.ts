@@ -237,6 +237,9 @@ const fullDoc = () => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // 正文保留标签默认开启；原有用例验证的是不保留标签时的输出，这里显式关闭，
+  // 开启后的行为在“正文保留标签与模型历史裁剪”中单独覆盖
+  vi.stubEnv('DOCUMENT_TAG_INLINE', 'off');
   h.custom = null;
   h.runs = [];
   h.runIndex = 0;
@@ -2416,18 +2419,21 @@ describe('正文保留标签与模型历史裁剪', () => {
     expect(storedText(res)).toContain('已替换第 3 段');
   });
 
-  it('开关开启后标签原文进入回答流，回执在标签之后，落库正文顺序一致', async () => {
+  it('开关开启后标签原文进入回答流，成功时只输出一行版本确认，落库正文顺序一致', async () => {
     vi.stubEnv('DOCUMENT_TAG_INLINE', 'on');
     const res = await run([`按批注修改。\n${tag('新内容')}\n完成。`], { documentContext });
     const text = answerText();
     expect(text).toContain(tag('新内容'));
     expect(text.indexOf('按批注修改。')).toBeLessThan(text.indexOf('<doc op='));
-    expect(text.indexOf('</doc>')).toBeLessThan(text.indexOf('已替换第 3 段'));
-    expect(text.indexOf('已替换第 3 段')).toBeLessThan(text.indexOf('完成。'));
+    // 卡片标题已说明操作，成功回执合并为一行版本确认
+    expect(text).not.toContain('已替换第 3 段');
+    expect(text.indexOf('</doc>')).toBeLessThan(text.indexOf('文档已更新到 v3'));
+    expect(text.indexOf('文档已更新到 v3')).toBeLessThan(text.indexOf('完成。'));
     const stored = storedText(res);
     expect(stored).toContain(tag('新内容'));
-    expect(stored.indexOf('</doc>')).toBeLessThan(stored.indexOf('已替换第 3 段'));
-    expect(stored.indexOf('已替换第 3 段')).toBeLessThan(stored.indexOf('完成。'));
+    expect(stored).not.toContain('已替换第 3 段');
+    expect(stored.indexOf('</doc>')).toBeLessThan(stored.indexOf('文档已更新到 v3'));
+    expect(stored.indexOf('文档已更新到 v3')).toBeLessThan(stored.indexOf('完成。'));
     // 编辑器的草稿预览不受影响
     expect(events(SseResponseEventEnum.documentDraft).length).toBeGreaterThan(0);
   });

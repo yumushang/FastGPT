@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { z } from 'zod';
 import {
   createDocumentTagParser,
@@ -7,6 +7,8 @@ import {
   describeDocumentError,
   isDocumentTagEnabled,
   isDocumentTagReviewEnabled,
+  isDocumentTagInlineEnabled,
+  isDocumentHistoryTrimEnabled,
   UNCLOSED_DOCUMENT_NOTICE,
   DEFAULT_DOCUMENT_FAILED_NOTICE,
   createReceiptClaimFilter,
@@ -965,12 +967,22 @@ describe('第七轮修复（Q-2/F-P2/Q-3/Q-4）', () => {
 });
 
 describe('模型历史裁剪与正文保留标签', () => {
+  it('两个开关默认开启，可用环境变量关闭', () => {
+    expect(isDocumentTagInlineEnabled()).toBe(true);
+    expect(isDocumentHistoryTrimEnabled()).toBe(true);
+    vi.stubEnv('DOCUMENT_TAG_INLINE', 'off');
+    vi.stubEnv('DOCUMENT_HISTORY_TRIM', 'off');
+    expect(isDocumentTagInlineEnabled()).toBe(false);
+    expect(isDocumentHistoryTrimEnabled()).toBe(false);
+    vi.unstubAllEnvs();
+  });
+
   const tag = (block: number, body: string) => `<doc op="replace" block="${block}">${body}</doc>`;
 
-  it('trimDocumentHistoryText 去掉服务端回执与方括号形式的写入提示', () => {
+  it('trimDocumentHistoryText 去掉服务端回执、版本确认与方括号形式的写入提示', () => {
     expect(
       trimDocumentHistoryText(
-        '按批注修改。\n\n已替换第 3、5 段（v3）\n\n[文档写入未执行：回复中没有有效的 <doc> 标签，报告未修改]\n\n完成。',
+        '按批注修改。\n\n已替换第 3、5 段（v3）\n\n文档已更新到 v4\n\n[文档写入未执行：回复中没有有效的 <doc> 标签，报告未修改]\n\n完成。',
         { keepTags: false, maxTagBodyChars: 4000 }
       )
     ).toBe('按批注修改。\n\n完成。');
