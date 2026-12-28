@@ -95,6 +95,7 @@ import {
   type DocTagAttrs
 } from './documentStream';
 import { runAgentCall } from '../../../../ai/llm/agentCall';
+import { stripDSMLToolCalls } from '../../../../ai/llm/dsmlCall';
 import type { ToolCallChildrenInteractive } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import type { JsonSchemaPropertiesItemType } from '@fastgpt/global/core/app/jsonschema';
 import {
@@ -381,7 +382,11 @@ const describeTagTarget = (attrs: DocTagAttrs) => {
     if (attrs.after === 'end') return '文末追加';
     return attrs.after === 0 ? '开头插入' : `第 ${attrs.after} 段后插入`;
   }
-  return attrs.op === 'delete' ? `删除第 ${attrs.block} 段` : `替换第 ${attrs.block} 段`;
+  return attrs.op === 'delete'
+    ? `删除第 ${attrs.block} 段`
+    : attrs.op === 'page'
+      ? `第 ${attrs.block} 段的横向页设置`
+      : `替换第 ${attrs.block} 段`;
 };
 
 // 写入结果续轮只允许组织最终答复，不允许再产生写入标签；剥离残留 <doc> 标签避免误映射回执
@@ -450,11 +455,13 @@ const buildTagFingerprint = (attrs: DocTagAttrs, body: string) => {
   const target =
     attrs.op === 'replace' || attrs.op === 'delete'
       ? `block:${attrs.block}`
-      : attrs.op === 'insert'
-        ? `after:${attrs.after}`
-        : attrs.op === 'create'
-          ? `title:${attrs.title ?? ''}`
-          : 'selection';
+      : attrs.op === 'page'
+        ? `block:${attrs.block}:${attrs.landscape === true}`
+        : attrs.op === 'insert'
+          ? `after:${attrs.after}`
+          : attrs.op === 'create'
+            ? `title:${attrs.title ?? ''}`
+            : 'selection';
   return `${attrs.op}|${attrs.doc ?? ''}|${target}|${normalizeTagMarkdown(body).trim()}`;
 };
 
@@ -865,7 +872,7 @@ export const runToolCall = async (
           const stopped = checkIsStopping();
           const fallbackDocId = attrs.doc ?? workflowProps.documentContext?.docId;
           const targetBlockId =
-            attrs.op === 'replace' || attrs.op === 'delete'
+            attrs.op === 'replace' || attrs.op === 'delete' || attrs.op === 'page'
               ? Number(attrs.block)
               : attrs.op === 'insert' && attrs.after !== 'end'
                 ? Number(attrs.after)
@@ -1208,6 +1215,9 @@ export const runToolCall = async (
         return entry.attrs.after === 'end' ? 'append-end' : `insert:${entry.attrs.after}`;
       if (entry.action === 'replace') return 'replace';
       if (entry.action === 'delete') return 'delete';
+      // 同一内容块的横向页设置合并为一条回执；设为横向和设为纵向分开
+      if (entry.action === 'page')
+        return `page:${entry.attrs.landscape === true}:${entry.blockId ?? ''}`;
       return 'rewrite';
     };
     // 同类操作合并为一条回执，避免连续追加/替换产生大段重复“已追加到文末（vN）”
@@ -1245,6 +1255,10 @@ export const runToolCall = async (
           ids.length > 1
             ? `已删除第 ${ids.join('、')} 段（v${version}）`
             : `已删除第 ${ids[0]} 段（v${version}）`;
+      } else if (group.key.startsWith('page:')) {
+        const orientation = group.key.startsWith('page:true') ? '横向' : '纵向';
+        const target = ids.length ? `第 ${ids.join('、')} 段` : '选中段落';
+        receipt = `已将${target}设为${orientation}页（v${version}）`;
       } else {
         receipt =
           count > 1 ? `已改写选中段落 ${count} 处（v${version}）` : `已改写选中段落（v${version}）`;
@@ -1361,10 +1375,14 @@ export const runToolCall = async (
           conflict = `第 ${id} 段已被修改，未执行`;
         }
         if (!conflict) {
-          planned =
-            attrs.op === 'delete'
-              ? [{ action: 'delete', blockId: id }]
-              : [{ action: 'replace', blockId: id, markdown: entry.markdown }];
+          // page 只切换横向页标记：内容块仍存在即可执行，不受并发修改影响
+          if (attrs.op === 'page')
+            planned = [{ action: 'landscape', blockId: id, landscape: attrs.landscape === true }];
+          else
+            planned =
+              attrs.op === 'delete'
+                ? [{ action: 'delete', blockId: id }]
+                : [{ action: 'replace', blockId: id, markdown: entry.markdown }];
         }
       }
       if (conflict || !planned) {
@@ -2950,7 +2968,7 @@ export const runToolCall = async (
   const TRUNCATION_MARKER = '【文档续写】';
   const DOC_WRITE_RESULT_MARKER = '【文档写入结果】';
   const writeContinuationInstruction =
-    '以上为本轮服务端实际写入结果（唯一权威）。主轮已输出的说明文字会保留在用户可见回复中，请只补充/纠正执行结果，不要重复主轮已说过的叙述：成功项一句简短确认；failedOps 中的失败项必须按 message 明确说明未执行及原因，不得声称失败项已成功；skippedOps 为重复标签跳过项，可简述已跳过重复操作；不得输出“已替换/已追加/已删除（vN）”这类版本回执或无版本号的成功声明，不得输出 <doc> 标签，不要重复报告正文。';
+    '以上为本轮服务端实际写入结果（唯一权威）。主轮已输出的说明文字会保留在用户可见回复中，请只补充/纠正执行结果，不要重复主轮已说过的叙述：成功项一句简短确认；failedOps 中的失败项必须按 message 明确说明未执行及原因，不得声称失败项已成功；skippedOps 为重复标签跳过项，可简述已跳过重复操作；不得输出“已替换/已追加/已删除（vN）”这类版本回执或无版本号的成功声明，不得输出 <doc> 标签，不要重复报告正文。本轮不提供工具，不要调用任何工具（包括 update_plan），也不要输出工具调用标记。';
   let tagReplacements: DocumentTagReplacement[] = [];
   let turnMainAssistantMessages: WeakSet<object> | undefined;
   const agentResult = await (async () => {
@@ -3033,7 +3051,10 @@ export const runToolCall = async (
       // finalize 阶段：工具已禁用（tools=[] 且回调显式拒绝），且以普通 user 消息传递结果，
       // 不合成未声明的 doc_apply tool_calls/tool 消息，避免严格网关拒绝或模型模仿。
       const next = await callAgent([...compacted, resultTextMessage], 'finalize');
-      const cleanedText = stripFinalizeDocTags(stripReceiptClaims(finalizeRawText));
+      // 本轮不提供工具，模型仍可能按系统提示词写出工具调用标记（如 DSML），只保留正文
+      const cleanedText = stripFinalizeDocTags(
+        stripReceiptClaims(stripDSMLToolCalls(finalizeRawText, tools))
+      );
       if (cleanedText) emitContinuationText(cleanedText);
       const resultIdx = next.completeMessages.findIndex(
         (message) =>
@@ -3059,7 +3080,9 @@ export const runToolCall = async (
         const hadToolCalls = 'tool_calls' in message && !!message.tool_calls?.length;
         const content =
           typeof message.content === 'string'
-            ? stripReceiptClaimsOutsideTags(stripFinalizeDocTags(message.content))
+            ? stripReceiptClaimsOutsideTags(
+                stripFinalizeDocTags(stripDSMLToolCalls(message.content, tools))
+              )
             : '';
         if (hadToolCalls) {
           if (!content.trim()) return undefined;
@@ -3077,7 +3100,8 @@ export const runToolCall = async (
       const finalizeAssistants = next.assistantMessages.filter(
         (message) => message.role === 'assistant' && typeof message.content === 'string'
       );
-      if (finalizeAssistants.length === 1 && cleanedText) {
+      // 清理后为空（如只输出了工具调用标记）时同样以清理结果为准，空消息随后会被过滤掉
+      if (finalizeAssistants.length === 1) {
         (finalizeAssistants[0] as { content: string }).content = cleanedText;
       }
       const meaningfulFinalize = next.assistantMessages.filter(isMeaningfulMessage);

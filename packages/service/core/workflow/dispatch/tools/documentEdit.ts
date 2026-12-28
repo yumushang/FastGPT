@@ -122,7 +122,7 @@ export async function buildDocumentSnapshotPrompt(doc: {
   let shown = 0;
   for (const item of outline) {
     if (shown >= MAX_DOCUMENT_SNAPSHOT_BLOCKS) break;
-    const line = `#${item.blockId} ${item.type}${item.level ? ` H${item.level}` : ''}: ${item.preview}`;
+    const line = `#${item.blockId} ${item.type}${item.level ? ` H${item.level}` : ''}${item.landscape ? ' [横向]' : ''}: ${item.preview}`;
     if (shown > 0 && chars + line.length + 1 > MAX_DOCUMENT_SNAPSHOT_CHARS) break;
     lines.push(line);
     chars += line.length + 1;
@@ -143,13 +143,19 @@ export async function buildDocumentSnapshotPrompt(doc: {
 
 /** 限制大纲体积（复用快照上限）：超出时截断并给出分页提示 */
 export function limitDocumentOutline<
-  T extends { blockId: number; type: string; level: number; preview: string }
+  T extends {
+    blockId: number;
+    type: string;
+    level: number;
+    preview: string;
+    landscape?: boolean;
+  }
 >(outline: T[]): { outline: T[]; omitted: number; note?: string } {
   const kept: T[] = [];
   let chars = 0;
   for (const item of outline) {
     if (kept.length >= MAX_DOCUMENT_SNAPSHOT_BLOCKS) break;
-    const line = `#${item.blockId} ${item.type}${item.level ? ` H${item.level}` : ''}: ${item.preview}`;
+    const line = `#${item.blockId} ${item.type}${item.level ? ` H${item.level}` : ''}${item.landscape ? ' [横向]' : ''}: ${item.preview}`;
     if (kept.length > 0 && chars + line.length + 1 > MAX_DOCUMENT_SNAPSHOT_CHARS) break;
     kept.push(item);
     chars += line.length + 1;
@@ -459,7 +465,8 @@ export function annotationGateError({
   if (op === 'create') return undefined;
   if (op === 'rewrite_selection') return '按批注修改时不支持选区改写';
   if (attrs.doc !== undefined && attrs.doc !== contextDocId) return '按批注修改时只能修改当前报告';
-  if (op !== 'replace' && op !== 'insert' && op !== 'delete') return '未知的文档操作';
+  if (op !== 'replace' && op !== 'insert' && op !== 'delete' && op !== 'page')
+    return '未知的文档操作';
   return undefined;
 }
 
@@ -546,7 +553,7 @@ export async function planDocumentTag({
       );
       return { ok: true, docId: contextDocId, ops };
     }
-    if (op !== 'replace' && op !== 'insert' && op !== 'delete')
+    if (op !== 'replace' && op !== 'insert' && op !== 'delete' && op !== 'page')
       return { ok: false, error: '未知的文档操作' };
     let blockId: number;
     let one: DocOp;
@@ -569,8 +576,11 @@ export async function planDocumentTag({
       if (op === 'replace' && !markdown.trim()) return { ok: false, error: '替换内容为空' };
       if (!snapshot.blocks.some((b) => b.blockId === blockId))
         return { ok: false, error: '目标段落不存在，请重新读取大纲' };
-      one =
-        op === 'delete' ? { action: 'delete', blockId } : { action: 'replace', blockId, markdown };
+      // page 只切换内容块的横向页标记，不改正文
+      if (op === 'page')
+        one = { action: 'landscape', blockId, landscape: attrs.landscape === true };
+      else if (op === 'delete') one = { action: 'delete', blockId };
+      else one = { action: 'replace', blockId, markdown };
     }
     if (selection) {
       if (targetDocId !== contextDocId)
@@ -668,7 +678,8 @@ export async function executeDocumentTag({
         comment: `<!-- doc:rewrite_selection doc=${update.docId} block= version=${update.version} -->`
       };
     }
-    if (op !== 'replace' && op !== 'insert' && op !== 'delete') return fail('未知的文档操作');
+    if (op !== 'replace' && op !== 'insert' && op !== 'delete' && op !== 'page')
+      return fail('未知的文档操作');
     const docId = annotations.length
       ? attrs.doc ?? contextDocId ?? ''
       : attrs.doc ?? defaultDocId ?? contextDocId;
@@ -699,8 +710,13 @@ export async function executeDocumentTag({
       blockId = Number(attrs.block);
       if (!Number.isSafeInteger(blockId) || blockId < 1) return fail('缺少有效的目标段落 block');
       if (op === 'replace' && !markdown.trim()) return fail('替换内容为空');
-      one =
-        op === 'delete' ? { action: 'delete', blockId } : { action: 'replace', blockId, markdown };
+      // page 只切换内容块的横向页标记，不改正文；目标段落必须存在
+      if (op === 'page') {
+        if (!snapshot.blocks.some((b) => b.blockId === blockId))
+          return fail('目标段落不存在，请重新读取大纲');
+        one = { action: 'landscape', blockId, landscape: attrs.landscape === true };
+      } else if (op === 'delete') one = { action: 'delete', blockId };
+      else one = { action: 'replace', blockId, markdown };
     }
     if (selection) {
       // 选区模式下允许修改选区覆盖到的完整块（替换/删除该块，或在选区范围内插入），其余一律拒绝。
@@ -738,7 +754,9 @@ export async function executeDocumentTag({
           : `已在第 ${anchor} 段后插入（v${update.version}）`
         : op === 'replace'
           ? `已替换第 ${blockId} 段（v${update.version}）`
-          : `已删除第 ${blockId} 段（v${update.version}）`;
+          : op === 'page'
+            ? `已将第 ${blockId} 段设为${attrs.landscape === true ? '横向' : '纵向'}页（v${update.version}）`
+            : `已删除第 ${blockId} 段（v${update.version}）`;
     return {
       ok: true,
       update,
@@ -847,6 +865,8 @@ export async function prepareDocumentTagProposal({
   if (!documentContext?.enabled || !chatId || !uid || !responseChatItemId)
     return fail('文档工具不可用');
   if (!requestId?.trim()) return fail('文档写入请求无效');
+  // 横向页标记不是正文修改，修订建议卡片无法展示，只在直写模式下支持
+  if (attrs.op === 'page') return fail('修订建议模式不支持调整横向页');
   markdown = normalizeTagMarkdown(markdown);
   const scope = { teamId: runningAppInfo.teamId, appId: runningAppInfo.id, chatId, uid };
   const { selection, docId: contextDocId, version: contextVersion } = documentContext;

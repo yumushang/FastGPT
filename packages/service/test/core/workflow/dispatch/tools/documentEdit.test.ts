@@ -1058,3 +1058,99 @@ describe('M6 文档快照上限', () => {
     expect(prompt).toContain('doc_outline 分页');
   });
 });
+
+describe('横向页：page 操作与快照标注', () => {
+  beforeEach(() => vi.resetAllMocks());
+
+  it('page 标签只切换横向页标记，正文不变', async () => {
+    db.getDocument.mockResolvedValue({
+      docId: 'A',
+      title: '报告',
+      version: 2,
+      blocks: [{ blockId: 3, type: 'paragraph', markdown: '旧' }],
+      blockSeq: 3
+    });
+    db.editDocument.mockResolvedValue({
+      docId: 'A',
+      title: '报告',
+      version: 3,
+      baseVersion: 2,
+      changes: [{ action: 'landscape', blockId: 3, landscape: true }]
+    });
+    const res = await executeDocumentTag({
+      workflowProps: props,
+      attrs: { op: 'page', block: 3, landscape: true },
+      markdown: '',
+      requestId: 'req',
+      defaultDocId: 'A'
+    });
+    expect(res.ok).toBe(true);
+    expect(db.editDocument.mock.calls[0][1]).toMatchObject({
+      docId: 'A',
+      expectedVersion: 2,
+      ops: [{ action: 'landscape', blockId: 3, landscape: true }]
+    });
+    expect(res.receipt).toBe('已将第 3 段设为横向页（v3）');
+    const back = await executeDocumentTag({
+      workflowProps: props,
+      attrs: { op: 'page', block: 3, landscape: false },
+      markdown: '',
+      requestId: 'req',
+      defaultDocId: 'A'
+    });
+    expect(back.ok).toBe(true);
+    expect(back.receipt).toBe('已将第 3 段设为纵向页（v3）');
+    expect(db.editDocument.mock.calls[1][1].ops).toEqual([
+      { action: 'landscape', blockId: 3, landscape: false }
+    ]);
+  });
+
+  it('page 标签的目标段落不存在时不执行', async () => {
+    db.getDocument.mockResolvedValue({
+      docId: 'A',
+      title: '报告',
+      version: 2,
+      blocks: [{ blockId: 3, type: 'paragraph', markdown: '旧' }]
+    });
+    const res = await executeDocumentTag({
+      workflowProps: props,
+      attrs: { op: 'page', block: 9, landscape: true },
+      markdown: '',
+      requestId: 'req',
+      defaultDocId: 'A'
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('目标段落不存在');
+    expect(db.editDocument).not.toHaveBeenCalled();
+  });
+
+  it('文档快照对横向页内容块标注 [横向]', async () => {
+    const prompt = await buildDocumentSnapshotPrompt({
+      docId: 'A',
+      title: '报告',
+      version: 2,
+      blocks: [
+        { blockId: 1, type: 'paragraph', markdown: '正文' },
+        {
+          blockId: 2,
+          type: 'table',
+          markdown: '| a | b |\n| --- | --- |\n| 1 | 2 |',
+          landscape: true
+        }
+      ]
+    });
+    expect(prompt).toContain('#1 paragraph: 正文');
+    expect(prompt).toContain('#2 table [横向]:');
+  });
+
+  it('修订建议模式不支持调整横向页', async () => {
+    const res = await prepareDocumentTagProposal({
+      workflowProps: props,
+      attrs: { op: 'page', block: 3, landscape: true },
+      markdown: '',
+      requestId: 'req'
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('修订建议模式不支持调整横向页');
+  });
+});

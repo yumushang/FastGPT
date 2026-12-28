@@ -132,6 +132,16 @@ export const parseDSMLToolCalls = (
   return { answer: stripped.trim(), toolCalls };
 };
 
+// 包络起始标记写错（如 `<! DSML | calls>`）时 invoke 仍会被剥离，这里把残留的包络行一并去掉
+const LEFTOVER_ENVELOPE_RE =
+  /<\s*[^\s<>]{0,3}\s*DSML\s*[^\s<>]{0,3}\s*(?:calls|function_calls|tool_calls|toolcalls)\s*>/gi;
+
+/** 只保留正文：去掉文本中的 DSML 工具调用标记，不执行调用。用于不提供工具的轮次。 */
+export const stripDSMLToolCalls = (text: string, tools?: ChatCompletionTool[]): string => {
+  const { answer } = parseDSMLToolCalls(text, tools);
+  return answer.replace(LEFTOVER_ENVELOPE_RE, '').trim();
+};
+
 /*
   流式守卫：疑似 DSML 起始的片段暂扣不发往 UI，收到完整 invoke 块立即还原为工具调用；
   确认非 DSML 的暂扣文本原样补发。flush 处理流结束时残留的半截标记。

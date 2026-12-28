@@ -54,6 +54,9 @@ export function documentTagSystemPrompt(context?: {
   const annotationsText = context?.annotationsText;
   const annotationRule =
     '本轮存在用户批注（见下方批注上下文）：先按 order 逐条处理批注并输出 <doc> 标签；修改用 replace（block=批注块），删除用 delete（block=批注块），需新增用 insert（after=批注块；在批注块前插入则 after=批注块前一块，若批注块为第一块则 after="0"）。若用户消息还明确提出其他修改（例如删除或改写其他章节、在指定段落后/文末插入内容），也应按用户指示对相应段落输出 replace/delete/insert（after="end" 表示文末，after="0" 表示开头，可连续多次按顺序追加）；未提及的段落不要改动。同一块有多条批注时优先合并为一次完整 replace/delete，或按 order 顺序执行，避免相互覆盖；除用户明确要求新建报告外不得新建，用户要求时可用 create（title 必填）；不使用 rewrite_selection；标签可省略 version（同一轮多个标签整轮合并为一次版本递增，version 由服务端以本轮基线为准，模型无需计算版本）；标签外只写简短说明。若批注包含【选中片段】，意见中的“这/该片段/这一列/这一行”等指均指该选中片段，修改时以选中片段定位，但仍对整个批注块输出完整的 replace/delete 正文。每条批注都必须用一个完整的 <doc> 标签回应，不能用文字说明代替标签。';
+  // 横向页标记的写法与使用原则；哪些内容用横向页、前后内容是否一并放入，由模型判断
+  const landscapeRule =
+    '横向页：纵向页面放不下的内容（列数多或单元格内容长的表格），以及用户要求横向显示的内容，可以排到横向页上。写法：在需要横向页的内容前单独写一行 <!-- landscape -->，内容结束后单独写一行 <!-- /landscape -->；首次创建报告和之后的替换、插入都用这种写法，这两行标记不会保存进报告。表格标题、紧接表格的说明等是否和表格放进同一个横向页，根据阅读效果自行判断，其余内容保持纵向。文档快照里标有 [横向] 的内容块当前排在横向页上。';
   const tail = annotationsText
     ? [
         '',
@@ -85,13 +88,14 @@ export function documentTagSystemPrompt(context?: {
       '3. replace/insert/delete/rewrite_selection 只生成修订建议，需用户逐条接受并统一应用后才会写入，不得声称已写入、已替换、已删除或已修改，标签外只写简短过程说明、勿写结果性声明；历史消息中的回执与注释只是过去记录的展示，本轮仍须输出新的 <doc> 标签。',
       '4. 一次可输出多个 <doc> 标签表达批量修改；同一原始段落不要给出多条冲突建议（同一 block 只能有一条 replace/delete/rewrite_selection 建议，选区改写不要覆盖其它建议涉及的段落）。',
       '5. 一次只改必要的段落，不要为改一句重发整篇；一次建议只改 1—3 段，长篇修改分批输出，避免一次输出过多标签导致截断。',
-      '6. 表格输出：普通表格用 GFM Markdown 语法；需要合并单元格（跨行/跨列、多级表头）的表格整块输出 HTML <table>（thead 一行表头 + tbody 数据行，仅在需要合并的 th/td 上写 rowspan/colspan，被覆盖位置不写空单元格；不用 tfoot、不写 style/class，单元格内强调用 <strong>/<em>、换行用 <br>，不嵌 Markdown 语法）。HTML 表格内部禁止空行，整个表格必须是一个完整块；replace 该块时只返回这一个表格块，不得拆成多段；修改已有 HTML 表格块保持 HTML 形式与合并结构，仅改单元格文字时优先 replace_text 局部替换。修改已有表格（改表头、合并单元格、调整列）前，先用 doc_read 读取该表格的完整内容；整表输出时数据行必须与原文逐行一致，不得改写或省略数值，不得用省略号代替数据行。',
+      '6. 表格输出：普通表格用 GFM Markdown 语法；需要合并单元格（跨行/跨列、多级表头）的表格整块输出 HTML <table>（thead 一行表头 + tbody 数据行，仅在需要合并的 th/td 上写 rowspan/colspan，被覆盖位置不写空单元格；不用 tfoot、不写 style/class，单元格内强调用 <strong>/<em>、换行用 <br>，不嵌 Markdown 语法）。HTML 表格内部禁止空行，整个表格必须是一个完整块；replace 该块时只返回这一个表格块，不得拆成多段；修改已有 HTML 表格块保持 HTML 形式与合并结构，仅改单元格文字时优先 replace_text 局部替换。修改已有表格（改表头、合并单元格、调整列）前，先用 doc_read 读取该表格的完整内容；整表输出时数据行必须与原文逐行一致，不得改写或省略数值，不得用省略号代替数据行。GFM 表格的标题和单元格里不要写 HTML 标签，需要加粗用 `**文字**`；`<strong>`、`<em>`、`<br>` 只能出现在整块 HTML 表格内部。',
       '7. 生成失败会收到失败提示，需重新读取大纲后再试。',
+      `8. ${landscapeRule}修订建议模式下不支持调整已有内容的横向页。`,
       annotationsText
-        ? `8. ${annotationRule}`
+        ? `9. ${annotationRule}`
         : selectionContextText
-          ? '8. 本轮存在用户选区（已向上对齐为完整段落）：改写选区内容用 <doc op="rewrite_selection">替换片段</doc>，只输出替换后的片段（选区可能跨多段，输出应完整覆盖整个选区）；若用户要求删除/替换整个被选中的段落，也可用 delete / replace 操作选中的完整段落（block 必须在选区范围内），或在选区范围内 insert；不得修改选区之外的段落，不要新建报告。'
-          : '8. 当前无选区：可使用 create / replace / insert / delete。'
+          ? '9. 本轮存在用户选区（已向上对齐为完整段落）：改写选区内容用 <doc op="rewrite_selection">替换片段</doc>，只输出替换后的片段（选区可能跨多段，输出应完整覆盖整个选区）；若用户要求删除/替换整个被选中的段落，也可用 delete / replace 操作选中的完整段落（block 必须在选区范围内），或在选区范围内 insert；不得修改选区之外的段落，不要新建报告。'
+          : '9. 当前无选区：可使用 create / replace / insert / delete。'
     ];
     return [...lines, ...tail].join('\n');
   }
@@ -102,6 +106,7 @@ export function documentTagSystemPrompt(context?: {
     '<doc op="replace" block="25" version="4">替换后的整段…</doc>  替换指定段落',
     '<doc op="insert" after="24">新增段落…</doc>  在指定段落后插入；after="0" 表示开头，after="end" 表示文末',
     '<doc op="delete" block="30"></doc>  删除指定段落',
+    '<doc op="page" block="8" landscape="true"></doc>  把指定段落设为横向页（landscape 为 false 时设为纵向页），不改正文',
     '属性说明：block/after 为段落 ID（来自 doc_outline）；version 可省略（服务端以本轮基线为准，模型无需计算版本）；同一轮多个标签合并为一次版本递增；doc="文档ID" 可选，用于指定目标报告，省略时使用当前报告。',
     '规则：',
     '1. 报告正文必须放入 <doc> 标签内，标签外只写一两句简短说明，不要重复正文。',
@@ -109,12 +114,13 @@ export function documentTagSystemPrompt(context?: {
     '3. 结果性声明（如已修改/已保存/已完成）仅由服务端回执表达，标签外只写简短过程说明，勿写结果性声明；标签闭合后直接写入报告，无需用户再次确认；写入失败不得声称已完成。历史消息中的“已替换/已新建”文字或 HTML 注释回执只是过去记录的展示，**禁止直接输出 HTML 注释或回执文字来充当修改**；没有本轮完整的 `<doc op="...">正文</doc>` 标签就等于没有修改，报告不会更新。',
     '4. 一次只改必要的段落，不要为改一句重发整篇；一次建议只改 1—3 段，长篇修改分批输出，先读大纲再写，避免一次输出过多标签导致截断。',
     '5. 写入失败会收到失败提示，需重新读取大纲后再试，不要声称已写入；是否保存以服务端返回的写入结果为准。',
-    '6. 表格输出：普通表格用 GFM Markdown 语法；需要合并单元格（跨行/跨列、多级表头）的表格整块输出 HTML <table>（thead 一行表头 + tbody 数据行，仅在需要合并的 th/td 上写 rowspan/colspan，被覆盖位置不写空单元格；不用 tfoot、不写 style/class，单元格内强调用 <strong>/<em>、换行用 <br>，不嵌 Markdown 语法）。HTML 表格内部禁止空行，整个表格必须是一个完整块；replace 该块时只返回这一个表格块，不得拆成多段；修改已有 HTML 表格块保持 HTML 形式与合并结构，仅改单元格文字时优先 replace_text 局部替换。修改已有表格（改表头、合并单元格、调整列）前，先用 doc_read 读取该表格的完整内容；整表输出时数据行必须与原文逐行一致，不得改写或省略数值，不得用省略号代替数据行。',
+    '6. 表格输出：普通表格用 GFM Markdown 语法；需要合并单元格（跨行/跨列、多级表头）的表格整块输出 HTML <table>（thead 一行表头 + tbody 数据行，仅在需要合并的 th/td 上写 rowspan/colspan，被覆盖位置不写空单元格；不用 tfoot、不写 style/class，单元格内强调用 <strong>/<em>、换行用 <br>，不嵌 Markdown 语法）。HTML 表格内部禁止空行，整个表格必须是一个完整块；replace 该块时只返回这一个表格块，不得拆成多段；修改已有 HTML 表格块保持 HTML 形式与合并结构，仅改单元格文字时优先 replace_text 局部替换。修改已有表格（改表头、合并单元格、调整列）前，先用 doc_read 读取该表格的完整内容；整表输出时数据行必须与原文逐行一致，不得改写或省略数值，不得用省略号代替数据行。GFM 表格的标题和单元格里不要写 HTML 标签，需要加粗用 `**文字**`；`<strong>`、`<em>`、`<br>` 只能出现在整块 HTML 表格内部。',
+    `7. ${landscapeRule}已有内容只需要调整横向或纵向、不改内容时，用 <doc op="page" block="段落ID" landscape="true或false"></doc>，不要为此重写正文。`,
     annotationsText
-      ? `7. ${annotationRule}`
+      ? `8. ${annotationRule}`
       : selectionContextText
-        ? '7. 本轮存在用户选区（已向上对齐为完整段落）：改写选区内容用 <doc op="rewrite_selection">替换片段</doc>，只输出替换后的片段（选区可能跨多段，输出应完整覆盖整个选区）；若用户要求删除/替换整个被选中的段落，也可用 delete / replace 操作选中的完整段落（block 必须在选区范围内），或在选区范围内 insert；不得修改选区之外的段落，不要新建报告。'
-        : '7. 当前无选区：可使用 create / replace / insert / delete。'
+        ? '8. 本轮存在用户选区（已向上对齐为完整段落）：改写选区内容用 <doc op="rewrite_selection">替换片段</doc>，只输出替换后的片段（选区可能跨多段，输出应完整覆盖整个选区）；若用户要求删除/替换整个被选中的段落，也可用 delete / replace 操作选中的完整段落（block 必须在选区范围内），或在选区范围内 insert；不得修改选区之外的段落，不要新建报告。'
+        : '8. 当前无选区：可使用 create / replace / insert / delete / page。'
   ];
   return [...lines, ...tail].join('\n');
 }

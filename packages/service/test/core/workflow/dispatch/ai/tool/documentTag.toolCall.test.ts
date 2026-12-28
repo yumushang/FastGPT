@@ -2479,6 +2479,47 @@ describe('正文保留标签与模型历史裁剪', () => {
     expect(sent).not.toContain('正文1');
   });
 
+  it('结果续轮里模型输出的工具调用标记不会显示给用户', async () => {
+    // 结果续轮不提供工具，模型仍按系统提示词写出了“更新计划”的工具调用标记
+    h.finalChunks = [
+      '<! DSML | calls>\n<| DSML | invoke name="update_plan">',
+      '<| DSML | parameter name="updates" string="false">[{"id":"a","status":"done"}]<| DSML | parameter>',
+      '</ DSML | invoke>\n</ DSML | calls>'
+    ];
+    h.chunks = [`按批注修改。\n${tag('新内容')}`];
+    h.runs = [];
+    h.runIndex = 0;
+    h.snapshots = [];
+    const res = await runToolCall(baseProps({ documentContext }));
+    expect(db.editDocument).toHaveBeenCalled();
+    expect(answerText()).toContain('已替换第 3 段');
+    expect(answerText()).not.toContain('DSML');
+    expect(JSON.stringify(res.assistantResponses)).not.toContain('DSML');
+  });
+
+  it('page 操作把指定段落设为横向页，正文不变', async () => {
+    const res = await run(['<doc op="page" block="5" landscape="true"></doc>'], {
+      documentContext
+    });
+    expect(db.editDocument).toHaveBeenCalledTimes(1);
+    expect(db.editDocument.mock.calls[0][1].ops).toEqual([
+      { action: 'landscape', blockId: 5, landscape: true }
+    ]);
+    expect(answerText()).toContain('已将第 5 段设为横向页');
+    expect(JSON.stringify(res.assistantResponses)).toContain('已将第 5 段设为横向页');
+  });
+
+  it('创建报告时正文里的横向页标记原样交给保存接口', async () => {
+    const body =
+      '第一段\n\n<!-- landscape -->\n| a | b |\n| --- | --- |\n| 1 | 2 |\n<!-- /landscape -->\n\n结束';
+    await run([`<doc op="create" title="新报告">${body}</doc>`], { documentContext });
+    expect(db.createDocument).toHaveBeenCalledTimes(1);
+    expect(db.createDocument.mock.calls[0][1]).toMatchObject({
+      title: '新报告',
+      markdown: body
+    });
+  });
+
   it('DOCUMENT_HISTORY_TRIM=off 时历史不裁剪，只去掉定位注释', async () => {
     vi.stubEnv('DOCUMENT_HISTORY_TRIM', 'off');
     await run([`按批注修改。\n${tag('新内容')}`], {

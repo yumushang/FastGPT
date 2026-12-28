@@ -3,20 +3,26 @@ import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 
-export type DocBlock = { blockId: number; type: string; markdown: string };
+// landscape 为 true 表示该内容块排在横向页上；未设置即纵向
+export type DocBlock = { blockId: number; type: string; markdown: string; landscape?: boolean };
 export type DocOp = {
-  action: 'insert' | 'replace' | 'delete' | 'replace_text';
+  action: 'insert' | 'replace' | 'delete' | 'replace_text' | 'landscape';
   blockId: number;
   markdown?: string;
   oldContent?: string;
   newContent?: string;
+  // action=landscape 时必填；insert/replace 可选，表示新内容是否排在横向页
+  landscape?: boolean;
 };
 
 type DocState = { blocks: DocBlock[]; blockSeq: number };
 type DocChange =
   | { action: 'insert'; afterId: number; block: DocBlock }
   | { action: 'replace'; block: DocBlock }
-  | { action: 'delete'; blockId: number };
+  | { action: 'delete'; blockId: number }
+  | { action: 'landscape'; blockId: number; landscape: boolean };
+
+type DocPart = { type: string; markdown: string; landscape?: true };
 
 const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).freeze();
 
@@ -32,8 +38,33 @@ function splitMarkdown(markdown: string) {
   });
 }
 
+// 横向页标记：正文里各占一行的 <!-- landscape --> 与 <!-- /landscape -->。
+// 两个标记之间的内容块标为横向页；标记本身不保存。
+const LANDSCAPE_MARKER_RE = /^<!--\s*(\/)?\s*landscape\s*-->$/i;
+
+/**
+ * 切分正文并处理横向页标记：去掉标记，给标记范围内的内容块带上 landscape。
+ * 只写开始标记时标到正文末尾；只出现结束标记时忽略。marked 表示正文里是否出现过标记。
+ */
+function splitDocParts(markdown: string): { parts: DocPart[]; marked: boolean } {
+  const parts: DocPart[] = [];
+  let landscape = false;
+  let marked = false;
+  for (const part of splitMarkdown(markdown)) {
+    const marker = part.type === 'html' ? LANDSCAPE_MARKER_RE.exec(part.markdown.trim()) : null;
+    if (marker) {
+      landscape = !marker[1];
+      marked = true;
+      continue;
+    }
+    parts.push(landscape ? { ...part, landscape: true } : part);
+  }
+  return { parts, marked };
+}
+
 export function createDocBlocks(markdown: string): DocState {
-  const blocks = splitMarkdown(markdown).map((part, index) => ({ blockId: index + 1, ...part }));
+  const { parts } = splitDocParts(markdown);
+  const blocks = parts.map((part, index) => ({ blockId: index + 1, ...part }));
   return { blocks, blockSeq: blocks.length };
 }
 
@@ -56,14 +87,15 @@ function htmlPreviewText(markdown: string) {
 }
 
 export function getDocOutline(blocks: DocBlock[]) {
-  return blocks.map(({ blockId, type, markdown }) => {
+  return blocks.map(({ blockId, type, markdown, landscape }) => {
     const node = type === 'heading' ? parser.parse(markdown).children[0] : undefined;
     const text = type === 'html' ? htmlPreviewText(markdown) : markdown;
     return {
       blockId,
       type,
       level: node?.type === 'heading' ? node.depth : 0,
-      preview: text.trim().replace(/\s+/g, ' ').slice(0, 80)
+      preview: text.trim().replace(/\s+/g, ' ').slice(0, 80),
+      ...(landscape ? { landscape: true } : {})
     };
   });
 }
@@ -147,6 +179,16 @@ export function applyDocBlockOps(state: DocState, ops: DocOp[]) {
       changes.push({ action, blockId });
       continue;
     }
+    // 只切换横向页标记，不改正文；内容块编号不变
+    if (action === 'landscape') {
+      if (typeof op.landscape !== 'boolean') throw new Error('Missing landscape flag');
+      const next: DocBlock = { ...blocks[index] };
+      if (op.landscape) next.landscape = true;
+      else delete next.landscape;
+      blocks[index] = next;
+      changes.push({ action, blockId, landscape: op.landscape });
+      continue;
+    }
 
     let markdown = op.markdown;
     if (action === 'replace_text') {
@@ -158,21 +200,35 @@ export function applyDocBlockOps(state: DocState, ops: DocOp[]) {
       throw new Error('Invalid document operation');
     }
     if (typeof markdown !== 'string') throw new Error('Missing Markdown');
-    const parts = splitMarkdown(markdown);
+    const { parts, marked } = splitDocParts(markdown);
     if (!parts.length || (action === 'replace_text' && parts.length !== 1)) {
       throw new Error('Invalid Markdown block count');
     }
 
+    // 横向页：正文里有标记时以标记为准。没有标记时，替换的内容继承原内容块的标记，
+    // 插入的内容默认纵向；操作里显式指定 landscape=true 的新内容全部为横向页。
+    const unmarkedLandscape =
+      !marked &&
+      (op.landscape === true || (action !== 'insert' && blocks[index].landscape === true));
+    const toBlock = (id: number, part: DocPart, landscape = part.landscape === true): DocBlock => {
+      const { landscape: _marker, ...content } = part;
+      return landscape ? { blockId: id, ...content, landscape: true } : { blockId: id, ...content };
+    };
+
     let afterId = blockId;
     let cursor = index + 1;
     if (action !== 'insert') {
-      const block = { blockId, ...parts[0] };
+      const block = toBlock(blockId, parts[0], parts[0].landscape === true || unmarkedLandscape);
       blocks[index] = block;
       changes.push({ action: 'replace', block });
     }
     for (const part of parts.slice(action === 'insert' ? 0 : 1)) {
       if (!Number.isSafeInteger(++blockSeq)) throw new Error('Block ID overflow');
-      const block = { blockId: blockSeq, ...part };
+      const block = toBlock(
+        blockSeq,
+        part,
+        part.landscape === true || (unmarkedLandscape && part === parts[0])
+      );
       blocks.splice(cursor++, 0, block);
       changes.push({ action: 'insert', afterId, block });
       afterId = block.blockId;

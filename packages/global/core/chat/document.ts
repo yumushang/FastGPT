@@ -79,21 +79,24 @@ export const documentTargetSchema = z
   });
 
 const markdown = z.string().min(1);
+const landscape = z.boolean().optional();
 export const documentEditSchema = z.strictObject({
   docId: documentIdSchema,
   expectedVersion: z.number().int().positive(),
   ops: z
     .array(
       z.discriminatedUnion('action', [
-        z.strictObject({ action: z.literal('insert'), blockId: offset, markdown }),
-        z.strictObject({ action: z.literal('replace'), blockId, markdown }),
+        z.strictObject({ action: z.literal('insert'), blockId: offset, markdown, landscape }),
+        z.strictObject({ action: z.literal('replace'), blockId, markdown, landscape }),
         z.strictObject({ action: z.literal('delete'), blockId }),
         z.strictObject({
           action: z.literal('replace_text'),
           blockId,
           oldContent: z.string().min(1),
           newContent: z.string()
-        })
+        }),
+        // 只切换内容块的横向页标记，不改正文
+        z.strictObject({ action: z.literal('landscape'), blockId, landscape: z.boolean() })
       ])
     )
     .min(1)

@@ -207,3 +207,92 @@ describe('HTML 合并表格块', () => {
     ]);
   });
 });
+
+describe('横向页标记', () => {
+  const table = '| A | B |\n| --- | --- |\n| 1 | 2 |';
+
+  it('新建时去掉标记，两个标记之间的内容块标为横向页', () => {
+    const { blocks } = createDocBlocks(
+      ['第一段', '<!-- landscape -->', table, '<!-- /landscape -->', '最后一段'].join('\n\n')
+    );
+    expect(blocks.map((b) => [b.type, b.landscape === true])).toEqual([
+      ['paragraph', false],
+      ['table', true],
+      ['paragraph', false]
+    ]);
+    expect(joinDocBlocks(blocks)).not.toContain('landscape');
+  });
+
+  it('只写开始标记时标到正文末尾；只出现结束标记时忽略；标记前后没有空行也各自独立', () => {
+    const openOnly = createDocBlocks(`第一段\n<!-- landscape -->\n${table}\n\n最后一段`);
+    expect(openOnly.blocks.map((b) => b.landscape === true)).toEqual([false, true, true]);
+    const closeOnly = createDocBlocks(`第一段\n<!-- /landscape -->\n${table}`);
+    expect(closeOnly.blocks.map((b) => b.landscape === true)).toEqual([false, false]);
+    expect(closeOnly.blocks.map((b) => b.type)).toEqual(['paragraph', 'table']);
+    // 代码块里同样写法的文字是正文，不当成标记
+    const fenced = createDocBlocks('```\n<!-- landscape -->\n```');
+    expect(fenced.blocks[0].type).toBe('code');
+    expect(fenced.blocks[0].landscape).toBeUndefined();
+  });
+
+  it('landscape 操作只切换标记，正文和块编号不变，并产生一条变更记录', () => {
+    const state = createDocBlocks(['第一段', table].join('\n\n'));
+    const edited = applyDocBlockOps(state, [{ action: 'landscape', blockId: 2, landscape: true }]);
+    expect(edited.blocks[1]).toEqual({
+      blockId: 2,
+      type: 'table',
+      markdown: table,
+      landscape: true
+    });
+    expect(edited.changes).toEqual([{ action: 'landscape', blockId: 2, landscape: true }]);
+    const back = applyDocBlockOps(edited, [{ action: 'landscape', blockId: 2, landscape: false }]);
+    expect(back.blocks[1].landscape).toBeUndefined();
+    expect(back.blocks.map((b) => b.markdown)).toEqual(state.blocks.map((b) => b.markdown));
+    expect(() =>
+      applyDocBlockOps(state, [{ action: 'landscape', blockId: 9, landscape: true }])
+    ).toThrow('Unknown block ID');
+  });
+
+  it('替换时没有标记则继承原标记，有标记则以标记为准；插入默认纵向', () => {
+    const state = createDocBlocks(
+      ['第一段', '<!-- landscape -->', table, '<!-- /landscape -->', '最后一段'].join('\n\n')
+    );
+    // 横向页上的表格被整表替换，模型没有写标记：仍然是横向页
+    const inherit = applyDocBlockOps(state, [
+      { action: 'replace', blockId: 2, markdown: '| C | D |\n| --- | --- |\n| 3 | 4 |' }
+    ]);
+    expect(inherit.blocks[1].landscape).toBe(true);
+    // 模型写了标记把表格改回纵向页内容：以标记为准
+    const marked = applyDocBlockOps(state, [
+      { action: 'replace', blockId: 2, markdown: `<!-- /landscape -->\n${table}` }
+    ]);
+    expect(marked.blocks[1].landscape).toBeUndefined();
+    // 纵向页上的段落被替换：仍为纵向
+    const plain = applyDocBlockOps(state, [{ action: 'replace', blockId: 1, markdown: '新段落' }]);
+    expect(plain.blocks[0].landscape).toBeUndefined();
+    // 替换输出多个内容块时，第一块继承原标记，其余按标记（默认纵向）
+    const multi = applyDocBlockOps(state, [
+      { action: 'replace', blockId: 2, markdown: `${table}\n\n表格说明` }
+    ]);
+    expect(multi.blocks.map((b) => b.landscape === true)).toEqual([false, true, false, false]);
+    // 插入：默认纵向；正文带标记或操作指定 landscape=true 时为横向页。
+    // 三次都插在第 3 段之后，后插入的排在前面
+    const insert = applyDocBlockOps(state, [
+      { action: 'insert', blockId: 3, markdown: table },
+      { action: 'insert', blockId: 3, markdown: `<!-- landscape -->\n${table}` },
+      { action: 'insert', blockId: 3, markdown: table, landscape: true }
+    ]);
+    expect(insert.blocks.slice(3).map((b) => b.landscape === true)).toEqual([true, true, false]);
+  });
+
+  it('块内文字替换保留横向页标记；大纲对横向页内容块返回 landscape', () => {
+    const state = createDocBlocks(['<!-- landscape -->', '横向页上的段落', table].join('\n\n'));
+    const edited = applyDocBlockOps(state, [
+      { action: 'replace_text', blockId: 1, oldContent: '横向页', newContent: '横版' }
+    ]);
+    expect(edited.blocks[0]).toMatchObject({ markdown: '横版上的段落', landscape: true });
+    const outline = getDocOutline(edited.blocks);
+    expect(outline.map((item) => item.landscape)).toEqual([true, true]);
+    expect(getDocOutline(createDocBlocks('普通段落').blocks)[0]).not.toHaveProperty('landscape');
+  });
+});

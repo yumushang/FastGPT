@@ -1056,3 +1056,27 @@ describe('模型历史裁剪与正文保留标签', () => {
     expect(inlineDocumentText('没有标签', ['已替换第 3 段（v3）'])).toBe('没有标签');
   });
 });
+
+describe('page 操作的属性解析', () => {
+  it('解析 block 与 landscape，landscape 缺失或取值非法时报错', () => {
+    expect(parseDocOpenTag(' op="page" block="8" landscape="true"')).toEqual({
+      attrs: { op: 'page', block: 8, landscape: true }
+    });
+    expect(parseDocOpenTag(" op='page' block='#8' landscape=false")).toEqual({
+      attrs: { op: 'page', block: 8, landscape: false }
+    });
+    expect(parseDocOpenTag(' op="page" block="8"')).toEqual({
+      error: 'page 需要 landscape 为 true 或 false'
+    });
+    expect(parseDocOpenTag(' op="page" block="8" landscape="maybe"')).toEqual({
+      error: 'page 需要 landscape 为 true 或 false'
+    });
+    expect(parseDocOpenTag(' op="page" landscape="true"')).toEqual({
+      error: 'page 需要正整数 block'
+    });
+    // 其他操作不接受 landscape 以外的含义：普通 replace 的属性不受影响
+    expect(parseDocOpenTag(' op="replace" block="8"')).toEqual({
+      attrs: { op: 'replace', block: 8 }
+    });
+  });
+});

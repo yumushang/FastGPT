@@ -2,12 +2,14 @@ import { ZodError } from 'zod';
 import type { ChatCompletionMessageParam } from '@fastgpt/global/core/ai/llm/type';
 
 export type DocTagAttrs = {
-  op: 'create' | 'replace' | 'insert' | 'delete' | 'rewrite_selection';
+  op: 'create' | 'replace' | 'insert' | 'delete' | 'rewrite_selection' | 'page';
   title?: string;
   block?: number;
   after?: number | 'end';
   version?: number;
   doc?: string;
+  // op=page：把内容块设为横向页（true）或纵向页（false），不改正文
+  landscape?: boolean;
 };
 
 export type DocStreamEvent =
@@ -18,7 +20,14 @@ export type DocStreamEvent =
   | { type: 'invalid'; text: string } // 判定不是标签，按可见文本原样回放
   | { type: 'unclosed'; index: number };
 
-const DOC_OPS: DocTagAttrs['op'][] = ['create', 'replace', 'insert', 'delete', 'rewrite_selection'];
+const DOC_OPS: DocTagAttrs['op'][] = [
+  'create',
+  'replace',
+  'insert',
+  'delete',
+  'rewrite_selection',
+  'page'
+];
 const OPEN = '<doc';
 const CLOSE = '</doc';
 /** TEXT/BODY 态需保留待定的最长尾部（`</do` 等） */
@@ -450,7 +459,8 @@ export function parseDocOpenTag(head: string): { attrs: DocTagAttrs } | { error:
       break;
     }
     case 'replace':
-    case 'delete': {
+    case 'delete':
+    case 'page': {
       const blockText = (raw.block ?? '').replace(/^#/, '');
       const block = Number(blockText);
       if (
@@ -463,6 +473,12 @@ export function parseDocOpenTag(head: string): { attrs: DocTagAttrs } | { error:
       }
       attrs.block = block;
       if (raw.title !== undefined) return { error: `${op} 不应带 title` };
+      if (op === 'page') {
+        const value = (raw.landscape ?? '').toLowerCase();
+        if (['true', '1', 'yes', 'on'].includes(value)) attrs.landscape = true;
+        else if (['false', '0', 'no', 'off'].includes(value)) attrs.landscape = false;
+        else return { error: 'page 需要 landscape 为 true 或 false' };
+      }
       break;
     }
     case 'insert': {

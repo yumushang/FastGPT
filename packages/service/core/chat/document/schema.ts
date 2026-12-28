@@ -12,7 +12,16 @@ const schema = new Schema(
     docId: { type: String, required: true, unique: true },
     title: { type: String, required: true },
     version: { type: Number, required: true },
-    blocks: [{ _id: false, blockId: Number, type: { type: String }, markdown: String }],
+    blocks: [
+      {
+        _id: false,
+        blockId: Number,
+        type: { type: String },
+        markdown: String,
+        // 为 true 时该内容块排在横向页上；未设置即纵向
+        landscape: Boolean
+      }
+    ],
     blockSeq: { type: Number, required: true },
     requestIds: [String],
     lastChanges: [Schema.Types.Mixed],
