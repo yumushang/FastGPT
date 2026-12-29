@@ -12,25 +12,47 @@ import {
   graphValues,
   runGraph
 } from './testUtils/workflowGraph';
+import { createWorkflowCheckpointContext } from '@fastgpt/service/core/workflow/checkpoint/context';
+import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
+import type { RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 
 afterEach(() => vi.restoreAllMocks());
 
-/** 使用真实暂停快照恢复节点入口和边状态，验证完整两轮执行。 */
-const restoreGraph = (paused: Awaited<ReturnType<typeof runGraph>>) => {
-  const interactive = paused.result.workflowInteractiveResponse;
-  if (!interactive) throw new Error('workflow did not pause');
+/** 使用真实断点上下文恢复暂停态，验证完整两轮执行。 */
+const restoreGraph = ({
+  paused,
+  nodes,
+  edges
+}: {
+  paused: Awaited<ReturnType<typeof runGraph>>;
+  nodes: RuntimeNodeItemType[];
+  edges: RuntimeEdgeItemType[];
+}) => {
+  const suspendResult = paused.result.workflowSuspendResult;
+  if (!suspendResult?.pendingInterrupts.length) throw new Error('workflow did not pause');
+  const freshNodes = structuredClone(nodes).map((node) => ({ ...node, isEntry: false }));
+  const freshEdges = structuredClone(edges).map((edge) => ({
+    ...edge,
+    status: 'waiting' as const
+  }));
   return {
-    nodes: paused.result.debugResponse.memoryNodes.map((node) => ({
-      ...node,
-      isEntry: interactive.entryNodeIds.includes(node.nodeId)
-    })),
-    edges: interactive.memoryEdges,
-    overrides: { variableState: paused.variableState, lastInteractive: interactive }
+    nodes: freshNodes,
+    edges: freshEdges,
+    overrides: {
+      variableContext: paused.variableState,
+      checkpointContext: createWorkflowCheckpointContext({
+        checkpoint: {
+          scopes: structuredClone(suspendResult.scopes),
+          pendingInterrupts: structuredClone(suspendResult.pendingInterrupts)
+        },
+        answeringInterrupt: suspendResult.pendingInterrupts[0]
+      })
+    }
   };
 };
 
 describe('interactive workflow output propagation', () => {
-  it('pauses userSelect and resumes only the chosen branch with the selected data', async () => {
+  it.each(['yes', 'right'])('resumes userSelect through the %s output', async (handle) => {
     const source = graphNode({
       id: 'source',
       type: FlowNodeTypeEnum.toolParams,
@@ -66,22 +88,25 @@ describe('interactive workflow output propagation', () => {
       ],
       outputs: ['selected']
     });
+    const nodes = [source, select, yes, no];
+    const edges = [
+      graphEdge({ source: 'source', target: 'select' }),
+      graphEdge({ source: 'select', target: 'yes', handle }),
+      graphEdge({ source: 'select', target: 'no', handle: 'no' })
+    ];
     const paused = await runGraph({
-      nodes: [source, select, yes, no],
-      edges: [
-        graphEdge({ source: 'source', target: 'select' }),
-        graphEdge({ source: 'select', target: 'yes', handle: 'yes' }),
-        graphEdge({ source: 'select', target: 'no', handle: 'no' })
-      ]
+      nodes: structuredClone(nodes),
+      edges: structuredClone(edges)
     });
     expect(paused.result.workflowInteractiveResponse?.type).toBe('userSelect');
     expect(paused.responses.map((response) => response.nodeId)).not.toContain('yes');
     expect(paused.responses.map((response) => response.nodeId)).not.toContain('no');
-    const restored = restoreGraph(paused);
+    const restored = restoreGraph({ paused, nodes, edges });
     const resumed = await runGraph({
       ...restored,
       overrides: { ...restored.overrides, query: [{ text: { content: 'yes' } }] }
     });
+    expect(resumed.variableState).toBe(paused.variableState);
     expect(graphValues(restored.nodes.find((node) => node.nodeId === 'yes')!)).toEqual({
       selected: 'yes',
       upstream: 0
@@ -114,13 +139,15 @@ describe('interactive workflow output propagation', () => {
       ),
       outputs: [...Object.keys(submitted), NodeOutputKeyEnum.formInputResult]
     });
+    const nodes = [form, target];
+    const edges = [graphEdge({ source: 'form', target: 'target' })];
     const paused = await runGraph({
-      nodes: [form, target],
-      edges: [graphEdge({ source: 'form', target: 'target' })]
+      nodes: structuredClone(nodes),
+      edges: structuredClone(edges)
     });
     expect(paused.result.workflowInteractiveResponse?.type).toBe('userInput');
     expect(paused.responses.some((response) => response.nodeId === 'target')).toBe(false);
-    const restored = restoreGraph(paused);
+    const restored = restoreGraph({ paused, nodes, edges });
     const resumed = await runGraph({
       ...restored,
       overrides: {

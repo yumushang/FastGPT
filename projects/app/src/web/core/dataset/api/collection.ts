@@ -1,16 +1,31 @@
 import { GET, POST, PUT, DELETE } from '@/web/common/api/request';
+import { normalizeArrayResponse, normalizeListResponse } from '@/web/common/api/readBoundary';
+import { normalizeFolderAccessModeItem } from '@/web/common/folder/readBoundary';
+import {
+  normalizeCollectionSyncResult,
+  normalizeCollectionTrainingDetail,
+  normalizeDatasetCollectionDetail,
+  normalizeDatasetCollectionListItem,
+  normalizeDatasetTagItem
+} from '@/web/core/dataset/readBoundary';
 import { getWebReqUrl } from '@fastgpt/web/common/system/utils';
 import type {
   ParentTreePathItemType,
   ParentIdType
 } from '@fastgpt/global/common/parentFolder/type';
-import type { DatasetCollectionItemType, DatasetTagType } from '@fastgpt/global/core/dataset/type';
+import type {
+  DatasetCollectionItemType,
+  DatasetTagType,
+  DatasetTypeRead
+} from '@fastgpt/global/core/dataset/type';
 import type { GetDatasetCollectionsProps } from '@/global/core/api/datasetReq';
 import type {
   CreateApiCollectionV2BodyType,
   CreateApiCollectionV2ResponseType,
+  CreateAsyncCollectionResponseType,
   ExternalFileCreateDatasetCollectionParams,
   CreateCollectionByFileIdBodyType,
+  CreateMediaCollectionByFileIdBodyType,
   ReTrainingCollectionBodyType,
   CreateLinkCollectionBodyType,
   CreateTextCollectionBodyType,
@@ -22,7 +37,6 @@ import type {
   SetCollectionTagsParams,
   UpdateDatasetCollectionTagParams
 } from '@fastgpt/global/openapi/core/dataset/collection/tagApi';
-import type { DatasetCollectionSyncResultEnum } from '@fastgpt/global/core/dataset/constants';
 import type {
   DatasetCollectionsListItemType,
   ChangeCollectionOwnerBody,
@@ -31,11 +45,12 @@ import type {
   GetCollectionCollaboratorListResponse,
   ReadCollectionSourceBodyType,
   ReadCollectionSourceResponseType,
+  SyncCollectionResponseType,
   UpdateCollectionCollaboratorBody,
-  UpdateDatasetCollectionBodyType
+  UpdateDatasetCollectionBodyType,
+  GetCollectionTrainingDetailResponseType
 } from '@fastgpt/global/openapi/core/dataset/collection/api';
 import type { PaginationResponse } from '@fastgpt/global/openapi/api';
-import type { GetCollectionTrainingDetailResponseType } from '@fastgpt/global/openapi/core/dataset/collection/api';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
 import type {
@@ -58,17 +73,17 @@ const isRetryableArchiveLeaseError = (error: unknown) => {
   );
 };
 
-export const canBatchDownloadDatasetCollections = (datasetType: DatasetTypeEnum) =>
+export const canBatchDownloadDatasetCollections = (datasetType: DatasetTypeRead) =>
   datasetType === DatasetTypeEnum.dataset;
 
 export const postGetDatasetCollectionsDownloadTicket = (
   data: GetDownloadTicketDatasetCollectionsBodyType
 ) =>
-  POST<GetDownloadTicketDatasetCollectionsResponseType>(
-    '/core/dataset/collection/getDownloadTicket',
+  POST<GetDownloadTicketDatasetCollectionsResponseType>({
+    url: '/core/dataset/collection/getDownloadTicket',
     data,
-    { timeout: 0 }
-  );
+    config: { timeout: 0 }
+  });
 
 /**
  * 创建集合 ZIP 下载提交器：先申请短效 Ticket，再交给浏览器原生下载器处理大文件响应。
@@ -117,8 +132,14 @@ export const createBatchDownloadDatasetCollectionsSubmitter = ({
         if (!text) return;
 
         try {
-          const error = JSON.parse(text) as { code?: unknown };
-          if (typeof error?.code === 'number' && (error.code < 200 || error.code >= 400)) {
+          const error: unknown = JSON.parse(text);
+          if (
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            typeof error.code === 'number' &&
+            (error.code < 200 || error.code >= 400)
+          ) {
             reportError(error);
             return;
           }
@@ -293,51 +314,110 @@ export const createBatchDownloadDatasetCollectionsSubmitter = ({
 };
 
 /* ============================= collections ==================================== */
-export const getDatasetCollections = (data: GetDatasetCollectionsProps) =>
-  POST<PaginationResponse<DatasetCollectionsListItemType>>(`/core/dataset/collection/listV2`, data);
-export const getDatasetCollectionPathById = (sourceId: ParentIdType) =>
-  GET<ParentTreePathItemType[]>(`/core/dataset/collection/paths`, { sourceId });
-export const getDatasetCollectionById = (id: string) =>
-  GET<DatasetCollectionItemType>(`/core/dataset/collection/detail`, { id });
+export const getDatasetCollections = async (
+  data: GetDatasetCollectionsProps
+): Promise<PaginationResponse<DatasetCollectionsListItemType>> =>
+  normalizeListResponse(
+    await POST<PaginationResponse<DatasetCollectionsListItemType>>({
+      url: `/core/dataset/collection/listV2`,
+      data
+    }),
+    normalizeDatasetCollectionListItem
+  );
+export const getDatasetCollectionPathById = async (
+  sourceId: ParentIdType
+): Promise<ParentTreePathItemType[]> =>
+  normalizeArrayResponse(
+    await GET<ParentTreePathItemType[]>({
+      url: `/core/dataset/collection/paths`,
+      params: { sourceId }
+    }),
+    (item) => normalizeFolderAccessModeItem(item, 'dataset collection path item')
+  );
+export const getDatasetCollectionById = async (id: string): Promise<DatasetCollectionItemType> =>
+  normalizeDatasetCollectionDetail(
+    await GET<DatasetCollectionItemType>({
+      url: `/core/dataset/collection/detail`,
+      params: { id }
+    })
+  );
 export const putDatasetCollectionById = (data: UpdateDatasetCollectionBodyType) =>
-  POST(`/core/dataset/collection/update`, data);
+  POST({ url: `/core/dataset/collection/update`, data });
 export const delDatasetCollectionById = (params: DeleteCollectionBodyType) =>
-  POST(`/core/dataset/collection/delete`, params);
-export const postLinkCollectionSync = (collectionId: string) =>
-  POST<DatasetCollectionSyncResultEnum>(`/core/dataset/collection/sync`, {
-    collectionId
-  });
+  POST({ url: `/core/dataset/collection/delete`, data: params });
+export const postLinkCollectionSync = async (
+  collectionId: string
+): Promise<SyncCollectionResponseType> =>
+  normalizeCollectionSyncResult(
+    await POST<SyncCollectionResponseType>({
+      url: `/core/dataset/collection/sync`,
+      data: {
+        collectionId
+      }
+    })
+  );
 
-export const getDatasetCollectionTrainingDetail = (collectionId: string) =>
-  GET<GetCollectionTrainingDetailResponseType>(`/core/dataset/collection/trainingDetail`, {
-    collectionId
-  });
+export const getDatasetCollectionTrainingDetail = async (
+  collectionId: string
+): Promise<GetCollectionTrainingDetailResponseType> =>
+  normalizeCollectionTrainingDetail(
+    await GET<GetCollectionTrainingDetailResponseType>({
+      url: `/core/dataset/collection/trainingDetail`,
+      params: {
+        collectionId
+      }
+    })
+  );
 
 /* ========================== collection create ========================== */
 export const postDatasetCollection = (data: CreateCollectionBodyType) =>
-  POST<string>(`/core/dataset/collection/create`, data);
+  POST<string>({ url: `/core/dataset/collection/create`, data });
 export const postCreateDatasetFileCollection = (data: CreateCollectionByFileIdBodyType) =>
-  POST<{ collectionId: string }>(`/core/dataset/collection/create/fileId`, data, {
-    timeout: 360000
+  POST<{ collectionId: string }>({
+    url: `/core/dataset/collection/create/fileId`,
+    data,
+    config: {
+      timeout: 360000
+    }
+  });
+export const postCreateDatasetMediaCollection = (data: CreateMediaCollectionByFileIdBodyType) =>
+  POST<{ collectionId: string }>({
+    url: `/core/dataset/collection/create/media`,
+    data,
+    config: {
+      timeout: 360000
+    }
   });
 export const postReTrainingDatasetFileCollection = (data: ReTrainingCollectionBodyType) =>
-  POST<{ collectionId: string }>(`/core/dataset/collection/create/reTrainingCollection`, data, {
-    timeout: 360000
+  POST<{ collectionId: string }>({
+    url: `/core/dataset/collection/create/reTrainingCollection`,
+    data,
+    config: {
+      timeout: 360000
+    }
   });
 export const postCreateDatasetLinkCollection = (data: CreateLinkCollectionBodyType) =>
-  POST<{ collectionId: string }>(`/core/dataset/collection/create/link`, data);
+  POST<{ collectionId: string }>({ url: `/core/dataset/collection/create/link`, data });
 export const postCreateDatasetTextCollection = (data: CreateTextCollectionBodyType) =>
-  POST<{ collectionId: string }>(`/core/dataset/collection/create/text`, data);
+  POST<{ collectionId: string }>({ url: `/core/dataset/collection/create/text`, data });
 export const postCreateDatasetApiDatasetCollection = (data: CreateApiCollectionV2BodyType) =>
-  POST<CreateApiCollectionV2ResponseType>(`/core/dataset/collection/create/apiCollectionV2`, data, {
-    timeout: 360000
+  POST<CreateApiCollectionV2ResponseType>({
+    url: `/core/dataset/collection/create/apiCollectionV2`,
+    data,
+    config: {
+      timeout: 360000
+    }
   });
 /** @deprecated */
 export const postCreateDatasetExternalFileCollection = (
   data: ExternalFileCreateDatasetCollectionParams
 ) =>
-  POST<{ collectionId: string }>(`/proApi/core/dataset/collection/create/externalFileUrl`, data, {
-    timeout: 360000
+  POST<{ collectionId: string }>({
+    url: `/proApi/core/dataset/collection/create/externalFileUrl`,
+    data,
+    config: {
+      timeout: 360000
+    }
   });
 
 export const postBackupDatasetCollection = ({
@@ -353,13 +433,17 @@ export const postBackupDatasetCollection = ({
   formData.append('file', file, file.name);
   formData.append('data', JSON.stringify({ datasetId }));
 
-  return POST(`/core/dataset/collection/create/backup`, formData, {
-    timeout: 600000,
-    onUploadProgress: (e) => {
-      if (!e.total) return;
+  return POST<CreateAsyncCollectionResponseType>({
+    url: `/core/dataset/collection/create/backupV2`,
+    data: formData,
+    config: {
+      timeout: 600000,
+      onUploadProgress: (e) => {
+        if (!e.total) return;
 
-      const percent = Math.round((e.loaded / e.total) * 100);
-      percentListen?.(percent);
+        const percent = Math.round((e.loaded / e.total) * 100);
+        percentListen?.(percent);
+      }
     }
   });
 };
@@ -376,47 +460,59 @@ export const postTemplateDatasetCollection = ({
   formData.append('file', file, file.name);
   formData.append('data', JSON.stringify({ datasetId }));
 
-  return POST(`/core/dataset/collection/create/template`, formData, {
-    timeout: 600000,
-    onUploadProgress: (e) => {
-      if (!e.total) return;
+  return POST<CreateAsyncCollectionResponseType>({
+    url: `/core/dataset/collection/create/templateV2`,
+    data: formData,
+    config: {
+      timeout: 600000,
+      onUploadProgress: (e) => {
+        if (!e.total) return;
 
-      const percent = Math.round((e.loaded / e.total) * 100);
-      percentListen?.(percent);
+        const percent = Math.round((e.loaded / e.total) * 100);
+        percentListen?.(percent);
+      }
     }
   });
 };
 
 /* =============================== tag ==================================== */
 export const postCreateDatasetCollectionTag = (data: CreateDatasetCollectionTagParams) =>
-  POST(`/proApi/core/dataset/tag/create`, data);
+  POST({ url: `/proApi/core/dataset/tag/create`, data });
 export const delDatasetCollectionTag = (data: { id: string; datasetId: string }) =>
-  DELETE(`/proApi/core/dataset/tag/delete`, data);
+  DELETE({ url: `/proApi/core/dataset/tag/delete`, data });
 export const updateDatasetCollectionTag = (data: UpdateDatasetCollectionTagParams) =>
-  POST(`/proApi/core/dataset/tag/update`, data);
-export const getAllTags = (datasetId: string) =>
-  GET<{ list: DatasetTagType[] }>(`/proApi/core/dataset/tag/getAllTags?datasetId=${datasetId}`);
-export const getDatasetTagFilterOptions = (datasetId: string) =>
-  GET<GetTagFilterOptionsResponseType>(
-    `/core/dataset/collection/tagFilterOptions?datasetId=${datasetId}`
+  POST({ url: `/proApi/core/dataset/tag/update`, data });
+export const getAllTags = async (datasetId: string): Promise<{ list: DatasetTagType[] }> =>
+  normalizeListResponse(
+    await GET<{ list: DatasetTagType[] }>({
+      url: `/proApi/core/dataset/tag/getAllTags?datasetId=${datasetId}`
+    }),
+    normalizeDatasetTagItem
   );
+export const getDatasetTagFilterOptions = (datasetId: string) =>
+  GET<GetTagFilterOptionsResponseType>({
+    url: `/core/dataset/collection/tagFilterOptions?datasetId=${datasetId}`
+  });
 export const postSetCollectionTags = (data: SetCollectionTagsParams) =>
-  POST(`/proApi/core/dataset/tag/setCollectionTags`, data);
+  POST({ url: `/proApi/core/dataset/tag/setCollectionTags`, data });
 export const postBatchSetCollectionTags = (data: BatchSetCollectionTagsParams) =>
-  POST(`/proApi/core/dataset/tag/batchSetCollectionTags`, data);
+  POST({ url: `/proApi/core/dataset/tag/batchSetCollectionTags`, data });
 
 /* ================== read source ======================== */
 export const getCollectionSource = (data: ReadCollectionSourceBodyType) =>
-  POST<ReadCollectionSourceResponseType>('/core/dataset/collection/read', data);
+  POST<ReadCollectionSourceResponseType>({ url: '/core/dataset/collection/read', data });
 
 /* ================== collection permission ======================== */
 export const getCollectionCollaboratorList = (collectionId: string) =>
-  GET<GetCollectionCollaboratorListResponse>(`/proApi/core/dataset/collection/collaborator/list`, {
-    collectionId
+  GET<GetCollectionCollaboratorListResponse>({
+    url: `/proApi/core/dataset/collection/collaborator/list`,
+    params: {
+      collectionId
+    }
   });
 export const postUpdateCollectionCollaborators = (body: UpdateCollectionCollaboratorBody) =>
-  POST(`/proApi/core/dataset/collection/collaborator/update`, body);
+  POST({ url: `/proApi/core/dataset/collection/collaborator/update`, data: body });
 export const putResumeCollectionInheritPermission = (collectionId: string) =>
-  PUT(`/core/dataset/collection/resumeInheritPermission`, { collectionId });
+  PUT({ url: `/core/dataset/collection/resumeInheritPermission`, data: { collectionId } });
 export const postChangeCollectionOwner = (body: ChangeCollectionOwnerBody) =>
-  POST(`/proApi/core/dataset/collection/changeOwner`, body);
+  POST({ url: `/proApi/core/dataset/collection/changeOwner`, data: body });

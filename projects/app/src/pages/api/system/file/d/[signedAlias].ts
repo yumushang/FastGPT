@@ -27,20 +27,33 @@ async function handler(req: ApiRequestProps, res: NextApiResponse) {
   try {
     const payload = await verifyS3DownloadAccess(signedAlias);
 
-    if (getStorageDownloadUrlMode() === 'short-redirect') {
+    const isShortRedirect = getStorageDownloadUrlMode() === 'short-redirect';
+    if (isShortRedirect && req.method !== 'HEAD') {
       return await handleS3RedirectDownload({
+        req,
         res,
         payload,
         expiresAt: payload.expiresAt
       });
     }
 
-    return await handleS3ProxyDownload({ req, res, payload });
+    return await handleS3ProxyDownload({
+      req,
+      res,
+      payload,
+      ...(isShortRedirect ? { cacheControl: 'no-store' } : {})
+    });
   } catch (error) {
-    return handleS3ProxyRouteError({ res, error });
+    return handleS3ProxyRouteError({ req, res, error });
   }
 }
 
 export default NextAPI(handler, {
   csrf: false
 });
+
+export const config = {
+  api: {
+    responseLimit: false
+  }
+};

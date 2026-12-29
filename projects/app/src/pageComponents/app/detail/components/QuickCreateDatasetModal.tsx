@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import FileSelector, {
   type SelectFileItemType
 } from '@/pageComponents/dataset/detail/Import/components/FileSelector';
@@ -33,7 +33,6 @@ import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { useTranslation } from 'next-i18next';
 import { useRouter } from 'next/router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 
 const QuickCreateDatasetModal = ({
@@ -239,7 +238,7 @@ const QuickCreateDatasetModal = ({
     >
       <ModalBody py={6} minH={'500px'}>
         <Box mb={6}>
-          <FormLabel mb={2}>{t('common:input_name')}</FormLabel>
+          <FormLabel mb={2}>{t('common:avatar_and_name')}</FormLabel>
           <Flex alignItems={'center'}>
             <MyTooltip label={t('common:set_avatar')}>
               <Box w={9} h={9} mr={4}>

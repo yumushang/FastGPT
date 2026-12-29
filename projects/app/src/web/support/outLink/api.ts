@@ -1,15 +1,20 @@
+import type z from 'zod';
 import type {
   GetPlaygroundVisibilityConfigParamsType,
   PlaygroundUpdateResponseType,
   UpdatePlaygroundVisibilityConfigParamsType
 } from '@fastgpt/global/openapi/core/app/publishChannel/playground/api';
-import type {
-  OutLinkSchemaType as CoreOutLinkSchemaType,
-  OutlinkAppType,
-  PlaygroundVisibilityConfigType
+import {
+  PublishChannelReadSchema,
+  WechatAppSchema,
+  WechatConnectionErrorReadSchema,
+  type OutLinkEditType,
+  type OutLinkSchemaType as CoreOutLinkSchemaType,
+  type OutlinkAppType,
+  type PlaygroundVisibilityConfigType
 } from '@fastgpt/global/support/outLink/type';
 import type {
-  OutLinkCreateBodyType,
+  OutLinkCreateBodySchema,
   OutLinkCreateResponseType,
   OutLinkCountQueryType,
   OutLinkCountResponseType,
@@ -17,54 +22,134 @@ import type {
   OutLinkDeleteResponseType,
   OutLinkListQueryType,
   OutLinkListResponseType,
-  OutLinkUpdateBodyType,
+  WechatOutLinkListItemType,
+  OutLinkUpdateBodySchema,
   OutLinkUpdateResponseType
 } from '@fastgpt/global/openapi/support/outLink/api';
-import type { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
+import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
 import { GET, POST, DELETE, PUT } from '@/web/common/api/request';
+import { normalizeArrayResponse } from '@/web/common/api/readBoundary';
+
+type OutLinkCreateRequestBodyType = z.input<typeof OutLinkCreateBodySchema>;
+type OutLinkUpdateRequestBodyType = z.input<typeof OutLinkUpdateBodySchema>;
+type TypedOutLinkListItem<T extends OutlinkAppType> = CoreOutLinkSchemaType<T> &
+  Pick<OutLinkListResponseType[number], 'sourceMember'>;
 
 type LegacyOutLinkCreateBodyType =
-  | Omit<Extract<OutLinkCreateBodyType, { type: PublishChannelEnum.share }>, 'allowAnonymous'>
-  | Exclude<OutLinkCreateBodyType, { type: PublishChannelEnum.share }>;
+  | Omit<
+      Extract<OutLinkCreateRequestBodyType, { type: PublishChannelEnum.share }>,
+      'allowAnonymous'
+    >
+  | Exclude<OutLinkCreateRequestBodyType, { type: PublishChannelEnum.share }>;
 
 export function createShareChat(data: LegacyOutLinkCreateBodyType) {
-  return POST<OutLinkCreateResponseType>(`/support/outLink/create`, {
-    ...data,
-    allowAnonymous: true
+  return POST<OutLinkCreateResponseType>({
+    url: `/support/outLink/create`,
+    data: {
+      ...data,
+      ...(data.type === PublishChannelEnum.share ? { allowAnonymous: true } : {})
+    }
   });
 }
 
-export const putShareChat = (data: OutLinkUpdateBodyType) =>
-  PUT<OutLinkUpdateResponseType>(`/support/outLink/update`, data);
+export const putShareChat = (data: OutLinkUpdateRequestBodyType) =>
+  PUT<OutLinkUpdateResponseType>({ url: `/support/outLink/update`, data });
+
+type OutLinkListRequestQueryType = Pick<OutLinkListQueryType, 'appId'> & {
+  type: PublishChannelEnum;
+};
 
 // get shareChat
-export function getShareChatList(data: OutLinkListQueryType): Promise<OutLinkListResponseType>;
+export function getShareChatList(
+  data: OutLinkListRequestQueryType & { type: PublishChannelEnum.wechat }
+): Promise<WechatOutLinkListItemType[]>;
+export function getShareChatList(
+  data: OutLinkListRequestQueryType
+): Promise<OutLinkListResponseType>;
 export function getShareChatList<T extends OutlinkAppType>(
-  data: OutLinkListQueryType
-): Promise<CoreOutLinkSchemaType<T>[]>;
-export function getShareChatList(data: OutLinkListQueryType) {
-  return GET<OutLinkListResponseType>(`/support/outLink/list`, data);
+  data: OutLinkListRequestQueryType
+): Promise<TypedOutLinkListItem<T>[]>;
+export async function getShareChatList(
+  data: OutLinkListRequestQueryType
+): Promise<OutLinkListResponseType | TypedOutLinkListItem<OutlinkAppType>[]> {
+  const list = await GET<OutLinkListResponseType>({ url: `/support/outLink/list`, params: data });
+
+  const normalizeWechatListApp = (app: unknown): WechatOutLinkListItemType['app'] => {
+    const hasApp = typeof app === 'object' && app !== null;
+    const status = WechatAppSchema.shape.status.parse(
+      hasApp && 'status' in app ? app.status : undefined
+    );
+    const errorReason =
+      status === 'error'
+        ? WechatConnectionErrorReadSchema.parse(
+            hasApp && 'errorReason' in app ? app.errorReason : undefined
+          )
+        : undefined;
+
+    return {
+      status,
+      isBound: Boolean(hasApp && 'isBound' in app ? app.isBound : false),
+      ...(errorReason !== undefined ? { errorReason } : {})
+    };
+  };
+
+  return normalizeArrayResponse(list, (item) => {
+    const type = PublishChannelReadSchema.parse(item.type);
+    if (type === PublishChannelEnum.wechat) {
+      return {
+        ...item,
+        type,
+        app: normalizeWechatListApp(item.app)
+      };
+    }
+    return {
+      ...item,
+      type
+    };
+  });
 }
 
 export const getOutLinkCounts = (data: OutLinkCountQueryType) =>
-  GET<OutLinkCountResponseType>('/support/outLink/count', data);
+  GET<OutLinkCountResponseType>({ url: '/support/outLink/count', params: data });
 
 // delete a  shareChat
 export function delShareChatById(id: OutLinkDeleteQueryType['id']) {
-  return DELETE<OutLinkDeleteResponseType>(`/support/outLink/delete?id=${id}`);
+  return DELETE<OutLinkDeleteResponseType>({ url: `/support/outLink/delete?id=${id}` });
 }
 
-// update a shareChat
-export function updateShareChat(data: OutLinkUpdateBodyType) {
-  return PUT<OutLinkUpdateResponseType>(`/support/outLink/update`, data);
+/** 对比编辑前的展示值，避免仅改名称或积分时把历史 QPM 的展示兜底写回数据库。 */
+export function updateShareChat(
+  { limit, ...data }: Omit<OutLinkUpdateRequestBodyType, 'limit'> & Pick<OutLinkEditType, 'limit'>,
+  initial: OutLinkEditType['limit']
+) {
+  const changes: NonNullable<OutLinkUpdateRequestBodyType['limit']> = {};
+  if (limit?.QPM !== undefined && limit.QPM !== initial?.QPM) changes.QPM = limit.QPM;
+  if (limit?.maxUsagePoints !== undefined && limit.maxUsagePoints !== initial?.maxUsagePoints) {
+    changes.maxUsagePoints = limit.maxUsagePoints;
+  }
+  if (limit?.hookUrl !== undefined && limit.hookUrl !== (initial?.hookUrl ?? '')) {
+    changes.hookUrl = limit.hookUrl;
+  }
+  if (limit?.expiredTime !== undefined) {
+    // 日期控件清空时返回无效日期，toJSON 将它转为更新契约中的 null。
+    const current = new Date(limit.expiredTime).toJSON();
+    const previous =
+      initial?.expiredTime === undefined ? null : new Date(initial.expiredTime).toJSON();
+    if (current !== previous) changes.expiredTime = current;
+  }
+
+  return putShareChat(Object.keys(changes).length ? { ...data, limit: changes } : data);
 }
 
 export function getPlaygroundVisibilityConfig(data: GetPlaygroundVisibilityConfigParamsType) {
-  return GET<PlaygroundVisibilityConfigType>('/support/outLink/playground/config', data);
+  return GET<PlaygroundVisibilityConfigType>({
+    url: '/support/outLink/playground/config',
+    params: data
+  });
 }
 
 export function updatePlaygroundVisibilityConfig(data: UpdatePlaygroundVisibilityConfigParamsType) {
-  return PUT<PlaygroundUpdateResponseType>(`/support/outLink/playground/update`, data);
+  return PUT<PlaygroundUpdateResponseType>({ url: `/support/outLink/playground/update`, data });
 }
 
 // /**

@@ -1,4 +1,14 @@
-import { rebuildingDatasetDataMatch } from '@fastgpt/global/core/dataset/data/utils';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { isDbUniqueConflictError } from '@fastgpt/dal/db/errors';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
+import { DatasetQaTrainingRepoToken } from '@fastgpt/dal/db/repos/datasetQaTraining/repo';
+import { DatasetSynonymRepoToken } from '@fastgpt/dal/db/repos/datasetSynonym/repo';
+import type { DatasetSynonymDomainDTO } from '@fastgpt/dal/db/repos/datasetSynonym/repo.type';
+import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSynonymMapping/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import { createEntityId, normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import type { NormalizedSynonymMappingType } from '@fastgpt/global/core/dataset/synonym';
 import {
   DatasetSynonymMutationTypeEnum,
@@ -6,31 +16,18 @@ import {
 } from '@fastgpt/global/core/dataset/synonym';
 import { WritePermissionVal } from '@fastgpt/global/support/permission/constant';
 import type { ApiRequestProps } from '@fastgpt/next/type';
-import { Types } from '@fastgpt/service/common/mongo';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
 import { getTeamModelHandle } from '@fastgpt/service/core/ai/model/catalog/service';
-import { MongoDatasetData } from '@fastgpt/service/core/dataset/data/schema';
 import { getDatasetModelReference } from '@fastgpt/service/core/dataset/model';
 import {
-  MongoDatasetSynonym,
-  MongoDatasetSynonymMapping
-} from '@fastgpt/service/core/dataset/synonym/schema';
+  assertDatasetSynonymEnabled,
+  datasetSynonymService,
+  invalidateDatasetSynonymMatcherCache
+} from '@fastgpt/service/core/dataset/synonym/service';
 import { authDataset } from '@fastgpt/service/support/permission/dataset/auth';
 import path from 'node:path';
+import { registerRebuild, runRebuild } from '@fastgpt/service/core/dataset/training/rebuild';
 
-import { DatasetDataIndexStatusEnum } from '@fastgpt/global/core/dataset/data/constants';
-import { rebuildableDatasetDataMatch } from '@fastgpt/global/core/dataset/data/utils';
-import { UsageSourceEnum } from '@fastgpt/global/support/wallet/usage/constants';
-import { cleanupUnusedDatasetSynonymMappings } from '@fastgpt/service/core/dataset/synonym/controller';
-import {
-  assertDatasetSynonymEnabled,
-  invalidateDatasetSynonymMatcherCache
-} from '@fastgpt/service/core/dataset/synonym/entity';
-import { MongoDatasetTraining } from '@fastgpt/service/core/dataset/training/schema';
-import { createTrainingUsage } from '@fastgpt/service/support/wallet/usage/controller';
-import { seedDatasetSynonymRebuildTasks } from '../queues/rebuildSynonym';
-
-const SYNONYM_MAPPING_BATCH_SIZE = 1000;
+import { hasBlockingDatasetTrainingTask } from '@fastgpt/service/core/dataset/training/orchestration';
 
 type DatasetSynonymMutationProps = {
   req: ApiRequestProps;
@@ -38,6 +35,9 @@ type DatasetSynonymMutationProps = {
   mappings: NormalizedSynonymMappingType[];
   fileName: string;
   size: number;
+  /** 调用方（如 delete 路由）已完成写权限鉴权与配置读取时透传，避免重复鉴权与查库。 */
+  auth?: { teamId: string; tmbId: string };
+  current?: DatasetSynonymDomainDTO | null;
 } & (
   | {
       type: DatasetSynonymMutationTypeEnum.upload;
@@ -53,10 +53,10 @@ type DatasetSynonymMutationProps = {
 
 /**
  * 原子切换当前同义词 matcher，并创建独立的同义词重建任务。
- * mapping、配置、data 标记和种子任务在同一事务中提交；保留历史词表供差量比较。
+ * mapping、配置与重建任务在同一事务中提交；保留历史词表供差量比较。
  *
  * 管理面边界：路由层只负责入参校验、鉴权和 response schema，本函数承载事务、
- * 队列忙校验、重建任务种子和 matcher 缓存失效。管理页面由宿主产品实现（agent-builder
+ * 队列忙校验、提交后入队和 matcher 缓存失效。管理页面由宿主产品实现（agent-builder
  * UI 已消费这套 API），本仓库只提供 API 契约，避免维护第二份管理实现；独立部署
  * 需要页面时直接调用 `pages/api/core/dataset/synonym/*` 即可，不需要改引擎。
  */
@@ -68,174 +68,189 @@ export const createDatasetSynonymMutation = async ({
   size,
   expectedSynonymId,
   expectedFileVersion,
-  type
+  type,
+  auth: preAuthed,
+  current: preloadedCurrent
 }: DatasetSynonymMutationProps) => {
   assertDatasetSynonymEnabled();
 
-  const { teamId, tmbId, dataset } = await authDataset({
-    req,
-    authToken: true,
-    authApiKey: true,
-    datasetId,
-    per: WritePermissionVal
-  });
-  const [current, existingTraining, existingRebuildingData] = await Promise.all([
-    MongoDatasetSynonym.findOne({ teamId, datasetId }).lean(),
-    MongoDatasetTraining.exists({ teamId, datasetId }),
-    MongoDatasetData.exists({ teamId, datasetId, ...rebuildingDatasetDataMatch })
-  ]);
+  const { teamId, tmbId } =
+    preAuthed ??
+    (await authDataset({
+      req,
+      authToken: true,
+      authApiKey: true,
+      datasetId,
+      per: WritePermissionVal
+    }));
+  const current =
+    preloadedCurrent !== undefined
+      ? preloadedCurrent
+      : await datasetSynonymService.getConfig({ teamId, datasetId });
 
   if (type === DatasetSynonymMutationTypeEnum.delete && !current) {
     throw new Error('同义词配置不存在');
   }
   if (
     expectedSynonymId &&
-    (String(current?._id) !== expectedSynonymId || current?.version !== expectedFileVersion)
+    (current?._id !== normalizeEntityId(expectedSynonymId) ||
+      current?.version !== expectedFileVersion)
   ) {
     throw new Error('同义词配置已变化，请刷新页面后重试');
-  }
-  if (existingTraining || existingRebuildingData) {
-    throw new Error('知识库正在训练或者重建中，请稍后再修改同义词');
   }
   if (type === DatasetSynonymMutationTypeEnum.upload && current?.enabled) {
     throw new Error('知识库已配置同义词，请使用更新接口');
   }
 
-  const synonymId = current?._id ?? new Types.ObjectId();
+  const synonymId = current?._id ?? createEntityId();
   const fileVersion = (current?.version ?? 0) + 1;
+  // 空词表版本记为「按原文索引」，后续差量重建不能把它当作快照丢失而全量重算。
+  const emptyVersions =
+    mappings.length === 0
+      ? [...new Set([...(current?.emptyVersions ?? []), fileVersion])]
+      : (current?.emptyVersions ?? []).filter((version) => version !== fileVersion);
   const now = new Date();
   const normalizedFileName = path.basename(fileName) || 'synonyms.csv';
   const modelHandle = await getTeamModelHandle({ teamId });
-  const vectorModelData = modelHandle.getModelData(getDatasetModelReference(dataset, 'embedding'), {
-    type: 'embedding'
-  });
-  const { usageId } = await createTrainingUsage({
-    teamId,
-    tmbId,
-    appName: `${dataset.name}-同义词重建`,
-    billSource: UsageSourceEnum.training,
-    vectorModelId: vectorModelData.modelId!
-  });
-
-  const affectedDataCount = await mongoSessionRun(async (session) => {
-    // 分批发送 mapping，避免单个 bulkWrite 命令接近 MongoDB 的批量上限。
-    for (let offset = 0; offset < mappings.length; offset += SYNONYM_MAPPING_BATCH_SIZE) {
-      const batch = mappings.slice(offset, offset + SYNONYM_MAPPING_BATCH_SIZE);
-      await MongoDatasetSynonymMapping.bulkWrite(
-        batch.map((mapping) => ({
-          insertOne: {
-            document: {
-              logicalMappingId: new Types.ObjectId(),
-              teamId,
-              datasetId,
-              synonymFileId: synonymId,
-              fileVersion,
-              standardizedTerm: mapping.standardizedTerm,
-              normalizedStandardizedTerm: mapping.normalizedStandardizedTerm,
-              synonymTerms: mapping.synonymTerms,
-              normalizedSynonymTerms: mapping.normalizedSynonymTerms,
-              allTerms: mapping.allTerms,
-              fingerprint: mapping.fingerprint,
-              createTime: now,
-              updateTime: now
-            }
-          }
-        })),
-        { session, ordered: true }
-      );
-    }
-
-    const configResult = await (() => {
+  const scope = { teamId: String(teamId), datasetId: String(datasetId) };
+  const task = await runInTransaction(
+    async (tx) => {
+      const dataset = await injectRepo(DatasetRepoToken).findById({
+        id: String(datasetId),
+        teamId: String(teamId),
+        activeOnly: true,
+        tx
+      });
+      if (!dataset) throw new Error('Dataset not found');
+      if (await hasBlockingDatasetTrainingTask(scope, tx)) {
+        // 并发上传的另一方可能已提交词表并开始重建。仍优先提示旧快照已失效，避免用户直接重试覆盖。
+        const latest = await datasetSynonymService.getConfig({ ...scope, tx });
+        if (latest?._id !== current?._id || latest?.version !== current?.version)
+          throw new Error('同义词配置已变化，请刷新页面后重试');
+        throw new Error('知识库正在训练或者重建中，请稍后再修改同义词');
+      }
+      // 事务内先争用/切换聚合根配置版本再写 mappings：防止双并发首传相同标准词时先撞上映射唯一索引而暴露底层错误。
       if (current) {
-        return MongoDatasetSynonym.updateOne(
-          { _id: synonymId, version: current.version },
+        const updated =
           mappings.length > 0
-            ? {
-                $set: {
+            ? await datasetSynonymService.activateVersion({
+                data: {
+                  id: synonymId,
                   teamId,
                   datasetId,
+                  expectedVersion: current.version,
+                  version: fileVersion,
                   fileName: normalizedFileName,
                   size,
                   uploadTime: now,
                   uploaderId: tmbId,
-                  version: fileVersion,
-                  enabled: true,
-                  schemaVersion: DatasetSynonymSchemaVersion,
-                  updateTime: now
-                }
-              }
-            : {
-                $set: {
-                  version: fileVersion,
-                  enabled: false,
+                  emptyVersions,
                   schemaVersion: DatasetSynonymSchemaVersion,
                   updateTime: now
                 },
-                $unset: {
-                  fileName: '',
-                  size: '',
-                  uploadTime: '',
-                  uploaderId: '',
-                  rebuildTotal: '',
-                  rebuildCompleted: ''
-                }
-              },
-          { session }
-        );
+                tx
+              })
+            : await datasetSynonymService.disableVersion({
+                data: {
+                  id: synonymId,
+                  teamId,
+                  datasetId,
+                  expectedVersion: current.version,
+                  version: fileVersion,
+                  emptyVersions,
+                  schemaVersion: DatasetSynonymSchemaVersion,
+                  updateTime: now
+                },
+                tx
+              });
+        if (!updated) {
+          throw new Error('同义词配置已变化，请刷新页面后重试');
+        }
+      } else {
+        try {
+          await datasetSynonymService.createConfig({
+            data: {
+              _id: synonymId,
+              teamId,
+              datasetId,
+              fileName: normalizedFileName,
+              size,
+              uploadTime: now,
+              uploaderId: tmbId,
+              version: fileVersion,
+              enabled: true,
+              emptyVersions,
+              schemaVersion: DatasetSynonymSchemaVersion,
+              updateTime: now
+            },
+            tx
+          });
+        } catch (error) {
+          // 首次上传双并发命中 (teamId, datasetId) 唯一索引时，与版本更新冲突统一提示文案。
+          if (isDbUniqueConflictError(error)) {
+            throw new Error('同义词配置已变化，请刷新页面后重试');
+          }
+          throw error;
+        }
       }
 
-      return MongoDatasetSynonym.create(
-        [
-          {
-            _id: synonymId,
+      // 复用 DAL 分块顺序写入，避免单个批量命令接近 MongoDB 上限；任一失败均随外层事务回滚配置变更。
+      if (mappings.length > 0) {
+        await datasetSynonymService.createMappings({
+          items: mappings.map((mapping) => ({
+            logicalMappingId: createEntityId(),
             teamId,
             datasetId,
-            fileName: normalizedFileName,
-            size,
-            uploadTime: now,
-            uploaderId: tmbId,
-            version: fileVersion,
-            enabled: true,
-            schemaVersion: DatasetSynonymSchemaVersion,
+            synonymFileId: synonymId,
+            fileVersion,
+            standardizedTerm: mapping.standardizedTerm,
+            normalizedStandardizedTerm: mapping.normalizedStandardizedTerm,
+            synonymTerms: mapping.synonymTerms,
+            normalizedSynonymTerms: mapping.normalizedSynonymTerms,
+            allTerms: mapping.allTerms,
+            fingerprint: mapping.fingerprint,
+            createTime: now,
             updateTime: now
-          }
-        ],
-        { session, ordered: true }
-      ).then(() => ({ modifiedCount: 1 }));
-    })();
+          })),
+          tx
+        });
+      }
 
-    if ((await configResult).modifiedCount !== 1) {
-      throw new Error('同义词配置已变化，请刷新页面后重试');
-    }
-
-    // 整轮先标记待重建，未入队的数据也纳入进度；首次索引数据由原任务按最新词表处理。
-    const { modifiedCount: affectedDataCount } = await MongoDatasetData.updateMany(
-      { teamId, datasetId, synonymVersion: { $ne: fileVersion }, ...rebuildableDatasetDataMatch },
-      {
-        $set: { indexStatus: DatasetDataIndexStatusEnum.rebuildSynonymPending },
-        $unset: { indexErrorMsg: '', synonymRebuildingVersion: '' }
-      },
-      { session }
-    );
-    if (affectedDataCount > 0) {
-      await seedDatasetSynonymRebuildTasks(
+      const vectorModelData = modelHandle.getModelData(
+        getDatasetModelReference(dataset, 'embedding'),
         {
-          teamId,
-          tmbId,
-          datasetId,
-          billId: String(usageId)
-        },
-        session
+          type: 'embedding'
+        }
       );
-    } else {
-      await cleanupUnusedDatasetSynonymMappings({ teamId, datasetId }, session);
+      const result = await registerRebuild({
+        scope,
+        target: {
+          kind: 'synonym',
+          tmbId: String(tmbId),
+          vectorModelId: vectorModelData.modelId!,
+          synonymVersion: fileVersion
+        },
+        tx
+      });
+      // 仅在事务成功提交后失效本地缓存，避免事务回滚期间误清或缓存旧状态。
+      tx.afterCommit(() => invalidateDatasetSynonymMatcherCache({ teamId, datasetId }));
+      return result;
+    },
+    {
+      repos: [
+        DatasetRepoToken,
+        DatasetCollectionRepoToken,
+        DatasetDataRepoToken,
+        DatasetQaTrainingRepoToken,
+        DatasetSynonymRepoToken,
+        DatasetSynonymMappingRepoToken
+      ]
     }
-    return affectedDataCount;
-  });
-  invalidateDatasetSynonymMatcherCache({ teamId, datasetId });
+  );
+  const affectedDataCount = await runRebuild({ scope, task });
 
   return {
-    synonymId: String(synonymId),
+    synonymId,
     fileName: mappings.length > 0 ? normalizedFileName : '',
     size,
     uploadTime: now,

@@ -3,6 +3,15 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
 import type { TeamMemberItemType } from '@fastgpt/global/support/user/team/type';
+import type { TeamMemberReadItemType } from '@/web/support/user/team/api';
+
+type MemberManagerTestItem =
+  | TeamMemberItemType
+  | TeamMemberReadItemType<{
+      withOrgs?: boolean;
+      withPermission?: boolean;
+      withGroupRole?: boolean;
+    }>;
 
 const mocks = vi.hoisted(() => ({
   loadMembers: vi.fn(),
@@ -30,8 +39,7 @@ vi.mock('next-i18next', () => ({ useTranslation: () => ({ t: (key: string) => ke
 vi.mock('@fastgpt/web/hooks/useScrollPagination', () => ({
   useScrollPagination: () => ({
     data: mocks.candidates,
-    ScrollData: ({ children }: { children: React.ReactNode }) =>
-      React.createElement('div', null, children)
+    scrollProps: {}
   })
 }));
 vi.mock('@chakra-ui/react', () => {
@@ -80,7 +88,7 @@ export const setupMemberManagerTest = () => {
   let root: Root;
   let container: HTMLDivElement;
   const pending: Array<{
-    resolve: (members: TeamMemberItemType[]) => void;
+    resolve: (members: MemberManagerTestItem[]) => void;
     reject: (error: Error) => void;
     controller: AbortController;
   }> = [];
@@ -130,7 +138,7 @@ export const setupMemberManagerTest = () => {
       expect(button).toBeDefined();
       await act(async () => button!.click());
     },
-    resolve: async (index: number, members: TeamMemberItemType[]) => {
+    resolve: async (index: number, members: MemberManagerTestItem[]) => {
       await act(async () => pending[index].resolve(members));
     },
     reject: async (index: number) => {

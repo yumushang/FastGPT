@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { UserErrEnum } from '@fastgpt/global/common/error/code/user';
 import {
+  isAccountVerificationAccountMismatchError,
   isAccountVerificationCodeError,
-  isAccountVerificationRateLimitError
+  isAccountVerificationRateLimitError,
+  isRetryableAccountVerificationPollingError
 } from '@/web/support/user/account/verification/error';
 
 describe('isAccountVerificationCodeError', () => {
@@ -33,17 +35,10 @@ describe('isAccountVerificationCodeError', () => {
 });
 
 describe('isAccountVerificationRateLimitError', () => {
-  it.each([
-    'common:error.send_auth_code_too_frequently',
-    'common:error.verify_code_too_frequently'
-  ])('recognizes legacy message %s', (message) => {
-    expect(isAccountVerificationRateLimitError(new Error(message))).toBe(true);
-  });
-
-  it('recognizes an error returned by the request client', () => {
+  it('recognizes a rate limit error returned by the request client', () => {
     expect(
       isAccountVerificationRateLimitError({
-        response: { data: { message: 'common:error.send_auth_code_too_frequently' } }
+        response: { data: { statusText: UserErrEnum.sendVerificationCodeTooFrequently } }
       })
     ).toBe(true);
   });
@@ -57,5 +52,63 @@ describe('isAccountVerificationRateLimitError', () => {
 
   it('does not classify unrelated verification failures as rate limits', () => {
     expect(isAccountVerificationRateLimitError(new Error('common:error.code_error'))).toBe(false);
+  });
+});
+
+describe('isAccountVerificationAccountMismatchError', () => {
+  it('recognizes direct verifiedAccountMismatch statusText', () => {
+    expect(
+      isAccountVerificationAccountMismatchError({
+        code: 503017,
+        statusText: UserErrEnum.verifiedAccountMismatch
+      })
+    ).toBe(true);
+  });
+
+  it('recognizes nested response.data.statusText', () => {
+    expect(
+      isAccountVerificationAccountMismatchError({
+        response: {
+          status: 403,
+          data: {
+            code: 503017,
+            statusText: UserErrEnum.verifiedAccountMismatch
+          }
+        }
+      })
+    ).toBe(true);
+  });
+
+  it('returns false for unrelated verification errors', () => {
+    expect(
+      isAccountVerificationAccountMismatchError({
+        statusText: UserErrEnum.invalidVerificationCode
+      })
+    ).toBe(false);
+    expect(isAccountVerificationAccountMismatchError(new Error('unknown error'))).toBe(false);
+  });
+});
+
+describe('isRetryableAccountVerificationPollingError', () => {
+  it('does not treat verifiedAccountMismatch (code 503017 / HTTP 403) as retryable', () => {
+    expect(
+      isRetryableAccountVerificationPollingError({
+        code: 503017,
+        statusText: UserErrEnum.verifiedAccountMismatch,
+        message: 'common:error.verified_account_mismatch'
+      })
+    ).toBe(false);
+    expect(
+      isRetryableAccountVerificationPollingError({
+        response: {
+          status: 403,
+          data: {
+            code: 503017,
+            statusText: UserErrEnum.verifiedAccountMismatch,
+            message: 'common:error.verified_account_mismatch'
+          }
+        }
+      })
+    ).toBe(false);
   });
 });

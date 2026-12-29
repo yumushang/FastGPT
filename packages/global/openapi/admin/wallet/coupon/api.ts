@@ -1,10 +1,17 @@
 import z from 'zod';
 import { IntSchema, NumSchema } from '../../../../common/zod';
 import { CouponTypeEnum } from '../../../../support/wallet/sub/coupon/constants';
+import { PartialCustomSubConfigSchema } from '../../../../support/wallet/sub/coupon/type';
 import { StandardSubLevelEnum, SubTypeEnum } from '../../../../support/wallet/sub/constants';
+import {
+  OptionalStandardSubLevelReadSchema,
+  StandardSubLevelWriteSchema,
+  SubTypeReadSchema,
+  SubTypeWriteSchema
+} from '../../../../support/wallet/sub/type';
 
-export const CreateCouponSubscriptionSchema = z.object({
-  type: z.enum(SubTypeEnum).meta({
+const CouponSubscriptionBaseSchema = z.object({
+  type: SubTypeWriteSchema.meta({
     description: '套餐类型',
     example: SubTypeEnum.standard
   }),
@@ -12,7 +19,7 @@ export const CreateCouponSubscriptionSchema = z.object({
     description: '套餐有效天数',
     example: 30
   }),
-  level: z.enum(StandardSubLevelEnum).optional().meta({
+  level: StandardSubLevelWriteSchema.optional().meta({
     description: '标准套餐等级，仅标准套餐需要',
     example: StandardSubLevelEnum.basic
   }),
@@ -20,11 +27,14 @@ export const CreateCouponSubscriptionSchema = z.object({
     description: '额外数据集容量',
     example: 1000
   }),
-  totalPoints: NumSchema.nonnegative().optional().meta({
-    description: '额外积分或套餐积分',
+  totalPoints: IntSchema.optional().meta({
+    description: '额外积分或套餐积分，非负整数',
     example: 5000
-  }),
-  customConfig: z.any().optional().meta({
+  })
+});
+
+export const CreateCouponSubscriptionSchema = CouponSubscriptionBaseSchema.extend({
+  customConfig: PartialCustomSubConfigSchema.meta({
     description: '自定义套餐配置'
   })
 });
@@ -94,12 +104,31 @@ export const CreateCouponResponseSchema = z
   });
 export type CreateCouponResponseType = z.infer<typeof CreateCouponResponseSchema>;
 
+// 列表读契约需兼容历史库中的小数积分、旧结构 customConfig 及历史空/未知枚举值，避免阻断管理端查询。
+const ListCouponSubscriptionSchema = CouponSubscriptionBaseSchema.extend({
+  type: SubTypeReadSchema.meta({
+    description: '套餐类型',
+    example: SubTypeEnum.standard
+  }),
+  level: OptionalStandardSubLevelReadSchema.meta({
+    description: '标准套餐等级，仅标准套餐需要',
+    example: StandardSubLevelEnum.basic
+  }),
+  totalPoints: z.number().optional().meta({
+    description: '额外积分或套餐积分',
+    example: 5000
+  }),
+  customConfig: z.any().optional().meta({
+    description: '自定义套餐配置'
+  })
+});
+
 export const ListCouponItemSchema = z.object({
   key: z.string().meta({
     description: '兑换码',
     example: 'AbCdEfGhIjKlMnOpQrStUvWx'
   }),
-  subscriptions: z.array(CreateCouponSubscriptionSchema).meta({
+  subscriptions: z.array(ListCouponSubscriptionSchema).meta({
     description: '兑换码包含的套餐列表'
   }),
   expiredAt: z.coerce.date().meta({

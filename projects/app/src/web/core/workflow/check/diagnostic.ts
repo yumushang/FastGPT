@@ -1,44 +1,22 @@
 import {
+  getDiagnosticIssueCode,
+  getDiagnosticInputKey,
+  getDiagnosticFieldNameParams
+} from '@fastgpt/workflow-core/validation/issues';
+import {
   WorkflowDiagnosticCodeEnum,
   WorkflowCheckIssueCodeEnum
 } from '@fastgpt/global/core/workflow/diagnostic/constants';
 import type { WorkflowDiagnostic } from '@fastgpt/workflow-core/domain/diagnostic';
-import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { workflowSystemModelSlots } from '@fastgpt/global/core/workflow/model/constants';
+import { getWorkflowInputNameParams } from '@fastgpt/global/common/workflow/editor/utils';
 import type { FlowNodeItemType, WorkflowCheckIssue } from '@fastgpt/global/core/workflow/type/node';
 import type { TFunction } from 'next-i18next';
 import type { ParseKeys } from '@fastgpt/web/i18n/i18next';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import type { WorkflowRuleIssue } from '../type';
-import { formatWorkflowRuleIssue } from './message';
-
-const legacyIssueCodes: Partial<Record<WorkflowDiagnosticCodeEnum, WorkflowCheckIssueCodeEnum>> = {
-  [WorkflowDiagnosticCodeEnum.requiredInputMissing]: WorkflowCheckIssueCodeEnum.requiredInputEmpty,
-  [WorkflowDiagnosticCodeEnum.extractFieldsRequired]:
-    WorkflowCheckIssueCodeEnum.contextExtractEmpty,
-  [WorkflowDiagnosticCodeEnum.variableUpdateTargetMissing]:
-    WorkflowCheckIssueCodeEnum.requiredInputEmpty,
-  [WorkflowDiagnosticCodeEnum.variableUpdateValueMissing]:
-    WorkflowCheckIssueCodeEnum.requiredInputEmpty,
-  [WorkflowDiagnosticCodeEnum.variableUpdateItemInvalid]:
-    WorkflowCheckIssueCodeEnum.variableUpdateIncomplete,
-  [WorkflowDiagnosticCodeEnum.conditionalLoopBreakRequired]:
-    WorkflowCheckIssueCodeEnum.loopRunMissingBreak,
-  [WorkflowDiagnosticCodeEnum.toolRequired]: WorkflowCheckIssueCodeEnum.toolCallEmpty,
-  [WorkflowDiagnosticCodeEnum.codeInputIncomplete]: WorkflowCheckIssueCodeEnum.codeInputIncomplete,
-  [WorkflowDiagnosticCodeEnum.toolInputConfigurationMissing]:
-    WorkflowCheckIssueCodeEnum.toolWaitingConfig,
-  [WorkflowDiagnosticCodeEnum.nodeNotReachable]: WorkflowCheckIssueCodeEnum.noUpstream,
-  [WorkflowDiagnosticCodeEnum.nodeIsolated]: WorkflowCheckIssueCodeEnum.isolatedNode,
-  [WorkflowDiagnosticCodeEnum.referenceFormatInvalid]: WorkflowCheckIssueCodeEnum.invalidReference,
-  [WorkflowDiagnosticCodeEnum.referenceOutputNotFound]: WorkflowCheckIssueCodeEnum.invalidReference,
-  [WorkflowDiagnosticCodeEnum.referenceSourceNotUpstream]:
-    WorkflowCheckIssueCodeEnum.invalidReference,
-  [WorkflowDiagnosticCodeEnum.referenceTypeMismatch]: WorkflowCheckIssueCodeEnum.invalidReference,
-  [WorkflowDiagnosticCodeEnum.modelRequired]: WorkflowCheckIssueCodeEnum.modelRequired,
-  [WorkflowDiagnosticCodeEnum.modelUnavailable]: WorkflowCheckIssueCodeEnum.modelUnavailable
-};
+import { formatWorkflowRuleIssue, getWorkflowInputName, translateDynamicKey } from './message';
 
 // 仅为 Core 额外严格规则增加具体文案；已有 Web 规则继续使用原来的错误码、翻译和字段标签。
 const coreMessageKeys: Partial<Record<WorkflowDiagnosticCodeEnum, ParseKeys>> = {
@@ -67,6 +45,7 @@ const coreMessageKeys: Partial<Record<WorkflowDiagnosticCodeEnum, ParseKeys>> = 
   [WorkflowDiagnosticCodeEnum.templateParameterSchemaMissing]: i18nT(
     'common:core.workflow.check.input_schema_missing'
   ),
+  [WorkflowDiagnosticCodeEnum.deadLoop]: i18nT('common:api_error.workflow_dead_loop'),
   [WorkflowDiagnosticCodeEnum.startCountInvalid]: i18nT(
     'common:core.workflow.check.start_count_invalid'
   ),
@@ -166,76 +145,26 @@ export const formatWorkflowDiagnostic = ({
       ? node?.inputs[pathInputIndex]
       : node?.inputs.find((item) => item.key === diagnostic.inputKey);
   const slot = workflowSystemModelSlots.find((item) => item.modelIdKey === params.slotKey);
+  const issueCode = getDiagnosticIssueCode(diagnostic, node);
+  const fieldNameParams = getDiagnosticFieldNameParams({ diagnostic, node });
   const issue: WorkflowRuleIssue = {
-    code: legacyIssueCodes[diagnostic.code] ?? diagnostic.code,
-    inputKey: diagnostic.inputKey,
+    code: issueCode ?? diagnostic.code,
+    inputKey: getDiagnosticInputKey(diagnostic),
     input,
     level: diagnostic.severity,
+    params: fieldNameParams,
     fallbackLabel: slot?.label,
     model: typeof params.model === 'string' ? params.model : undefined
   };
 
-  if (diagnostic.code === WorkflowDiagnosticCodeEnum.requiredInputMissing) {
-    if (
-      diagnostic.inputKey === NodeInputKeyEnum.userInputForms &&
-      typeof params.fieldLabel === 'string'
-    ) {
-      // 表单内的动态选项错误应显示具体字段，不能被外层“表单配置”标签覆盖。
-      issue.input = undefined;
-      issue.fallbackLabel = params.fieldLabel;
-    }
-    if (
-      node?.flowNodeType === FlowNodeTypeEnum.httpRequest468 &&
-      diagnostic.inputKey === NodeInputKeyEnum.httpReqUrl
-    ) {
-      issue.code = WorkflowCheckIssueCodeEnum.httpUrlEmpty;
-    } else if (
-      node?.flowNodeType === FlowNodeTypeEnum.datasetConcatNode &&
-      diagnostic.inputKey === NodeInputKeyEnum.datasetQuoteList
-    ) {
-      issue.fieldLabel = 'dataset_quote';
-    }
-  }
-  if (
-    diagnostic.code === WorkflowDiagnosticCodeEnum.variableUpdateTargetMissing ||
-    diagnostic.code === WorkflowDiagnosticCodeEnum.variableUpdateValueMissing
-  ) {
-    issue.fieldLabel =
-      diagnostic.code === WorkflowDiagnosticCodeEnum.variableUpdateTargetMissing
-        ? 'variable'
-        : 'value';
-  }
-  if (diagnostic.code === WorkflowDiagnosticCodeEnum.codeInputIncomplete)
-    issue.inputKey = undefined;
-  if (diagnostic.code === WorkflowDiagnosticCodeEnum.toolRequired)
-    issue.inputKey = NodeInputKeyEnum.useAgentSandbox;
-  if (
-    diagnostic.code === WorkflowDiagnosticCodeEnum.nodeNotReachable &&
-    params.reason === WorkflowCheckIssueCodeEnum.unreachableFromStart
-  )
-    issue.code = WorkflowCheckIssueCodeEnum.unreachableFromStart;
   if (diagnostic.code === WorkflowDiagnosticCodeEnum.branchConfigurationInvalid) {
-    if (node?.flowNodeType === FlowNodeTypeEnum.ifElseNode)
-      issue.code = WorkflowCheckIssueCodeEnum.ifElseIncomplete;
-    else {
-      const isEmpty = params.reason === 'empty';
-      issue.code =
-        node?.flowNodeType === FlowNodeTypeEnum.userSelect
-          ? isEmpty
-            ? WorkflowCheckIssueCodeEnum.userSelectEmpty
-            : WorkflowCheckIssueCodeEnum.userSelectValueEmpty
-          : isEmpty
-            ? WorkflowCheckIssueCodeEnum.classifyQuestionEmpty
-            : WorkflowCheckIssueCodeEnum.classifyQuestionValueEmpty;
-      if (params.reason === 'invalid_keys') {
-        const key = i18nT('common:core.workflow.check.option_keys_invalid');
-        issue.code = diagnostic.code;
-        issue.message = t ? t(key) : key;
-      }
+    if (params.reason === 'invalid_keys') {
+      const key = i18nT('common:core.workflow.check.option_keys_invalid');
+      issue.code = diagnostic.code;
+      issue.message = t ? t(key) : key;
     }
   }
   if (diagnostic.code === WorkflowDiagnosticCodeEnum.formInputConfigurationInvalid) {
-    issue.code = WorkflowCheckIssueCodeEnum.formInputEmpty;
     if (params.reason !== 'empty') {
       const key = i18nT('common:core.workflow.check.form_configuration_invalid');
       issue.code = diagnostic.code;
@@ -244,10 +173,11 @@ export const formatWorkflowDiagnostic = ({
         : key;
     }
   }
-  if (diagnostic.path?.[0] === 'chatConfig') {
-    issue.fieldLabel = diagnostic.path[1] === 'questionGuide' ? 'question_guide' : 'tts';
-    if (diagnostic.code === WorkflowDiagnosticCodeEnum.modelUnavailable)
-      issue.messageCode = WorkflowCheckIssueCodeEnum.modelUnavailableShort;
+  if (
+    diagnostic.path?.[0] === 'chatConfig' &&
+    diagnostic.code === WorkflowDiagnosticCodeEnum.modelUnavailable
+  ) {
+    issue.messageCode = WorkflowCheckIssueCodeEnum.modelUnavailableShort;
   }
   // Agent 的 datasetParams 本身不是模型选择器，使用具体槽位的标签。
   if (diagnostic.inputKey === NodeInputKeyEnum.datasetParams && slot) issue.input = undefined;
@@ -262,13 +192,11 @@ export const formatWorkflowDiagnostic = ({
           targetHandle?: string;
         }
       | undefined;
+    const inputNameParams = fieldNameParams ?? getWorkflowInputNameParams({ node, input });
     const values = {
       ...params,
       nodeId: diagnostic.nodeId ?? node?.nodeId,
-      inputName: (() => {
-        const label = input?.label || input?.debugLabel || diagnostic.inputKey;
-        return label && t ? t(label as ParseKeys) : label;
-      })(),
+      inputName: getWorkflowInputName(inputNameParams, t) ?? diagnostic.inputKey,
       outputKey: params.outputKey,
       source: typeof edge?.source === 'string' ? edge.source : edge?.source?.nodeId,
       target: typeof edge?.target === 'string' ? edge.target : edge?.target?.nodeId,
@@ -276,9 +204,19 @@ export const formatWorkflowDiagnostic = ({
       targetHandle: edge?.targetHandle,
       path: diagnostic.path?.join('.')
     };
-    issue.message = t ? t(messageKey, values) : messageKey;
+    if (diagnostic.code === WorkflowDiagnosticCodeEnum.referenceTypeMismatch) {
+      const { inputName, ...details } = values;
+      issue.params = Object.fromEntries(
+        Object.entries({ ...details, ...(inputNameParams ?? { inputName }) }).filter(
+          (entry): entry is [string, string] => {
+            return typeof entry[1] === 'string';
+          }
+        )
+      );
+    }
+    issue.message = t ? translateDynamicKey(t, { key: messageKey, options: values }) : messageKey;
   } else if (
-    !legacyIssueCodes[diagnostic.code] &&
+    !issueCode &&
     diagnostic.code !== WorkflowDiagnosticCodeEnum.branchConfigurationInvalid &&
     diagnostic.code !== WorkflowDiagnosticCodeEnum.formInputConfigurationInvalid
   ) {

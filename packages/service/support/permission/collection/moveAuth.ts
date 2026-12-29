@@ -2,11 +2,15 @@ import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
 import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { DatasetCollectionTypeEnum, DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
 import type {
-  CollectionWithDatasetType,
+  CollectionWithDatasetEntityType,
   DatasetCollectionSchemaType
 } from '@fastgpt/global/core/dataset/type';
 import {
+  AuthUserTypeEnum,
   ManagePermissionVal,
   ManageRoleVal,
   OwnerRoleVal,
@@ -18,9 +22,7 @@ import { CollectionPermission } from '@fastgpt/global/support/permission/collect
 import type { PermissionValueType } from '@fastgpt/global/support/permission/type';
 import { TeamDatasetCreatePermissionVal } from '@fastgpt/global/support/permission/user/constant';
 import { sumPer } from '@fastgpt/global/support/permission/utils';
-import { MongoDatasetCollection } from '../../../core/dataset/collection/schema';
-import { Types } from '../../../common/mongo';
-import { MongoDataset } from '../../../core/dataset/schema';
+import { EntityIdSchema } from '@fastgpt/global/common/string/entityId';
 import { getTmbInfoByTmbId } from '../../user/team/controller';
 import { parseHeaderCert } from '../auth/common';
 import { getTmbPermissionMap } from '../controller';
@@ -31,6 +33,8 @@ import {
   shouldInheritResourcePermission,
   toInheritedPermissionValue
 } from '../resourcePermissionPolicy';
+import { isPermissionSyncDataset } from '@fastgpt/global/core/dataset/apiDataset/utils';
+import { isDisableSuperAdmin } from '../dataset/disableSuperAdmin';
 import type { AuthModeType } from '../type';
 
 export type CollectionMoveAuthItem = { collectionId: string; targetParentId: string | null };
@@ -55,9 +59,9 @@ export const authDatasetCollectionMoves = async ({
   creationParentIds?: (string | null)[];
   newFolderIds?: Set<string>;
 }) => {
-  // Mongoose 文档的 _id 运行时可能是 ObjectId；统一 Map、豁免列表和 Mongo 查询的 ID 形式。
-  const idOf = (id: string) => new Types.ObjectId(id).toHexString();
-  // HTTP 层 SelectCollections 用空串表示根目录，ObjectId 转换前统一收敛为 null。
+  // Mongoose 文档的 _id 运行时可能是 ObjectId；统一 Map、豁免列表和 Mongo 查询的 24 位小写实体 ID 形式。
+  const idOf = (id: string) => EntityIdSchema.parse(id);
+  // HTTP 层 SelectCollections 用空串表示根目录，校验前统一收敛为 null。
   const parentIdOf = (id: string | null) => (id ? idOf(id) : null);
   const moves = requestedMoves.map((item) => ({
     collectionId: idOf(item.collectionId),
@@ -77,7 +81,7 @@ export const authDatasetCollectionMoves = async ({
     const missing = [...new Set(ids)].filter((id) => !collections.has(id));
     for (let offset = 0; offset < missing.length; offset += 1000) {
       const batch = missing.slice(offset, offset + 1000);
-      const rows = await MongoDatasetCollection.find({ _id: { $in: batch } }).lean();
+      const rows = await injectRepo(DatasetCollectionRepoToken).findByIds({ ids: batch });
       for (const row of rows) collections.set(String(row._id), row);
       if (batch.some((id) => !collections.has(id))) throw DatasetErrEnum.unExist;
     }
@@ -90,12 +94,22 @@ export const authDatasetCollectionMoves = async ({
   if (!datasetId) throw DatasetErrEnum.unExist;
 
   const [dataset, tmbInfo] = await Promise.all([
-    MongoDataset.findOne({ _id: datasetId, deleteTime: null }).lean(),
-    getTmbInfoByTmbId({ tmbId })
+    injectRepo(DatasetRepoToken).findById({ id: String(datasetId), activeOnly: true }),
+    getTmbInfoByTmbId({
+      tmbId,
+      allowPendingLeave: identity.authType === AuthUserTypeEnum.apikey
+    })
   ]);
   if (!dataset) throw DatasetErrEnum.unExist;
-  if (!isRoot && String(tmbInfo.teamId) !== teamId) throw DatasetErrEnum.unAuthDataset;
-  const isTeamOwner = String(tmbInfo.teamId) === teamId && tmbInfo.permission.isOwner;
+  // API 文件库在全局开关要求超管也遵守文件 ACL 时，root 与团队 owner 的旁路同时关闭。
+  const disableSuperAdmin = isDisableSuperAdmin(dataset.apiDatasetServer);
+  const effectiveIsRoot = isRoot && !disableSuperAdmin;
+  const permissionSync = isPermissionSyncDataset(dataset.apiDatasetServer);
+  if (!effectiveIsRoot && String(tmbInfo.teamId) !== teamId) {
+    throw DatasetErrEnum.unAuthDataset;
+  }
+  const isTeamOwner =
+    !disableSuperAdmin && String(tmbInfo.teamId) === teamId && tmbInfo.permission.isOwner;
 
   // 将所有检查归并成资源所需权限；显式移动即使父级相同，也保持普通移动的 manage 契约。
   const requirements = new Map<string, PermissionValueType>();
@@ -128,7 +142,7 @@ export const authDatasetCollectionMoves = async ({
 
   // 个人 ACL 为 0 也必须保留；列表的 readable 查询不能用于变更鉴权。
   const [groupIds, orgIds] =
-    isRoot || isTeamOwner
+    effectiveIsRoot || isTeamOwner
       ? [[], []]
       : await Promise.all([
           getGroupsByTmbId({ teamId, tmbId }).then((groups) =>
@@ -144,7 +158,7 @@ export const authDatasetCollectionMoves = async ({
       ? String(dataset.parentId)
       : undefined;
   const datasetPermissions =
-    isRoot || isTeamOwner
+    effectiveIsRoot || isTeamOwner
       ? new Map<string, number>()
       : await getTmbPermissionMap({
           ...context,
@@ -158,7 +172,7 @@ export const authDatasetCollectionMoves = async ({
     dataset,
     teamId,
     tmbId,
-    isRoot,
+    isRoot: effectiveIsRoot,
     isTeamOwner,
     // 父级 owner 在子级只能是 manage：不能用父目录的原始 owner role 通过 owner 级校验。
     role:
@@ -170,15 +184,20 @@ export const authDatasetCollectionMoves = async ({
       ) ?? 0,
     per: creationParentIds.includes(null) ? WritePermissionVal : ReadPermissionVal
   });
-  if (requiresRootMove && !isRoot && !tmbInfo.permission.checkPer(TeamDatasetCreatePermissionVal)) {
+  if (
+    requiresRootMove &&
+    !effectiveIsRoot &&
+    !tmbInfo.permission.checkPer(TeamDatasetCreatePermissionVal)
+  ) {
     throw TeamErrEnum.unAuthTeam;
   }
 
+  // 托管模式下创建者身份不是授权来源，必须把创建者也送进 ACL 查询。
   const aclIds = [...requirements.keys()].filter(
-    (id) => String(collections.get(id)!.tmbId) !== tmbId
+    (id) => permissionSync || String(collections.get(id)!.tmbId) !== tmbId
   );
   const roles =
-    dataset.collectionPermissionEnabled === true && !isRoot && !isTeamOwner
+    dataset.collectionPermissionEnabled === true && !effectiveIsRoot && !isTeamOwner
       ? await getTmbPermissionMap({
           ...context,
           resourceType: PerResourceTypeEnum.collection,
@@ -186,7 +205,10 @@ export const authDatasetCollectionMoves = async ({
         })
       : new Map<string, number>();
   for (const [id, per] of requirements) {
-    const isOwner = isRoot || isTeamOwner || String(collections.get(id)!.tmbId) === tmbId;
+    const isOwner =
+      effectiveIsRoot ||
+      isTeamOwner ||
+      (!permissionSync && String(collections.get(id)!.tmbId) === tmbId);
     const role =
       dataset.collectionPermissionEnabled === true
         ? (roles.get(id) ?? 0)
@@ -221,8 +243,8 @@ export const authDatasetCollectionMove = async ({
     ...auth,
     moves: [{ collectionId, targetParentId }]
   });
-  const collection: CollectionWithDatasetType = {
-    ...result.collections.get(new Types.ObjectId(collectionId).toHexString())!,
+  const collection: CollectionWithDatasetEntityType = {
+    ...result.collections.get(EntityIdSchema.parse(collectionId))!,
     dataset: result.dataset
   };
   return { ...result, collection };

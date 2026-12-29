@@ -2,9 +2,14 @@ import z from 'zod';
 import type { OpenAPIPath } from '../../../type';
 import { DevApiTagsMap } from '../../../tag';
 import { ObjectIdSchema } from '../../../../common/type/mongo';
+import { requiredFallbackEnum } from '../../../../common/zod/enum';
 
 const WechatOutLinkIdSchema = ObjectIdSchema.meta({
   description: '微信发布渠道 ID'
+});
+const WechatQrAttemptIdSchema = z.uuid().meta({
+  description: '本次扫码会话标识',
+  example: 'eab36734-81b6-4346-a623-fd3821712cd6'
 });
 
 /* ============================================================================
@@ -21,6 +26,7 @@ export const WechatQrcodeGenerateBodySchema = z.object({
 export type WechatQrcodeGenerateBodyType = z.infer<typeof WechatQrcodeGenerateBodySchema>;
 
 export const WechatQrcodeGenerateResponseSchema = z.object({
+  attemptId: WechatQrAttemptIdSchema,
   qrcode: z.string().meta({ description: 'iLink 二维码标识' }),
   qrcode_img_content: z.string().meta({ description: '二维码内容' }),
   expireTime: z.number().meta({ example: 480, description: '二维码有效期，单位秒' })
@@ -36,26 +42,28 @@ export type WechatQrcodeGenerateResponseType = z.infer<typeof WechatQrcodeGenera
  * ============================================================================ */
 
 export const WechatQrcodeStatusQuerySchema = z.object({
-  outLinkId: WechatOutLinkIdSchema
+  outLinkId: WechatOutLinkIdSchema,
+  attemptId: WechatQrAttemptIdSchema.optional()
 });
 export type WechatQrcodeStatusQueryType = z.infer<typeof WechatQrcodeStatusQuerySchema>;
 
+/** 微信登录二维码状态读契约：要求显式非空状态字符串，兼容上游 iLink 新增未来状态回退为 `'unknown'`，拒绝缺失/空串静默伪造成 `'unknown'`。 */
+export const WechatQrcodeStatusReadSchema = requiredFallbackEnum([
+  'wait',
+  'scaned',
+  'confirmed',
+  'expired',
+  'scaned_but_redirect',
+  'need_verifycode',
+  'verify_code_blocked',
+  'binded_redirect'
+]);
+
 export const WechatQrcodeStatusResponseSchema = z.object({
-  status: z
-    .enum([
-      'wait',
-      'scaned',
-      'confirmed',
-      'expired',
-      'scaned_but_redirect',
-      'need_verifycode',
-      'verify_code_blocked',
-      'binded_redirect'
-    ])
-    .meta({
-      example: 'wait',
-      description: '二维码登录状态'
-    })
+  status: WechatQrcodeStatusReadSchema.meta({
+    example: 'wait',
+    description: '二维码登录状态'
+  })
 });
 export type WechatQrcodeStatusResponseType = z.infer<typeof WechatQrcodeStatusResponseSchema>;
 
@@ -71,11 +79,6 @@ export const WechatLogoutBodySchema = z.object({
   outLinkId: WechatOutLinkIdSchema
 });
 export type WechatLogoutBodyType = z.infer<typeof WechatLogoutBodySchema>;
-
-export const WechatLogoutResponseSchema = z.undefined().meta({
-  description: '登出成功'
-});
-export type WechatLogoutResponseType = z.infer<typeof WechatLogoutResponseSchema>;
 
 export const WechatOutLinkPath: OpenAPIPath = {
   '/support/outLink/wechat/qrcode/generate': {
@@ -136,12 +139,7 @@ export const WechatOutLinkPath: OpenAPIPath = {
       },
       responses: {
         200: {
-          description: '成功登出微信发布渠道',
-          content: {
-            'application/json': {
-              schema: WechatLogoutResponseSchema
-            }
-          }
+          description: '成功登出微信发布渠道'
         }
       }
     }

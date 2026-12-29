@@ -1,8 +1,11 @@
+import ScrollList from '@fastgpt/web/components/common/ScrollList';
 import React, { useMemo, useRef, useState } from 'react';
 import { postChangeOwner, resumeInheritPer } from '@/web/core/dataset/api';
 import ReferencedAppsPopover from '@/pageComponents/dashboard/ReferencedAppsPopover';
 import { Box, Flex, Grid, HStack, Checkbox } from '@chakra-ui/react';
-import { DatasetTypeEnum, DatasetTypeMap } from '@fastgpt/global/core/dataset/constants';
+import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { getDatasetTypeMeta } from '@fastgpt/global/core/dataset/utils';
+import { canBatchOperateDataset, isDatasetItemOperable } from './utils';
 import MyMenu from '@fastgpt/web/components/common/MyMenu';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { useRouter } from 'next/router';
@@ -31,7 +34,7 @@ import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import SideTag from './SideTag';
 import UserBox from '@fastgpt/web/components/common/UserBox';
 import { ReadRoleVal } from '@fastgpt/global/support/permission/constant';
-import { useVirtualGridList } from '@fastgpt/web/hooks/useVirtualGridList';
+import { useVirtualGridView } from '@fastgpt/web/hooks/useVirtualView';
 import { formatTimeToChatTime } from '@fastgpt/global/common/string/time';
 import {
   getResourceListDisplayTime,
@@ -55,7 +58,7 @@ function List() {
     onDelDataset,
     onUpdateDataset,
     myDatasets,
-    ScrollData,
+    scrollProps,
     isFetchingDatasets,
     isEmpty,
     folderDetail,
@@ -80,10 +83,11 @@ function List() {
   const formatDatasets = useMemo(
     () =>
       myDatasets.map((item) => {
+        const typeMeta = getDatasetTypeMeta(item.type);
         return {
           ...item,
-          label: DatasetTypeMap[item.type]?.label,
-          icon: DatasetTypeMap[item.type]?.icon
+          label: typeMeta.label,
+          icon: typeMeta.icon
         };
       }),
     [myDatasets]
@@ -96,7 +100,7 @@ function List() {
   });
   const isInitialLoading = !isEmpty && formatDatasets.length === 0 && isFetchingDatasets;
 
-  const { gridRef, renderVirtualGridItems } = useVirtualGridList({
+  const { gridRef, renderVirtualGridItems } = useVirtualGridView({
     list: formatDatasets,
     listKey: `${router.pathname}-${parentId || ''}-${searchKey}-${listFilters.type}-${listFilters.creator.mode}-${listFilters.creator.tmbIds.join(',')}-${listFilters.sort}-${columnCount}-${pageSize}-${isInitialLoading}-${isBatchMode}`,
     scrollContainerRef,
@@ -124,6 +128,17 @@ function List() {
       borderColor: 'primary.600'
     },
     onDrop: (dragId: string, targetId: string) => {
+      const dragDataset = myDatasets.find((item) => item._id === dragId);
+      const targetDataset = myDatasets.find((item) => item._id === targetId);
+      if (
+        !dragDataset ||
+        !isDatasetItemOperable(dragDataset) ||
+        !targetDataset ||
+        !isDatasetItemOperable(targetDataset) ||
+        targetDataset.type !== DatasetTypeEnum.folder
+      ) {
+        return;
+      }
       openMoveConfirm({
         onConfirm: () =>
           updateDataset({
@@ -145,7 +160,7 @@ function List() {
 
       await downloadFetch({
         url: `/api/core/dataset/exportAll?datasetId=${_id}`,
-        filename: `${name}.csv`
+        filename: `${name}.xlsx`
       });
     },
     {
@@ -161,17 +176,6 @@ function List() {
     }
   );
 
-  const DeleteTipsMap = useRef<Record<DatasetTypeEnum, string>>({
-    [DatasetTypeEnum.folder]: t('common:dataset.deleteFolderTips'),
-    [DatasetTypeEnum.dataset]: t('common:core.dataset.Delete Confirm'),
-    [DatasetTypeEnum.websiteDataset]: t('common:core.dataset.Delete Confirm'),
-    [DatasetTypeEnum.externalFile]: t('common:core.dataset.Delete Confirm'),
-    [DatasetTypeEnum.apiDataset]: t('common:core.dataset.Delete Confirm'),
-    [DatasetTypeEnum.feishu]: t('common:core.dataset.Delete Confirm'),
-    [DatasetTypeEnum.yuque]: t('common:core.dataset.Delete Confirm'),
-    [DatasetTypeEnum.dingtalk]: t('common:core.dataset.Delete Confirm')
-  });
-
   const { openConfirm, ConfirmModal } = useConfirm({
     type: 'delete'
   });
@@ -184,9 +188,8 @@ function List() {
     });
     const isSelected = selectedDatasetIds.includes(dataset._id);
     const isNavigableItem = dataset.folderAccessMode === 'navigate';
-    const canBatchOperate = Boolean(
-      dataset.permission?.hasManagePer || dataset.permission?.isOwner
-    );
+    const isOperable = isDatasetItemOperable(dataset);
+    const canBatchOperate = canBatchOperateDataset(dataset);
 
     return (
       <ResourceListCard
@@ -201,19 +204,23 @@ function List() {
         boxShadow={'2'}
         borderRadius={'lg'}
         minH={'150px'}
+        cursor={!isBatchMode && !isOperable ? 'default' : undefined}
         isBatchMode={isBatchMode}
         isSelected={isSelected}
         canSelect={canBatchOperate}
         dragProps={getBoxProps({
           dataId: dataset._id,
           isFolder: dataset.type === DatasetTypeEnum.folder,
-          isDisabled: isNavigableItem
+          isDisabled: isNavigableItem || !isOperable
         })}
         onClick={() => {
           if (isBatchMode) {
             if (canBatchOperate) {
               onToggleSelectDataset(dataset._id);
             }
+            return;
+          }
+          if (!isOperable) {
             return;
           }
           if (dataset.type === DatasetTypeEnum.folder) {
@@ -341,6 +348,7 @@ function List() {
               </HStack>
             )}
             {!isBatchMode &&
+              isOperable &&
               (dataset.type === DatasetTypeEnum.folder
                 ? dataset.permission.hasManagePer
                 : dataset.permission.hasWritePer) && (
@@ -408,7 +416,7 @@ function List() {
                             : [])
                         ]
                       },
-                      ...(dataset.type != DatasetTypeEnum.folder
+                      ...(dataset.type !== DatasetTypeEnum.folder
                         ? [
                             {
                               children: [
@@ -438,7 +446,10 @@ function List() {
                                           refetchPaths();
                                           loadMyDatasets();
                                         }),
-                                      customContent: DeleteTipsMap.current[dataset.type],
+                                      customContent:
+                                        dataset.type === DatasetTypeEnum.folder
+                                          ? t('common:dataset.deleteFolderTips')
+                                          : t('common:core.dataset.Delete Confirm'),
                                       inputConfirmText: dataset.name
                                     })()
                                 }
@@ -457,8 +468,9 @@ function List() {
   };
 
   return (
-    <ScrollData
-      ScrollContainerRef={scrollContainerRef}
+    <ScrollList
+      {...scrollProps}
+      scrollContainerRef={scrollContainerRef}
       h={'full'}
       minH={0}
       pr={folderDetail ? [3, 2] : [3, 6]}
@@ -468,7 +480,7 @@ function List() {
         {isInitialLoading ? (
           <Grid
             ref={gridRef}
-            py={4}
+            pb={4}
             gridTemplateColumns={
               parentId
                 ? ['1fr', 'repeat(2,1fr)', 'repeat(2,1fr)', 'repeat(3,1fr)']
@@ -483,7 +495,7 @@ function List() {
           formatDatasets.length > 0 && (
             <Grid
               ref={gridRef}
-              py={4}
+              pb={4}
               gridTemplateColumns={
                 parentId
                   ? ['1fr', 'repeat(2,1fr)', 'repeat(2,1fr)', 'repeat(3,1fr)']
@@ -532,15 +544,13 @@ function List() {
               postChangeOwner({
                 datasetId: editPerDataset._id,
                 ownerId: tmbId
-              }).then(() => loadMyDatasets({ silent: true, resourceId: editPerDataset._id }))
+              }).then(() => loadMyDatasets({ silent: true }))
             }
             hasParent={!!parentId}
-            refetchResource={() => loadMyDatasets({ silent: true, resourceId: editPerDataset._id })}
+            refetchResource={() => loadMyDatasets({ silent: true })}
             isInheritPermission={editPerDataset.inheritPermission}
             resumeInheritPermission={() =>
-              resumeInheritPer(editPerDataset._id).then(() =>
-                loadMyDatasets({ silent: true, resourceId: editPerDataset._id })
-              )
+              resumeInheritPer(editPerDataset._id).then(() => loadMyDatasets({ silent: true }))
             }
             avatar={editPerDataset.avatar}
             name={editPerDataset.name}
@@ -562,7 +572,7 @@ function List() {
         <ConfirmModal />
         <MoveConfirmModal />
       </>
-    </ScrollData>
+    </ScrollList>
   );
 }
 

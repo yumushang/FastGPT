@@ -3,6 +3,7 @@ import {
   WorkflowCheckIssueCodeEnum,
   WorkflowDiagnosticCodeEnum
 } from '@fastgpt/global/core/workflow/diagnostic/constants';
+import type { WorkflowIssueCode } from '@fastgpt/global/core/workflow/editor/issueCode';
 import {
   WorkflowCheckIssueSchema,
   type WorkflowCheckIssue
@@ -17,8 +18,9 @@ import {
 describe('workflow diagnostic codes', () => {
   it('requires enum members in TypeScript while preserving the serialized protocol value', () => {
     expectTypeOf<WorkflowDiagnostic['code']>().toEqualTypeOf<WorkflowDiagnosticCodeEnum>();
+    expectTypeOf<WorkflowDiagnostic['severity']>().toEqualTypeOf<'error' | 'warning'>();
     expectTypeOf<WorkflowCheckIssue['code']>().toEqualTypeOf<
-      WorkflowDiagnosticCodeEnum | WorkflowCheckIssueCodeEnum
+      WorkflowIssueCode | WorkflowDiagnosticCodeEnum | WorkflowCheckIssueCodeEnum
     >();
     expectTypeOf<'WORKFLOW_REFERENCE_TYPE_MISMATCH'>().not.toMatchTypeOf<
       WorkflowDiagnostic['code']
@@ -43,6 +45,19 @@ describe('workflow diagnostic codes', () => {
     (code) => {
       expect(WorkflowDiagnosticSchema.safeParse({ code, severity: 'error' }).success).toBe(false);
       expect(WorkflowCheckIssueSchema.shape.code.safeParse(code).success).toBe(false);
+    }
+  );
+
+  it.each(['info', 'fatal', ''])(
+    'rejects unregistered severity %j at both diagnostic and UI boundaries',
+    (severity) => {
+      expect(
+        WorkflowDiagnosticSchema.safeParse({
+          code: WorkflowDiagnosticCodeEnum.referenceTypeMismatch,
+          severity
+        }).success
+      ).toBe(false);
+      expect(WorkflowCheckIssueSchema.shape.level.safeParse(severity).success).toBe(false);
     }
   );
 });

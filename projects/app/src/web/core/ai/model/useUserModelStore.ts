@@ -15,6 +15,7 @@ import type {
   MyRerankModelItemType
 } from '@fastgpt/global/openapi/core/ai/model/api';
 import type { ModelDefaultIds } from '@fastgpt/global/core/ai/model/default';
+import type { AutoRerankStatus } from '@fastgpt/global/core/dataset/search/utils';
 import {
   GetModelCatalogResponseSchema,
   type GetModelCatalogResponse
@@ -57,7 +58,8 @@ const getCacheKey = (identity: string) => `${MODEL_CATALOG_CACHE_PREFIX}${identi
 const readCache = (identity: string): CatalogCache | undefined => {
   if (typeof window === 'undefined') return;
   try {
-    const raw = JSON.parse(localStorage.getItem(getCacheKey(identity)) || '') as CatalogCache;
+    const raw: unknown = JSON.parse(localStorage.getItem(getCacheKey(identity)) || '');
+    if (typeof raw !== 'object' || raw === null || !('version' in raw)) return;
     const parsed = GetModelCatalogResponseSchema.safeParse({
       version: raw.version,
       data: raw
@@ -92,6 +94,7 @@ type UserModelStoreState = {
   modelMap: Record<string, MyModelItemType>;
   defaultModelIds: ModelDefaultIds;
   defaultModels: DefaultModels;
+  autoRerankStatus?: AutoRerankStatus;
   modelProviders: Record<langType, ModelProviderItemType[]>;
   modelProviderMap: Record<langType, Record<string, ModelProviderItemType>>;
   loadModelCatalog: (props: LoadModelCatalogProps) => Promise<void>;
@@ -120,6 +123,7 @@ export const useUserModelStore = create<UserModelStoreState>()(
               cache.models.find((model) => model.modelId === modelId)
             ])
           ) as DefaultModels;
+          state.autoRerankStatus = cache.autoRerankStatus;
           state.modelProviders = formattedProviders.ModelProviderListCache;
           state.modelProviderMap = formattedProviders.ModelProviderMapCache;
         });
@@ -135,6 +139,7 @@ export const useUserModelStore = create<UserModelStoreState>()(
         modelMap: {},
         defaultModelIds: {},
         defaultModels: {},
+        autoRerankStatus: undefined,
         modelProviders: emptyProviderList(),
         modelProviderMap: emptyProviderMap(),
         loadModelCatalog(props) {
@@ -176,6 +181,7 @@ export const useUserModelStore = create<UserModelStoreState>()(
                 state.modelMap = {};
                 state.defaultModelIds = {};
                 state.defaultModels = {};
+                state.autoRerankStatus = undefined;
                 state.modelProviders = emptyProviderList();
                 state.modelProviderMap = emptyProviderMap();
               }
@@ -223,6 +229,7 @@ export const useUserModelStore = create<UserModelStoreState>()(
                   state.modelMap = {};
                   state.defaultModelIds = {};
                   state.defaultModels = {};
+                  state.autoRerankStatus = undefined;
                   state.modelProviders = emptyProviderList();
                   state.modelProviderMap = emptyProviderMap();
                 });
@@ -257,6 +264,7 @@ export const useUserModelStore = create<UserModelStoreState>()(
             state.modelMap = {};
             state.defaultModelIds = {};
             state.defaultModels = {};
+            state.autoRerankStatus = undefined;
             state.modelProviders = emptyProviderList();
             state.modelProviderMap = emptyProviderMap();
           });

@@ -4,10 +4,17 @@ import type {
   ChatCompletionMessageToolCall,
   StreamResponseType
 } from '@fastgpt/global/core/ai/llm/type';
-import { ChatCompletionRequestMessageRoleEnum } from '@fastgpt/global/core/ai/constants';
+import {
+  ChatCompletionRequestMessageRoleEnum,
+  ModelScopeEnum,
+  ModelTypeEnum
+} from '@fastgpt/global/core/ai/constants';
 import { getErrText, UserConfigError } from '@fastgpt/global/common/error/utils';
+import {
+  MODERATION_BLOCKED_ERROR_MESSAGE,
+  ModerationActionEnum
+} from '@fastgpt/global/core/plugin/moderation/constants';
 import type { LLMModelConfigType, LLMModelDataType } from '@fastgpt/global/core/ai/model/schema';
-import { ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 
 // Mock dependencies
 vi.mock('@fastgpt/service/core/ai/config', async (importOriginal) => ({
@@ -22,15 +29,6 @@ vi.mock('@fastgpt/service/core/ai/llm/utils', () => ({
 
 vi.mock('@fastgpt/service/common/string/tiktoken/index', () => ({
   countGptMessagesTokens: vi.fn()
-}));
-
-vi.mock('@fastgpt/service/common/system/log', () => ({
-  addLog: {
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn()
-  }
 }));
 
 vi.mock('@fastgpt/service/core/ai/llm/promptCall', () => ({
@@ -48,7 +46,25 @@ vi.mock('@fastgpt/service/core/ai/record/controller', async (importOriginal) => 
   saveLLMRequestRecord: vi.fn()
 }));
 
-vi.mock('@fastgpt/global/core/ai/llm/utils', () => ({
+vi.mock('@fastgpt/service/core/plugin/moderation/output', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@fastgpt/service/core/plugin/moderation/output')>();
+  return {
+    ...actual,
+    checkOutputTextModeration: vi.fn(async () => ({ isPass: true })),
+    checkToolParamsModeration: vi.fn(
+      (...args: Parameters<typeof actual.checkToolParamsModeration>) =>
+        actual.checkToolParamsModeration(...args)
+    ),
+    createStreamModerationBuffer: vi.fn(
+      (...args: Parameters<typeof actual.createStreamModerationBuffer>) =>
+        actual.createStreamModerationBuffer(...args)
+    )
+  };
+});
+
+vi.mock('@fastgpt/global/core/ai/llm/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@fastgpt/global/core/ai/llm/utils')>()),
   removeDatasetCiteText: vi.fn((text: string) => text),
   normalizeToolResponseContent: vi.fn((content: unknown) =>
     typeof content === 'string' ? content : JSON.stringify(content)
@@ -60,6 +76,8 @@ vi.mock('@fastgpt/global/core/ai/llm/utils', () => ({
     multimodal: false,
     temperature: true,
     reasoning: false,
+    reasoningEffort: false,
+    reasoningEffortList: [],
     topP: true,
     stop: true,
     responseFormat: false,
@@ -77,11 +95,16 @@ vi.mock('@fastgpt/service/core/ai/utils', () => ({
 // Import mocked modules
 import { getAIApi } from '@fastgpt/service/core/ai/config';
 import { loadRequestMessages } from '@fastgpt/service/core/ai/llm/utils';
+import { buildMediaAttachmentAnchorPart } from '@fastgpt/service/core/ai/llm/mediaAttachmentAnchor';
 import { countGptMessagesTokens } from '@fastgpt/service/common/string/tiktoken/index';
 import { parseLLMStreamResponse, parseReasoningContent } from '@fastgpt/service/core/ai/utils';
 import { getLLMSupportParams } from '@fastgpt/global/core/ai/llm/utils';
 import { promptToolCallMessageRewrite } from '@fastgpt/service/core/ai/llm/promptCall';
 import { saveLLMRequestRecord } from '@fastgpt/service/core/ai/record/controller';
+import {
+  checkOutputTextModeration,
+  checkToolParamsModeration
+} from '@fastgpt/service/core/plugin/moderation/output';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 
 import { createLLMResponse as rawCreateLLMResponse } from '@fastgpt/service/core/ai/llm/request';
@@ -94,6 +117,7 @@ const mockParseReasoningContent = vi.mocked(parseReasoningContent);
 const mockGetLLMSupportParams = vi.mocked(getLLMSupportParams);
 const mockPromptToolCallMessageRewrite = vi.mocked(promptToolCallMessageRewrite);
 const mockSaveLLMRequestRecord = vi.mocked(saveLLMRequestRecord);
+const mockCheckOutputTextModeration = vi.mocked(checkOutputTextModeration);
 
 /** 为请求测试补齐默认团队，同时保留生产入口其余参数的真实类型约束。 */
 const createLLMResponse = (
@@ -120,6 +144,7 @@ const defaultSupportParams = {
   temperature: true,
   reasoning: false,
   reasoningEffort: false,
+  reasoningEffortList: [] as ('none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh')[],
   topP: true,
   stop: true,
   responseFormat: false,
@@ -159,12 +184,17 @@ async function* createAsyncGenerator<T>(items: T[]): AsyncGenerator<T, void, unk
 }
 
 // Helper to create mock stream response
-const createMockStreamResponse = (chunks: any[]): StreamResponseType => {
-  const generator = createAsyncGenerator(chunks);
-  return Object.assign(generator, {
-    controller: { abort: vi.fn() }
-  }) as unknown as StreamResponseType;
+const wrapMockStreamResponse = (
+  generator: AsyncGenerator<any, void, unknown>
+): StreamResponseType => {
+  const controller = new AbortController();
+  vi.spyOn(controller, 'abort');
+  const partial: Partial<StreamResponseType> = Object.assign(generator, { controller });
+  return partial as StreamResponseType;
 };
+
+const createMockStreamResponse = (chunks: any[]): StreamResponseType =>
+  wrapMockStreamResponse(createAsyncGenerator(chunks));
 
 describe('createLLMResponse', () => {
   beforeEach(() => {
@@ -395,6 +425,8 @@ describe('createLLMResponse', () => {
       expect(result.usage).toEqual({
         inputTokens: 0,
         outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
         usedUserOpenAIKey: false
       });
       expect(mockSaveLLMRequestRecord).toHaveBeenCalledWith(
@@ -685,6 +717,8 @@ describe('createLLMResponse', () => {
       expect(result.usage).toEqual({
         inputTokens: 5,
         outputTokens: 3,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
         usedUserOpenAIKey: false
       });
       expect(mockSaveLLMRequestRecord).not.toHaveBeenCalled();
@@ -1505,7 +1539,7 @@ describe('createLLMResponse', () => {
       expect(record?.response).toMatchObject({
         answerText: 'original model answer',
         finish_reason: 'tool_calls',
-        usage: { inputTokens: 20, outputTokens: 5 }
+        usage: { inputTokens: 20, outputTokens: 5, cacheReadTokens: 0, cacheCreationTokens: 0 }
       });
       expect(record?.response).not.toHaveProperty('error');
       expect(record?.response).not.toHaveProperty('toolCalls');
@@ -1568,7 +1602,7 @@ describe('createLLMResponse', () => {
           response: expect.objectContaining({
             finish_reason: 'tool_calls',
             error: undefined,
-            usage: { inputTokens: 20, outputTokens: 4 }
+            usage: { inputTokens: 20, outputTokens: 4, cacheReadTokens: 0, cacheCreationTokens: 0 }
           })
         })
       );
@@ -1823,7 +1857,12 @@ describe('createLLMResponse', () => {
           expect.objectContaining({
             response: expect.objectContaining({
               error,
-              usage: { inputTokens: 10, outputTokens: 2 }
+              usage: {
+                inputTokens: 10,
+                outputTokens: 2,
+                cacheReadTokens: 0,
+                cacheCreationTokens: 0
+              }
             })
           })
         );
@@ -1881,7 +1920,9 @@ describe('createLLMResponse', () => {
             finish_reason: 'error',
             usage: {
               inputTokens: 10,
-              outputTokens: 2
+              outputTokens: 2,
+              cacheReadTokens: 0,
+              cacheCreationTokens: 0
             },
             error: expect.any(Error)
           })
@@ -1906,9 +1947,7 @@ describe('createLLMResponse', () => {
         throw new Error('Stream interrupted');
       })();
 
-      const mockStreamResponse = Object.assign(generator, {
-        controller: { abort: vi.fn() }
-      }) as unknown as StreamResponseType;
+      const mockStreamResponse = wrapMockStreamResponse(generator);
 
       const mockAI = {
         chat: {
@@ -2119,7 +2158,15 @@ describe('createLLMResponse', () => {
         expect(create).toHaveBeenCalledTimes(2);
         expect(result.answerText).toBe(previousOutput === 'text' ? 'prior answer' : '');
         expect(result.reasoningText).toBe(previousOutput === 'reasoning' ? 'prior thought' : '');
-        expect(result.toolCalls ?? []).toEqual(previousOutput === 'tool' ? previousToolCalls : []);
+        // 首轮因 length 截断产生的工具调用会立即改写为 '{}' 并保持 blocked，不能因后续轮正常结束而变为可执行。
+        expect(result.toolCalls ?? []).toEqual(
+          previousOutput === 'tool'
+            ? [{ id: 'call_1', type: 'function', function: { name: 'search', arguments: '{}' } }]
+            : []
+        );
+        if (previousOutput === 'tool') {
+          expect(result.blockedToolCalls).toEqual({ call_1: 'length' });
+        }
         expect(result.responseEmptyTip).toBeUndefined();
         expect(result.usage).toMatchObject({ inputTokens: 20, outputTokens: 4 });
 
@@ -2260,7 +2307,8 @@ describe('createLLMResponse', () => {
       mockGetLLMSupportParams.mockReturnValueOnce({
         ...defaultSupportParams,
         reasoning: true,
-        reasoningEffort: true
+        reasoningEffort: true,
+        reasoningEffortList: ['low', 'medium', 'high']
       });
 
       const mockCreate = vi.fn().mockResolvedValue(buildOkResponse());
@@ -2427,6 +2475,587 @@ describe('createLLMResponse', () => {
         }
       ]);
       expect(result.completeMessages).toEqual(result.requestMessages);
+    });
+
+    it('should normalize mid-stream fixed upstream moderation error to ModelErrEnum without logging error', async () => {
+      const logger = getLogger(LogCategories.MODULE.AI.LLM);
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+
+      const moderationError = Object.assign(
+        new Error('400 Input text data may contain inappropriate content.'),
+        {
+          status: 400,
+          code: 'data_inspection_failed',
+          type: 'data_inspection_failed'
+        }
+      );
+
+      const generator = (async function* () {
+        yield {
+          id: '1',
+          choices: [{ index: 0, delta: { content: 'Hi' }, finish_reason: null }]
+        };
+        throw moderationError;
+      })();
+
+      const mockStreamResponse = wrapMockStreamResponse(generator);
+
+      mockGetAIApi.mockReturnValue(
+        createMockAIApiResult({
+          chat: { completions: { create: vi.fn().mockResolvedValue(mockStreamResponse) } }
+        })
+      );
+
+      let capturedError: any = null;
+      mockParseLLMStreamResponse.mockReturnValue({
+        parsePart: ({ part }: { part: any }) => ({
+          reasoningContent: '',
+          content: part.choices?.[0]?.delta?.content || '',
+          responseContent: part.choices?.[0]?.delta?.content || '',
+          finishReason: part.choices?.[0]?.finish_reason || null
+        }),
+        getResponseData: () => ({
+          error: capturedError,
+          reasoningContent: '',
+          content: 'Hi',
+          finish_reason: null,
+          usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 }
+        }),
+        updateFinishReason: vi.fn(),
+        updateError: (error: any) => {
+          capturedError = error;
+        }
+      });
+
+      const result = await createLLMResponse({
+        throwError: false,
+        body: {
+          model: createMockModelData(),
+          messages: [
+            { role: ChatCompletionRequestMessageRoleEnum.User, content: 'sensitive-stream-prompt' }
+          ],
+          stream: true
+        }
+      });
+
+      expect(result.error).toMatchObject({
+        name: 'ModelRequestError',
+        message: 'modelContentBlocked',
+        cause: moderationError
+      });
+      expect(warnSpy).toHaveBeenCalledWith('LLM upstream error', {
+        requestId: result.requestId,
+        model: 'gpt-4',
+        errorCategory: 'contentModeration',
+        errorCode: 'modelContentBlocked',
+        upstreamStatus: 400,
+        upstreamCode: 'data_inspection_failed',
+        upstreamType: 'data_inspection_failed'
+      });
+      const loggedWarnText = JSON.stringify(warnSpy.mock.calls);
+      expect(loggedWarnText).not.toContain('sensitive-stream-prompt');
+      expect(loggedWarnText).not.toContain('inappropriate content');
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it('should preserve local output moderation UserError instead of reclassifying it as upstream error', async () => {
+      const logger = getLogger(LogCategories.MODULE.AI.LLM);
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+      mockGetAIApi.mockReturnValue(
+        createMockAIApiResult({
+          chat: {
+            completions: {
+              create: vi.fn().mockResolvedValue({
+                choices: [{ message: { content: 'blocked answer' }, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }
+              })
+            }
+          }
+        })
+      );
+      mockCheckOutputTextModeration.mockResolvedValueOnce({
+        isPass: false,
+        action: ModerationActionEnum.block,
+        text: 'blocked answer',
+        blockErrorMessage: '内容安全审核未通过'
+      });
+
+      const result = await createLLMResponse({
+        throwError: false,
+        body: {
+          model: createMockModelData(),
+          messages: [{ role: ChatCompletionRequestMessageRoleEnum.User, content: 'hello' }],
+          stream: false
+        }
+      });
+
+      expect(result.error).toMatchObject({
+        name: 'UserError',
+        message: '内容安全审核未通过'
+      });
+      expect(warnSpy).not.toHaveBeenCalledWith('LLM upstream error', expect.anything());
+    });
+  });
+
+  describe('User abort before response vs continuation rounds', () => {
+    const searchTool = {
+      type: 'function' as const,
+      function: { name: 'search', parameters: { type: 'object' } }
+    };
+
+    const mockCompletion = (
+      impl: (...args: any[]) => any,
+      meta?: Parameters<typeof createMockAIApiResult>[1]
+    ) => {
+      const create = vi.fn(impl);
+      mockGetAIApi.mockReturnValue(
+        createMockAIApiResult({ chat: { completions: { create } } }, meta)
+      );
+      return create;
+    };
+
+    const callLLM = (
+      signal: AbortSignal,
+      {
+        stream = false,
+        prompt = 'test',
+        tools,
+        ...rest
+      }: {
+        stream?: boolean;
+        prompt?: string;
+        tools?: any[];
+        [key: string]: any;
+      } = {}
+    ) =>
+      createLLMResponse({
+        signal,
+        ...rest,
+        body: {
+          model: createMockModelData(),
+          messages: [{ role: ChatCompletionRequestMessageRoleEnum.User, content: prompt }],
+          ...(tools ? { tools } : {}),
+          stream
+        }
+      });
+
+    it.each([
+      {
+        name: 'round 0 create() throws on abort',
+        stream: true,
+        createImpl: (ac: AbortController) => async () => {
+          ac.abort();
+          throw new Error('Request was aborted.');
+        }
+      },
+      {
+        name: 'outer-catch body read aborts with empty usage',
+        stream: false,
+        createImpl: (ac: AbortController) => async () => ({
+          get choices() {
+            ac.abort();
+            throw new Error('Body read aborted.');
+          }
+        })
+      }
+    ])(
+      'returns zero tokens, preserves userKey flag, and skips record persistence when $name',
+      async ({ stream, createImpl }) => {
+        const abortController = new AbortController();
+        mockCompletion(createImpl(abortController), {
+          usedUserOpenAIKey: true,
+          baseUrl: 'https://user.example.com/v1'
+        });
+
+        const result = await callLLM(abortController.signal, {
+          stream,
+          userKey: { key: 'sk-user-owned' }
+        });
+
+        expect(result.finish_reason).toBe('close');
+        expect(result.error).toBeUndefined();
+        expect(result.rawUsage).toBeUndefined();
+        expect(result.usage).toEqual({
+          inputTokens: 0,
+          outputTokens: 0,
+          usedUserOpenAIKey: true
+        });
+        expect(mockCountGptMessagesTokens).not.toHaveBeenCalled();
+        expect(mockSaveLLMRequestRecord).not.toHaveBeenCalled();
+      }
+    );
+
+    it('preserves accumulated round-0 output and token usage when continuation round is aborted', async () => {
+      const abortController = new AbortController();
+      let round = 0;
+      mockCompletion(async () => {
+        round += 1;
+        if (round === 1) {
+          return {
+            choices: [
+              { message: { role: 'assistant', content: 'Part 1 ' }, finish_reason: 'length' }
+            ],
+            usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 }
+          };
+        }
+        abortController.abort();
+        throw new Error('Request was aborted.');
+      });
+
+      const result = await callLLM(abortController.signal, { maxContinuations: 2 });
+
+      expect(result.finish_reason).toBe('close');
+      expect(result.answerText).toBe('Part 1 ');
+      expect(result.error).toBeUndefined();
+      expect(result.usage).toEqual({
+        inputTokens: 12,
+        outputTokens: 8,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        usedUserOpenAIKey: false
+      });
+    });
+
+    it('rethrows moderation block error when moderation already blocked concurrently with abort', async () => {
+      const abortController = new AbortController();
+      mockCheckOutputTextModeration.mockImplementationOnce(async () => {
+        abortController.abort();
+        return { isPass: false, blockErrorMessage: MODERATION_BLOCKED_ERROR_MESSAGE };
+      });
+      mockCompletion(async () => ({
+        choices: [
+          { message: { role: 'assistant', content: 'sensitive output' }, finish_reason: 'stop' }
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 }
+      }));
+
+      await expect(callLLM(abortController.signal)).rejects.toThrow(
+        MODERATION_BLOCKED_ERROR_MESSAGE
+      );
+    });
+
+    it('skips output moderation flush on user abort and keeps only approvedText', async () => {
+      const { parseLLMStreamResponse } = await vi.importActual<
+        typeof import('@fastgpt/service/core/ai/utils')
+      >('@fastgpt/service/core/ai/utils');
+      mockParseLLMStreamResponse.mockImplementationOnce(parseLLMStreamResponse);
+      const abortController = new AbortController();
+      const flushMock = vi.fn(async () => undefined);
+      const discardPendingMock = vi.fn();
+      const { createStreamModerationBuffer } =
+        await import('@fastgpt/service/core/plugin/moderation/output');
+      let approvedText = '';
+      vi.mocked(createStreamModerationBuffer).mockImplementationOnce(
+        async ({ onApprovedText }: any) =>
+          ({
+            enabled: true,
+            blocked: false,
+            get approvedText() {
+              return approvedText;
+            },
+            push: vi.fn(async (text: string) => {
+              if (text === 'approved-') {
+                approvedText += text;
+                onApprovedText(text);
+              } else {
+                // 模拟尾缓冲滞留并触发用户停止
+                abortController.abort();
+              }
+            }),
+            flush: flushMock,
+            discardPending: discardPendingMock
+          }) as any
+      );
+
+      const streamController = new AbortController();
+      async function* mockChunks() {
+        yield { choices: [{ delta: { content: 'approved-' }, finish_reason: null }] };
+        yield { choices: [{ delta: { content: 'unapproved-tail' }, finish_reason: null }] };
+        yield { choices: [{ delta: { content: 'never-seen' }, finish_reason: null }] };
+      }
+      mockCompletion(async () => Object.assign(mockChunks(), { controller: streamController }));
+
+      const streamed: string[] = [];
+      const result = await callLLM(abortController.signal, {
+        stream: true,
+        onStreaming: ({ text }: { text: string }) => streamed.push(text)
+      });
+
+      expect(flushMock).not.toHaveBeenCalled();
+      expect(discardPendingMock).toHaveBeenCalledTimes(1);
+      expect(streamController.signal.aborted).toBe(true);
+      expect(streamed).toEqual(['approved-']);
+      expect(result.answerText).toBe('approved-');
+      expect(result.finish_reason).toBe('close');
+      expect(result.error).toBeUndefined();
+    });
+
+    it('discards non-stream in-moderation output immediately when aborted', async () => {
+      const abortController = new AbortController();
+      mockCheckOutputTextModeration.mockImplementationOnce(async () => {
+        abortController.abort();
+        return { isPass: false, aborted: true, text: '' } as any;
+      });
+      mockCompletion(async () => ({
+        choices: [
+          {
+            message: { role: 'assistant', content: 'unapproved complete text' },
+            finish_reason: 'stop'
+          }
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 6, total_tokens: 16 }
+      }));
+
+      const result = await callLLM(abortController.signal);
+
+      expect(result.answerText).toBe('');
+      expect(result.finish_reason).toBe('close');
+      expect(result.error).toBeUndefined();
+    });
+
+    it('preserves emitted round-0 tool calls and omits rawUsage when stream aborts before usage chunk', async () => {
+      const { parseLLMStreamResponse } = await vi.importActual<
+        typeof import('@fastgpt/service/core/ai/utils')
+      >('@fastgpt/service/core/ai/utils');
+      mockParseLLMStreamResponse.mockImplementationOnce(parseLLMStreamResponse);
+      const abortController = new AbortController();
+      const mockStream = createMockStreamResponse([
+        {
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_abort_1',
+                    type: 'function',
+                    function: { name: 'search', arguments: '{"q":"hi"}' }
+                  }
+                ]
+              },
+              finish_reason: null
+            }
+          ]
+        }
+      ]);
+      mockCompletion(async () => mockStream);
+      mockCountGptMessagesTokens.mockImplementationOnce(async () => {
+        abortController.abort();
+        throw new Error('Request was aborted.');
+      });
+
+      const result = await callLLM(abortController.signal, { stream: true, tools: [searchTool] });
+
+      expect(result.finish_reason).toBe('close');
+      expect(result.error).toBeUndefined();
+      expect(result.rawUsage).toBeUndefined();
+      expect(result.toolCalls).toEqual([
+        {
+          id: 'call_abort_1',
+          type: 'function',
+          function: { name: 'search', arguments: '{"q":"hi"}' }
+        }
+      ]);
+    });
+
+    it('drops unmoderated tool calls and skips onToolCall when tool-params moderation aborts', async () => {
+      const abortController = new AbortController();
+      const onToolCall = vi.fn();
+      vi.mocked(checkToolParamsModeration).mockImplementationOnce(async () => {
+        abortController.abort();
+        return { isPass: false, aborted: true };
+      });
+      mockCompletion(async () => ({
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                {
+                  id: 'call_mod_abort_1',
+                  type: 'function',
+                  function: { name: 'search', arguments: '{"q":"secret"}' }
+                }
+              ]
+            },
+            finish_reason: 'tool_calls'
+          }
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+      }));
+
+      const result = await callLLM(abortController.signal, { onToolCall, tools: [searchTool] });
+
+      expect(result.finish_reason).toBe('close');
+      expect(result.toolCalls).toEqual([]);
+      expect(onToolCall).not.toHaveBeenCalled();
+    });
+
+    it('keeps generated media anchors in requestMessages while stripping them by origin from completeMessages', async () => {
+      const generatedAudioAnchor = buildMediaAttachmentAnchorPart('audio', 'sample-3s.mp3');
+      const generatedVideoAnchor = buildMediaAttachmentAnchorPart('video', 'demo.mp4');
+      const userLiteralAnchorText = {
+        type: 'text' as const,
+        text: '[Attached audio: user-literal.mp3] 原文提问'
+      };
+      const outboundMessages: ChatCompletionMessageParam[] = [
+        {
+          role: ChatCompletionRequestMessageRoleEnum.User,
+          content: [
+            generatedAudioAnchor,
+            {
+              type: 'input_audio',
+              input_audio: { data: 'https://cdn.example.com/sample-3s.mp3', format: 'mp3' }
+            },
+            generatedVideoAnchor,
+            {
+              type: 'video_url',
+              video_url: { url: 'https://cdn.example.com/demo.mp4' }
+            },
+            userLiteralAnchorText
+          ]
+        }
+      ];
+      mockLoadRequestMessages.mockResolvedValueOnce(outboundMessages);
+      const createSpy = vi.fn(async (_request: { messages?: ChatCompletionMessageParam[] }) => ({
+        choices: [
+          {
+            message: { role: 'assistant', content: 'done' },
+            finish_reason: 'stop'
+          }
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+      }));
+      mockCompletion(createSpy);
+
+      const result = await createLLMResponse({
+        teamId: 'team-1',
+        saveLLMResponseRecord: false,
+        body: {
+          model: createMockModelData(),
+          stream: false,
+          messages: outboundMessages
+        }
+      });
+
+      // 供应商请求与 requestMessages 完整保留生成锚点
+      expect(createSpy.mock.calls[0]?.[0]?.messages).toEqual(outboundMessages);
+      expect(result.requestMessages).toEqual(outboundMessages);
+
+      // 可复用 completeMessages 按来源仅剥离生成锚点，保留用户同前缀原文
+      expect(result.completeMessages).toEqual([
+        {
+          role: ChatCompletionRequestMessageRoleEnum.User,
+          content: [
+            {
+              type: 'input_audio',
+              input_audio: { data: 'https://cdn.example.com/sample-3s.mp3', format: 'mp3' }
+            },
+            {
+              type: 'video_url',
+              video_url: { url: 'https://cdn.example.com/demo.mp4' }
+            },
+            userLiteralAnchorText
+          ]
+        },
+        {
+          role: ChatCompletionRequestMessageRoleEnum.Assistant,
+          content: 'done'
+        }
+      ]);
+    });
+
+    it('preserves anchor origin across real promptToolCallMessageRewrite in prompt tool mode', async () => {
+      const { promptToolCallMessageRewrite: actualPromptToolCallMessageRewrite } =
+        await vi.importActual<typeof import('@fastgpt/service/core/ai/llm/promptCall')>(
+          '@fastgpt/service/core/ai/llm/promptCall'
+        );
+      vi.mocked(promptToolCallMessageRewrite).mockImplementationOnce(
+        actualPromptToolCallMessageRewrite
+      );
+
+      const generatedAudioAnchor = buildMediaAttachmentAnchorPart('audio', 'sample-3s.mp3');
+      const generatedVideoAnchor = buildMediaAttachmentAnchorPart('video', 'demo.mp4');
+      const userLiteralAnchorText = {
+        type: 'text' as const,
+        text: '[Attached audio: user-literal.mp3] 原文提问'
+      };
+      const originalSystemContent = [{ type: 'text' as const, text: 'system prompt' }];
+      const outboundMessages: ChatCompletionMessageParam[] = [
+        {
+          role: ChatCompletionRequestMessageRoleEnum.System,
+          content: originalSystemContent
+        },
+        {
+          role: ChatCompletionRequestMessageRoleEnum.User,
+          content: [
+            generatedAudioAnchor,
+            {
+              type: 'input_audio',
+              input_audio: { data: 'https://cdn.example.com/sample-3s.mp3', format: 'mp3' }
+            },
+            generatedVideoAnchor,
+            {
+              type: 'video_url',
+              video_url: { url: 'https://cdn.example.com/demo.mp4' }
+            },
+            userLiteralAnchorText
+          ]
+        }
+      ];
+      mockLoadRequestMessages.mockResolvedValueOnce(outboundMessages);
+      const createSpy = vi.fn(async (_request: { messages?: ChatCompletionMessageParam[] }) => ({
+        choices: [
+          {
+            message: { role: 'assistant', content: '0: done' },
+            finish_reason: 'stop'
+          }
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+      }));
+      mockCompletion(createSpy);
+
+      const result = await createLLMResponse({
+        teamId: 'team-1',
+        saveLLMResponseRecord: false,
+        body: {
+          model: createMockModelData(),
+          stream: false,
+          toolCallMode: 'prompt',
+          tools: [searchTool],
+          messages: outboundMessages
+        }
+      });
+
+      // 不原地修改传入的 system content 数组
+      expect(originalSystemContent).toHaveLength(1);
+
+      // 供应商请求与 requestMessages 完整保留生成锚点
+      const sentUserMessage = createSpy.mock.calls[0]?.[0]?.messages?.find(
+        (msg) => msg.role === ChatCompletionRequestMessageRoleEnum.User
+      );
+      expect(sentUserMessage?.content).toEqual(outboundMessages[1].content);
+      expect(result.requestMessages[1]?.content).toEqual(outboundMessages[1].content);
+
+      // 经过真实 prompt 改写后，completeMessages 仍按来源剥离自动生成锚点，并保留用户同前缀原文
+      const historyUserMessage = result.completeMessages.find(
+        (msg) => msg.role === ChatCompletionRequestMessageRoleEnum.User
+      );
+      expect(historyUserMessage?.content).toEqual([
+        {
+          type: 'input_audio',
+          input_audio: { data: 'https://cdn.example.com/sample-3s.mp3', format: 'mp3' }
+        },
+        {
+          type: 'video_url',
+          video_url: { url: 'https://cdn.example.com/demo.mp4' }
+        },
+        userLiteralAnchorText
+      ]);
     });
   });
 });

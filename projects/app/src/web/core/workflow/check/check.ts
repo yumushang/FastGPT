@@ -4,29 +4,29 @@ import {
   WorkflowDiagnosticCodeEnum
 } from '@fastgpt/global/core/workflow/diagnostic/constants';
 import type { WorkflowModelCheckData } from '@fastgpt/global/core/workflow/model/type';
-import type {
-  WorkflowCheckNodeIssueMap,
-  FlowNodeItemType,
-  WorkflowCheckIssue
-} from '@fastgpt/global/core/workflow/type/node';
+import type { FlowNodeItemType, WorkflowCheckIssue } from '@fastgpt/global/core/workflow/type/node';
 import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
-import { moduleTemplatesFlat } from '@fastgpt/global/core/workflow/template/constants';
-import { validateWorkflow } from '@fastgpt/workflow-core/validation';
-import { resolveWorkflowReferenceDocument } from '@fastgpt/workflow-core/reference/validation';
 import { checkWorkflowModels } from '@fastgpt/workflow-core/validation/model';
-import { collectWorkflowBindings } from '@fastgpt/workflow-core/binding/service';
-import type { WorkflowBindingRequirement } from '@fastgpt/workflow-core/binding/type';
 import type { WorkflowDiagnostic } from '@fastgpt/workflow-core/domain/diagnostic';
-import type { Edge, Node } from 'reactflow';
+import type { Edge, Node } from '@xyflow/react';
 import type { TFunction } from 'next-i18next';
-import { createWorkflowCheckDocument } from './document';
+import { moduleTemplatesFlat } from '@fastgpt/global/core/workflow/template/constants';
+import {
+  createWorkflowCheckDocument,
+  validateWorkflowSnapshot
+} from '@fastgpt/workflow-core/validation/document';
 import { formatWorkflowDiagnostic } from './diagnostic';
-import { checkWorkflowNodeResourceRules, type WorkflowSandboxCheckData } from './resource';
+import {
+  checkWorkflowNodeResourceRules,
+  type WorkflowSandboxCheckData
+} from '@fastgpt/workflow-core/validation/resource';
 import { formatWorkflowRuleIssue } from './message';
+
+type WorkflowCheckNodeIssueMap = Record<string, WorkflowCheckIssue[]>;
 
 type WorkflowCheckInput = {
   nodes: Node<FlowNodeItemType, string | undefined>[];
-  edges: Edge[];
+  edges: Edge[] | Parameters<typeof validateWorkflowSnapshot>[0]['edges'];
   modelData?: WorkflowModelCheckData;
   sandbox?: WorkflowSandboxCheckData;
   resourceNodes?: Pick<FlowNodeItemType, 'nodeId' | 'inputs'>[];
@@ -34,13 +34,14 @@ type WorkflowCheckInput = {
   checkAgentResources?: boolean;
   nodeId?: string;
   t?: TFunction;
+  appType?: string;
   chatConfig?: AppChatConfigType;
 };
 
 /**
  * 所有 Web 场景共用一次 Core 扫描；Web 只补资源状态和展示，不维护另一套输入、模型或图规则。
  * 无节点归属的诊断单独保留，避免“已阻断但没有具体提示”；原始诊断原样返回供调用方排查。
- * 客户端把失效引用视为未引用，输入、模型和资源检查共用有效值快照，不改写画布。
+ * 显式引用必须有效，即使该字段可选。保留原值以便定位和修正。
  */
 const checkWorkflow = ({
   nodes,
@@ -51,21 +52,14 @@ const checkWorkflow = ({
   checkAgentResources,
   nodeId,
   t,
+  appType,
   chatConfig
 }: WorkflowCheckInput) => {
-  const projected = createWorkflowCheckDocument({ nodes, edges, chatConfig });
-  const document = resolveWorkflowReferenceDocument({
-    document: projected.document,
-    invalidReferencePolicy: 'asEmpty'
-  });
-  const diagnostics = [
-    ...projected.diagnostics,
-    // 快照已按 asEmpty 收敛；Core 直接校验有效值，不再次清理引用。
-    ...validateWorkflow(document, {
-      invalidReferencePolicy: 'error',
-      modelCheck: { modelData, templates: moduleTemplatesFlat }
-    })
-  ];
+  // 画布调试也走该入口。正式发布时 Session 还会检查最终序列化的调试工具。
+  const { document, diagnostics } = validateWorkflowSnapshot(
+    { nodes, edges, chatConfig, appType },
+    { modelData, allowDebugTools: true }
+  );
   const nodeMap = new Map(nodes.map(({ data }) => [data.nodeId, data]));
   const resourceInputs = new Map(resourceNodes?.map((node) => [node.nodeId, node.inputs]));
   const issueEntries = new Map<string, { issue: WorkflowCheckIssue; order: number }[]>();
@@ -117,12 +111,6 @@ const checkWorkflow = ({
     }
   }
 
-  const bindingsByNode = new Map<string, WorkflowBindingRequirement[]>();
-  for (const binding of collectWorkflowBindings(document)) {
-    const bindings = bindingsByNode.get(binding.nodeId) ?? [];
-    bindings.push(binding);
-    bindingsByNode.set(binding.nodeId, bindings);
-  }
   for (const [index, { data }] of nodes.entries()) {
     if (nodeId && nodeId !== data.nodeId) continue;
     const entries = issueEntries.get(data.nodeId) ?? [];
@@ -144,8 +132,8 @@ const checkWorkflow = ({
             );
           })
         },
-        bindings: bindingsByNode.get(data.nodeId) ?? [],
         sandbox,
+        autoRerankStatus: modelData?.autoRerankStatus,
         checkAgentResources
       }).map((issue) => ({
         issue: formatWorkflowRuleIssue({ issue, node: data, t }),
@@ -228,25 +216,31 @@ export const checkWorkflowBeforeRunOrPublish = (input: WorkflowCheckInput) => {
     ...result.workflowIssues
   ];
   const errors = allIssues.filter((issue) => issue.level === 'error');
+  const errorIssueMessages = errors.map((issue) => {
+    const errorMessage = issue.message ?? issue.code;
+    const message =
+      !issue.nodeName || (input.t && issue.code === WorkflowCheckIssueCodeEnum.modelUnavailable)
+        ? errorMessage
+        : `「${issue.nodeName}」${errorMessage}`;
+    return { issue, message };
+  });
+  const uniqueErrorMessages = [
+    ...new Map(errorIssueMessages.map((item) => [item.message, item])).values()
+  ].map((item) => item.message);
+
   return {
     ...result,
     hasError: errors.length > 0,
+    hasUpcomingModelDeprecation: allIssues.some(
+      ({ code }) => code === WorkflowCheckIssueCodeEnum.modelUpcomingDeprecation
+    ),
     firstErrorNodeId,
     firstErrorIssue: firstErrorNodeId
       ? result.issueMap[firstErrorNodeId].find((issue) => issue.level === 'error')
       : errors[0],
     errorNodeIds,
+    errorIssueMessages,
     // 节点错误统一携带节点名；汇总去重后最多展示 3 条，节点诊断仍完整保留。
-    errorMessages: [
-      ...new Set(
-        errors.map((issue) => {
-          if (!issue.nodeName) return issue.message;
-          // 模型不可用的翻译文案已包含节点名，避免重复拼接。
-          if (input.t && issue.code === WorkflowCheckIssueCodeEnum.modelUnavailable)
-            return issue.message;
-          return `「${issue.nodeName}」${issue.message}`;
-        })
-      )
-    ].slice(0, 3)
+    errorMessages: uniqueErrorMessages.slice(0, 3)
   };
 };

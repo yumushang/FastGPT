@@ -3,8 +3,9 @@ import type { OpenAPIPath } from '../../../type';
 import { DevApiTagsMap } from '../../../tag';
 import {
   SystemInstanceConfigDomainKeySchema,
-  SystemInstanceConfigUpdatedBySchema
+  SystemInstanceConfigUpdatedByReadSchema
 } from '../../../../common/system/config/schema';
+import { StorageVendorCapabilitiesSchema } from '../../../../common/system/config/schemas/storage';
 
 /* ============================================================================
  * API: 获取指定 Domain 的配置与生效快照
@@ -43,9 +44,13 @@ export const GetDomainConfigResponseSchema = z.object({
     description: '最后更新时间',
     example: '2026-01-01T00:00:00.000Z'
   }),
-  updatedBy: SystemInstanceConfigUpdatedBySchema.optional().meta({
+  updatedBy: SystemInstanceConfigUpdatedByReadSchema.optional().meta({
     description: '最后修改人信息',
     example: { actor: 'admin', userId: 'user_123', username: 'admin' }
+  }),
+  storageCapabilities: StorageVendorCapabilitiesSchema.optional().meta({
+    description: '仅 domain=storage 时返回：根据环境变量推导的存储提供商与端点能力',
+    example: { vendor: 'minio', supportsExternalEndpoint: true, supportsCdnEndpoint: true }
   })
 });
 export type GetDomainConfigResponse = z.infer<typeof GetDomainConfigResponseSchema>;

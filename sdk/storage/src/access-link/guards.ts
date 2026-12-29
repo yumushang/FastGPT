@@ -1,8 +1,4 @@
-import {
-  S3_MULTIPART_MAX_PART_COUNT,
-  S3_SIGNED_DOWNLOAD_ALIAS_PATTERN,
-  S3_UPLOAD_TOKEN_PATTERN
-} from './constants';
+import { S3_MULTIPART_MAX_PART_COUNT, S3_UPLOAD_TOKEN_PATTERN } from './constants';
 import { S3AccessLinkErrCode, S3AccessLinkError, type S3AccessLinkErrorCode } from './errors';
 import type {
   CreateS3DownloadAccessUrlParams,
@@ -199,6 +195,9 @@ const assertUploadPolicy = (value: unknown, code: S3AccessLinkErrorCode): S3Uplo
     ...(value.allowMissingExtension !== undefined
       ? { allowMissingExtension: value.allowMissingExtension === true }
       : {}),
+    ...(value.allowAnyFileType !== undefined
+      ? { allowAnyFileType: value.allowAnyFileType === true }
+      : {}),
     ...(value.textFallbackExtension !== undefined
       ? { textFallbackExtension: assertNonEmptyString(value.textFallbackExtension, code) }
       : {})
@@ -237,10 +236,23 @@ export const assertCreateDownloadParams = (
 ): CreateS3DownloadAccessUrlParams => {
   if (!isRecord(params)) throw new S3AccessLinkError(S3AccessLinkErrCode.invalidSignedAlias);
 
+  const expiredTime =
+    params.expiredTime !== undefined
+      ? assertDate(params.expiredTime, S3AccessLinkErrCode.invalidSignedAlias)
+      : undefined;
+  const ttlMs =
+    params.ttlMs !== undefined
+      ? assertPositiveNumber(params.ttlMs, S3AccessLinkErrCode.invalidSignedAlias)
+      : undefined;
+  if (expiredTime === undefined && ttlMs === undefined) {
+    throw new S3AccessLinkError(S3AccessLinkErrCode.invalidSignedAlias);
+  }
+
   return {
     bucketName: assertNonEmptyString(params.bucketName, S3AccessLinkErrCode.invalidSignedAlias),
     objectKey: assertNonEmptyString(params.objectKey, S3AccessLinkErrCode.invalidSignedAlias),
-    expiredTime: assertDate(params.expiredTime, S3AccessLinkErrCode.invalidSignedAlias),
+    ...(expiredTime !== undefined ? { expiredTime } : {}),
+    ...(ttlMs !== undefined ? { ttlMs } : {}),
     ...(params.filename !== undefined
       ? { filename: assertNonEmptyString(params.filename, S3AccessLinkErrCode.invalidSignedAlias) }
       : {}),
@@ -251,14 +263,16 @@ export const assertCreateDownloadParams = (
             S3AccessLinkErrCode.invalidSignedAlias
           )
         }
+      : {}),
+    ...(params.fallbackExtension !== undefined
+      ? {
+          fallbackExtension: assertNonEmptyString(
+            params.fallbackExtension,
+            S3AccessLinkErrCode.invalidSignedAlias
+          )
+        }
       : {})
   };
-};
-
-export const assertSignedAliasFormat = (value: string) => {
-  if (!S3_SIGNED_DOWNLOAD_ALIAS_PATTERN.test(value)) {
-    throw new S3AccessLinkError(S3AccessLinkErrCode.invalidSignedAlias);
-  }
 };
 
 export const assertDownloadPayload = (
@@ -339,7 +353,8 @@ export const assertUploadTokenFormat = (token: string) => {
 export const assertUploadPayload = (payload: S3ProxyUploadPayload): S3ProxyUploadPayload => {
   if (!isRecord(payload)) throw new S3AccessLinkError(S3AccessLinkErrCode.uploadSessionNotFound);
 
-  const maxSize = assertPositiveInteger(payload.maxSize, S3AccessLinkErrCode.uploadSessionNotFound);
+  // 读路径（verifyUploadToken）需兼容历史持久化会话中的浮点 maxSize，创建路径仍由 assertCreateUploadParams 强约束安全整数。
+  const maxSize = assertPositiveNumber(payload.maxSize, S3AccessLinkErrCode.uploadSessionNotFound);
   const multipart =
     payload.multipart === undefined
       ? undefined

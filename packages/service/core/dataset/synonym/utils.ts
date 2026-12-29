@@ -4,6 +4,7 @@ import {
   type DatasetSynonymMappingMetadataType,
   type NormalizedSynonymMappingType
 } from '@fastgpt/global/core/dataset/synonym';
+import { XLSX_MAX_COLUMNS } from '@fastgpt/global/common/file/xlsx/workbook';
 import { createHash } from 'node:crypto';
 import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
@@ -48,6 +49,8 @@ export type DatasetSynonymMatcher = {
   ): {
     transformedText: string;
     usedMappings: DatasetSynonymMappingMetadataType[];
+    /** 以标准词形式命中的词条（no-op 端子）：normalizedStandardizedTerm → standardizedTerm。 */
+    matchedStandardTerms?: [string, string][];
   };
 };
 
@@ -109,7 +112,7 @@ const parseCsvRows = (buffer: Buffer): unknown[][] => {
       throw new DatasetSynonymValidationError('CSV 文件必须使用 UTF-8 编码', 'invalid_file');
     }
   })();
-  const result = Papa.parse<unknown[]>(text.replace(/^\uFEFF/, ''), {
+  const result = Papa.parse<unknown[]>(text.replace(/^﻿/, ''), {
     delimiter: ',',
     skipEmptyLines: false
   });
@@ -362,10 +365,34 @@ export const serializeSynonymMappingsToCsv = (
   const maxSynonymCount = Math.max(1, ...mappings.map((mapping) => mapping.synonymTerms.length));
   const header = ['标准术语', ...Array.from({ length: maxSynonymCount }, () => '同义词')];
   const rows = mappings.map((mapping) => [mapping.standardizedTerm, ...mapping.synonymTerms]);
-  return `\uFEFF${[header, ...rows]
+  return `﻿${[header, ...rows]
     .map((row) => row.map((cell) => escapeCsvCell(cell)).join(','))
     .join('\r\n')}\r\n`;
 };
+
+/** 同一标准词的别名超过 XLSX 列上限时拆行，回导会按标准词合并。 */
+export function* getSynonymExportRows(
+  mappings: Array<Pick<NormalizedSynonymMappingType, 'standardizedTerm' | 'synonymTerms'>>
+) {
+  const maxSynonymsPerRow = XLSX_MAX_COLUMNS - 1;
+  const maxSynonymCount = mappings.reduce(
+    (count, mapping) => Math.max(count, Math.min(mapping.synonymTerms.length, maxSynonymsPerRow)),
+    1
+  );
+  yield ['标准术语', ...Array.from({ length: maxSynonymCount }, () => '同义词')];
+  for (const mapping of mappings) {
+    for (
+      let offset = 0;
+      offset < Math.max(1, mapping.synonymTerms.length);
+      offset += maxSynonymsPerRow
+    ) {
+      yield [
+        mapping.standardizedTerm,
+        ...mapping.synonymTerms.slice(offset, offset + maxSynonymsPerRow)
+      ];
+    }
+  }
+}
 
 /** 解析并规范化 CSV、XLS 或 XLSX 同义词文件。 */
 export const parseSynonymFile = (params: {
@@ -467,6 +494,7 @@ export const buildSynonymMatcher = (
       const normalizedCharacters = characters.map(normalizeMatchCharacter);
       const output: string[] = [];
       const usedMappings = new Map<string, DatasetSynonymMappingMetadataType>();
+      const matchedStandardTerms = new Map<string, string>();
 
       for (let start = 0; start < characters.length; ) {
         let current = root;
@@ -506,6 +534,12 @@ export const buildSynonymMatcher = (
 
         if (!matched.terminal.isSynonym) {
           output.push(matched.matchedTerm);
+          // 标准词命中（no-op terminal）也记录下来：问题侧反向匹配需要知道
+          // 分块正文以标准词形式命中了哪些词条（含最长匹配语义）。
+          matchedStandardTerms.set(
+            matched.terminal.mapping.normalizedStandardizedTerm,
+            matched.terminal.mapping.standardizedTerm
+          );
         } else {
           const { mapping } = matched.terminal;
           output.push(mapping.standardizedTerm);
@@ -526,7 +560,10 @@ export const buildSynonymMatcher = (
 
       return {
         transformedText: output.join(''),
-        usedMappings: [...usedMappings.values()]
+        usedMappings: [...usedMappings.values()],
+        // 标准词命中（no-op 端子）：normalizedStandardizedTerm → standardizedTerm。
+        // 供问题侧反向匹配判断「分块正文是否以标准词形式命中某词条」。
+        matchedStandardTerms: [...matchedStandardTerms.entries()]
       };
     }
   };

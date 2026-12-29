@@ -5,18 +5,6 @@ export type AsyncCache = {
 };
 
 export enum SystemCacheKeyEnum {
-  modelPermission = 'modelPermission'
+  appTemplates = 'appTemplates',
+  aiModelCatalog = 'aiModelCatalog'
 }
-
-export type SystemCacheDataType = {
-  [SystemCacheKeyEnum.modelPermission]: null;
-};
-
-export type SystemCacheType = {
-  [K in SystemCacheKeyEnum]: {
-    versionKey: string;
-    data: SystemCacheDataType[K];
-    refreshFunc: () => Promise<SystemCacheDataType[K]>;
-    devRefresh?: boolean;
-  };
-};

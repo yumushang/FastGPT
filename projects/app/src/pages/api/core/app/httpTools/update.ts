@@ -1,4 +1,6 @@
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
+import { AppVersionRepoToken } from '@fastgpt/dal/db/repos/appVersion/repo';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import { getHTTPToolSetRuntimeNode } from '@fastgpt/global/core/app/tool/httpTool/utils';
 import { NextAPI } from '@/service/middleware/entry';
 import type { ApiRequestProps } from '@fastgpt/next/type';
@@ -27,7 +29,12 @@ async function handler(
     bodySchema: UpdateHttpToolsBodySchema
   }).body;
 
-  const { app, teamId } = await authApp({ req, authToken: true, appId, per: ManagePermissionVal });
+  const { app, teamId, tmbId } = await authApp({
+    req,
+    authToken: true,
+    appId,
+    per: ManagePermissionVal
+  });
 
   const formatedHeaderAuth = storeSecretValue(headerSecret);
 
@@ -46,16 +53,19 @@ async function handler(
     customHeaders
   });
   const storageNodes = encodeHttpToolSetNodesForStorage([toolSetRuntimeNode]);
-  await beforeUpdateAppFormat({ nodes: [toolSetRuntimeNode], teamId });
+  await beforeUpdateAppFormat({ nodes: [toolSetRuntimeNode], teamId, tmbId });
 
-  await mongoSessionRun(async (session) => {
-    await updateAppPublishedVersion({
-      appId,
-      nodes: storageNodes,
-      resources: [],
-      session
-    });
-  });
+  await runInTransaction(
+    async (tx) => {
+      await updateAppPublishedVersion({
+        appId,
+        nodes: storageNodes,
+        resources: [],
+        tx
+      });
+    },
+    { repos: [AppRepoToken, AppVersionRepoToken] }
+  );
   updateParentFoldersUpdateTime({
     parentId: app.parentId
   });

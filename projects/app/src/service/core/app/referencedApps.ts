@@ -1,6 +1,7 @@
 import type {
+  AppEntityType,
   AppResourceType,
-  AppSchemaType,
+  AppTypeRead,
   ReferencedAppsResponse
 } from '@fastgpt/global/core/app/type';
 import { ReferencedAppsResponseSchema } from '@fastgpt/global/core/app/type';
@@ -8,16 +9,22 @@ import {
   PerResourceTypeEnum,
   ReadPermissionVal
 } from '@fastgpt/global/support/permission/constant';
-import { findResourceKeysByCollaboratorsPermission } from '@fastgpt/service/support/permission/resourcePermissionService';
+import { resourcePermissionService } from '@fastgpt/service/support/permission/resourcePermissionService';
 import { getGroupsByTmbId } from '@fastgpt/service/support/permission/memberGroup/controllers';
 import { getOrgIdSetWithParentByTmbId } from '@fastgpt/service/support/permission/org/controllers';
 import { addSourceMember } from '@fastgpt/service/support/user/utils';
-import { findTeamAppsByPublishedResource } from '@fastgpt/service/core/app/resourceLookup';
+import {
+  findPublishedAppVersionNames,
+  findTeamAppsByPublishedResource
+} from '@fastgpt/service/core/app/resourceLookup';
 
 type PublishedApp = Pick<
-  AppSchemaType,
-  '_id' | 'avatar' | 'type' | 'name' | 'intro' | 'tmbId' | 'updateTime'
->;
+  AppEntityType,
+  '_id' | 'avatar' | 'name' | 'intro' | 'tmbId' | 'updateTime' | 'publishedVersionId'
+> & {
+  type: AppTypeRead;
+};
+type ReferencedAppPagination = { offset: number; pageSize: number };
 
 export type ListReadableReferencedAppsParams = {
   teamId: string;
@@ -25,6 +32,7 @@ export type ListReadableReferencedAppsParams = {
   isTeamOwner: boolean;
   resourceType: AppResourceType;
   resourceIds: string | string[];
+  pagination?: ReferencedAppPagination;
 };
 
 /**
@@ -35,12 +43,14 @@ export const formatReadableReferencedApps = async ({
   apps,
   teamId,
   tmbId,
-  isTeamOwner
+  isTeamOwner,
+  pagination
 }: {
   apps: PublishedApp[];
   teamId: string;
   tmbId: string;
   isTeamOwner: boolean;
+  pagination?: ReferencedAppPagination;
 }): Promise<ReferencedAppsResponse> => {
   const readableAppIds = await (async () => {
     if (isTeamOwner) return;
@@ -51,7 +61,7 @@ export const formatReadableReferencedApps = async ({
     ]);
 
     return new Set(
-      await findResourceKeysByCollaboratorsPermission({
+      await resourcePermissionService.findResourceKeysByCollaboratorsPermission({
         resourceType: PerResourceTypeEnum.app,
         teamId,
         tmbId,
@@ -64,31 +74,43 @@ export const formatReadableReferencedApps = async ({
     );
   })();
 
-  const readableApps = apps.filter(
-    (app) =>
-      isTeamOwner || String(app.tmbId) === String(tmbId) || readableAppIds?.has(String(app._id))
-  );
-  const hiddenApps = apps.filter((app) => !readableApps.includes(app));
-  // 按更新时间倒序保留最新 100 条，避免 Popover 一次加载过多数据。
-  const formattedApps = readableApps.slice(0, 100).map((app) => ({
+  const readableApps: PublishedApp[] = [];
+  const hiddenOwners: { tmbId: string }[] = [];
+  for (const app of apps) {
+    if (
+      isTeamOwner ||
+      String(app.tmbId) === String(tmbId) ||
+      readableAppIds?.has(String(app._id))
+    ) {
+      readableApps.push(app);
+    } else if (!pagination) {
+      hiddenOwners.push({ tmbId: String(app.tmbId) });
+    }
+  }
+  const { offset, pageSize } = pagination ?? { offset: 0, pageSize: 100 };
+  const visibleApps = readableApps.slice(offset, offset + pageSize);
+  const publishedVersionNames = await findPublishedAppVersionNames(visibleApps);
+  const formattedApps = visibleApps.map((app) => ({
     _id: String(app._id),
     name: app.name,
-    avatar: app.avatar ?? '',
+    avatar: app.avatar ?? undefined,
     intro: app.intro ?? '',
     tmbId: String(app.tmbId),
     type: app.type,
-    updateTime: app.updateTime
+    updateTime: app.updateTime ?? new Date(0),
+    publishedVersionName: publishedVersionNames.get(String(app._id))
   }));
 
   const [list, hiddenAppsWithSourceMember] = await Promise.all([
     addSourceMember({ list: formattedApps }),
-    addSourceMember({ list: hiddenApps.map((app) => ({ tmbId: String(app.tmbId) })) })
+    addSourceMember({ list: hiddenOwners })
   ]);
 
   return {
     list,
+    ...(pagination && { total: readableApps.length }),
     hiddenApps: hiddenAppsWithSourceMember.map(({ sourceMember }) => ({ sourceMember })),
-    hiddenCount: hiddenApps.length
+    hiddenCount: apps.length - readableApps.length
   };
 };
 
@@ -100,16 +122,21 @@ export const listReadableReferencedApps = async ({
   tmbId,
   isTeamOwner,
   resourceType,
-  resourceIds
+  resourceIds,
+  pagination
 }: ListReadableReferencedAppsParams): Promise<ReferencedAppsResponse> => {
   const { apps } = await findTeamAppsByPublishedResource({
     teamId,
     type: resourceType,
     ids: resourceIds
   });
-  apps.sort((a, b) => +new Date(b.updateTime) - +new Date(a.updateTime));
+  apps.sort(
+    (a, b) =>
+      +(b.updateTime ? new Date(b.updateTime) : 0) - +(a.updateTime ? new Date(a.updateTime) : 0) ||
+      String(b._id).localeCompare(String(a._id))
+  );
 
   return ReferencedAppsResponseSchema.parse(
-    await formatReadableReferencedApps({ apps, teamId, tmbId, isTeamOwner })
+    await formatReadableReferencedApps({ apps, teamId, tmbId, isTeamOwner, pagination })
   );
 };

@@ -1,5 +1,3 @@
-import { AgentAskInteractiveSchema } from '@fastgpt/global/core/ai/agent/type';
-import { parseAgentAskArguments } from '@fastgpt/global/core/ai/agent/utils';
 import { runFastAgentMainLoop } from './loop';
 import type {
   AgentLoopInput,
@@ -14,6 +12,7 @@ import { createSetPlanAgentTool, createUpdatePlanAgentTool } from '../../domain/
 import { createReadFilesTool } from '../../domain/systemTool/readFile';
 import { createAgentLoopSandboxTools } from '../../domain/systemTool/sandbox';
 import { createDatasetSearchTool } from '../../domain/systemTool/datasetSearch';
+import { createReadToolOutputTool } from '../../domain/systemTool/toolOutput';
 import { AgentUsageModuleName } from '../../domain/usage';
 
 /**
@@ -23,11 +22,15 @@ import { AgentUsageModuleName } from '../../domain/usage';
 const buildFastAgentResultUsages = ({
   inputTokens,
   outputTokens,
+  cacheReadTokens,
+  cacheCreationTokens,
   llmTotalPoints,
   modelId
 }: {
   inputTokens?: number;
   outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
   llmTotalPoints?: number;
   modelId?: string;
 }): AgentLoopUsage[] => {
@@ -41,6 +44,8 @@ const buildFastAgentResultUsages = ({
       modelId,
       inputTokens: inputTokens ?? 0,
       outputTokens: outputTokens ?? 0,
+      cacheReadTokens: cacheReadTokens ?? 0,
+      cacheCreationTokens: cacheCreationTokens ?? 0,
       totalPoints: llmTotalPoints ?? 0
     }
   ];
@@ -57,6 +62,12 @@ export const runFastAgentLoop = async <TChildrenResponse = unknown>({
   input: AgentLoopInput<TChildrenResponse>;
   runtime: AgentLoopRuntime<TChildrenResponse>;
 }): Promise<AgentLoopResult<TChildrenResponse>> => {
+  const hasSpillableTools =
+    runtime.toolCatalog.runtimeTools.length > 0 ||
+    Boolean(runtime.systemTools?.readFile?.enabled) ||
+    Boolean(runtime.systemTools?.datasetSearch?.enabled) ||
+    Boolean(runtime.systemTools?.sandbox?.enabled);
+
   const fastAgentRuntime: FastAgentInternalRuntime<TChildrenResponse> = {
     teamId: runtime.teamId,
     model: runtime.llmParams.model,
@@ -76,10 +87,16 @@ export const runFastAgentLoop = async <TChildrenResponse = unknown>({
     fileContext: runtime.fileContext,
     lang: runtime.lang,
     maxRunAgentTimes: runtime.maxRunAgentTimes,
+    consumeStep: runtime.consumeStep,
     completionPolicy: runtime.completionPolicy,
     getCheckpointContext: runtime.getCheckpointContext,
     batchToolSize: runtime.toolCatalog.batchToolSize,
     checkIsStopping: runtime.checkIsStopping,
+    stopSignal: runtime.stopSignal,
+    leafStopGraceMs: runtime.leafStopGraceMs,
+    enterChildScheduler: runtime.enterChildScheduler,
+    runInToolSchedulerScope: runtime.runInToolSchedulerScope,
+    runWithLeafConcurrency: runtime.runWithLeafConcurrency,
     systemTools: runtime.systemTools,
     toolCatalog: {
       runtimeTools: runtime.toolCatalog.runtimeTools,
@@ -102,6 +119,9 @@ export const runFastAgentLoop = async <TChildrenResponse = unknown>({
         : {}),
       ...(runtime.systemTools?.datasetSearch?.enabled
         ? { datasetSearchTool: createDatasetSearchTool() }
+        : {}),
+      ...(runtime.systemTools?.toolOutputSpill?.enabled && hasSpillableTools
+        ? { readToolOutputTool: createReadToolOutputTool() }
         : {})
     },
     executeTool: runtime.executeTool,
@@ -112,6 +132,10 @@ export const runFastAgentLoop = async <TChildrenResponse = unknown>({
     executeReadFileTool: runtime.systemTools?.readFile?.execute,
     executeDatasetSearchTool: runtime.systemTools?.datasetSearch?.execute,
     datasetSearchCurrentInputFiles: runtime.systemTools?.datasetSearch?.currentInputFiles,
+    toolOutputSpillStore: runtime.systemTools?.toolOutputSpill?.enabled
+      ? runtime.systemTools.toolOutputSpill.store
+      : undefined,
+    getToolVisibility: runtime.getToolVisibility,
     usagePush: runtime.usagePush,
     emitEvent: runtime.emitEvent
   };
@@ -122,40 +146,23 @@ export const runFastAgentLoop = async <TChildrenResponse = unknown>({
       messages: input.messages,
       systemPrompt: input.systemPrompt,
       activePlan: input.activePlan,
-      userAnswer: input.userAnswer,
       childrenInteractiveParams: input.childrenInteractiveParams
     }
   });
 
-  const askPause = AgentAskInteractiveSchema.safeParse(result.pause?.interactive);
-  const ask = askPause.success ? parseAgentAskArguments(askPause.data.params.arguments) : undefined;
-
-  if (input.userAnswer !== undefined) {
-    runtime.emitEvent?.({
-      type: 'ask_resume',
-      answer: input.userAnswer
-    });
-  }
-
-  if (ask) {
-    runtime.emitEvent?.({
-      type: 'ask',
-      ask,
-      providerState: undefined
-    });
-  }
-
   const commonResult = {
     activePlan: result.activePlan,
-    providerState: undefined,
     completeMessages: result.completeMessages,
     assistantMessages: result.assistantMessages,
     requestIds: result.requestIds,
     contextCheckpoint: result.contextCheckpoint,
+    contextCheckpointTail: result.contextCheckpointTail,
     finishReason: result.finishReason ?? 'stop',
     usages: buildFastAgentResultUsages({
       inputTokens: result.inputTokens,
       outputTokens: result.outputTokens,
+      cacheReadTokens: result.cacheReadTokens,
+      cacheCreationTokens: result.cacheCreationTokens,
       llmTotalPoints: result.llmTotalPoints,
       modelId: fastAgentRuntime.model.modelId
     })

@@ -10,7 +10,7 @@
   "department_invalid": "Selected departments are no longer available. Filters have been updated.",
   "group_invalid": "Selected groups are no longer available. Filters have been updated.",
   "permission_changed": "Your permissions have changed. The usage scope has been updated.",
-  "no_matching_members": "No members match these filters. ",
+  "no_matching_records": "No usage records match these filters. ",
   "clear_filters": "Clear filters",
   "open_department": "View departments under {{name}}",
   "export_dashboard_confirm_tip": "Export usage records matching the current filters?",
@@ -47,6 +47,7 @@
   "input_token_length": "Input tokens",
   "llm_paragraph": "LLM segmentation",
   "mcp": "MCP call",
+  "mcp_publish": "MCP publish",
   "member": "Member",
   "module_name": "Node name",
   "no_usage_records": "No usage record yet",
@@ -56,6 +57,7 @@
   "pages": "Pages",
   "pdf_enhanced_parse": "PDF Enhanced Analysis",
   "pdf_parse": "PDF Analysis",
+  "plugin": "Plugin call",
   "points": "Points",
   "project_name": "Project name",
   "qa": "QA",
@@ -72,5 +74,9 @@
   "model_unavailable": "Model unavailable",
   "user_type": "Type",
   "wecom": "WeCom",
-  "wechat": "WeChat Personal"
+  "wechat": "WeChat Personal",
+  "cache_read_token_length": "Cache read tokens",
+  "cache_creation_token_length": "Cache creation tokens",
+  "audio_parse": "Audio Parse",
+  "video_parse": "Video Parse"
 }

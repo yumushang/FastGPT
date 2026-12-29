@@ -1,12 +1,12 @@
 import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
 import { SandboxErrEnum } from '@fastgpt/global/common/error/code/sandbox';
-import { getErrText, UserConfigError } from '@fastgpt/global/common/error/utils';
+import { UserConfigError } from '@fastgpt/global/common/error/utils';
 import { ChatRoleEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import type { AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
 import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import { getRunningSandboxId } from '@fastgpt/service/core/ai/sandbox/utils/id';
-import { dispatchRunTools } from '@fastgpt/service/core/workflow/dispatch/ai/toolcall';
+import { dispatchRunTools as dispatchRunToolsWithoutContext } from '@fastgpt/service/core/workflow/dispatch/ai/toolcall';
 import { buildAgentLoopCoreRequestMessages } from '@fastgpt/service/core/workflow/dispatch/ai/agentLoopCore/application/context/messages';
 import {
   createNodeSummary,
@@ -14,28 +14,26 @@ import {
 } from '@fastgpt/service/core/workflow/dispatch/utils/summary';
 import { checkTeamSandboxPermission } from '@fastgpt/service/support/permission/teamLimit';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { runWithContext } from '@fastgpt/service/core/workflow/utils/context';
+import {
+  createTestWorkflowDispatch,
+  runWithTestWorkflowContext as runWithContext,
+  createTestWorkflowFileContext
+} from '../../context/fixtures';
+
+const dispatchRunTools = createTestWorkflowDispatch(dispatchRunToolsWithoutContext);
 
 const {
   getLLMModelDataMock,
   getSandboxClientMock,
   runToolCallMock,
   useToolMessagesMock,
-  useToolNodeListMock,
-  ensureAppSandboxRuntimeReadyMock,
-  markChatSandboxEnabledMock
+  useToolNodeListMock
 } = vi.hoisted(() => ({
   getLLMModelDataMock: vi.fn(),
   getSandboxClientMock: vi.fn(),
   runToolCallMock: vi.fn(),
   useToolMessagesMock: vi.fn(),
-  useToolNodeListMock: vi.fn(),
-  ensureAppSandboxRuntimeReadyMock: vi.fn(),
-  markChatSandboxEnabledMock: vi.fn()
-}));
-
-vi.mock('@fastgpt/service/core/chat/sandbox/service', () => ({
-  markChatSandboxEnabled: markChatSandboxEnabledMock
+  useToolNodeListMock: vi.fn()
 }));
 
 vi.mock('@fastgpt/service/core/ai/model/catalog/service', () => ({
@@ -72,15 +70,6 @@ vi.mock('@fastgpt/service/support/permission/teamLimit', () => ({
 vi.mock('@fastgpt/service/core/ai/sandbox/application/toolCall', () => ({
   prepareSandboxToolRuntime: getSandboxClientMock
 }));
-
-vi.mock('@fastgpt/service/core/ai/sandbox/application/runtime/upgrade', async (importOriginal) => {
-  const original =
-    await importOriginal<
-      typeof import('@fastgpt/service/core/ai/sandbox/application/runtime/upgrade')
-    >();
-
-  return { ...original, ensureAppSandboxRuntimeReady: ensureAppSandboxRuntimeReadyMock };
-});
 
 const createProps = (overrides: Record<string, any> = {}) =>
   ({
@@ -148,14 +137,18 @@ const createProps = (overrides: Record<string, any> = {}) =>
   }) as any;
 
 describe('dispatchRunTools', () => {
-  it('uses root sandbox identity and team permission while keeping the child app identity', async () => {
+  it('uses root sandbox identity and team permission without emitting root sandboxStatus in a child app', async () => {
     const props = createProps();
     props.params.useAgentSandbox = true;
     props.runningAppInfo.sourceId = 'child';
     props.runningAppInfo.teamId = 'child-team';
+    props.runningAppInfo.isChildApp = true;
     const result = await runWithContext(
       {
+        checkIsStopping: () => false,
+        fileContext: await createTestWorkflowFileContext(),
         mcpClientMemory: {},
+        workflowStreamResponse: props.workflowStreamResponse,
         sandboxContext: {
           sourceType: ChatSourceTypeEnum.app,
           sourceId: 'root',
@@ -171,29 +164,21 @@ describe('dispatchRunTools', () => {
       expect.objectContaining({ sourceId: 'root', userId: 'root-user', chatId: 'root-chat' })
     );
     expect(checkTeamSandboxPermission).toHaveBeenCalledWith('root-team');
-    expect(markChatSandboxEnabledMock).toHaveBeenCalledWith({
-      sourceType: ChatSourceTypeEnum.app,
-      sourceId: 'root',
-      chatId: 'root-chat',
-      teamId: 'root-team'
-    });
     expect(props.runningAppInfo.sourceId).toBe('child');
+    expect(props.workflowStreamResponse).not.toHaveBeenCalled();
   });
 
   beforeEach(() => {
     vi.clearAllMocks();
-    getTestInstanceConfig().subservice.agentSandbox.provider = 'opensandbox';
+    getTestInstanceConfig().subservice.agentSandbox.enabled = true;
     vi.mocked(checkTeamSandboxPermission).mockResolvedValue(undefined);
-    ensureAppSandboxRuntimeReadyMock.mockResolvedValue(false);
-    markChatSandboxEnabledMock.mockResolvedValue(undefined);
     getLLMModelDataMock.mockReturnValue({
       model: 'gpt-5',
       name: 'GPT-5',
       config: {
         defaultSystemChatPrompt: 'default system prompt',
         vision: true,
-        reasoning: true,
-        censor: false
+        reasoning: true
       }
     });
     useToolNodeListMock.mockReturnValue([]);
@@ -202,12 +187,13 @@ describe('dispatchRunTools', () => {
       currentInputFiles: []
     });
     getSandboxClientMock.mockResolvedValue({
-      provider: {},
+      opensandbox: {},
       exec: vi.fn()
     });
     runToolCallMock.mockResolvedValue({
-      toolWorkflowInteractiveResponse: undefined,
-      toolDispatchFlowResponses: [],
+      toolWorkflowPendingInterrupts: undefined,
+      pausedToolCallId: undefined,
+      toolRunTimes: 0,
       workflowRuntimeSummary: createWorkflowRuntimeSummary(),
       runTimes: 0,
       toolTotalPoints: 0,
@@ -229,10 +215,21 @@ describe('dispatchRunTools', () => {
     {
       name: 'interactive pause',
       runtimeResult: {
-        toolWorkflowInteractiveResponse: {
-          type: 'toolChildrenInteractive',
-          params: { toolCallId: 'tool_1' }
-        }
+        pausedToolCallId: 'tool_1',
+        toolWorkflowPendingInterrupts: [
+          {
+            interruptId: 'int_tool_1',
+            scopePath: 'root/tool_call_1/tool_1/child_select',
+            rootEntryNodeId: 'tool_call_1',
+            sourceNodeId: 'child_select',
+            priority: 1 as const,
+            parentToolCallId: 'tool_1',
+            prompt: {
+              type: 'userSelect' as const,
+              params: { description: 'Choose', userSelectOptions: [] }
+            }
+          }
+        ]
       }
     }
   ])(
@@ -255,10 +252,12 @@ describe('dispatchRunTools', () => {
         { text: { content: 'answer' } }
       ];
       runToolCallMock.mockResolvedValueOnce({
-        toolDispatchFlowResponses: [],
-        toolCallInputTokens: 0,
-        toolCallOutputTokens: 0,
-        toolCallTotalPoints: 0,
+        toolRunTimes: 3,
+        toolCallInputTokens: 10,
+        toolCallOutputTokens: 5,
+        cacheReadTokens: 40,
+        cacheCreationTokens: 12,
+        toolCallTotalPoints: 1.5,
         completeMessages: [],
         finish_reason: 'stop',
         requestIds: [],
@@ -268,6 +267,14 @@ describe('dispatchRunTools', () => {
 
       const result = await dispatchRunTools(createProps());
 
+      expect(result.runTimes).toBe(3);
+      expect(result.responseData).toMatchObject({
+        toolCallInputTokens: 10,
+        toolCallOutputTokens: 5,
+        cacheReadTokens: 40,
+        cacheCreationTokens: 12,
+        totalPoints: 1.5
+      });
       expect(result.assistantResponses).toEqual(assistantResponses);
       const messages = buildAgentLoopCoreRequestMessages({
         messages: [{ obj: ChatRoleEnum.AI, value: result.assistantResponses ?? [] }]
@@ -281,8 +288,9 @@ describe('dispatchRunTools', () => {
 
   it('preserves user config classification from runToolCall', async () => {
     runToolCallMock.mockResolvedValueOnce({
-      toolWorkflowInteractiveResponse: undefined,
-      toolDispatchFlowResponses: [],
+      toolWorkflowPendingInterrupts: undefined,
+      pausedToolCallId: undefined,
+      toolRunTimes: 4,
       toolCallInputTokens: 0,
       toolCallOutputTokens: 0,
       toolCallTotalPoints: 0,
@@ -300,10 +308,14 @@ describe('dispatchRunTools', () => {
       name: 'UserConfigError'
     });
     expect(result.responseData).toMatchObject({ errorText: 'Invalid API key' });
+    // 失败分支同样把已执行的工具子流程次数交给队列扣减预算。
+    expect(result.runTimes).toBe(4);
   });
 
   it('does not restore history files when the node has no selected file link input', async () => {
-    await dispatchRunTools(createProps());
+    const result = await dispatchRunTools(createProps());
+
+    expect(result.error).toBeUndefined();
 
     expect(useToolMessagesMock).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -321,7 +333,7 @@ describe('dispatchRunTools', () => {
   });
 
   it('keeps file links when the node explicitly selects a file link input', async () => {
-    await dispatchRunTools(
+    const result = await dispatchRunTools(
       createProps({
         node: {
           nodeId: 'toolcall_node',
@@ -341,6 +353,7 @@ describe('dispatchRunTools', () => {
       })
     );
 
+    expect(result.error).toBeUndefined();
     expect(useToolMessagesMock).toHaveBeenCalledWith(
       expect.objectContaining({
         fileLinks: ['/current.pdf'],
@@ -409,21 +422,21 @@ describe('dispatchRunTools', () => {
       }
     });
 
-    const promise = dispatchRunTools(props);
-    await expect(promise).rejects.toMatchObject({
-      message: SandboxErrEnum.agentSandboxPermissionDenied
-    });
-    await expect(promise.catch((error) => getErrText(error))).resolves.toBe(
+    const result = await dispatchRunTools(props);
+    expect(result.error?.system_error_text).toBe(
       'common:code_error.sandbox_error.agent_sandbox_permission_denied'
     );
+    expect(result.rawError).toMatchObject({
+      message: SandboxErrEnum.agentSandboxPermissionDenied
+    });
     expect(useToolMessagesMock).not.toHaveBeenCalled();
     expect(runToolCallMock).not.toHaveBeenCalled();
   });
 
   it('initializes sandbox client and injects input files before running toolcall', async () => {
-    getTestInstanceConfig().subservice.agentSandbox.provider = 'opensandbox';
+    getTestInstanceConfig().subservice.agentSandbox.enabled = true;
     const sandboxClient = {
-      provider: {},
+      opensandbox: {},
       exec: vi.fn()
     };
     getSandboxClientMock.mockResolvedValueOnce(sandboxClient);
@@ -438,7 +451,7 @@ describe('dispatchRunTools', () => {
       ]
     });
 
-    await dispatchRunTools(
+    const result = await dispatchRunTools(
       createProps({
         params: {
           ...createProps().params,
@@ -447,12 +460,18 @@ describe('dispatchRunTools', () => {
       })
     );
 
+    expect(result.error).toBeUndefined();
     expect(checkTeamSandboxPermission).toHaveBeenCalledWith('team_1');
     expect(getSandboxClientMock).toHaveBeenCalledWith({
       sourceType: createProps().runningAppInfo.sourceType,
       sourceId: createProps().runningAppInfo.sourceId,
       userId: 'user_1',
       chatId: 'chat_1',
+      allocation: undefined,
+      sandboxEntrypoint: undefined,
+      sandboxEntrypointScope: 'app:app_1:node:toolcall_node',
+      onUpgrade: expect.any(Function),
+      onUpgradeComplete: expect.any(Function),
       readInputFile: expect.any(Function),
       files: [
         {
@@ -469,9 +488,11 @@ describe('dispatchRunTools', () => {
   });
 
   it('silently upgrades App sandbox and continues the same ToolCall workflow', async () => {
-    ensureAppSandboxRuntimeReadyMock.mockImplementationOnce(async ({ onUpgrade }) => {
-      onUpgrade?.();
-      return true;
+    const defaultClient = getSandboxClientMock.getMockImplementation();
+    getSandboxClientMock.mockImplementationOnce(async (params) => {
+      params.onUpgrade?.();
+      params.onUpgradeComplete?.();
+      return defaultClient!(params);
     });
     const props = createProps({
       params: {
@@ -487,16 +508,16 @@ describe('dispatchRunTools', () => {
       sourceId: 'app_1',
       userId: 'user_1'
     });
-    expect(ensureAppSandboxRuntimeReadyMock).toHaveBeenCalledWith({
-      query: {
-        sandboxId,
+    expect(getSandboxClientMock).toHaveBeenCalledWith(
+      expect.objectContaining({
         sourceType: ChatSourceTypeEnum.app,
         sourceId: 'app_1',
         userId: 'user_1',
-        chatId: 'chat_1'
-      },
-      onUpgrade: expect.any(Function)
-    });
+        chatId: 'chat_1',
+        onUpgrade: expect.any(Function),
+        onUpgradeComplete: expect.any(Function)
+      })
+    );
     expect(props.workflowStreamResponse.mock.calls.map(([event]: [unknown]) => event)).toEqual([
       {
         event: 'sandboxStatus',
@@ -521,7 +542,7 @@ describe('dispatchRunTools', () => {
   });
 
   it('stops ToolCall runtime initialization when silent sandbox upgrade fails', async () => {
-    ensureAppSandboxRuntimeReadyMock.mockRejectedValueOnce(new Error('archive upload failed'));
+    getSandboxClientMock.mockRejectedValueOnce(new Error('archive upload failed'));
     const props = createProps({
       params: {
         ...createProps().params,
@@ -537,7 +558,6 @@ describe('dispatchRunTools', () => {
     expect(result.toolResponse).toEqual({
       error: 'archive upload failed'
     });
-    expect(getSandboxClientMock).not.toHaveBeenCalled();
     expect(runToolCallMock).not.toHaveBeenCalled();
     expect(
       props.workflowStreamResponse.mock.calls.map(

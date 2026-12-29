@@ -39,6 +39,7 @@ export enum ChatSourceEnum {
   wecom = 'wecom',
   wechat = 'wechat',
   mcp = 'mcp',
+  mcpPublish = 'mcp_publish',
   dingtalk = 'dingtalk',
   /** 历史来源名称等无法可靠还原渠道类型的数据。 */
   unknown = 'unknown'
@@ -131,6 +132,10 @@ export const ChatSourceMap = {
     name: i18nT('common:core.chat.logs.mcp'),
     color: '#F97066'
   },
+  [ChatSourceEnum.mcpPublish]: {
+    name: i18nT('common:core.chat.logs.mcp_publish'),
+    color: '#14B8A6'
+  },
   [ChatSourceEnum.unknown]: {
     name: i18nT('chat:source_unknown'),
     color: '#98A2B3'
@@ -187,13 +192,17 @@ export const CHAT_FIXED_TITLE_I18N = {
     en: 'AUTO EXECUTE',
     'zh-CN': '自动执行',
     'zh-Hant': '自動執行',
-    'ko-KR': '자동 실행'
+    'ko-KR': '자동 실행',
+    'tr-TR': 'OTOMATİK ÇALIŞTIR',
+    ar: 'التشغيل التلقائي'
   },
   uploadFile: {
     en: 'File Upload',
     'zh-CN': '上传文件',
     'zh-Hant': '檔案上傳',
-    'ko-KR': '파일 업로드'
+    'ko-KR': '파일 업로드',
+    'tr-TR': 'Dosya Yükleme',
+    ar: 'رفع الملف'
   }
 } satisfies Record<ChatFixedTitleKey, I18nStringType>;
 
@@ -203,3 +212,23 @@ export const CHAT_FIXED_TITLE_I18N = {
  */
 export const STREAM_RESUME_REQUEST_HEADER = 'x-fastgpt-stream-resume';
 export const STREAM_RESUME_REQUEST_HEADER_ENABLED = '1';
+
+/**
+ * Opt-in header declaring that the SSE client handles `streamReset` control events so mid-stream
+ * worker restarts can clear the active bubble and replay memoized output cleanly.
+ * Clients that omit it still auto-resume and persist the complete DB answer on the backend:
+ * mid-stream crashes close the dirty SSE stream explicitly, while post-memo downstream crashes
+ * continue streaming seamlessly.
+ */
+export const STREAM_RESET_REQUEST_HEADER = 'x-fastgpt-stream-reset';
+export const STREAM_RESET_REQUEST_HEADER_ENABLED = '1';
+
+/** 表示不持久化聊天记录与外置快照的无状态会话哨兵 ID。 */
+export const NO_RECORD_CHAT_ID = 'NO_RECORD_HISTORIES';
+
+/** 判断当前 chatId 是否为不落库的无状态运行标记。 */
+export const isSkipSaveChatId = (chatId?: string) => chatId === NO_RECORD_CHAT_ID;
+
+/** 子 Agent 单轮运行的终态状态（供 `SubAgentToolRefSchema` 与 `chat_subagent_items` 共用）。 */
+export const SUB_AGENT_RUN_STATUS_VALUES = ['completed', 'failed', 'stopped'] as const;
+export type SubAgentRunStatus = (typeof SUB_AGENT_RUN_STATUS_VALUES)[number];

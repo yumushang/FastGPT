@@ -6,8 +6,9 @@ import type {
 } from '@fastgpt/global/support/outLink/api';
 import { axios } from '../../../common/api/axios';
 import { OutLinkErrEnum } from '@fastgpt/global/common/error/code/outLink';
-import type { OutLinkSchemaType } from '@fastgpt/global/support/outLink/type';
+import { OutLinkQpmReadSchema, type OutLinkSchemaType } from '@fastgpt/global/support/outLink/type';
 import { UserError } from '@fastgpt/global/common/error/utils';
+import { OutLinkLimitError } from '@fastgpt/global/support/outLink/error';
 import { S3_KEY_PATH_INVALID_CHARS } from '../../../common/s3/config/constants';
 
 export type TokenAuthResponseType = {
@@ -49,37 +50,37 @@ export const authOutLinkInit = async ({
 };
 
 const assertOutLinkQpmLimit = async (outLink: OutLinkSchemaType, uid: string) => {
-  if (!outLink.limit || !outLink.limit.QPM) {
+  if (outLink.limit?.QPM === undefined) {
     return;
   }
 
   await assertOutLinkRateLimit({
     outLinkId: String(outLink._id),
     uid,
-    limit: outLink.limit.QPM
+    limit: OutLinkQpmReadSchema.parse(outLink.limit.QPM)
   });
 };
 
 export async function authOutLinkLimit({
   outLink,
   outLinkUid,
-  question
-}: AuthOutLinkLimitProps): Promise<AuthOutLinkResponse> {
+  question,
+  resolveQuestion
+}: AuthOutLinkLimitProps & {
+  resolveQuestion?: () => Promise<string>;
+}): Promise<AuthOutLinkResponse> {
   if (!outLink.limit) {
     return { uid: outLinkUid };
   }
 
   //   expiredTime already to string
   if (outLink.limit.expiredTime && new Date(outLink.limit.expiredTime).getTime() < Date.now()) {
-    return Promise.reject(new UserError('分享链接已过期'));
+    return Promise.reject(new OutLinkLimitError('分享链接已过期'));
   }
 
-  if (
-    outLink.limit.maxUsagePoints &&
-    outLink.limit.maxUsagePoints > -1 &&
-    outLink.usagePoints > outLink.limit.maxUsagePoints
-  ) {
-    return Promise.reject(new UserError('链接超出使用限制'));
+  const maxUsagePoints = outLink.limit.maxUsagePoints ?? -1;
+  if (maxUsagePoints > -1 && outLink.usagePoints >= maxUsagePoints) {
+    return Promise.reject(new OutLinkLimitError('链接超出使用限制'));
   }
 
   await assertOutLinkQpmLimit(outLink, outLinkUid);
@@ -88,6 +89,7 @@ export async function authOutLinkLimit({
   if (!outLink.limit.hookUrl) {
     return { uid: outLinkUid };
   }
+  const effectiveQuestion = resolveQuestion ? await resolveQuestion() : question;
   try {
     const { data } = await axios<TokenAuthResponseType>({
       baseURL: outLink.limit.hookUrl,
@@ -95,7 +97,7 @@ export async function authOutLinkLimit({
       method: 'POST',
       data: {
         token: outLinkUid,
-        question
+        question: effectiveQuestion
       }
     });
 

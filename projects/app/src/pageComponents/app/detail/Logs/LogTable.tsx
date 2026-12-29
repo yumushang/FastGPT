@@ -4,21 +4,14 @@ import {
   getChatPublishSourceName,
   getChatPublishSourceType
 } from '@fastgpt/global/common/chat/publishSource';
-import { getLogIdentity, normalizeAppLogKeys } from '@fastgpt/global/core/app/logs/utils';
-import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
 import {
-  Box,
-  Button,
-  Flex,
-  HStack,
-  Table,
-  Tbody,
-  Td,
-  Th,
-  Thead,
-  Tr,
-  Checkbox
-} from '@chakra-ui/react';
+  formatAppLogRegion,
+  getLogIdentity,
+  normalizeAppLogKeys,
+  type AppLogIpDisplayType
+} from '@fastgpt/global/core/app/logs/utils';
+import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
+import { Box, Button, Flex, HStack, Table, Td, Th, Thead, Tr, Checkbox } from '@chakra-ui/react';
 import { ChatSourceMap, type ChatSourceEnum } from '@fastgpt/global/core/chat/constants';
 import DateRangePicker from '@fastgpt/web/components/common/DateRangePicker';
 import {
@@ -28,10 +21,11 @@ import {
   toMultiSelectFilterQuery,
   useCommonFilterLabels
 } from '@fastgpt/web/components/common/TagFilter';
+import SingleSelectFilter from '@fastgpt/web/components/common/TagFilter/SingleSelectFilter';
 import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { useTranslation } from 'next-i18next';
-import { useLocalStorageState } from 'ahooks';
-import { getLogKeys } from '@/web/core/app/api/log';
+import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
+import { useDebounce, useLatest, useLocalStorageState } from 'ahooks';
+import { getLogKeys, searchAppChatLogs } from '@/web/core/app/api/log';
 import type { AppLogKeysType } from '@fastgpt/global/core/app/logs/type';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import {
@@ -44,10 +38,15 @@ import SyncLogKeysPopover from './SyncLogKeysPopover';
 import LogKeysConfigPopover from './LogKeysConfigPopover';
 import PopoverConfirm from '@fastgpt/web/components/common/MyPopover/PopoverConfirm';
 import { downloadFetch } from '@/web/common/system/utils';
-import { usePagination } from '@fastgpt/web/hooks/usePagination';
-import { getAppChatLogs } from '@/web/core/app/api/log';
+import { useVirtualListView } from '@fastgpt/web/hooks/useVirtualView';
+import VirtualTableBody from '@fastgpt/web/components/common/VirtualList/VirtualTableBody';
 import QuestionTip from '@fastgpt/web/components/common/MyTooltip/QuestionTip';
-import type { AppLogsListItemType } from '@fastgpt/global/openapi/core/app/log/api';
+import type {
+  AppChatLogsSearchCursor,
+  AppLogsListItemType,
+  SearchAppChatLogsBody,
+  AppChatLogSearchType
+} from '@fastgpt/global/openapi/core/app/log/api';
 import dayjs from 'dayjs';
 import UserBox from '@fastgpt/web/components/common/UserBox';
 import MyIcon from '@fastgpt/web/components/common/Icon';
@@ -55,11 +54,10 @@ import EmptyTip from '@fastgpt/web/components/common/EmptyTip';
 import dynamic from 'next/dynamic';
 import type { HeaderControlProps } from './LogChart';
 import FeedbackTypeFilter from './FeedbackTypeFilter';
-import UserIpTypeFilter, { type UserIpTypeValue } from './UserIpTypeFilter';
+import UserIpTypeFilter from './UserIpTypeFilter';
 import ErrorCountFilter from './ErrorCountFilter';
 import UserFilter, { parseUserKey } from './UserFilter';
 import { useSystemStore } from '@/web/common/system/useSystemStore';
-import MyBox from '@fastgpt/web/components/common/MyBox';
 import { useContextSelector } from 'use-context-selector';
 import { AppContext } from '../context';
 import { useMemoEnhance } from '@fastgpt/web/hooks/useMemoEnhance';
@@ -67,12 +65,84 @@ import { batchDeleteChatHistories } from '@/web/core/chat/history/api';
 import { useTableMultipleSelect } from '@fastgpt/web/hooks/useTableMultipleSelect';
 import MyIconButton from '@fastgpt/web/components/common/Icon/button';
 import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
+import { useToast } from '@fastgpt/web/hooks/useToast';
+import { useScrollPagination } from '@fastgpt/web/hooks/useScrollPagination';
+import { getFeedbackRecordIds } from '@/web/core/chat/feedback/api';
+import type { LogFeedbackChange } from '@/components/core/chat/ChatContainer/context/chatFeedbackContext';
 
 const DetailLogsModal = dynamic(() => import('./DetailLogsModal'));
+const logRowHeight = 57;
+type RowPatch = Partial<Pick<AppLogsListItemType, 'markCount' | 'customFeedbacksCount'>>;
+type RowChanges = Map<string, RowPatch | null>;
 
-type LogTableProps = HeaderControlProps & {
-  pageSizeCacheKey: string;
-};
+const mergeRows = (rows: AppLogsListItemType[], changes: RowChanges) =>
+  rows.flatMap((row) => {
+    const change = changes.get(row.chatId);
+    return change === null ? [] : [change ? { ...row, ...change } : row];
+  });
+
+/** 隔离输入态，避免每次键入都重渲染日志表格。 */
+const LogSearchInput = React.memo(
+  ({
+    onSearch,
+    searchType,
+    setSearchType
+  }: {
+    onSearch: (value: string) => void;
+    searchType: AppChatLogSearchType;
+    setSearchType: (value: AppChatLogSearchType) => void;
+  }) => {
+    const { t } = useSafeTranslation();
+    const [value, setValue] = useState('');
+    const debouncedValue = useDebounce(value, { wait: 400 });
+
+    React.useEffect(() => {
+      onSearch(searchType === 'chatId' ? debouncedValue : debouncedValue.trim());
+    }, [debouncedValue, onSearch, searchType]);
+
+    return (
+      <Flex
+        flex={'0 1 340px'}
+        minW={0}
+        sx={{
+          '&:hover:not(:focus-within) > div > button:not([aria-expanded="true"]), &:hover:not(:focus-within) > div + div':
+            {
+              borderColor: 'primary.300'
+            },
+          '& > div > button:hover:not([aria-expanded="true"])': { boxShadow: 'none' }
+        }}
+      >
+        <Box flexShrink={0} sx={{ '& > button': { borderRightRadius: 0 } }}>
+          <SingleSelectFilter
+            title={null}
+            value={searchType}
+            onChange={setSearchType}
+            options={[
+              { value: 'title', label: t('app:logs_title') },
+              { value: 'chatId', label: t('app:logs_keys_sessionId') }
+            ]}
+          />
+        </Box>
+        <FilterInput
+          flex={1}
+          minW={0}
+          ml={'-1px'}
+          borderLeftRadius={0}
+          placeholder={
+            searchType === 'chatId'
+              ? t('app:logs_search_chat_id_placeholder')
+              : t('app:logs_search_title_placeholder')
+          }
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+        />
+      </Flex>
+    );
+  }
+);
+LogSearchInput.displayName = 'LogSearchInput';
+
+type LogTableProps = HeaderControlProps;
 
 const LogTable = ({
   appId,
@@ -80,29 +150,24 @@ const LogTable = ({
   setSourceFilter,
   dateRange,
   setDateRange,
-  pageSizeCacheKey,
   showSourceSelector = true,
   px = [4, 8]
 }: LogTableProps) => {
-  const { t } = useTranslation();
+  const { t } = useSafeTranslation();
+  const { toast } = useToast();
   const labels = useCommonFilterLabels();
   const { feConfigs } = useSystemStore();
 
-  const [detailLogData, setDetailLogData] = useState<{
-    chatId: string;
-    feedbackUserName?: string;
-  }>();
   const appName = useContextSelector(AppContext, (v) => v.appDetail.name);
   const [unreadOnly, setUnreadOnly] = useState<boolean>(false);
-  const [userIpType, setUserIpType] = useState<UserIpTypeValue>('all');
+  const [userIpType, setUserIpType] = useState<AppLogIpDisplayType>('all');
   const [feedbackType, setFeedbackType] = useState<'all' | 'has_feedback' | 'good' | 'bad'>('all');
   const [errorFilter, setErrorFilter] = useState<'all' | 'has_error'>('all');
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   const sourceOptions = useMemo(
     () =>
       Object.entries(ChatSourceMap).map(([key, value]) => ({
-        label: t(value.name as any),
+        label: t(value.name),
         value: key as ChatSourceEnum
       })),
     [t]
@@ -112,7 +177,13 @@ const LogTable = ({
   const [userFilter, setUserFilter] = useState(createMultiSelectFilter());
 
   // chat
-  const [chatSearch, setChatSearch] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [storedSearchType, setSearchType] = useLocalStorageState<AppChatLogSearchType>(
+    `app_log_search_type_${appId}`,
+    { defaultValue: 'title' }
+  );
+  const searchType: AppChatLogSearchType = storedSearchType === 'chatId' ? 'chatId' : 'title';
+  const pendingChanges = useRef<RowChanges>();
 
   // log keys
   const [storedLogKeys, setLogKeys] = useLocalStorageState<AppLogKeysType[]>(
@@ -156,7 +227,10 @@ const LogTable = ({
   // 失败提示和 loading 由 PopoverConfirm 统一处理，避免重复 toast。
   const exportLogs = async () => {
     const enabledKeys = logKeys.filter((item) => item.enable).map((item) => item.key);
-    const headerTitle = enabledKeys.map((k) => t(AppLogKeysEnumMap[k])).join(',');
+    const headerTitle = [
+      ...enabledKeys.map((k) => t(AppLogKeysEnumMap[k])),
+      t('app:logs_keys_chatDetails')
+    ].join(',');
     await downloadFetch({
       url: '/api/core/app/logs/exportLogs',
       filename: t('app:export_log_filename', { name: appName }),
@@ -167,14 +241,15 @@ const LogTable = ({
         sources: toMultiSelectFilterQuery(sourceFilter),
         tmbIds,
         outLinkUids,
-        chatSearch,
-        title: `${headerTitle},${t('app:logs_keys_chatDetails')}`,
+        chatSearch: searchQuery,
+        searchType,
+        title: headerTitle,
         logKeys: enabledKeys,
         sourcesMap: Object.fromEntries(
           Object.entries(ChatSourceMap).map(([key, config]) => [
             key,
             {
-              label: t(config.name as any)
+              label: t(config.name)
             }
           ])
         ),
@@ -184,7 +259,7 @@ const LogTable = ({
       }
     });
   };
-  const params = useMemoEnhance(
+  const params = useMemoEnhance<SearchAppChatLogsBody>(
     () => ({
       appId,
       dateStart: dateRange.from!,
@@ -192,7 +267,8 @@ const LogTable = ({
       sources: toMultiSelectFilterQuery(sourceFilter),
       tmbIds,
       outLinkUids,
-      chatSearch,
+      chatSearch: searchQuery,
+      searchType,
       feedbackType,
       unreadOnly: feedbackType === 'all' ? undefined : unreadOnly,
       errorFilter: errorFilter === 'all' ? undefined : errorFilter
@@ -204,27 +280,48 @@ const LogTable = ({
       dateRange.to,
       tmbIds,
       outLinkUids,
-      chatSearch,
+      searchQuery,
+      searchType,
       feedbackType,
       unreadOnly,
       errorFilter
     ]
   );
 
+  const latestParams = useLatest(params);
+
+  // @types/react 18 的 DOM ref 与 FixedTable 的 RefObject<HTMLDivElement> 签名兼容。
+  const virtualContainerRef = useRef<HTMLDivElement>(null!);
   const {
     data: logs,
-    isLoading,
-    Pagination,
-    getData,
-    pageNum,
-    total,
-    pageSize
-  } = usePagination(getAppChatLogs, {
-    defaultPageSize: 20,
-    pageSizeCacheKey,
-    params,
-    refreshDeps: [params],
-    scrollContainerRef
+    setData: setLogs,
+    scrollProps
+  } = useScrollPagination(
+    async (position: typeof params & { cursor?: AppChatLogsSearchCursor }) => {
+      const changes: RowChanges = new Map();
+      pendingChanges.current = changes;
+      try {
+        const page = await searchAppChatLogs(position);
+        return { ...page, list: mergeRows(page.list, changes) };
+      } finally {
+        if (pendingChanges.current === changes) pendingChanges.current = undefined;
+      }
+    },
+    {
+      mode: 'cursor',
+      params,
+      showErrorToast: false,
+      EmptyTip: <EmptyTip text={t('app:logs_empty')} />
+    }
+  );
+  React.useEffect(() => {
+    if (virtualContainerRef.current) virtualContainerRef.current.scrollTop = 0;
+  }, [params]);
+  const { virtualDataList, topPlaceholderHeight, bottomPlaceholderHeight } = useVirtualListView({
+    data: logs,
+    itemHeight: logRowHeight,
+    overscan: 8,
+    containerRef: virtualContainerRef
   });
 
   const {
@@ -234,26 +331,89 @@ const LogTable = ({
     getRowSelectionProps,
     FloatingActionBar,
     isSelecteAll,
-    selectAllTrigger
+    selectAllTrigger,
+    setSelectedItems
   } = useTableMultipleSelect({
     list: logs,
     getItemId: (item) => item._id
   });
+  React.useEffect(() => {
+    setSelectedItems([]);
+  }, [params, setSelectedItems]);
   const chatIds = useMemoEnhance(() => selectedItems.map((item) => item.chatId), [selectedItems]);
+
+  const {
+    run: openDetail,
+    data: detailLogData,
+    mutate: setDetailLogData
+  } = useRequest(async (row: AppLogsListItemType) => {
+    const { feedbackType, unreadOnly } = params;
+    const unread =
+      unreadOnly && feedbackType && feedbackType !== 'all'
+        ? await getFeedbackRecordIds({ appId, chatId: row.chatId, feedbackType, unreadOnly })
+        : undefined;
+    if (latestParams.current === params)
+      return { row, appId, feedbackType, unreadIds: unread?.dataIds };
+  });
+
+  /** 当前列表和在途页同时保留已确认的行变更。 */
+  const applyRowChanges = (changes: RowChanges) => {
+    const pending = pendingChanges.current;
+    if (pending) {
+      changes.forEach((change, chatId) => {
+        const previous = pending.get(chatId);
+        if (previous !== null) pending.set(chatId, change && { ...previous, ...change });
+      });
+    }
+    setLogs((previous) => mergeRows(previous, changes));
+    setSelectedItems((items) => items.filter(({ chatId }) => changes.get(chatId) !== null));
+  };
+
+  const closeDetail = (changes: LogFeedbackChange[]) => {
+    setDetailLogData((current) => (current === detailLogData ? undefined : current));
+    const current = latestParams.current;
+    if (!detailLogData || !changes.length || current?.appId !== detailLogData.appId) return;
+    const { row, unreadIds, feedbackType: openedFeedbackType } = detailLogData;
+    const patch: RowPatch = {};
+    const unread = unreadIds && new Set(unreadIds);
+    for (const change of changes) {
+      if (change.type === 'read') {
+        if (!unread) continue;
+        const { dataId, userGoodFeedback, userBadFeedback } = change.record;
+        const matches =
+          (openedFeedbackType !== 'bad' && typeof userGoodFeedback === 'string') ||
+          (openedFeedbackType !== 'good' && typeof userBadFeedback === 'string');
+        if (change.isRead) unread.delete(dataId);
+        else if (matches) unread.add(dataId);
+      } else {
+        const key = change.type === 'markAdded' ? 'markCount' : 'customFeedbacksCount';
+        const delta = change.type === 'markAdded' ? 1 : -1;
+        patch[key] = Math.max(0, (patch[key] ?? row[key] ?? 0) + delta);
+      }
+    }
+    const hide =
+      unread?.size === 0 && current.unreadOnly && current.feedbackType === openedFeedbackType;
+    if (hide || Object.keys(patch).length)
+      applyRowChanges(new Map([[row.chatId, hide ? null : patch]]));
+  };
 
   const { openConfirm: openConfirmDelete, ConfirmModal: ConfirmDeleteModal } = useConfirm({
     type: 'delete'
   });
 
-  const { runAsync: handleDelete } = useRequest(
-    async (chatIds: string[]) => {
-      await batchDeleteChatHistories({ appId, chatIds });
-      await getData(pageNum);
-    },
-    {
-      successToast: t('common:delete_success')
+  /** 单条与批量共用的删除操作：各自独立向确认入口结算，成功后本地移除行并提示。 */
+  const deleteLogs = async (chatIds: string[]) => {
+    await batchDeleteChatHistories({ appId, chatIds });
+    if (latestParams.current?.appId === appId) {
+      applyRowChanges(new Map(chatIds.map((chatId) => [chatId, null])));
     }
-  );
+    toast({
+      status: 'success',
+      title: t('common:delete_success')
+    });
+  };
+
+  const { runAsync: handleBatchDelete } = useRequest(deleteLogs);
 
   const HeaderRenderMap = useMemoEnhance(
     () => ({
@@ -414,15 +574,11 @@ const LogTable = ({
       ),
       [AppLogKeysEnum.REGION]: (
         <Td key={AppLogKeysEnum.REGION}>
-          {userIpType === 'only_ip'
-            ? item.originIp || '-'
-            : userIpType === 'only_region'
-              ? item.originIp !== item.region
-                ? item.region || '-'
-                : '-'
-              : item.originIp
-                ? `${item.region || '-'}: ${item.originIp}`
-                : '-'}
+          {formatAppLogRegion({
+            originIp: item.originIp,
+            region: item.region,
+            displayType: userIpType
+          })}
         </Td>
       ),
       [AppLogKeysEnum.TITLE]: (
@@ -484,7 +640,7 @@ const LogTable = ({
   );
 
   return (
-    <MyBox isLoading={isLoading} display={'flex'} flexDir={'column'} h={'full'} px={px}>
+    <Flex flexDirection={'column'} h={'full'} px={px}>
       <Flex alignItems={'center'} gap={3} flexWrap={'wrap'}>
         <DateRangePicker
           defaultDate={dateRange}
@@ -509,12 +665,10 @@ const LogTable = ({
             onChange={setUserFilter}
           />
         )}
-        <FilterInput
-          flex={'0 1 230px'}
-          label={t('common:Search')}
-          placeholder={t('app:logs_search_placeholder')}
-          value={chatSearch}
-          onChange={(e) => setChatSearch(e.target.value)}
+        <LogSearchInput
+          onSearch={setSearchQuery}
+          searchType={searchType}
+          setSearchType={setSearchType}
         />
 
         <Box flex={'1'} />
@@ -538,14 +692,15 @@ const LogTable = ({
         <PopoverConfirm
           Trigger={<Button size={'md'}>{t('common:Export')}</Button>}
           showCancel
-          content={t('app:logs_export_confirm_tip', { total })}
+          content={t('app:logs_export_confirm_tip_without_total')}
           onConfirm={exportLogs}
         />
       </Flex>
 
       <FixedTableContainer
         maxH="none"
-        ref={scrollContainerRef}
+        ref={virtualContainerRef}
+        scrollProps={scrollProps}
         mt={[2, 4]}
         flex={'1 0 0'}
         footer={
@@ -558,7 +713,7 @@ const LogTable = ({
                     variant={'whiteDanger'}
                     onClick={() =>
                       openConfirmDelete({
-                        onConfirm: () => handleDelete(chatIds),
+                        onConfirm: () => handleBatchDelete(chatIds),
                         customContent: t('app:confirm_delete_chats', {
                           n: chatIds.length
                         })
@@ -569,13 +724,7 @@ const LogTable = ({
                   </Button>
                 </HStack>
               }
-            >
-              {total > pageSize && (
-                <Flex justifyContent={'center'}>
-                  <Pagination />
-                </Flex>
-              )}
-            </FloatingActionBar>
+            />
           </>
         }
       >
@@ -592,19 +741,21 @@ const LogTable = ({
               <Th>{t('common:Action')}</Th>
             </Tr>
           </Thead>
-          <Tbody fontSize={'xs'}>
-            {logs.map((item) => {
+          <VirtualTableBody
+            fontSize={'xs'}
+            colSpan={logKeys.filter((logKey) => logKey.enable).length + 2}
+            topPlaceholderHeight={topPlaceholderHeight}
+            bottomPlaceholderHeight={bottomPlaceholderHeight}
+          >
+            {virtualDataList.map(({ data: item }) => {
               const cellRenderMap = getCellRenderMap(item);
               return (
                 <Tr
                   key={item._id}
+                  h={`${logRowHeight}px`}
                   _hover={{ bg: 'myWhite.600' }}
                   {...getRowSelectionProps(item, {
-                    onClick: () =>
-                      setDetailLogData({
-                        chatId: item.chatId,
-                        feedbackUserName: getLogIdentity(item).name
-                      })
+                    onClick: () => openDetail(item)
                   })}
                 >
                   <Td>
@@ -619,7 +770,8 @@ const LogTable = ({
                     <PopoverConfirm
                       content={t('app:confirm_delete_chat_content')}
                       type="delete"
-                      onConfirm={() => handleDelete([item.chatId])}
+                      keepOpenWhileLoading
+                      onConfirm={() => deleteLogs([item.chatId])}
                       Trigger={
                         <Flex>
                           <MyIconButton icon={'delete'} hoverColor={'red.600'} hoverBg="red.100" />
@@ -630,25 +782,22 @@ const LogTable = ({
                 </Tr>
               );
             })}
-          </Tbody>
+          </VirtualTableBody>
         </Table>
-        {logs.length === 0 && !isLoading && <EmptyTip text={t('app:logs_empty')}></EmptyTip>}
       </FixedTableContainer>
 
-      {!!detailLogData && (
+      {detailLogData?.appId === appId && (
         <DetailLogsModal
+          key={detailLogData.row.chatId}
           appId={appId}
-          chatId={detailLogData.chatId}
-          feedbackUserName={detailLogData.feedbackUserName}
-          onClose={() => {
-            setDetailLogData(undefined);
-            getData(pageNum);
-          }}
+          chatId={detailLogData.row.chatId}
+          feedbackUserName={getLogIdentity(detailLogData.row).name}
+          onClose={closeDetail}
         />
       )}
 
       <ConfirmDeleteModal />
-    </MyBox>
+    </Flex>
   );
 };
 

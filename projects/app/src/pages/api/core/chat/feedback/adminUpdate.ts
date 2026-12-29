@@ -1,15 +1,14 @@
-import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { ChatItemRepoToken } from '@fastgpt/dal/db/repos/chatItem/repo';
 import type { ApiRequestProps } from '@fastgpt/next/type';
 import { NextAPI } from '@/service/middleware/entry';
-import { MongoChatItem } from '@fastgpt/service/core/chat/chatItemSchema';
-import { authChatTargetCrud } from '@fastgpt/service/core/chat/auth';
+import { authChatFeedbackManage } from '@/service/support/permission/auth/chatFeedback';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import {
   AdminUpdateFeedbackBodySchema,
   AdminUpdateFeedbackResponseSchema,
   type AdminUpdateFeedbackResponseType
 } from '@fastgpt/global/openapi/core/chat/feedback/api';
-import { buildChatSourceQuery } from '@fastgpt/service/core/chat/source';
 
 async function handler(req: ApiRequestProps): Promise<AdminUpdateFeedbackResponseType> {
   const {
@@ -20,6 +19,7 @@ async function handler(req: ApiRequestProps): Promise<AdminUpdateFeedbackRespons
     chatId,
     dataId,
     datasetId,
+    collectionId,
     feedbackDataId,
     q,
     a,
@@ -29,12 +29,11 @@ async function handler(req: ApiRequestProps): Promise<AdminUpdateFeedbackRespons
     bodySchema: AdminUpdateFeedbackBodySchema
   }).body;
 
-  const authRes = await authChatTargetCrud({
+  const authRes = await authChatFeedbackManage({
     customUid,
     authProxy,
     req,
-    authToken: true,
-    authApiKey: true,
+    allowWrite: true,
     sourceType,
     sourceId,
     chatId,
@@ -42,23 +41,20 @@ async function handler(req: ApiRequestProps): Promise<AdminUpdateFeedbackRespons
   });
   const resolvedSourceId = authRes.sourceId;
 
-  await MongoChatItem.updateOne(
-    {
-      ...buildChatSourceQuery({ sourceType, sourceId: resolvedSourceId }),
-      chatId,
-      dataId,
-      // 同一轮 Human/AI 共用 dataId，管理反馈只属于 AI 消息。
-      obj: ChatRoleEnum.AI
-    },
-    {
-      adminFeedback: {
-        datasetId,
-        dataId: feedbackDataId,
-        q,
-        a
-      }
+  // 同一轮 Human/AI 共用 dataId，管理反馈只属于 AI 消息（由仓储方法固定限定 AI）。
+  await injectRepo(ChatItemRepoToken).updateAdminFeedback({
+    sourceType,
+    sourceId: resolvedSourceId,
+    chatId,
+    dataId,
+    adminFeedback: {
+      datasetId,
+      collectionId: collectionId ?? '',
+      feedbackDataId,
+      q,
+      ...(a !== undefined ? { a } : {})
     }
-  );
+  });
 
   return AdminUpdateFeedbackResponseSchema.parse(undefined);
 }

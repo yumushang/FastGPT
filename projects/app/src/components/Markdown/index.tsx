@@ -28,6 +28,7 @@ import {
   logMarkdownStreamDebug
 } from './stream';
 import { markdownComponents } from './components';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 
 /**
  * 文本渲染长度安全阈值。
@@ -81,6 +82,8 @@ const MarkdownRender = ({
 
   chatAuthData,
   allowedCitationIds,
+  mediaQuoteMap,
+  canDownloadMediaSource,
   onOpenCiteModal,
   onSendQuestion,
   onEditQuestion,
@@ -91,6 +94,12 @@ const MarkdownRender = ({
     instanceIdRef.current = getMarkdownDebugInstanceId();
   }
 
+  const normalizedAllowedCitationIds = useMemo(
+    () =>
+      allowedCitationIds ? new Set(Array.from(allowedCitationIds, normalizeEntityId)) : undefined,
+    [allowedCitationIds]
+  );
+
   // 组装下发给自定义组件（A, Image, Code 等）的运行时上下文
   const renderContextValue = useMemo(
     () => ({
@@ -98,17 +107,21 @@ const MarkdownRender = ({
       autoPreviewHtmlCodeBlock,
       markdownClassName: className,
       chatAuthData,
-      allowedCitationIds,
+      allowedCitationIds: normalizedAllowedCitationIds,
+      mediaQuoteMap,
+      canDownloadMediaSource,
       onOpenCiteModal,
       onSendQuestion,
       onEditQuestion,
       onQuickReplyClick
     }),
     [
-      allowedCitationIds,
+      normalizedAllowedCitationIds,
       autoPreviewHtmlCodeBlock,
+      canDownloadMediaSource,
       chatAuthData,
       className,
+      mediaQuoteMap,
       onOpenCiteModal,
       onSendQuestion,
       onEditQuestion,
@@ -165,10 +178,10 @@ const MarkdownRender = ({
       })
     : new Map();
 
-  // 静态全量渲染时的格式化文本
+  // 静态全量渲染时的格式化文本；流式分块模式由 markdownBlocks 逐块处理，避免流式追加时重复格式化整文
   const formatSource = useMemo(
-    () => (forbidZhFormat ? source : mdTextFormat(source)),
-    [forbidZhFormat, source]
+    () => (renderStreamBlocks || forbidZhFormat ? source : mdTextFormat(source)),
+    [forbidZhFormat, renderStreamBlocks, source]
   );
 
   const markdownClassName = `markdown ${styles.markdown}

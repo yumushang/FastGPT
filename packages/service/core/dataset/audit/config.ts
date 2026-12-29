@@ -1,7 +1,13 @@
+import { DatasetAuditEventEnum } from '@fastgpt/global/core/dataset/audit/constants/event';
+import { addAuditLogs } from '../../../support/user/audit/util';
+import { buildDatasetAuditResource } from '@fastgpt/global/support/user/audit/type';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
-import { DatasetConfigAuditItemEnum } from '@fastgpt/global/core/dataset/audit/constants/config';
+import {
+  DatasetConfigAuditItemEnum,
+  type DatasetConfigAuditValueSource
+} from '@fastgpt/global/core/dataset/audit/constants/config';
 import type { ModelReferenceType } from '@fastgpt/global/core/ai/model/schema';
-import type { DatasetSchemaType } from '@fastgpt/global/core/dataset/type';
+import type { DatasetEntityType } from '@fastgpt/global/core/dataset/type';
 import type { ModelHandle } from '../../ai/model/catalog/handle';
 import { getDatasetModelReference } from '../model';
 import { buildDatasetConfigAuditChanges } from './utils';
@@ -10,7 +16,9 @@ type DatasetAuditModelData = { modelId?: string; model?: string; name?: string }
 
 /**
  * 解析模型审计用的稳定身份和展示名称；身份始终优先使用 modelId，名称只用于日志文案。
- * 历史数据仅存 model 时继续以旧标识作身份，并优先展示目录名称或旧 model 名称。
+ * 槽位原本未配置（无 modelId 且无历史 model）时返回 undefined，交由外层渲染为 `-`（与清空对称）；
+ * 仅在引用非空但目录无法解析时才回退为 `common:UnKnow` 并标记来源为 `fallback`，
+ * 避免真实模型名恰好与兜底 key 同名时被误译。
  */
 export const resolveDatasetAuditModel = ({
   reference,
@@ -18,13 +26,28 @@ export const resolveDatasetAuditModel = ({
 }: {
   reference: ModelReferenceType;
   modelData?: DatasetAuditModelData;
-}) => {
+}): {
+  modelId: string;
+  modelName: string | undefined;
+  valueSource: DatasetConfigAuditValueSource | undefined;
+} => {
   const legacyModel =
     reference.model && reference.model !== reference.modelId ? reference.model : undefined;
+  const modelId = modelData?.modelId || reference.modelId || legacyModel || '';
+  const resolvedName = modelData?.name || modelData?.model || legacyModel;
+
+  if (!modelId && !resolvedName) {
+    return {
+      modelId: '',
+      modelName: undefined,
+      valueSource: undefined
+    };
+  }
 
   return {
-    modelId: modelData?.modelId || reference.modelId || legacyModel || '',
-    modelName: modelData?.name || modelData?.model || legacyModel || i18nT('common:UnKnow')
+    modelId,
+    modelName: resolvedName || i18nT('common:UnKnow'),
+    valueSource: resolvedName ? 'literal' : 'fallback'
   };
 };
 
@@ -38,8 +61,8 @@ export const buildDatasetUpdateAuditLogs = ({
   modelHandle,
   update
 }: {
-  dataset: DatasetSchemaType;
-  modelHandle: ModelHandle;
+  dataset: DatasetEntityType;
+  modelHandle: Pick<ModelHandle, 'findModelData'>;
   update: {
     name?: string;
     intro?: string;
@@ -51,10 +74,17 @@ export const buildDatasetUpdateAuditLogs = ({
     vlmModel?: string | null;
     vlmModelData?: DatasetAuditModelData;
     clearVlmModel: boolean;
+    audioModelId?: string | null;
+    audioModelData?: DatasetAuditModelData;
+    clearAudioModel?: boolean;
+    videoModelId?: string | null;
+    videoModelData?: DatasetAuditModelData;
+    clearVideoModel?: boolean;
     websiteConfig?: unknown;
     externalReadUrl?: string;
     apiDatasetServer: { enabled: boolean; value?: unknown };
     autoSync?: boolean;
+    syncAll?: boolean;
     chunkSettings?: unknown;
     chunkSettingsEnabled: boolean;
     fileParseConfig?: unknown;
@@ -87,6 +117,30 @@ export const buildDatasetUpdateAuditLogs = ({
       })
     : undefined;
 
+  const audioReference = getDatasetModelReference(dataset, 'audio');
+  const oldAudioModel = resolveDatasetAuditModel({
+    reference: audioReference,
+    modelData: modelHandle.findModelData(audioReference, { type: 'llm', audio: true })
+  });
+  const newAudioModel = update.audioModelData
+    ? resolveDatasetAuditModel({
+        reference: { modelId: update.audioModelData.modelId, model: update.audioModelData.model },
+        modelData: update.audioModelData
+      })
+    : undefined;
+
+  const videoReference = getDatasetModelReference(dataset, 'video');
+  const oldVideoModel = resolveDatasetAuditModel({
+    reference: videoReference,
+    modelData: modelHandle.findModelData(videoReference, { type: 'llm', video: true })
+  });
+  const newVideoModel = update.videoModelData
+    ? resolveDatasetAuditModel({
+        reference: { modelId: update.videoModelData.modelId, model: update.videoModelData.model },
+        modelData: update.videoModelData
+      })
+    : undefined;
+
   return [
     ...buildDatasetConfigAuditChanges({
       item: DatasetConfigAuditItemEnum.NAME,
@@ -114,6 +168,10 @@ export const buildDatasetUpdateAuditLogs = ({
         oldValue: oldAgentModel.modelId,
         newValue: newAgentModel?.modelId ?? ''
       },
+      valueSources: {
+        oldValue: oldAgentModel.valueSource,
+        newValue: newAgentModel?.valueSource
+      },
       enabled:
         (update.agentModelId !== undefined || update.agentModel !== undefined) &&
         !!update.agentModelData
@@ -126,9 +184,45 @@ export const buildDatasetUpdateAuditLogs = ({
         oldValue: oldVlmModel.modelId,
         newValue: update.clearVlmModel ? '' : (newVlmModel?.modelId ?? '')
       },
+      valueSources: {
+        oldValue: oldVlmModel.valueSource,
+        newValue: update.clearVlmModel ? undefined : newVlmModel?.valueSource
+      },
       enabled:
         (update.vlmModelId !== undefined || update.vlmModel !== undefined) &&
         (update.clearVlmModel || !!update.vlmModelData)
+    }),
+    ...buildDatasetConfigAuditChanges({
+      item: DatasetConfigAuditItemEnum.AUDIO_MODEL,
+      oldValue: oldAudioModel.modelName,
+      newValue: update.clearAudioModel ? undefined : newAudioModel?.modelName,
+      compareValues: {
+        oldValue: oldAudioModel.modelId,
+        newValue: update.clearAudioModel ? '' : (newAudioModel?.modelId ?? '')
+      },
+      valueSources: {
+        oldValue: oldAudioModel.valueSource,
+        newValue: update.clearAudioModel ? undefined : newAudioModel?.valueSource
+      },
+      enabled:
+        update.audioModelId !== undefined &&
+        (Boolean(update.clearAudioModel) || !!update.audioModelData)
+    }),
+    ...buildDatasetConfigAuditChanges({
+      item: DatasetConfigAuditItemEnum.VIDEO_MODEL,
+      oldValue: oldVideoModel.modelName,
+      newValue: update.clearVideoModel ? undefined : newVideoModel?.modelName,
+      compareValues: {
+        oldValue: oldVideoModel.modelId,
+        newValue: update.clearVideoModel ? '' : (newVideoModel?.modelId ?? '')
+      },
+      valueSources: {
+        oldValue: oldVideoModel.valueSource,
+        newValue: update.clearVideoModel ? undefined : newVideoModel?.valueSource
+      },
+      enabled:
+        update.videoModelId !== undefined &&
+        (Boolean(update.clearVideoModel) || !!update.videoModelData)
     }),
     ...buildDatasetConfigAuditChanges({
       item: DatasetConfigAuditItemEnum.WEBSITE_CONFIG,
@@ -155,6 +249,12 @@ export const buildDatasetUpdateAuditLogs = ({
       enabled: typeof update.autoSync === 'boolean'
     }),
     ...buildDatasetConfigAuditChanges({
+      item: DatasetConfigAuditItemEnum.SYNC_ALL,
+      oldValue: Boolean(dataset.syncAll),
+      newValue: update.syncAll,
+      enabled: typeof update.syncAll === 'boolean'
+    }),
+    ...buildDatasetConfigAuditChanges({
       item: DatasetConfigAuditItemEnum.CHUNK_SETTINGS,
       oldValue: dataset.chunkSettings,
       newValue: update.chunkSettings,
@@ -168,3 +268,25 @@ export const buildDatasetUpdateAuditLogs = ({
     })
   ];
 };
+
+/** 普通配置和后台发布共用相同的变更格式，调用方在事务提交成功后写日志。 */
+export async function writeDatasetConfigAuditLogs({
+  tmbId,
+  dataset,
+  changes
+}: {
+  tmbId: string;
+  dataset: Pick<DatasetEntityType, '_id' | 'name' | 'teamId' | 'avatar' | 'type'>;
+  changes: ReturnType<typeof buildDatasetConfigAuditChanges>;
+}) {
+  if (!changes.length) return;
+  await addAuditLogs(
+    changes.map((change) => ({
+      tmbId,
+      teamId: String(dataset.teamId),
+      event: DatasetAuditEventEnum.DATASET_CONFIG_UPDATE,
+      resources: [buildDatasetAuditResource(dataset)],
+      params: { datasetName: dataset.name, ...change }
+    }))
+  );
+}

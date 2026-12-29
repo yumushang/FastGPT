@@ -1,4 +1,10 @@
-import { TrainingModeEnum } from '@fastgpt/global/core/dataset/constants';
+import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
+import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { DatasetDataIndexStageEnum } from '@fastgpt/global/core/dataset/data/constants';
+import {
+  ApiRequestInputParseError,
+  getZodParseErrorInputSource
+} from '@fastgpt/service/common/zod/requestParseError';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -10,9 +16,8 @@ const {
   mockReadFile,
   mockGetFileS3Key,
   mockUploadImage2S3Bucket,
-  mockMongoSessionRun,
-  mockCreateTrainingUsage,
-  mockPreCreateDatasetDataAndPushToTrainingQueue,
+  mockAppendDatasetIndexTraining,
+  mockEnqueueDatasetTrainingBatch,
   mockGetDatasetImageIndexCapability,
   mockGetDatasetEmbeddingModel,
   mockGetDatasetAgentModel,
@@ -29,9 +34,8 @@ const {
     dataset: vi.fn()
   },
   mockUploadImage2S3Bucket: vi.fn(),
-  mockMongoSessionRun: vi.fn(),
-  mockCreateTrainingUsage: vi.fn(),
-  mockPreCreateDatasetDataAndPushToTrainingQueue: vi.fn(),
+  mockAppendDatasetIndexTraining: vi.fn(),
+  mockEnqueueDatasetTrainingBatch: vi.fn(),
   mockGetDatasetImageIndexCapability: vi.fn(),
   mockGetDatasetEmbeddingModel: vi.fn(),
   mockGetDatasetAgentModel: vi.fn(),
@@ -89,16 +93,13 @@ vi.mock('@fastgpt/service/common/s3/utils', () => ({
   uploadImage2S3Bucket: mockUploadImage2S3Bucket
 }));
 
-vi.mock('@fastgpt/service/common/mongo/sessionRun', () => ({
-  mongoSessionRun: mockMongoSessionRun
+vi.mock('@fastgpt/service/core/dataset/training/orchestration', () => ({
+  appendDatasetIndexTraining: mockAppendDatasetIndexTraining,
+  assertDatasetCollectionWritableDuringSync: vi.fn().mockResolvedValue(undefined)
 }));
 
-vi.mock('@fastgpt/service/support/wallet/usage/controller', () => ({
-  createTrainingUsage: mockCreateTrainingUsage
-}));
-
-vi.mock('@fastgpt/service/core/dataset/training/controller', () => ({
-  preCreateDatasetDataAndPushToTrainingQueue: mockPreCreateDatasetDataAndPushToTrainingQueue
+vi.mock('@fastgpt/service/core/dataset/training/runtime', () => ({
+  enqueueDatasetTrainingBatch: mockEnqueueDatasetTrainingBatch
 }));
 
 vi.mock('@fastgpt/service/core/ai/model/catalog/service', () => {
@@ -183,39 +184,40 @@ describe('POST /api/core/dataset/data/insertImages', () => {
     mockGetDatasetEmbeddingModel.mockReturnValue(vectorModelData);
     mockGetDatasetAgentModel.mockReturnValue(agentModelData);
     mockGetDatasetVlmModel.mockReturnValue(undefined);
-    mockGetTeamPlanStatus.mockResolvedValue({ standard: { maxUploadFileCount: 10 } });
+    mockGetTeamPlanStatus.mockResolvedValue({
+      standard: { maxUploadFileCount: 10 },
+      totalPoints: 100,
+      usedPoints: 50,
+      datasetMaxSize: null
+    });
     mockReadFile.mockResolvedValue(pngBuffer);
     mockGetFileS3Key.dataset.mockReturnValue({ fileKey: 'dataset/team/cat.png' });
     mockUploadImage2S3Bucket.mockResolvedValue('dataset/team/cat.png');
-    mockMongoSessionRun.mockImplementation((fn: any) => fn('session'));
-    mockCreateTrainingUsage.mockResolvedValue({ usageId: 'usage-id' });
-    mockPreCreateDatasetDataAndPushToTrainingQueue.mockResolvedValue({ insertLen: 1 });
+    mockAppendDatasetIndexTraining.mockResolvedValue({ insertLen: 1 });
   });
 
+  const invokeHandler = async (): Promise<unknown> => Reflect.apply(handler, undefined, [{}]);
+
   it('should upload images with index mode when only native image embedding is available', async () => {
-    const result = await handler({} as any);
+    const result = await invokeHandler();
 
     expect(result).toBeUndefined();
-    expect(mockCreateTrainingUsage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        vectorModelId: vectorModelData.modelId,
-        agentModelId: agentModelData.modelId,
-        vllmModelId: undefined,
-        session: 'session'
-      })
-    );
-    expect(mockPreCreateDatasetDataAndPushToTrainingQueue).toHaveBeenCalledWith({
+    expect(mockAppendDatasetIndexTraining).toHaveBeenCalledWith({
       teamId: 'team-id',
       tmbId: 'tmb-id',
       datasetId,
       collectionId,
-      agentModel: agentModelData,
-      vectorModel: vectorModelData,
+      teamPoints: { totalPoints: 100, usedPoints: 50 },
+      indexStatus: DatasetDataIndexStageEnum.index,
+      vectorModelId: vectorModelData.modelId,
+      agentModelId: agentModelData.modelId,
+      vlmModelId: undefined,
       vlmModel: undefined,
-      mode: TrainingModeEnum.index,
-      billId: 'usage-id',
-      data: [{ imageId: 'dataset/team/cat.png' }],
-      session: 'session'
+      data: [{ imageId: 'dataset/team/cat.png' }]
+    });
+    expect(mockEnqueueDatasetTrainingBatch).toHaveBeenCalledWith({
+      teamId: 'team-id',
+      collectionIds: [collectionId]
     });
     expect(mockUploadImage2S3Bucket).toHaveBeenCalledWith('private', {
       buffer: pngBuffer,
@@ -241,17 +243,42 @@ describe('POST /api/core/dataset/data/insertImages', () => {
       supportImageIndex: false
     });
 
-    await expect(handler({} as any)).rejects.toBeTruthy();
+    await expect(invokeHandler()).rejects.toBeTruthy();
 
     expect(mockUploadImage2S3Bucket).not.toHaveBeenCalled();
-    expect(mockPreCreateDatasetDataAndPushToTrainingQueue).not.toHaveBeenCalled();
+    expect(mockAppendDatasetIndexTraining).not.toHaveBeenCalled();
+    expect(mockEnqueueDatasetTrainingBatch).not.toHaveBeenCalled();
     expect(mockClearDiskTempFiles).toHaveBeenCalledWith(['/tmp/cat.png']);
+  });
+
+  it('queues the image parse stage when a VLM is available', async () => {
+    const vlmModel = { modelId: '68ad85a7463006c963799a10', name: 'Vision', model: 'vision' };
+    mockGetDatasetVlmModel.mockReturnValueOnce(vlmModel);
+    mockGetDatasetImageIndexCapability.mockReturnValueOnce({
+      availableVlmModel: vlmModel,
+      supportVlm: true,
+      supportImageEmbedding: false,
+      supportImageIndex: true
+    });
+
+    await expect(invokeHandler()).resolves.toBeUndefined();
+    expect(mockAppendDatasetIndexTraining).toHaveBeenCalledWith(
+      expect.objectContaining({
+        indexStatus: DatasetDataIndexStageEnum.imageParse,
+        vlmModelId: vlmModel.modelId,
+        vlmModel
+      })
+    );
+    expect(mockEnqueueDatasetTrainingBatch).toHaveBeenCalledWith({
+      teamId: 'team-id',
+      collectionIds: [collectionId]
+    });
   });
 
   it('rejects empty image files', async () => {
     mockReadFile.mockResolvedValueOnce(Buffer.alloc(0));
 
-    await expect(handler({} as any)).rejects.toThrow('EmptyUploadFile');
+    await expect(invokeHandler()).rejects.toThrow('EmptyUploadFile');
     expect(mockUploadImage2S3Bucket).not.toHaveBeenCalled();
     expect(mockClearDiskTempFiles).toHaveBeenCalledWith(['/tmp/cat.png']);
   });
@@ -259,7 +286,54 @@ describe('POST /api/core/dataset/data/insertImages', () => {
   it('rejects non-image content even when the filename is png', async () => {
     mockReadFile.mockResolvedValueOnce(Buffer.from('not an image'));
 
-    await expect(handler({} as any)).rejects.toThrow('UploadFileTypeMismatch');
+    await expect(invokeHandler()).rejects.toThrow('UploadFileTypeMismatch');
     expect(mockUploadImage2S3Bucket).not.toHaveBeenCalled();
   });
+
+  it('rejects missing collectionId with ApiRequestInputParseError before auth and cleans up temp files', async () => {
+    mockResolveMultipleFormData.mockResolvedValueOnce({
+      data: {},
+      fileMetadata: [
+        {
+          path: '/tmp/cat.png',
+          filename: 'cat.png',
+          mimetype: 'image/png'
+        }
+      ]
+    });
+
+    const caught: unknown = await invokeHandler().catch((err) => err);
+
+    expect(caught).toBeInstanceOf(ApiRequestInputParseError);
+    expect(getZodParseErrorInputSource(caught)).toEqual({ inputSource: 'body' });
+    expect(mockAuthDatasetCollection).not.toHaveBeenCalled();
+    expect(mockClearDiskTempFiles).toHaveBeenCalledWith(['/tmp/cat.png']);
+  });
+
+  it.each([DatasetCollectionTypeEnum.audio, DatasetCollectionTypeEnum.video])(
+    'rejects inserting images into %s collections before S3 upload or training enqueue',
+    async (collectionType) => {
+      mockAuthDatasetCollection.mockResolvedValueOnce({
+        collection: {
+          _id: collectionId,
+          type: collectionType,
+          dataset: {
+            _id: datasetId,
+            vectorModel: 'vision-embedding',
+            agentModel: 'gpt-5',
+            vlmModel: 'vision'
+          }
+        },
+        teamId: 'team-id',
+        tmbId: 'tmb-id',
+        isRoot: false
+      });
+
+      await expect(invokeHandler()).rejects.toBe(CommonErrEnum.invalidParams);
+      expect(mockUploadImage2S3Bucket).not.toHaveBeenCalled();
+      expect(mockAppendDatasetIndexTraining).not.toHaveBeenCalled();
+      expect(mockEnqueueDatasetTrainingBatch).not.toHaveBeenCalled();
+      expect(mockClearDiskTempFiles).toHaveBeenCalledWith(['/tmp/cat.png']);
+    }
+  );
 });

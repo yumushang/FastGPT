@@ -4,6 +4,8 @@
 
 Builder 在同一 Agent Loop 内理解需求、查询事实、选择任务、搭建、校验、修复并交付工作流候选。普通新建或修改请求可以直接搭建；用户明确要求先看方案、等待确认时才展示正式预览。候选仍由用户手动应用到画布，不自动应用、保存、发布或运行。
 
+交付前对沙盒生成的最终文档执行[发布静态检查](../workflow/runtime.md#保存发布与存量执行)。例如，知识库节点未选择必填的知识库时不能交付候选。已选择的知识库是否仍可访问，由发布环境核验。
+
 本设计对应主仓库 PR #8237 与配套 Pro PR #1244 的同上下文自检实现。聊天持久化、用量与节点记录继续使用现有 Handler；执行复用 AgentLoopCore，支持 FastAgent 和 PiAgent。不新增三阶段调度器，不单独记录构建意图，不另存一份完整模型消息与计划。
 
 **当前采用原 Agent 自检：运行时在满足触发条件时追加一次固定的隐藏 User 提醒，不先调用独立模型裁判。** “一次”指一次 `runWorkflowBuilder` 调用，不是整个会话或整个任务一次。交互恢复及下一次用户请求会进入新的运行。
@@ -177,7 +179,7 @@ checkpoint 携带的是资料定位入口，不包含全部原需求、预览、
 - Pro `workflowBuilder/sandbox/workspace.ts`、`cliGateway.ts`：草稿隔离、CLI 校验与候选提交。
 - 主仓库 `packages/global/core/workflow/builder/type.ts`：任务与交互共享契约。
 - 主仓库 `packages/service/core/ai/llm/agentLoop`、`compress`：两个 Provider 的消息续跑、事件、压缩与恢复 Hook。
-- Pro `admin/src/service/core/ai/skill/builtin/workflow-builder/README.md`：维护者文档与参考资料导航。
+- Pro `admin/src/service/core/ai/workflowBuilder/README.md` 记录维护规则，`cli/skills/workflow-build/references/` 保存共用参考资料。
 
 ## 验证与后续验收
 

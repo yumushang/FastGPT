@@ -5,7 +5,7 @@ import {
 import { describe, it, expect, vi } from 'vitest';
 import * as workflowValidation from '@fastgpt/workflow-core/validation';
 import * as workflowModelValidation from '@fastgpt/workflow-core/validation/model';
-import { createWorkflowCheckDocument } from '@/web/core/workflow/check/document';
+import { createWorkflowCheckDocument } from '@fastgpt/workflow-core/validation/document';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import commonZh from '@fastgpt/web/i18n/zh-CN/common.json';
 import type { TFunction } from 'next-i18next';
@@ -13,20 +13,21 @@ import type {
   FlowNodeItemType,
   FlowNodeTemplateType
 } from '@fastgpt/global/core/workflow/type/node';
-import type { Node, Edge } from 'reactflow';
+import type { Node, Edge } from '@xyflow/react';
 import {
   FlowNodeTypeEnum,
   FlowNodeInputTypeEnum,
   FlowNodeOutputTypeEnum,
-  EDGE_TYPE
+  EDGE_TYPE,
+  LoopRunModeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
 import {
   WorkflowIOValueTypeEnum,
   NodeInputKeyEnum,
   NodeOutputKeyEnum,
-  VARIABLE_NODE_ID
+  VARIABLE_NODE_ID,
+  VariableInputEnum
 } from '@fastgpt/global/core/workflow/constants';
-import { LoopRunModeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import {
   checkWorkflowNodeIssues,
   checkWorkflowBeforeRunOrPublish,
@@ -40,7 +41,6 @@ import { PluginErrEnum } from '@fastgpt/global/common/error/code/plugin';
 import { ERROR_RESPONSE } from '@fastgpt/global/common/error/errorCode';
 import { AssignedAnswerModule } from '@fastgpt/global/core/workflow/template/system/assignedAnswer';
 import { DatasetConcatModule } from '@fastgpt/global/core/workflow/template/system/datasetConcat';
-import { uiWorkflow2StoreWorkflow } from '@/pageComponents/app/detail/WorkflowComponents/utils';
 import { HttpNode468 } from '@fastgpt/global/core/workflow/template/system/http468';
 import { LoopStartNode } from '@fastgpt/global/core/workflow/template/system/loop/loopStart';
 import { AgentNode } from '@fastgpt/global/core/workflow/template/system/agent';
@@ -206,7 +206,7 @@ describe('checkWorkflowNodeIssues', () => {
     expect(invalidReference.firstErrorNodeId).toBe(search.id);
     expect(invalidReference.issueMap.search).toEqual([
       expect.objectContaining({
-        code: WorkflowCheckIssueCodeEnum.requiredInputEmpty,
+        code: WorkflowCheckIssueCodeEnum.invalidReference,
         inputKey: NodeInputKeyEnum.datasetSearchInput
       })
     ]);
@@ -335,6 +335,7 @@ describe('checkWorkflowNodeIssues', () => {
         ]
       ],
       [NodeInputKeyEnum.skills, [{ skillId: 'skill-id' }]],
+      [NodeInputKeyEnum.useAgentSandbox, true],
       [NodeInputKeyEnum.datasetSelectList, [{ datasetId: 'dataset-id' }]]
     ]);
     const agent = makeNode('agent', FlowNodeTypeEnum.agent, {
@@ -519,7 +520,16 @@ describe('checkWorkflowNodeIssues', () => {
       }),
       expect.objectContaining({ code: WorkflowCheckIssueCodeEnum.sandboxSkillUnavailable })
     ]);
-    expect(checkWorkflowBeforeRunOrPublish(args).issueMap.agent).toEqual(expected);
+    const { issueMap, diagnostics } = checkWorkflowBeforeRunOrPublish(args);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: WorkflowDiagnosticCodeEnum.skillSandboxRequired })
+    );
+    expect(issueMap.agent).toEqual(expected);
+    expect(
+      issueMap.agent.filter(
+        (issue) => issue.code === WorkflowCheckIssueCodeEnum.sandboxSkillUnavailable
+      )
+    ).toHaveLength(1);
     expect(checkWorkflowNodeIssues(args).agent).toEqual(expected);
   });
 
@@ -725,7 +735,7 @@ describe('checkWorkflowNodeIssues', () => {
     );
   });
 
-  it('treats optional invalid references as unset without clearing the canvas value', () => {
+  it('blocks optional invalid references until the user clears the canvas value', () => {
     const node = makeNode('ref', FlowNodeTypeEnum.answerNode, {
       inputs: [
         {
@@ -743,11 +753,20 @@ describe('checkWorkflowNodeIssues', () => {
       edges: [{ id: 'e1', source: 'start', target: 'ref', type: EDGE_TYPE }]
     });
 
-    expect(result).toEqual({});
+    expect(result.ref).toContainEqual(
+      expect.objectContaining({ inputKey: NodeInputKeyEnum.answerText, level: 'error' })
+    );
     expect(node.data.inputs[0].value).toEqual(['deleted', 'output']);
+    node.data.inputs[0].value = undefined;
+    expect(
+      checkWorkflowBeforeRunOrPublish({
+        nodes: [startNode, node],
+        edges: [{ id: 'e1', source: 'start', target: 'ref' }]
+      }).hasError
+    ).toBe(false);
   });
 
-  it('does not block run or publish for invalid global and node expressions in text', () => {
+  it('blocks deleted node and output expressions while retaining the original text', () => {
     const node = makeNode('answer', FlowNodeTypeEnum.answerNode, {
       inputs: [
         {
@@ -767,15 +786,16 @@ describe('checkWorkflowNodeIssues', () => {
     };
     const before = structuredClone(node.data.inputs);
 
-    expect(checkWorkflowBeforeRunOrPublish(graph)).toMatchObject({
-      hasError: false,
-      diagnostics: [],
-      issueMap: {}
-    });
+    const checked = checkWorkflowBeforeRunOrPublish(graph);
+    expect(checked.hasError).toBe(true);
+    expect(checked.diagnostics.map((issue) => issue.code)).toEqual([
+      WorkflowDiagnosticCodeEnum.referenceOutputNotFound,
+      WorkflowDiagnosticCodeEnum.referenceOutputNotFound
+    ]);
     expect(node.data.inputs).toEqual(before);
   });
 
-  it('uses effective references for client checks while AI validation retains the original errors', () => {
+  it('retains the same invalid references in client and core diagnostics', () => {
     const node = makeNode('ref', FlowNodeTypeEnum.answerNode, {
       inputs: [
         {
@@ -812,11 +832,13 @@ describe('checkWorkflowNodeIssues', () => {
       WorkflowDiagnosticCodeEnum.referenceOutputNotFound,
       WorkflowDiagnosticCodeEnum.referenceOutputNotFound
     ]);
-    expect(checkWorkflowNodeIssues(graph)).toEqual({});
-    expect(checkWorkflowBeforeRunOrPublish(graph)).toMatchObject({
-      hasError: false,
-      diagnostics: []
-    });
+    expect(checkWorkflowNodeIssues(graph).ref.map((issue) => issue.code)).toEqual([
+      WorkflowCheckIssueCodeEnum.invalidReference,
+      WorkflowCheckIssueCodeEnum.invalidReference
+    ]);
+    expect(checkWorkflowBeforeRunOrPublish(graph).diagnostics).toEqual(
+      workflowValidation.validateWorkflow(document, { invalidReferencePolicy: 'error' })
+    );
     expect(node.data.inputs).toEqual(before);
   });
 
@@ -827,7 +849,7 @@ describe('checkWorkflowNodeIssues', () => {
       resourceValue: [{ datasetId: 'old', error: WorkflowCheckIssueCodeEnum.resourceNoPermission }]
     }
   ])(
-    'uses the same empty-reference snapshot for model and resource requirements (model required: $required)',
+    'reports stale model and dataset references (model required: $required)',
     ({ required, resourceValue }) => {
       const model = makeNode('model', FlowNodeTypeEnum.chatNode, {
         inputs: [
@@ -868,13 +890,16 @@ describe('checkWorkflowNodeIssues', () => {
       expect(result.hasError).toBe(true);
       expect(result.issueMap.model).toEqual([
         expect.objectContaining({
-          code: WorkflowCheckIssueCodeEnum.modelRequired,
+          code: WorkflowCheckIssueCodeEnum.invalidReference,
           inputKey: NodeInputKeyEnum.aiModelId
         })
       ]);
       expect(result.issueMap.dataset).toEqual([
+        ...(required
+          ? [expect.objectContaining({ code: WorkflowCheckIssueCodeEnum.resourceNoPermission })]
+          : []),
         expect.objectContaining({
-          code: WorkflowCheckIssueCodeEnum.requiredInputEmpty,
+          code: WorkflowCheckIssueCodeEnum.invalidReference,
           inputKey: NodeInputKeyEnum.datasetSelectList
         })
       ]);
@@ -882,95 +907,6 @@ describe('checkWorkflowNodeIssues', () => {
       expect(dataset.data.inputs[0].value).toEqual(resourceValue);
     }
   );
-
-  it('filters unselectable single and multiple references when storing workflow data', () => {
-    const sourceNode = makeNode('source', FlowNodeTypeEnum.workflowStart, {
-      outputs: [
-        {
-          id: 'text',
-          key: 'text',
-          label: 'text',
-          type: FlowNodeOutputTypeEnum.static,
-          valueType: WorkflowIOValueTypeEnum.string
-        },
-        {
-          id: 'files',
-          key: 'files',
-          label: 'files',
-          type: FlowNodeOutputTypeEnum.static,
-          valueType: WorkflowIOValueTypeEnum.arrayString
-        },
-        {
-          id: 'count',
-          key: 'count',
-          label: 'count',
-          type: FlowNodeOutputTypeEnum.static,
-          valueType: WorkflowIOValueTypeEnum.number
-        }
-      ]
-    });
-    const node = makeNode('ref', FlowNodeTypeEnum.chatNode, {
-      inputs: [
-        {
-          key: NodeInputKeyEnum.userChatInput,
-          label: '用户问题',
-          valueType: WorkflowIOValueTypeEnum.string,
-          renderTypeList: [FlowNodeInputTypeEnum.reference],
-          value: ['source', 'count']
-        },
-        {
-          key: NodeInputKeyEnum.fileUrlList,
-          label: '文件链接',
-          valueType: WorkflowIOValueTypeEnum.arrayString,
-          renderTypeList: [FlowNodeInputTypeEnum.reference],
-          value: [
-            ['source', 'files'],
-            ['source', 'deleted'],
-            ['source', 'count']
-          ]
-        }
-      ]
-    });
-
-    const result = uiWorkflow2StoreWorkflow({
-      nodes: [sourceNode, node],
-      edges: [{ id: 'e1', source: 'source', target: 'ref', type: EDGE_TYPE }],
-      chatConfig: {}
-    });
-    const storedNode = result.nodes.find((item) => item.nodeId === 'ref');
-
-    expect(
-      storedNode?.inputs.find((input) => input.key === NodeInputKeyEnum.userChatInput)
-    ).toEqual(
-      expect.objectContaining({
-        value: undefined
-      })
-    );
-    expect(storedNode?.inputs.find((input) => input.key === NodeInputKeyEnum.fileUrlList)).toEqual(
-      expect.objectContaining({
-        value: [['source', 'files']]
-      })
-    );
-  });
-
-  it('stores the canonical selectedType', () => {
-    const node = makeNode('input-node', FlowNodeTypeEnum.chatNode, {
-      inputs: [
-        {
-          key: 'query',
-          label: 'Query',
-          renderTypeList: [FlowNodeInputTypeEnum.input, FlowNodeInputTypeEnum.reference],
-          selectedType: FlowNodeInputTypeEnum.reference
-        }
-      ]
-    });
-
-    const result = uiWorkflow2StoreWorkflow({ nodes: [node], edges: [], chatConfig: {} });
-
-    expect(result.nodes[0].inputs[0]).toMatchObject({
-      selectedType: FlowNodeInputTypeEnum.reference
-    });
-  });
 
   it('reports generic plugin load errors without telling users to delete the tool', () => {
     const node = makeNode('tool', FlowNodeTypeEnum.appModule, {
@@ -1044,6 +980,10 @@ describe('checkWorkflowNodeIssues', () => {
   });
 
   it('uses fixed design copy for mapped issue codes', () => {
+    const t = ((key: string, params?: Record<string, unknown>) => {
+      const text = (commonZh as Record<string, string>)[key.replace('common:', '')] ?? key;
+      return text.replace(/\{\{(\w+)\}\}/g, (_, name) => String(params?.[name] ?? ''));
+    }) as TFunction;
     const disconnectedNode = makeNode('disconnected', FlowNodeTypeEnum.textEditor);
     const unreachableNode = makeNode('unreachable', FlowNodeTypeEnum.answerNode);
     const requiredNode = makeNode('required', FlowNodeTypeEnum.answerNode, {
@@ -1061,22 +1001,20 @@ describe('checkWorkflowNodeIssues', () => {
 
     const unreachableResult = checkWorkflowNodeIssues({
       nodes: [startNode, disconnectedNode, unreachableNode],
-      edges: [{ id: 'e1', source: 'disconnected', target: 'unreachable', type: EDGE_TYPE }]
+      edges: [{ id: 'e1', source: 'disconnected', target: 'unreachable', type: EDGE_TYPE }],
+      t
     });
     const requiredResult = checkWorkflowNodeIssues({
       nodes: [startNode, requiredNode],
-      edges: [{ id: 'e1', source: 'start', target: 'required', type: EDGE_TYPE }]
+      edges: [{ id: 'e1', source: 'start', target: 'required', type: EDGE_TYPE }],
+      t
     });
 
     expect(unreachableResult.unreachable[0]?.code).toBe(
       WorkflowCheckIssueCodeEnum.unreachableFromStart
     );
-    expect(unreachableResult.unreachable[0]?.message).toBe(
-      'common:core.workflow.check.no_upstream'
-    );
-    expect(requiredResult.required[0]?.message).toBe(
-      'common:core.workflow.check.required_input_empty'
-    );
+    expect(unreachableResult.unreachable[0]?.message).toBe('未与其他节点连线');
+    expect(requiredResult.required[0]?.message).toBe('需填写必填项 answer');
   });
 
   it('does not treat non-latest tool versions as inactive', () => {
@@ -1287,6 +1225,25 @@ describe('checkWorkflowNodeIssues', () => {
 
   it.each([
     { name: 'system secret', config: { value: { type: SystemToolSecretInputTypeEnum.system } } },
+    {
+      name: 'team secret',
+      config: {
+        value: {
+          type: SystemToolSecretInputTypeEnum.team,
+          secretId: '68ad85a7463006c963799a10'
+        }
+      }
+    },
+    {
+      name: 'team secret with an empty manual placeholder',
+      config: {
+        value: {
+          type: SystemToolSecretInputTypeEnum.team,
+          secretId: '68ad85a7463006c963799a10',
+          value: { apiKey: { secret: '', value: '' } }
+        }
+      }
+    },
     {
       name: 'legacy system secret with an empty manual placeholder',
       config: {
@@ -1709,7 +1666,7 @@ describe('checkWorkflowNodeIssues', () => {
     });
   });
 
-  it('reports required inputs as missing when the upstream node or output was deleted without changing the canvas', () => {
+  it('reports invalid references when the upstream node or output was deleted without changing the canvas', () => {
     const nodeWithDeletedNodeRef = makeNode('deleted-node', FlowNodeTypeEnum.chatNode, {
       inputs: [
         {
@@ -1748,7 +1705,7 @@ describe('checkWorkflowNodeIssues', () => {
     for (const node of [nodeWithDeletedNodeRef, nodeWithDeletedOutputRef]) {
       expect(
         result[node.id]?.filter((issue) => issue.inputKey === NodeInputKeyEnum.userChatInput) ?? []
-      ).toEqual([expect.objectContaining({ code: WorkflowCheckIssueCodeEnum.requiredInputEmpty })]);
+      ).toEqual([expect.objectContaining({ code: WorkflowCheckIssueCodeEnum.invalidReference })]);
     }
     expect(nodeWithDeletedNodeRef.data.inputs[0].value).toEqual([
       'deleted-node-id',
@@ -2031,14 +1988,8 @@ describe('workflow check helpers', () => {
 });
 
 describe('checkWorkflowBeforeRunOrPublish', () => {
-  const getErrorNodeIds = ({
-    nodes,
-    edges
-  }: {
-    nodes: Node<FlowNodeItemType, string | undefined>[];
-    edges: Edge[];
-  }) => {
-    const { errorNodeIds } = checkWorkflowBeforeRunOrPublish({ nodes, edges });
+  const getErrorNodeIds = (input: Parameters<typeof checkWorkflowBeforeRunOrPublish>[0]) => {
+    const { errorNodeIds } = checkWorkflowBeforeRunOrPublish(input);
     return errorNodeIds.length > 0 ? errorNodeIds : undefined;
   };
 
@@ -2248,7 +2199,21 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
     const run = (updateList: any[]) =>
       getErrorNodeIds({
         nodes: [startNode, makeVarUpdateNode(updateList)],
-        edges: connectedEdges
+        edges: connectedEdges,
+        chatConfig: {
+          variables: [
+            WorkflowIOValueTypeEnum.string,
+            WorkflowIOValueTypeEnum.boolean,
+            WorkflowIOValueTypeEnum.arrayString,
+            WorkflowIOValueTypeEnum.number
+          ].map((valueType) => ({
+            key: valueType,
+            label: valueType,
+            type: VariableInputEnum.internal,
+            valueType,
+            description: ''
+          }))
+        }
       });
 
     it('flags empty updateList', () => {
@@ -2268,12 +2233,41 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
       ).toEqual(['u1']);
     });
 
-    it('flags input row with empty value', () => {
+    it('allows blank text but still requires an operand for numeric assignment', () => {
+      const input = {
+        renderType: FlowNodeInputTypeEnum.input,
+        value: ['', '']
+      };
       expect(
         run([
           {
-            variable: [VARIABLE_NODE_ID, 'foo'],
-            value: ['', ''],
+            ...input,
+            variable: [VARIABLE_NODE_ID, 'string'],
+            valueType: WorkflowIOValueTypeEnum.string
+          }
+        ])
+      ).toBeUndefined();
+      expect(
+        run([
+          {
+            ...input,
+            variable: [VARIABLE_NODE_ID, 'number'],
+            valueType: WorkflowIOValueTypeEnum.number,
+            numberOperator: '='
+          }
+        ])
+      ).toEqual(['u1']);
+      expect(
+        run([{ variable: [VARIABLE_NODE_ID, 'userId'], renderType: FlowNodeInputTypeEnum.input }])
+      ).toBeUndefined();
+    });
+
+    it('flags undeclared global targets', () => {
+      expect(
+        run([
+          {
+            variable: [VARIABLE_NODE_ID, 'unknown'],
+            value: ['', 'hello'],
             valueType: WorkflowIOValueTypeEnum.string,
             renderType: FlowNodeInputTypeEnum.input
           }
@@ -2285,7 +2279,7 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
       expect(
         run([
           {
-            variable: [VARIABLE_NODE_ID, 'foo'],
+            variable: [VARIABLE_NODE_ID, 'boolean'],
             value: undefined,
             valueType: WorkflowIOValueTypeEnum.boolean,
             booleanMode: 'true',
@@ -2299,7 +2293,7 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
       expect(
         run([
           {
-            variable: [VARIABLE_NODE_ID, 'foo'],
+            variable: [VARIABLE_NODE_ID, 'arrayString'],
             value: undefined,
             valueType: WorkflowIOValueTypeEnum.arrayString,
             arrayMode: 'clear',
@@ -2313,7 +2307,7 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
       expect(
         run([
           {
-            variable: [VARIABLE_NODE_ID, 'foo'],
+            variable: [VARIABLE_NODE_ID, 'string'],
             value: ['n2', ''],
             valueType: WorkflowIOValueTypeEnum.string,
             renderType: FlowNodeInputTypeEnum.reference
@@ -2326,7 +2320,7 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
       expect(
         run([
           {
-            variable: [VARIABLE_NODE_ID, 'foo'],
+            variable: [VARIABLE_NODE_ID, 'arrayString'],
             value: [],
             valueType: WorkflowIOValueTypeEnum.arrayString,
             renderType: FlowNodeInputTypeEnum.reference
@@ -2335,13 +2329,13 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
       ).toEqual(['u1']);
     });
 
-    // item.valueType 是写入快照，不与目标变量同步——校验只看 value 形态
+    // item.valueType 是写入快照，引用来源和目标按实际声明解析。
     it('passes reference array form regardless of stale valueType', () => {
       expect(
         run([
           {
-            variable: [VARIABLE_NODE_ID, 'foo'],
-            value: [[VARIABLE_NODE_ID, 'bar']],
+            variable: [VARIABLE_NODE_ID, 'arrayString'],
+            value: [[VARIABLE_NODE_ID, 'string']],
             valueType: WorkflowIOValueTypeEnum.string,
             renderType: FlowNodeInputTypeEnum.reference
           }
@@ -2354,8 +2348,8 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
       expect(
         run([
           {
-            variable: [VARIABLE_NODE_ID, 'foo'],
-            value: [VARIABLE_NODE_ID, 'bar'],
+            variable: [VARIABLE_NODE_ID, 'arrayString'],
+            value: [VARIABLE_NODE_ID, 'arrayString'],
             valueType: WorkflowIOValueTypeEnum.arrayString,
             renderType: FlowNodeInputTypeEnum.reference
           }
@@ -2367,7 +2361,7 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
       expect(
         run([
           {
-            variable: [VARIABLE_NODE_ID, 'foo'],
+            variable: [VARIABLE_NODE_ID, 'string'],
             value: ['', 'hello'],
             valueType: WorkflowIOValueTypeEnum.string,
             renderType: FlowNodeInputTypeEnum.input
@@ -2426,9 +2420,7 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
   });
 
   describe('getToolErrorMessage and non-system input label boundary', () => {
-    const mockT = ((key: string) => `translated:${key}`) as unknown as Parameters<
-      typeof getToolErrorMessage
-    >[0]['t'];
+    const mockT = ((key: string) => `translated:${key}`) as TFunction;
 
     it('translates offline, permission, missing, appErrList, and fallback tool errors via t', () => {
       expect(getToolErrorMessage({ status: PluginStatusEnum.Offline, t: mockT })).toBe(
@@ -2499,14 +2491,14 @@ describe('checkWorkflowBeforeRunOrPublish', () => {
         t: ((key: string, params?: { inputName?: string }) =>
           key === 'common:core.workflow.check.required_input_empty'
             ? `missing:${params?.inputName ?? ''}`
-            : `i18n:${key}`) as unknown as Parameters<typeof checkWorkflowNodeIssues>[0]['t']
+            : `i18n:${key}`) as TFunction
       });
 
       expect(result['tool-1']).toEqual([
         expect.objectContaining({
           code: WorkflowCheckIssueCodeEnum.requiredInputEmpty,
           inputKey: NodeInputKeyEnum.aiModel,
-          message: `missing:i18n:${NodeInputKeyEnum.aiModel}`
+          message: `missing:${NodeInputKeyEnum.aiModel}`
         })
       ]);
     });
@@ -2552,7 +2544,7 @@ describe('Core validation and Web extension contract', () => {
         required: true
       }
     ]);
-    const coreSpy = vi.spyOn(workflowValidation, 'validateWorkflow');
+    const coreSpy = vi.spyOn(workflowValidation, 'validateWorkflowForPublication');
     const modelsSpy = vi.spyOn(workflowModelValidation, 'checkWorkflowModels');
     try {
       const result = checkWorkflowBeforeRunOrPublish({ ...graph, modelData, t });
@@ -2615,7 +2607,7 @@ describe('Core validation and Web extension contract', () => {
     });
   });
 
-  it('keeps resource status exclusively in Web and reports a plugin error once', () => {
+  it('keeps resource status separate from static diagnostics and reports a plugin error once', () => {
     const graph = makeGraph();
     graph.nodes[1].data.pluginData = { error: WorkflowCheckIssueCodeEnum.resourceNoPermission };
     const result = checkWorkflowBeforeRunOrPublish({ ...graph, t });
@@ -2656,6 +2648,10 @@ describe('Core validation and Web extension contract', () => {
       '「目标」需填写必填项 热榜来源',
       '「目标2」需填写必填项 热榜来源',
       '「目标3」需填写必填项 热榜来源'
+    ]);
+    expect(result.errorIssueMessages.map(({ message }) => message)).toEqual([
+      ...result.errorMessages,
+      '「目标4」需填写必填项 热榜来源'
     ]);
     expect(result.errorNodeIds).toEqual(['target', 'target-2', 'target-3', 'target-4']);
     expect(result.issueMap['target-4']).toEqual([
@@ -2843,7 +2839,13 @@ describe('Web external resource bindings', () => {
     expect(
       checkWorkflowBeforeRunOrPublish({ ...graph, checkAgentResources: false }).issueMap
     ).toEqual(missing.issueMap);
-    expect(missing.diagnostics).toEqual([]);
+    expect(missing.diagnostics).toEqual([
+      expect.objectContaining({
+        code: WorkflowDiagnosticCodeEnum.requiredInputMissing,
+        nodeId: 'target',
+        inputKey: NodeInputKeyEnum.datasetSelectList
+      })
+    ]);
     expect(missing.issueMap.target).toEqual([
       expect.objectContaining({
         code: WorkflowCheckIssueCodeEnum.requiredInputEmpty,

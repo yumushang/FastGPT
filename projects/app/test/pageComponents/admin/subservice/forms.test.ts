@@ -2,6 +2,7 @@ import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FormProvider, useFormContext } from 'react-hook-form';
 import { resolveDomainEffectiveConfig } from '@fastgpt/global/common/system/config/schema';
 import { SubserviceConfigSchema } from '@fastgpt/global/common/system/config/schemas/subservice';
 import { deepMergeConfig } from '@fastgpt/global/common/system/config/merge';
@@ -14,12 +15,15 @@ import { isConfiguredSecret } from '@fastgpt/global/common/system/config/secret'
 
 const mocks = vi.hoisted(() => ({
   patch: vi.fn(),
+  post: vi.fn(),
   effectiveConfig: {} as Record<string, unknown>,
   save: undefined as undefined | (() => Promise<unknown>),
   toc: [] as { id: string }[],
   inputs: new Map<string, (value: unknown) => void>(),
-  changeProvider: undefined as undefined | ((value: string) => void),
   changeRuntime: undefined as undefined | ((value: string) => void)
+}));
+vi.mock('@/web/common/api/request', () => ({
+  POST: mocks.post
 }));
 vi.mock('@/web/common/system/useDomainConfig', () => ({
   useDomainConfig: () => {
@@ -60,12 +64,19 @@ vi.mock('@fastgpt/web/hooks/useSafeTranslation', () => ({
 }));
 vi.mock('@chakra-ui/react', () => ({
   Box: ({ children }: any) => React.createElement('div', null, children),
+  Button: ({ children, onClick, isDisabled }: any) =>
+    React.createElement('button', { type: 'button', onClick, disabled: isDisabled }, children),
   Flex: ({ children }: any) => React.createElement('div', null, children),
+  HStack: ({ children }: any) => React.createElement('div', null, children),
   Text: ({ children }: any) => React.createElement('span', null, children),
   Wrap: ({ children }: any) => React.createElement('div', null, children),
   Tag: ({ children }: any) => React.createElement('span', null, children),
-  SimpleGrid: ({ children }: any) => React.createElement('div', null, children),
-  NumberInput: () => null,
+  SimpleGrid: ({ children, columns }: any) =>
+    React.createElement('div', { 'data-columns': String(columns ?? '') }, children),
+  Switch: ({ isChecked, onChange }: any) =>
+    React.createElement('input', { type: 'checkbox', checked: Boolean(isChecked), onChange }),
+  NumberInput: ({ variant, children }: any) =>
+    React.createElement('div', { 'data-number-input-variant': variant ?? 'outline' }, children),
   NumberInputField: () => null,
   NumberInputStepper: () => null,
   NumberIncrementStepper: () => null,
@@ -78,6 +89,10 @@ vi.mock('@chakra-ui/react', () => ({
     return React.createElement('input', { ref, value, onChange, name, type, placeholder });
   })
 }));
+vi.mock('@fastgpt/web/components/common/MyTooltip', () => ({
+  default: ({ label, children }: any) =>
+    React.createElement('span', { 'data-tooltip': label }, children)
+}));
 vi.mock('@fastgpt/web/components/common/MySelect', () => ({
   default: ({
     list,
@@ -86,23 +101,46 @@ vi.mock('@fastgpt/web/components/common/MySelect', () => ({
     list: { value: string }[];
     onChange: (value: string) => void;
   }) => {
-    if (list.some(({ value }) => value === 'none')) mocks.changeProvider = onChange;
     if (list.some(({ value }) => value === 'kubernetes')) mocks.changeRuntime = onChange;
     return null;
   }
 }));
 vi.mock('@/pageComponents/admin/settings/AdminSettingPage', () => ({
-  default: ({ children, onSave, tocItems }: any) => {
+  default: ({ form, children, onSave, tocItems }: any) => {
     mocks.save = onSave;
     mocks.toc = tocItems;
-    return React.createElement('div', null, children);
+    return React.createElement(FormProvider, form, children);
   }
 }));
 vi.mock('@/pageComponents/admin/settings/AdminSettingSection', () => ({
   default: ({ children, id }: any) => React.createElement('section', { id }, children)
 }));
 vi.mock('@/pageComponents/admin/settings/AdminFormItem', () => ({
-  default: ({ children, label }: any) => React.createElement('label', null, label, children)
+  default: ({ children, label, labelRight, name }: any) => {
+    const form = useFormContext();
+    const findNames = (nodes: React.ReactNode): string[] =>
+      React.Children.toArray(nodes).flatMap((node) => {
+        if (!React.isValidElement<{ name?: string; children?: React.ReactNode }>(node)) return [];
+        return node.props.name ? [node.props.name] : findNames(node.props.children);
+      });
+    const fieldNames = name ? [name] : findNames(children);
+    const errorMessage = fieldNames
+      .map((fieldName) => form?.getFieldState(fieldName, form.formState).error?.message)
+      .find(Boolean);
+    const hasInlineError = React.Children.toArray(children).some(
+      (node) => React.isValidElement<{ color?: string }>(node) && node.props.color === 'red.500'
+    );
+    return React.createElement(
+      'label',
+      { 'data-form-item': name || label },
+      label,
+      labelRight,
+      children,
+      !hasInlineError && errorMessage
+        ? React.createElement('span', { role: 'alert' }, errorMessage)
+        : null
+    );
+  }
 }));
 vi.mock('@/pageComponents/admin/settings/AdminSwitchRow', () => ({
   default: ({ label, isChecked, onChange }: any) =>
@@ -158,85 +196,195 @@ beforeEach(() => {
   document.body.append(container);
   root = createRoot(container);
   mocks.patch.mockReset().mockResolvedValue(undefined);
+  mocks.post.mockReset();
   mocks.inputs.clear();
-  mocks.changeProvider = undefined;
   mocks.changeRuntime = undefined;
 });
 
-describe('agent sandbox Kubernetes overcommit settings', () => {
+describe('agent sandbox Kubernetes settings', () => {
   it.each([
-    { provider: 'none', runtime: 'kubernetes', visible: false },
-    { provider: 'sealosdevbox', runtime: 'kubernetes', visible: false },
-    { provider: 'opensandbox', runtime: 'docker', visible: false },
-    { provider: 'opensandbox', runtime: 'kubernetes', visible: true }
+    { enabled: false, runtime: 'kubernetes', visible: false },
+    { enabled: true, runtime: 'docker', visible: false },
+    { enabled: true, runtime: 'kubernetes', visible: true }
   ] as const)(
-    'shows factors for $provider / $runtime: $visible',
-    async ({ provider, runtime, visible }) => {
+    'shows Kubernetes controls for enabled=$enabled / $runtime: $visible',
+    async ({ enabled, runtime, visible }) => {
       mocks.effectiveConfig = resolveDomainEffectiveConfig({
         domain: 'subservice',
         overrides: {
           agentSandbox: {
-            provider,
+            enabled,
             proxy: {
               wsUrl: 'wss://proxy.test',
               previewUrl: 'https://proxy.test',
               secret: 'proxy_secret_32_characters_minimum'
             },
-            sealosdevbox: { baseUrl: 'https://devbox.test' },
-            opensandbox: { baseUrl: 'https://sandbox.test', runtime }
+            opensandbox: {
+              baseUrl: 'https://sandbox.test',
+              apiKey: 'saved-opensandbox-key',
+              image: 'fastgpt-agent-sandbox:latest',
+              volumeManagerUrl: 'https://volume.test',
+              volumeManagerToken: 'saved-vm-token',
+              runtime
+            }
           }
         }
       });
       await act(async () => root.render(React.createElement(AgentSandbox)));
+      expect(container.textContent).not.toContain('admin:sandbox_ephemeral_storage_size');
       expect(container.textContent?.includes('admin:sandbox_cpu_overcommit_factor')).toBe(visible);
       expect(container.textContent?.includes('admin:sandbox_memory_overcommit_factor')).toBe(
         visible
       );
-      if (provider === 'opensandbox' && runtime === 'docker') {
+      if (visible) {
+        const connection = container.querySelector('#connection')!;
+        const specLabels = [...container.querySelectorAll('#specs label')];
+        expect(connection.textContent).not.toContain('admin:sandbox_cpu_overcommit_factor');
+        expect(connection.textContent).not.toContain('admin:sandbox_memory_overcommit_factor');
+        expect(specLabels.map((el) => el.textContent)).toEqual([
+          'admin:cpu_cores_core',
+          'admin:memory_mib',
+          'admin:sandbox_cpu_overcommit_factor',
+          'admin:sandbox_memory_overcommit_factor',
+          'admin:storage_volume_size_gi',
+          'admin:dev_storage_volume_size_gi'
+        ]);
+        for (const item of specLabels.slice(2, 4)) {
+          expect(
+            item
+              .querySelector('[data-number-input-variant]')
+              ?.getAttribute('data-number-input-variant')
+          ).toBe('whiteOutline');
+        }
+
+        const volumeManager = connection.querySelector('[data-service="volumeManager"]')!;
+        const volumePrefixItem = connection.querySelector(
+          '[data-form-item="agentSandbox.opensandbox.volumeNamePrefix"]'
+        )!;
+        const dynamicResizeItem = connection.querySelector(
+          '[data-form-item="agentSandbox.opensandbox.enableDynamicPvcResize"]'
+        )!;
+        expect(
+          volumeManager.compareDocumentPosition(volumePrefixItem) &
+            dom.window.Node.DOCUMENT_POSITION_FOLLOWING
+        ).toBeTruthy();
+        expect(volumePrefixItem.parentElement?.getAttribute('data-columns')).toBe('1,2');
+        expect(volumePrefixItem.nextElementSibling).toBe(dynamicResizeItem);
+        expect(dynamicResizeItem.querySelector('input[type="checkbox"]')).not.toBeNull();
+        expect(dynamicResizeItem.textContent).toContain('admin:sandbox_pvc_resize_test_button');
+      }
+      if (enabled && runtime === 'docker') {
         await act(async () => mocks.changeRuntime!('kubernetes'));
+        expect(container.textContent).not.toContain('admin:sandbox_ephemeral_storage_size');
         expect(container.textContent).toContain('admin:sandbox_cpu_overcommit_factor');
+        expect(container.textContent).toContain('admin:sandbox_memory_overcommit_factor');
         await act(async () => mocks.changeRuntime!('docker'));
         expect(container.textContent).not.toContain('admin:sandbox_cpu_overcommit_factor');
+        expect(container.textContent).not.toContain('admin:sandbox_memory_overcommit_factor');
       }
     }
   );
-});
 
-describe('agent sandbox hidden URL drafts', () => {
-  const fields = [
-    { name: 'agentSandbox.sealosdevbox.baseUrl', provider: 'sealosdevbox', other: 'opensandbox' },
-    { name: 'agentSandbox.opensandbox.baseUrl', provider: 'opensandbox', other: 'sealosdevbox' },
-    {
-      name: 'agentSandbox.opensandbox.volumeManagerUrl',
-      provider: 'opensandbox',
-      other: 'sealosdevbox'
-    }
-  ] as const;
-
-  /** 通过真实 RHF 输入回调留下草稿，再切换 Provider，检查提交值和服务端域契约。 */
-  const saveDraft = async ({
-    field,
-    draft,
-    target
-  }: {
-    field: (typeof fields)[number];
-    draft: string;
-    target: string;
-  }) => {
-    const baseline = resolveDomainEffectiveConfig({
+  it('runs the dynamic PVC resize test against saved config and disables on unsaved edits', async () => {
+    mocks.post
+      .mockResolvedValueOnce({
+        supported: true,
+        responseTimeMs: 3200,
+        initialBytes: 1_038_090_240,
+        resizedBytes: 2_095_054_848
+      })
+      .mockResolvedValueOnce({
+        supported: false,
+        responseTimeMs: 1500,
+        error: 'StorageClass does not allow volume expansion'
+      });
+    mocks.effectiveConfig = resolveDomainEffectiveConfig({
       domain: 'subservice',
       overrides: {
         agentSandbox: {
-          provider: field.provider,
+          enabled: true,
           proxy: {
             wsUrl: 'wss://proxy.test',
             previewUrl: 'https://proxy.test',
             secret: 'proxy_secret_32_characters_minimum'
           },
-          sealosdevbox: { baseUrl: 'https://sealos.example.test' },
+          opensandbox: {
+            baseUrl: 'https://sandbox.test',
+            apiKey: 'saved-opensandbox-key',
+            image: 'fastgpt-agent-sandbox:latest',
+            volumeManagerUrl: 'https://volume.test',
+            volumeManagerToken: 'saved-vm-token',
+            runtime: 'kubernetes'
+          }
+        }
+      }
+    });
+
+    await act(async () => root.render(React.createElement(AgentSandbox)));
+    const testBtn = () =>
+      [...container.querySelectorAll('button')].find((el) =>
+        el.textContent?.includes('admin:sandbox_pvc_resize_test_button')
+      );
+
+    expect(testBtn()?.disabled).toBe(false);
+    await act(async () => testBtn()?.click());
+    expect(mocks.post).toHaveBeenLastCalledWith({
+      url: '/admin/system/config/testSandboxPvcResize',
+      data: {},
+      config: { timeout: 180_000 }
+    });
+    expect(container.textContent).toContain('admin:sandbox_pvc_resize_test_supported');
+
+    await act(async () => testBtn()?.click());
+    expect(container.textContent).toContain('StorageClass does not allow volume expansion');
+
+    await act(async () =>
+      mocks.inputs.get('agentSandbox.opensandbox.apiKey')!({ target: { value: 'draft-key' } })
+    );
+    expect(testBtn()?.disabled).toBe(true);
+    expect(container.textContent).not.toContain('StorageClass does not allow volume expansion');
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('agent sandbox hidden URL drafts', () => {
+  const fields = [
+    { name: 'agentSandbox.opensandbox.baseUrl', enabled: true, other: false },
+    {
+      name: 'agentSandbox.opensandbox.volumeManagerUrl',
+      enabled: true,
+      other: false
+    }
+  ] as const;
+
+  /** 通过真实 RHF 输入回调留下草稿，再切换启用开关，检查提交值和服务端域契约。 */
+  const saveDraft = async ({
+    field,
+    draft,
+    target,
+    expectPatch = true
+  }: {
+    field: (typeof fields)[number];
+    draft: string;
+    target: boolean;
+    expectPatch?: boolean;
+  }) => {
+    const baseline = resolveDomainEffectiveConfig({
+      domain: 'subservice',
+      overrides: {
+        agentSandbox: {
+          enabled: field.enabled,
+          proxy: {
+            wsUrl: 'wss://proxy.test',
+            previewUrl: 'https://proxy.test',
+            secret: 'proxy_secret_32_characters_minimum'
+          },
           opensandbox: {
             baseUrl: 'https://opensandbox.example.test',
-            volumeManagerUrl: 'https://volume.example.test'
+            apiKey: 'saved-opensandbox-key',
+            image: 'fastgpt-agent-sandbox:latest',
+            volumeManagerUrl: 'https://volume.example.test',
+            volumeManagerToken: 'saved-vm-token'
           }
         }
       }
@@ -245,45 +393,49 @@ describe('agent sandbox hidden URL drafts', () => {
     await act(async () => root.render(React.createElement(AgentSandbox)));
     expect(mocks.inputs.has(field.name)).toBe(true);
     await act(async () => mocks.inputs.get(field.name)!({ target: { value: draft } }));
-    await act(async () => mocks.changeProvider!(target));
+    if (target !== field.enabled) {
+      await clickSwitch('enable_agent_sandbox');
+    }
     await act(async () => {
       await mocks.save!();
     });
-    expect(mocks.patch).toHaveBeenCalledTimes(1);
-    return { baseline, submitted: deepMergeConfig(baseline, mocks.patch.mock.calls[0][0]) };
+    if (expectPatch) {
+      expect(mocks.patch).toHaveBeenCalledTimes(1);
+    }
+    return {
+      baseline,
+      submitted: expectPatch ? deepMergeConfig(baseline, mocks.patch.mock.calls[0][0]) : undefined
+    };
   };
 
-  it.each(fields.flatMap((field) => ['none', field.other].map((target) => ({ field, target }))))(
-    'restores $field.name when switching to $target with an incomplete URL',
+  it.each(fields.map((field) => ({ field, target: field.other })))(
+    'restores $field.name when switching enabled=$target with an incomplete URL',
     async ({ field, target }) => {
       const { baseline, submitted } = await saveDraft({ field, target, draft: 'https://' });
       expect(SubserviceConfigSchema.parse(submitted).agentSandbox).toEqual({
         ...baseline.agentSandbox,
-        provider: target
+        enabled: target
       });
     }
   );
 
-  it.each(['https://draft.example.test/path?version=1', ''])(
+  it.each(['https://draft.example.test/path', ''])(
     'preserves a valid hidden draft or explicit clear: %j',
     async (draft) => {
-      const field = fields[2];
-      const { baseline, submitted } = await saveDraft({ field, target: 'none', draft });
+      const field = fields[1];
+      const { baseline, submitted } = await saveDraft({ field, target: false, draft });
       expect(SubserviceConfigSchema.parse(submitted).agentSandbox).toEqual({
         ...baseline.agentSandbox,
-        provider: 'none',
+        enabled: false,
         opensandbox: { ...baseline.agentSandbox.opensandbox, volumeManagerUrl: draft }
       });
     }
   );
 
-  it.each(fields)('retains invalid active input for server rejection: $name', async (field) => {
-    const { submitted } = await saveDraft({ field, target: field.provider, draft: 'https://' });
-    const result = SubserviceConfigSchema.safeParse(submitted);
-    expect(result.success).toBe(false);
-    if (!result.success) {
-      expect(result.error.issues.some((issue) => issue.path.join('.') === field.name)).toBe(true);
-    }
+  it.each(fields)('rejects invalid active URL input on save: $name', async (field) => {
+    await saveDraft({ field, target: field.enabled, draft: 'https://', expectPatch: false });
+    expect(mocks.patch).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('admin:invalid_subservice_base_url');
   });
 });
 
@@ -445,13 +597,19 @@ describe('Agent Sandbox proxy form', () => {
       domain: 'subservice',
       overrides: {
         agentSandbox: {
-          provider: 'opensandbox',
+          enabled: true,
           proxy: {
             wsUrl: 'wss://proxy.test',
             previewUrl: 'https://preview.test',
             secret: 'proxy_secret_32_characters_minimum'
           },
-          opensandbox: { baseUrl: 'https://sandbox.test' }
+          opensandbox: {
+            baseUrl: 'https://sandbox.test',
+            apiKey: 'opensandbox-api-key',
+            image: 'fastgpt-agent-sandbox:latest',
+            volumeManagerUrl: 'https://volume.test',
+            volumeManagerToken: 'saved-vm-token'
+          }
         }
       }
     });
@@ -480,20 +638,20 @@ describe('Agent Sandbox proxy form', () => {
     );
   });
 
-  it('validates new proxy secrets and hides the proxy settings while disabled', async () => {
+  it('validates new proxy and opensandbox fields when enabled and hides them while disabled', async () => {
     const defaults = resolveDomainEffectiveConfig({ domain: 'subservice', overrides: {} });
     mocks.effectiveConfig = defaults;
     await act(async () => root.render(React.createElement(AgentSandbox)));
     expect(container.querySelector('#proxy')).toBeNull();
     expect(mocks.toc.some(({ id }) => id === 'proxy')).toBe(false);
-    await act(async () => mocks.changeProvider!('opensandbox'));
+    await clickSwitch('enable_agent_sandbox');
     expect(container.querySelector('#proxy')).not.toBeNull();
     expect(container.querySelector('[name="agentSandbox.proxy.secret"]')).not.toBeNull();
     await act(async () => {
       await mocks.save!();
     });
     expect(mocks.patch).not.toHaveBeenCalled();
-    expect(container.textContent?.match(/admin:required/g)).toHaveLength(3);
+    expect(container.textContent?.match(/admin:required/g)).toHaveLength(8);
     for (const [key, value] of Object.entries({
       wsUrl: 'wss://proxy.test',
       previewUrl: 'https://preview.test',
@@ -501,12 +659,24 @@ describe('Agent Sandbox proxy form', () => {
     })) {
       await act(async () => mocks.inputs.get(`agentSandbox.proxy.${key}`)!({ target: { value } }));
     }
+    for (const [key, value] of Object.entries({
+      baseUrl: 'https://sandbox.test',
+      apiKey: 'opensandbox-api-key',
+      image: 'fastgpt-agent-sandbox:latest',
+      volumeManagerUrl: 'https://volume.test',
+      volumeManagerToken: 'volume-manager-token'
+    })) {
+      await act(async () =>
+        mocks.inputs.get(`agentSandbox.opensandbox.${key}`)!({ target: { value } })
+      );
+    }
     await act(async () => {
       await mocks.save!();
     });
     expect(mocks.patch).toHaveBeenLastCalledWith(
       expect.objectContaining({
         agentSandbox: expect.objectContaining({
+          enabled: true,
           proxy: {
             wsUrl: 'wss://proxy.test',
             previewUrl: 'https://preview.test',
@@ -530,11 +700,83 @@ describe('Agent Sandbox proxy form', () => {
     expect(mocks.patch).not.toHaveBeenCalled();
     expect(container.textContent).toContain('admin:sandbox_proxy_url_invalid');
     expect(container.textContent).toContain('admin:sandbox_proxy_secret_invalid');
-    await act(async () => mocks.changeProvider!('none'));
+    await clickSwitch('enable_agent_sandbox');
     await act(async () => {
       await mocks.save!();
     });
     expect(mocks.patch).toHaveBeenCalledTimes(1);
     expect(container.querySelector('#proxy')).toBeNull();
+  });
+
+  it('wires OpenSandbox probe credentials to stored API key or explicit draft changes', async () => {
+    mocks.effectiveConfig = resolveDomainEffectiveConfig({
+      domain: 'subservice',
+      overrides: {
+        agentSandbox: {
+          enabled: true,
+          proxy: {
+            wsUrl: 'wss://proxy.test',
+            previewUrl: 'https://preview.test',
+            secret: 'proxy_secret_32_characters_minimum'
+          },
+          opensandbox: {
+            baseUrl: 'http://localhost:8090',
+            apiKey: 'stored-key',
+            image: 'fastgpt-agent-sandbox:latest',
+            volumeManagerUrl: 'http://volume-manager:8081',
+            volumeManagerToken: 'saved-vm-token'
+          }
+        }
+      }
+    });
+    await act(async () => root.render(React.createElement(AgentSandbox)));
+    const probeInput = container.querySelector('[data-service="opensandbox"]');
+    expect(probeInput).not.toBeNull();
+    expect(probeInput?.getAttribute('data-use-stored-token')).toBe('true');
+
+    for (const token of ['replacement-key', '']) {
+      await act(async () =>
+        mocks.inputs.get('agentSandbox.opensandbox.apiKey')!({ target: { value: token } })
+      );
+      expect(probeInput?.getAttribute('data-token')).toBe(token);
+      expect(probeInput?.getAttribute('data-use-stored-token')).toBe('false');
+    }
+  });
+
+  it('wires Volume Manager probe credentials to stored token or explicit draft changes', async () => {
+    mocks.effectiveConfig = resolveDomainEffectiveConfig({
+      domain: 'subservice',
+      overrides: {
+        agentSandbox: {
+          enabled: true,
+          proxy: {
+            wsUrl: 'wss://proxy.test',
+            previewUrl: 'https://preview.test',
+            secret: 'proxy_secret_32_characters_minimum'
+          },
+          opensandbox: {
+            baseUrl: 'http://localhost:8090',
+            apiKey: 'stored-key',
+            image: 'fastgpt-agent-sandbox:latest',
+            volumeManagerUrl: 'http://volume-manager:8081',
+            volumeManagerToken: 'stored-vm-token'
+          }
+        }
+      }
+    });
+    await act(async () => root.render(React.createElement(AgentSandbox)));
+    const probeInput = container.querySelector('[data-service="volumeManager"]');
+    expect(probeInput).not.toBeNull();
+    expect(probeInput?.getAttribute('data-use-stored-token')).toBe('true');
+
+    for (const token of ['replacement-vm-token', '']) {
+      await act(async () =>
+        mocks.inputs.get('agentSandbox.opensandbox.volumeManagerToken')!({
+          target: { value: token }
+        })
+      );
+      expect(probeInput?.getAttribute('data-token')).toBe(token);
+      expect(probeInput?.getAttribute('data-use-stored-token')).toBe('false');
+    }
   });
 });

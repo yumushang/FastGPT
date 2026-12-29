@@ -15,11 +15,10 @@ import { formatModelChars2Points } from '../../../../support/wallet/usage/utils'
 import type { DispatchNodeResultType, ModuleDispatchProps } from '../../types/runtime';
 import { loadWorkflowModelResource } from '../../resource/service';
 import { getHistories, getNodeErrResponse } from '../utils';
+import { getWorkflowContext, isWorkflowStopping } from '../context';
 
 type Props = ModuleDispatchProps<{
   [NodeInputKeyEnum.aiModelId]?: string;
-  /** @deprecated */
-  [NodeInputKeyEnum.aiModel]?: string;
   [NodeInputKeyEnum.aiSystemPrompt]?: string;
   [NodeInputKeyEnum.history]?: ChatItemMiniType[] | number;
   [NodeInputKeyEnum.userChatInput]: string;
@@ -35,7 +34,7 @@ export const dispatchQueryExtension = async (props: Props): Promise<Response> =>
     node,
     usagePush,
     runningUserInfo,
-    params: { modelId, model, systemPrompt, history, userChatInput }
+    params: { modelId, systemPrompt, history, userChatInput }
   } = props;
   if (!userChatInput) {
     return Promise.reject('Question is empty');
@@ -45,26 +44,44 @@ export const dispatchQueryExtension = async (props: Props): Promise<Response> =>
     appTeamId: props.runningAppInfo.teamId,
     userInfo: runningUserInfo,
     modelId,
-    model,
     modelHandle
   });
   const embeddingModel = modelHandle.getDefaultModelData('embedding');
   const chatHistories = getHistories(history, histories);
 
-  const { extensionQueries, inputTokens, outputTokens, embeddingTokens } = await queryExtension({
+  const workflowContext = getWorkflowContext();
+  const { stopSignal } = workflowContext;
+  const isStopping = () => isWorkflowStopping(workflowContext);
+  if (isStopping()) {
+    return {};
+  }
+  const {
+    extensionQueries,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    embeddingTokens
+  } = await queryExtension({
     chatBg: systemPrompt,
     query: userChatInput,
     histories: chatHistories,
     llmModel: queryExtensionModel,
     embeddingModel,
-    teamId: runningUserInfo.teamId
+    teamId: runningUserInfo.teamId,
+    signal: stopSignal
   });
+  if (isStopping()) {
+    return {};
+  }
   extensionQueries.unshift(userChatInput);
 
   const { totalPoints: llmPoints, modelId: llmModelId } = formatModelChars2Points({
     model: queryExtensionModel,
     inputTokens,
-    outputTokens
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens
   });
 
   const { totalPoints: embeddingPoints, modelId: embeddingModelId } = formatModelChars2Points({
@@ -79,7 +96,9 @@ export const dispatchQueryExtension = async (props: Props): Promise<Response> =>
       totalPoints: llmPoints,
       modelId: llmModelId,
       inputTokens,
-      outputTokens
+      outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens
     },
     {
       moduleName: `${node.name} - Embedding`,
@@ -103,6 +122,7 @@ export const dispatchQueryExtension = async (props: Props): Promise<Response> =>
   const outputCheck = await checkOutputTextModeration({
     text: textOutput,
     targetField: 'queryExtension',
+    signal: stopSignal,
     context: {
       teamId: runningUserInfo.teamId,
       tmbId: runningUserInfo.tmbId,
@@ -113,6 +133,9 @@ export const dispatchQueryExtension = async (props: Props): Promise<Response> =>
       nodeName: node.name
     }
   });
+  if (outputCheck.aborted || isStopping()) {
+    return {};
+  }
   if (!outputCheck.isPass) {
     return getNodeErrResponse({
       error: outputCheck.blockErrorMessage || MODERATION_BLOCKED_ERROR_MESSAGE
@@ -128,6 +151,8 @@ export const dispatchQueryExtension = async (props: Props): Promise<Response> =>
       model: queryExtensionModel.name,
       inputTokens,
       outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
       embeddingTokens,
       query: userChatInput,
       textOutput

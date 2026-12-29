@@ -455,12 +455,13 @@ describe('DatasetParamsModal', () => {
   });
 
   it('normalizes a cleared rerank candidate num on submit', () => {
-    expect(
-      formatDatasetParamsForSubmit({
-        searchMode: DatasetSearchModeEnum.embedding,
-        rerankCandidateNum: '' as unknown as number
-      } as DatasetParamsModalFormType)
-    ).toMatchObject({ rerankCandidateNum: 100 });
+    const clearedForm: Record<string, unknown> = {
+      searchMode: DatasetSearchModeEnum.embedding,
+      rerankCandidateNum: ''
+    };
+    expect(Reflect.apply(formatDatasetParamsForSubmit, undefined, [clearedForm])).toMatchObject({
+      rerankCandidateNum: 100
+    });
 
     expect(
       formatDatasetParamsForSubmit({
@@ -468,5 +469,64 @@ describe('DatasetParamsModal', () => {
         rerankCandidateNum: 20
       } as DatasetParamsModalFormType)
     ).toMatchObject({ rerankCandidateNum: 20 });
+  });
+
+  it('shows auto rerank badge without switch and hides similarity for multi-embedding non-fullText mode', async () => {
+    const onSuccess = vi.fn();
+    const autoHtml = renderToStaticMarkup(
+      React.createElement(DatasetParamsModal, {
+        searchMode: DatasetSearchModeEnum.embedding,
+        usingReRank: false,
+        similarity: 0.6,
+        hasMultiEmbeddingModels: true,
+        onClose: vi.fn(),
+        onSuccess
+      })
+    );
+    expect(autoHtml).toContain('common:core.dataset.search.auto_rerank_label');
+    expect(autoHtml).toContain('common:core.dataset.search.multi_embedding_auto_rerank_desc');
+    expect(mocks.rerankToggle).toBeUndefined();
+    await mocks.complete?.();
+    expect(onSuccess).toHaveBeenCalledOnce();
+
+    // fullTextRecall 或 !showReRank 时不进入自动重排态（fullTextRecall 仍保留开关）
+    const fullTextHtml = renderToStaticMarkup(
+      React.createElement(DatasetParamsModal, {
+        searchMode: DatasetSearchModeEnum.fullTextRecall,
+        usingReRank: false,
+        hasMultiEmbeddingModels: true,
+        onClose: vi.fn(),
+        onSuccess: vi.fn()
+      })
+    );
+    expect(fullTextHtml).not.toContain(
+      'common:core.dataset.search.multi_embedding_auto_rerank_desc'
+    );
+    expect(mocks.rerankToggle).toBeTypeOf('function');
+
+    const noRerankDeployedHtml = renderToStaticMarkup(
+      React.createElement(DatasetParamsModal, {
+        searchMode: DatasetSearchModeEnum.embedding,
+        usingReRank: undefined,
+        hasMultiEmbeddingModels: true,
+        onClose: vi.fn(),
+        onSuccess: vi.fn()
+      })
+    );
+    expect(noRerankDeployedHtml).toContain('common:core.ai.Not deploy rerank model');
+    expect(noRerankDeployedHtml).not.toContain('common:core.dataset.search.auto_rerank_label');
+
+    mocks.tab = 'limit';
+    const limitTabHtml = renderToStaticMarkup(
+      React.createElement(DatasetParamsModal, {
+        searchMode: DatasetSearchModeEnum.embedding,
+        usingReRank: false,
+        similarity: 0.6,
+        hasMultiEmbeddingModels: true,
+        onClose: vi.fn(),
+        onSuccess: vi.fn()
+      })
+    );
+    expect(limitTabHtml).toContain('common:core.dataset.search.No support similarity');
   });
 });

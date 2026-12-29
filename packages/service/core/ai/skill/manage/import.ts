@@ -1,18 +1,22 @@
-import { checkCreateResourceParent } from '../../../../common/parentFolder/depth';
+import type { Readable } from 'node:stream';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AgentSkillRepoToken } from '@fastgpt/dal/db/repos/agentSkill/repo';
+import { AgentSkillsVersionRepoToken } from '@fastgpt/dal/db/repos/agentSkillsVersion/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { AgentSkillSourceEnum, AgentSkillTypeEnum } from '@fastgpt/global/core/ai/skill/constants';
-import { PerResourceTypeEnum } from '@fastgpt/global/support/permission/constant';
 import type {
   RuntimeSkillMetadataType,
   SkillPackageType
 } from '@fastgpt/global/core/ai/skill/type';
-import { Types } from '../../../../common/mongo';
-import { mongoSessionRun } from '../../../../common/mongo/sessionRun';
-import { removeSkillPackageTTL, uploadSkillPackageStream } from '../package';
-import { MongoAgentSkills } from '../model/schema';
-import { createVersion } from '../version';
+import { PerResourceTypeEnum } from '@fastgpt/global/support/permission/constant';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import { checkCreateResourceParent } from '../../../../common/parentFolder/depth';
+import { getS3AvatarSource } from '../../../../common/s3/sources/avatar';
+import { resourcePermissionService } from '../../../../support/permission/resourcePermissionService';
+import { removeSkillPackageTTL, uploadSkillPackageStream } from '../package/storage';
 import { updateCurrentVersion } from './update';
-import type { Readable } from 'node:stream';
-import { createResourcePermissions } from '../../../../support/permission/resourcePermissionService';
 
 type ImportSkillParams = {
   skill: SkillPackageType['skill'];
@@ -24,13 +28,11 @@ type ImportSkillParams = {
 };
 
 /**
- * 校验父级文件夹链后，将不透明的包流导入为 Skill 初始版本。
+ * 校验父级文件夹链后，将上传的不透明 `.zip` 包流直接存入 S3 并导入为 Skill 初始版本。
  *
- * Import intentionally does not parse or validate package contents. This function uploads the
- * package before opening the Mongo transaction, then creates the default ACL, binds currentVersionId,
- * and removes the temporary S3 TTL inside the transaction. If Mongo fails, the uploaded package
- * keeps its TTL and is cleaned by the shared S3 cleanup flow.
- * Runtime metadata remains empty until the workspace is saved and deployed from the edit sandbox.
+ * 导入阶段不拆包或校验 ZIP 内部结构（在后续沙盒加载解压时校验），
+ * 仅在流式上传 S3（写入临时 TTL）后开启事务创建权限、绑定版本并移除 TTL；
+ * 事务或上传失败时未入库对象保留 TTL，由 S3 清理任务自动回收。
  */
 export async function importSkill({
   skill,
@@ -40,75 +42,98 @@ export async function importSkill({
   contentLength,
   parentId
 }: ImportSkillParams): Promise<string> {
+  const skillRepo = injectRepo(AgentSkillRepoToken);
+
   await checkCreateResourceParent({
     parentId,
-    findResource: (id) => MongoAgentSkills.findOne({ _id: id, teamId }, '_id parentId type').lean(),
+    findResource: (id) =>
+      skillRepo.findTreeLinkById({
+        id,
+        teamId,
+        includeDeleted: true
+      }),
     isFolder: false,
     isFolderType: (type) => type === AgentSkillTypeEnum.folder
   });
 
   const runtimeSkills: RuntimeSkillMetadataType[] = [];
 
-  const newSkill = new MongoAgentSkills({
-    parentId: parentId || null,
-    type: AgentSkillTypeEnum.skill,
-    source: AgentSkillSourceEnum.personal,
-    name: skill.name,
-    description: skill.description,
-    category: skill.category,
-    avatar: skill.avatar,
-    teamId,
-    tmbId,
-    createTime: new Date(),
-    updateTime: new Date()
-  });
-
-  const newSkillId = newSkill._id.toString();
-  const versionId = new Types.ObjectId().toString();
+  // 预先生成实体 ID 供 S3 对象 key 使用；写入操作放入事务回调内执行，确保事务重试安全。
+  const newSkillId = createEntityId();
+  const versionId = createEntityId();
 
   const storageInfo = await uploadSkillPackageStream({
     teamId,
     skillId: newSkillId,
     packageObjectId: versionId,
     packageStream,
-    contentLength
+    contentLength,
+    extension: 'zip'
   });
 
-  return mongoSessionRun(async (session) => {
-    await newSkill.save({ session });
+  return runInTransaction(
+    async (tx) => {
+      const now = new Date();
+      await skillRepo.create({
+        data: {
+          id: newSkillId,
+          parentId: parentId || null,
+          type: AgentSkillTypeEnum.skill,
+          source: AgentSkillSourceEnum.personal,
+          name: skill.name,
+          description: skill.description,
+          category: skill.category,
+          ...(skill.avatar !== undefined ? { avatar: skill.avatar } : {}),
+          teamId,
+          tmbId,
+          createTime: now,
+          updateTime: now
+        },
+        tx
+      });
 
-    await createResourcePermissions({
-      resource: {
-        _id: newSkillId,
-        type: AgentSkillTypeEnum.skill,
-        teamId,
-        ...(parentId ? { parentId } : {})
-      },
-      tmbId,
-      resourceType: PerResourceTypeEnum.agentSkill,
-      session
-    });
-
-    await updateCurrentVersion({
-      skillId: newSkillId,
-      currentVersionId: versionId,
-      runtimeSkills,
-      session
-    });
-
-    await createVersion(
-      {
-        versionId,
-        skillId: newSkillId,
+      await resourcePermissionService.createResourcePermissions({
+        resource: {
+          _id: newSkillId,
+          type: AgentSkillTypeEnum.skill,
+          teamId,
+          ...(parentId ? { parentId } : {})
+        },
         tmbId,
-        versionName: 'Initial import',
-        storageKey: storageInfo.key,
-        runtimeSkills
-      },
-      session
-    );
-    await removeSkillPackageTTL(storageInfo.key, session);
+        resourceType: PerResourceTypeEnum.agentSkill,
+        tx
+      });
 
-    return newSkillId;
-  });
+      await updateCurrentVersion({
+        skillId: newSkillId,
+        currentVersionId: versionId,
+        runtimeSkills,
+        tx
+      });
+
+      await injectRepo(AgentSkillsVersionRepoToken).create({
+        data: {
+          id: versionId,
+          skillId: newSkillId,
+          tmbId,
+          versionName: 'Initial import',
+          storageKey: storageInfo.key,
+          runtimeSkills
+        },
+        tx
+      });
+      await removeSkillPackageTTL(storageInfo.key, tx);
+      await getS3AvatarSource().refreshAvatar(skill.avatar, undefined, tx);
+
+      return newSkillId;
+    },
+    {
+      repos: [
+        AgentSkillRepoToken,
+        AgentSkillsVersionRepoToken,
+        ResourcePermissionRepoToken,
+        S3TtlRepoToken
+      ]
+    }
+  );
 }

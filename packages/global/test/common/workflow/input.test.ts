@@ -3,14 +3,37 @@ import {
   getOrInitModuleInputValue,
   getWorkflowSecretInputKind,
   normalizeDatasetSelectValue,
+  normalizeSelectedDatasets,
+  parseSelectedDatasetSnapshots,
   projectExternalVariableInput
 } from '@fastgpt/global/common/workflow/input';
+import { isToolParamInput } from '@fastgpt/global/common/workflow/editor/utils';
 import {
   FlowNodeInputTypeEnum,
   FlowNodeTypeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
 import { NodeInputKeyEnum, WorkflowIOValueTypeEnum } from '@fastgpt/global/core/workflow/constants';
 import type { FlowNodeInputItemType } from '@fastgpt/global/core/workflow/type/io';
+
+describe('isToolParamInput', () => {
+  const input = {
+    key: 'query',
+    canEdit: true,
+    defaultToAgentGenerated: true,
+    renderTypeList: [FlowNodeInputTypeEnum.input]
+  };
+
+  it('accepts editable inputs that default to Agent generation', () => {
+    expect(isToolParamInput(input)).toBe(true);
+  });
+
+  it('rejects inputs that cannot be Agent generated', () => {
+    expect(isToolParamInput({ ...input, key: NodeInputKeyEnum.forbidStream })).toBe(false);
+    expect(isToolParamInput({ ...input, canAgentGenerated: false })).toBe(false);
+    expect(isToolParamInput({ ...input, canEdit: false })).toBe(false);
+    expect(isToolParamInput({ ...input, defaultToAgentGenerated: false })).toBe(false);
+  });
+});
 
 describe('normalizeDatasetSelectValue', () => {
   it('兼容历史单对象并保留展示快照和资源错误标记', () => {
@@ -53,6 +76,60 @@ describe('normalizeDatasetSelectValue', () => {
 
     expect(normalizeDatasetSelectValue(value)).toEqual([first, second]);
     expect(value).toHaveLength(13);
+  });
+});
+
+describe('parseSelectedDatasetSnapshots', () => {
+  it('兼容字符串 ID、展示快照对象与单值，保留 error 标记并过滤空白和非法项', () => {
+    expect(parseSelectedDatasetSnapshots(undefined)).toEqual([]);
+    expect(parseSelectedDatasetSnapshots(null)).toEqual([]);
+    expect(parseSelectedDatasetSnapshots('  ds-single  ')).toEqual([{ datasetId: 'ds-single' }]);
+
+    expect(
+      parseSelectedDatasetSnapshots([
+        '  ds-1  ',
+        '   ',
+        {
+          datasetId: ' ds-2 ',
+          name: 'KB 2',
+          avatar: '/kb.png',
+          vectorModel: { modelId: 'm-1', model: 'text-embedding-v3' },
+          error: 'resource_missing'
+        },
+        { datasetId: '' },
+        null,
+        { foo: 'bar' }
+      ])
+    ).toEqual([
+      { datasetId: 'ds-1' },
+      {
+        datasetId: 'ds-2',
+        name: 'KB 2',
+        avatar: '/kb.png',
+        vectorModel: { modelId: 'm-1', model: 'text-embedding-v3' },
+        error: 'resource_missing'
+      }
+    ]);
+
+    expect(
+      normalizeSelectedDatasets([
+        { datasetId: 'ds-legacy', name: 'Legacy KB', avatar: '' },
+        { datasetId: 'ds-id-only', vectorModel: { modelId: 'm-2' } }
+      ])
+    ).toEqual([
+      {
+        datasetId: 'ds-legacy',
+        name: 'Legacy KB',
+        avatar: '',
+        vectorModel: { model: '' }
+      },
+      {
+        datasetId: 'ds-id-only',
+        name: 'ds-id-only',
+        avatar: '',
+        vectorModel: { modelId: 'm-2', model: '' }
+      }
+    ]);
   });
 });
 
@@ -183,7 +260,7 @@ describe('projectExternalVariableInput', () => {
   );
 
   it('should default a projected external variable without a saved selection to AI generation', () => {
-    const result = projectExternalVariableInput({
+    const result = projectExternalVariableInput<FlowNodeInputItemType>({
       key: 'externalVariable',
       label: 'External variable',
       valueType: WorkflowIOValueTypeEnum.string,

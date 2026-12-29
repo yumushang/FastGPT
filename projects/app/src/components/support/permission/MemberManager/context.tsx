@@ -29,7 +29,10 @@ export type MemberManagerInputPropsType = {
   defaultRole: RoleValueType;
   onGetCollaboratorList: () => Promise<CollaboratorListType>;
   roleList?: RoleListType;
-  onUpdateCollaborators: (props: UpdateClbPermissionProps) => Promise<any>;
+  onUpdateCollaborators: (
+    props: UpdateClbPermissionProps,
+    collaboratorDetails?: CollaboratorItemDetailType[]
+  ) => Promise<any>;
   onDelOneCollaborator?: (
     props: RequireOnlyOne<{ tmbId: string; groupId: string; orgId: string }>
   ) => Promise<any>;
@@ -86,7 +89,8 @@ const CollaboratorContextProvider = ({
   refreshDeps = [],
   defaultRole,
   isInheritPermission,
-  selectedHint
+  selectedHint,
+  confirmSuccessToast
 }: MemberManagerInputPropsType & {
   children: (props: ChildrenProps) => ReactNode;
   refetchResource?: () => void;
@@ -94,6 +98,7 @@ const CollaboratorContextProvider = ({
   hasParent?: boolean;
   addPermissionOnly?: boolean;
   selectedHint?: string;
+  confirmSuccessToast?: string | null;
 }) => {
   const { t } = useSafeTranslation();
   const { feConfigs } = useSystemStore();
@@ -136,8 +141,15 @@ const CollaboratorContextProvider = ({
       .then(() => refetchResource?.())
       .catch(() => {});
   };
-  const onUpdateCollaboratorsThen = async (props: UpdateClbPermissionProps) => {
-    await onUpdateCollaborators(props);
+  const onUpdateCollaboratorsThen = async (
+    props: UpdateClbPermissionProps,
+    collaboratorDetails?: CollaboratorItemDetailType[]
+  ) => {
+    if (collaboratorDetails !== undefined) {
+      await onUpdateCollaborators(props, collaboratorDetails);
+    } else {
+      await onUpdateCollaborators(props);
+    }
     refreshCollaborators();
   };
   const onDelOneCollaboratorThen = async (
@@ -160,17 +172,17 @@ const CollaboratorContextProvider = ({
         return [t('common:permission.Owner')];
       }
       if (Per.hasManagePer) {
-        labels.push(t(roleList['manage'].name as any));
+        labels.push(t(roleList['manage'].name));
       } else if (Per.hasWritePer) {
-        labels.push(t(roleList['write'].name as any));
+        labels.push(t(roleList['write'].name));
       } else if (Per.hasReadPer) {
-        labels.push(t(roleList['read'].name as any));
+        labels.push(t(roleList['read'].name));
       }
 
       Object.values(roleList).forEach((item) => {
         if (item.checkBoxType === 'multiple') {
           if (Per.checkRole(item.value)) {
-            labels.push(t(item.name as any));
+            labels.push(t(item.name));
           }
         }
       });
@@ -212,6 +224,7 @@ const CollaboratorContextProvider = ({
         <MemberModal
           onClose={onCloseManageModal}
           SelectedTip={selectedHint ? <LightTip text={selectedHint} /> : undefined}
+          confirmSuccessToast={confirmSuccessToast}
         />
       )}
     </CollaboratorContext.Provider>

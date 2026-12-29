@@ -2,13 +2,15 @@ import { systemInstanceConfig } from '@fastgpt/service/common/system/systemInsta
 import type { ApiRequestProps } from '@fastgpt/next/type';
 import { imageBaseUrl } from '@fastgpt/global/common/file/image/constants';
 import { deepMergeConfig } from '@fastgpt/global/common/system/config/merge';
-import { parseDomainOverrides } from '@fastgpt/global/common/system/config/schema';
+import { parseAdminDomainOverrides } from '@fastgpt/global/common/system/config/schema';
 import { stripDomainSecretMarkers } from '@fastgpt/global/common/system/config/permission';
-import { ApiRequestInputParseError } from '@fastgpt/service/common/zod/requestParseError';
+import {
+  ApiRequestInputParseError,
+  parseApiInput
+} from '@fastgpt/service/common/zod/requestParseError';
 import { ZodError } from 'zod';
 import { NextAPI } from '@/service/middleware/entry';
 import { authSystemAdmin } from '@fastgpt/service/support/permission/user/auth';
-import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import {
   UpdateDomainConfigBodySchema,
   UpdateDomainConfigResponseSchema,
@@ -23,6 +25,7 @@ import {
 } from '@fastgpt/service/common/system/systemInstanceConfig/controller';
 import { initSystemConfig } from '@/service/common/system';
 import { syncSiteAvatarLifecycle } from '@/service/common/system/syncSiteAvatarLifecycle';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import {
   getS3AvatarSource,
   SiteAvatarReferenceUnavailableError
@@ -32,7 +35,6 @@ import {
   type SiteAvatarFields
 } from '@fastgpt/service/common/s3/siteAvatarReferences';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
-import { logInstanceConfigWrite } from '@fastgpt/service/common/system/migrationCoverageLog';
 import { ApiHttpError } from '@fastgpt/service/common/http/apiError';
 import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
 import { AdminAuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
@@ -94,7 +96,7 @@ async function handler(
     bodySchema: UpdateDomainConfigBodySchema
   }).body;
 
-  // 团队模式是部署 ENV，旧版管理客户端也不能重新写入已退役字段。
+  // 团队模式是部署 ENV；field 保留在 Schema 中标记弃用，Admin API 不允许再写入。
   if (items.some((item) => item.domain === 'auth' && Object.hasOwn(item.overrides, 'teamMode'))) {
     throw new ApiHttpError(
       400,
@@ -128,38 +130,30 @@ async function handler(
     }
   }
 
-  // 2. site 域（favicon/navbarItems）与 auth.sso.icon 涉及头像资源：
-  // 先校验本次提交形状，再按实际触及的域读取旧值做生命周期对比，避免无关域额外读库。
+  // 2. 在读库和 S3 头像复制前统一校验所有提交域的稀疏结构（剥离保留密钥标记），防止同批其它域存在非法或退役字段时提前触发 S3 写入；
+  // 再按实际触及的域读取 site 域（favicon/navbarItems）与 auth.sso.icon 旧值做头像生命周期对比，避免无关域额外读库。
+  for (const item of items) {
+    try {
+      parseAdminDomainOverrides({
+        domain: item.domain,
+        overrides: stripDomainSecretMarkers(item.domain, item.overrides)
+      });
+    } catch (error) {
+      if (error instanceof ZodError) {
+        throw new ApiRequestInputParseError(
+          new ZodError(
+            error.issues.map((issue) => ({ ...issue, path: [item.domain, ...issue.path] }))
+          ),
+          { inputSource: 'body' }
+        );
+      }
+      throw error;
+    }
+  }
   const siteItem = items.find((item) => item.domain === 'site');
   const authAvatarItem = items.find(
     (item) => item.domain === 'auth' && isPlainObject(item.overrides) && 'sso' in item.overrides
   );
-  if (siteItem) {
-    try {
-      parseDomainOverrides({
-        domain: 'site',
-        overrides: stripDomainSecretMarkers('site', siteItem.overrides)
-      });
-    } catch (error) {
-      if (error instanceof ZodError) {
-        throw new ApiRequestInputParseError(error, { inputSource: 'body' });
-      }
-      throw error;
-    }
-  }
-  if (authAvatarItem) {
-    try {
-      parseDomainOverrides({
-        domain: 'auth',
-        overrides: stripDomainSecretMarkers('auth', authAvatarItem.overrides)
-      });
-    } catch (error) {
-      if (error instanceof ZodError) {
-        throw new ApiRequestInputParseError(error, { inputSource: 'body' });
-      }
-      throw error;
-    }
-  }
   const previousSiteConfig = siteItem ? (await getDomainConfig('site')).effectiveConfig : undefined;
   const previousAuthConfig = authAvatarItem
     ? (await getDomainConfig('auth')).effectiveConfig
@@ -189,7 +183,8 @@ async function handler(
       ...(nextAuthPart.sso ? { sso: nextAuthPart.sso } : {})
     };
     const previousRefs = getSiteAvatarRefs(previousAvatarFields);
-    const newRefs = [...getSiteAvatarRefs(nextAvatarFields)].filter(
+    const nextRefs = getSiteAvatarRefs(nextAvatarFields);
+    const newRefs = [...nextRefs].filter(
       (avatar) => !previousRefs.has(avatar) && isSiteAvatarUrl(avatar)
     );
     const replacements = new Map<string, string>();
@@ -220,64 +215,69 @@ async function handler(
     }
   }
 
-  // 4. 单事务写入全部域和可选套餐
+  const shouldSyncSiteAvatars = Boolean(
+    (siteItem && previousSiteConfig) || (authAvatarItem && previousAuthConfig)
+  );
+
+  // 4. 单事务写入全部域、可选套餐及站点头像/SSO 图标生命周期 TTL（复用 batchUpdateDomainConfigs 的 primary/majority 事务）
   const savedConfigs = await systemInstanceConfig.update({
     items: itemsToSave,
     subPlans,
     subPlansExpectedRevision,
-    actor: { actor: 'admin', userId: auth.userId }
+    actor: { actor: 'admin' as const, userId: auth.userId },
+    ...(shouldSyncSiteAvatars
+      ? {
+          afterWriteRepos: [S3TtlRepoToken],
+          afterWrite: async ({ results: committedConfigs, tx }) => {
+            const currentSite = committedConfigs.find((result) => result.domain === 'site');
+            const currentAuth = committedConfigs.find((result) => result.domain === 'auth');
+            const nextSiteFields = (currentSite?.effectiveConfig ??
+              previousSiteConfig ??
+              {}) as SiteAvatarFields;
+            const nextAuthSso =
+              (currentAuth?.effectiveConfig as { sso?: { icon?: string } } | undefined)?.sso ??
+              previousAuthConfig?.sso;
+            await syncSiteAvatarLifecycle({
+              previous: {
+                ...(previousSiteConfig ?? {}),
+                ...(previousAuthConfig ? { sso: previousAuthConfig.sso } : {})
+              },
+              next: {
+                ...nextSiteFields,
+                ...(nextAuthSso ? { sso: nextAuthSso } : {})
+              },
+              tx
+            });
+          }
+        }
+      : {})
   });
 
-  // 只在提交后记录操作者，不记录可能包含密钥的配置；审计失败不影响已提交的保存。
+  // 只在提交后记录操作者与变更配置域名称，不记录任何配置值或密钥；审计失败不影响已提交的保存。
+  const changedDomains = Array.from(
+    new Set([...items.map((item) => item.domain), ...(subPlans !== undefined ? ['subPlans'] : [])])
+  );
   void Promise.resolve()
     .then(() =>
       addAuditLog({
         tmbId: auth.tmbId,
         teamId: auth.teamId,
         event: AdminAuditEventEnum.ADMIN_UPDATE_SYSTEM_CONFIG,
-        params: { name: 'root' }
+        params: {
+          name: 'root',
+          ...(changedDomains.length > 0 ? { domains: changedDomains } : {})
+        }
       })
     )
     .catch((error) => logger.error('Failed to add system config audit log', { error }));
 
-  // 5. 数据库提交后即保存成功；运行时刷新在后台触发，刷新失败不将已提交的操作报告为失败
-  void initSystemConfig().catch((error) => {
+  // 5. 数据库提交后即保存成功；等待本进程运行时快照刷新以便后续请求命中最新配置，刷新失败不回滚已提交的保存。
+  await initSystemConfig().catch((error) => {
     logger.error('Failed to apply instance config after save', { error });
   });
 
-  // 6. 站点头像与 SSO 图标生命周期同步是保存后的清理动作，失败不影响保存结果
-  if ((siteItem && previousSiteConfig) || (authAvatarItem && previousAuthConfig)) {
-    const currentSite = savedConfigs.find((result) => result.domain === 'site');
-    const currentAuth = savedConfigs.find((result) => result.domain === 'auth');
-    const nextSiteFields = (currentSite?.effectiveConfig ??
-      previousSiteConfig ??
-      {}) as SiteAvatarFields;
-    const nextAuthSso =
-      (currentAuth?.effectiveConfig as { sso?: { icon?: string } } | undefined)?.sso ??
-      previousAuthConfig?.sso;
-    void syncSiteAvatarLifecycle({
-      previous: {
-        ...(previousSiteConfig ?? {}),
-        ...(previousAuthConfig ? { sso: previousAuthConfig.sso } : {})
-      },
-      next: {
-        ...nextSiteFields,
-        ...(nextAuthSso ? { sso: nextAuthSso } : {})
-      }
-    }).catch((error) => {
-      logger.error('Failed to sync site avatar lifecycle after config update', { error });
-    });
-  }
-
-  // 7. 只投影本次提交结果，不再读库：后续刷新异常或并发保存不能改变这次保存的响应。
+  // 6. 只投影本次提交结果，不再读库：后续刷新异常或并发保存不能改变这次保存的响应。
   const results = savedConfigs.map((result) => formatDomainConfigForAdmin(result, edition));
-  logInstanceConfigWrite({
-    callsite: 'runtime.app.admin.system.config.update',
-    fields: results.map((result) => ({
-      path: result.domain,
-      value: result.effectiveConfig
-    }))
-  });
 
   return UpdateDomainConfigResponseSchema.parse({ results });
 }

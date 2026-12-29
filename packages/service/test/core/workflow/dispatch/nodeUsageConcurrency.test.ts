@@ -1,11 +1,14 @@
+import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
 import type { RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import type { WorkflowIOValueTypeEnum } from '@fastgpt/global/core/workflow/constants';
-import { runWorkflow } from '@fastgpt/service/core/workflow/dispatch';
+import { runWorkflow as runWorkflowWithoutContext } from '@fastgpt/service/core/workflow/dispatch';
+import { createTestWorkflowDispatch } from './context/fixtures';
+const runWorkflow = createTestWorkflowDispatch(runWorkflowWithoutContext, { newWorkflow: true });
 import { callbackMap } from '@fastgpt/service/core/workflow/dispatch/constants';
-import { WorkflowVariableState } from '@fastgpt/service/core/workflow/dispatch/utils/variables';
+import { WorkflowVariableState } from '@fastgpt/service/core/workflow/dispatch/context/variables';
 
 const langfuseMocks = vi.hoisted(() => ({
   onWorkflowNodeEnd: vi.fn()
@@ -53,7 +56,7 @@ const makeEdge = (source: string, target: string): RuntimeEdgeItemType => ({
   status: 'waiting'
 });
 
-const runWorkflowWithConcurrentAgents = async () => {
+const runWorkflowWithConcurrentAgents = async (usageId?: string) => {
   const appId = '67e0d5535c02d1d5cdede721';
   const chatId = 'concurrent-agent-usage-chat';
   const responseChatItemId = 'concurrent-agent-usage-item';
@@ -70,7 +73,8 @@ const runWorkflowWithConcurrentAgents = async () => {
   const variableState = await WorkflowVariableState.create({
     timezone: 'Asia/Shanghai',
     runningAppInfo: {
-      id: appId,
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: appId,
       name: 'Concurrent agent app',
       teamId: '654a4107c32f3bf5f998452f',
       tmbId: '65ab7007462ada7dbb899948'
@@ -85,12 +89,14 @@ const runWorkflowWithConcurrentAgents = async () => {
   });
 
   await runWorkflow({
+    usageId,
     apiVersion: 'v2',
     mode: 'chat',
     chatId,
     responseChatItemId,
     runningAppInfo: {
-      id: appId,
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: appId,
       name: 'Concurrent agent app',
       teamId: '654a4107c32f3bf5f998452f',
       tmbId: '65ab7007462ada7dbb899948'
@@ -111,7 +117,7 @@ const runWorkflowWithConcurrentAgents = async () => {
     chatConfig: {},
     runtimeNodes,
     runtimeEdges,
-    variableState,
+    variableContext: variableState,
     externalProvider: {},
     workflowDispatchDeep: 0,
     maxRunTimes: 20,
@@ -123,17 +129,35 @@ const runWorkflowWithConcurrentAgents = async () => {
 };
 
 describe('Node usage isolation under workflow concurrency', () => {
+  it('waits for root usage registration and propagates its failure', async () => {
+    const submit = await import('@fastgpt/service/support/wallet/usage/submit');
+    const gate = Promise.withResolvers<void>();
+    const register = vi.spyOn(submit, 'submitUsage').mockImplementation(() => gate.promise);
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.textEditor).mockImplementation(async (props) => {
+      props.usagePush([{ moduleName: 'probe', totalPoints: 3 }]);
+      return { data: {} };
+    });
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.agent).mockResolvedValue({ data: {} });
+    const run = runWorkflowWithConcurrentAgents('67e0d5535c02d1d5cdede721');
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    gate.reject(new Error('registration failed'));
+    await expect(run).rejects.toThrow('registration failed');
+  });
+
   const originalAgentDispatch = callbackMap[FlowNodeTypeEnum.agent];
   const originalTextEditorDispatch = callbackMap[FlowNodeTypeEnum.textEditor];
 
   afterEach(() => {
     callbackMap[FlowNodeTypeEnum.agent] = originalAgentDispatch;
     callbackMap[FlowNodeTypeEnum.textEditor] = originalTextEditorDispatch;
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
   it('attributes pushed usage to the executing node when agents run concurrently', async () => {
-    callbackMap[FlowNodeTypeEnum.textEditor] = vi.fn(async () => ({ data: {} })) as never;
+    callbackMap[FlowNodeTypeEnum.textEditor] = vi.fn(async () => ({
+      data: {}
+    })) as (typeof callbackMap)[typeof FlowNodeTypeEnum.textEditor];
 
     // 两个 agent 必须同时进入 dispatch：用一个双方都到达才放行的栅栏，
     // 串行执行会在这里超时，从而证明本用例确实覆盖了并发场景。

@@ -15,14 +15,12 @@ import { documentFileType } from '@fastgpt/global/common/file/constants';
 import { parseAllowedExtensions } from '@fastgpt/service/common/s3/utils/uploadConstraints';
 import { checkDatasetIndexLimit } from '@fastgpt/service/support/permission/teamLimit';
 import { decodeMultipartFilename } from '@fastgpt/service/common/s3/filename';
-import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
-
-const logger = getLogger(LogCategories.MODULE.DATASET.COLLECTION);
+import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
+import { buildCollectionCreateAuditLog } from '@fastgpt/service/core/dataset/audit/collection';
+import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 
 async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResultResponseType> {
   const filepaths: string[] = [];
-  let fileId: string | undefined;
-  let promoted = false;
 
   try {
     const formData = await multer.resolveFormData({
@@ -32,7 +30,10 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
     });
     filepaths.push(formData.fileMetadata.path);
 
-    const collectionData = CreateCollectionByLocalFileBodySchema.parse(formData.data);
+    const { body: collectionData } = parseApiInput({
+      req: { body: formData.data },
+      bodySchema: CreateCollectionByLocalFileBodySchema
+    });
     const { teamId, tmbId, isRoot, dataset } = await authDatasetCollectionCreate({
       req,
       authToken: true,
@@ -55,13 +56,15 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
 
     const collectionName = decodeMultipartFilename(formData.fileMetadata.originalname);
 
-    fileId = await getS3DatasetSource().upload({
+    // 上传已写入 3h 兜底 TTL，仅在集合创建事务内移除；失败或提交异常时不主动删 S3，避免误删已提交文件。
+    const fileId = await getS3DatasetSource().upload({
       datasetId: dataset._id,
       stream: formData.getReadStream(),
       size: formData.fileMetadata.size,
       filename: collectionName
     });
 
+    const collectionType = DatasetCollectionTypeEnum.file;
     const collectionResult = await createCollectionAndInsertData({
       dataset,
       modelAuthContext,
@@ -71,7 +74,7 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
         name: collectionName,
         teamId,
         tmbId,
-        type: DatasetCollectionTypeEnum.file,
+        type: collectionType,
         fileId,
         metadata: {
           ...collectionData.metadata,
@@ -79,20 +82,22 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
         }
       }
     });
-    promoted = true;
+
+    void addAuditLog(
+      await buildCollectionCreateAuditLog({
+        teamId,
+        tmbId,
+        dataset,
+        collection: {
+          _id: collectionResult.collectionId,
+          name: collectionName,
+          type: collectionType,
+          parentId: collectionData.parentId
+        }
+      })
+    );
+
     return collectionResult;
-  } catch (error) {
-    if (fileId && !promoted) {
-      await getS3DatasetSource()
-        .cleanupPendingDatasetFile(fileId)
-        .catch((cleanupError) => {
-          logger.warn('Local-file pending dataset file cleanup failed', {
-            fileId,
-            error: cleanupError
-          });
-        });
-    }
-    return Promise.reject(error);
   } finally {
     multer.clearDiskTempFiles(filepaths);
   }

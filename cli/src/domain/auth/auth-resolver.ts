@@ -4,26 +4,16 @@ import type {
   ConfigRepository
 } from '../../infra/config/config-repository';
 import { DEFAULT_PROFILE_NAME } from '../../infra/config/config-repository';
-import type { SecretStore } from '../../infra/secrets/secret-store';
+import type { SecretStore } from '../../infra/secrets/types';
 import { assertValidProfileName } from '../../shared/crypto';
 import { CliArgumentError, CliAuthError } from '../../shared/errors';
 import type {
-  AuthCredentialKind,
   CliAuthModeRequirement,
-  GlobalCliOptions
+  GlobalCliOptions,
+  ResolvedCredential
 } from '../../shared/types';
 import { DEFAULT_FASTGPT_BASE_URL, normalizeBaseUrl } from '../../shared/url';
-
-export type ResolvedCredential = {
-  source: 'flag' | 'env' | 'profile';
-  authType: 'token' | 'apikey';
-  secret: string;
-  kind: AuthCredentialKind | 'unknownApiKey';
-  apiKeyType?: 'personal' | 'app';
-  boundAppId?: string;
-  sessionExpiresAt?: number;
-};
-
+import { decodeSessionCredential } from './session-credentials';
 export type ResolvedAuthContext = {
   profileName: string;
   profile?: CliProfileConfig;
@@ -130,12 +120,12 @@ export async function resolveEffectiveAuth({
     }
 
     if (profile.authType === 'token') {
+      const decoded = decodeSessionCredential(secret);
       return {
         source: 'profile',
-        authType: 'token',
-        secret,
+        ...decoded,
         kind: 'token',
-        sessionExpiresAt: profile.sessionExpiresAt
+        sessionExpiresAt: decoded.localRefreshExpiresAt ?? profile.sessionExpiresAt
       };
     }
 

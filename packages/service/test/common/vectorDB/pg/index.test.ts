@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
 import { Client, type Pool } from 'pg';
 import { PgClient } from '@fastgpt/service/common/vectorDB/pg/controller';
 import { PgVectorCtrl } from '@fastgpt/service/common/vectorDB/pg';
@@ -26,16 +27,31 @@ describe('PgVectorCtrl.init', () => {
         .mockReset()
         .mockResolvedValue({ rows: [], rowCount: 0, command: 'CREATE', oid: 0, fields: [] });
 
-      await new PgVectorCtrl().init();
+      expect(await new PgVectorCtrl().init()).toBe(true);
 
       const statements = vi.mocked(PgClient.query).mock.calls.map(([sql]) => String(sql));
       expect(statements[0]).toContain(
         `vector ${vectorVQ === 16 ? 'HALFVEC' : 'VECTOR'}(1536) NOT NULL`
       );
+      expect(statements[0]).toContain('fulltext_tsv TSVECTOR');
+      expect(statements[0]).toContain('fulltext_len INTEGER');
+      expect(statements[0]).not.toContain('fulltext_tokens');
+      expect(statements.join('\n')).not.toMatch(/USING gin|CREATE TRIGGER/i);
+      expect(statements[1]).toMatch(
+        /pg_attribute[\s\S]*ALTER TABLE[\s\S]*fulltext_tsv TSVECTOR[\s\S]*fulltext_len INTEGER/i
+      );
       expect(statements.some((sql) => /USING hnsw/i.test(sql))).toBe(false);
-      expect(statements).toHaveLength(3);
+      expect(statements).toHaveLength(4);
     }
   );
+
+  it('returns false when base DDL fails so callers skip background full-text preparation', async () => {
+    vi.mocked(PgClient.query)
+      .mockReset()
+      .mockRejectedValueOnce(Object.assign(new Error('permission denied'), { code: '42501' }));
+
+    expect(await new PgVectorCtrl().init()).toBe(false);
+  });
 });
 
 describe('PgVectorCtrl.embRecall', () => {
@@ -104,7 +120,10 @@ describe('PgVectorCtrl.embRecall', () => {
       connection.describe = () => {};
       connection.execute = () => {};
       connection.sync = connection.query;
-      global.pgClient = { query: client.query.bind(client) } as unknown as Pool;
+      const mockPool: Partial<Pool> = {
+        query: client.query.bind(client) as Pool['query']
+      };
+      global.pgClient = mockPool as Pool;
       vi.mocked(PgClient.query).mockImplementation(actualPgClient.query.bind(actualPgClient));
       let settled = false;
       const recall = new PgVectorCtrl()
@@ -160,6 +179,7 @@ describe('PgVectorCtrl.embRecall indexed transactions', () => {
     });
     expect(poolClient.query.mock.calls.map(([sql]) => sql)[0]).toBe('BEGIN');
     expect(poolClient.query.mock.calls.at(-1)?.[0]).toBe('COMMIT');
+    expect(String(poolClient.query.mock.calls[1][0])).toContain("set_config('jit', 'off', true)");
     expect(poolClient.query.mock.calls[1][1]).toEqual(['200', '10001']);
     expect(poolClient.query.mock.calls[2][0]).toMatchObject({ query_timeout: 120_000 });
     expect(poolClient.release).toHaveBeenCalledExactlyOnceWith(false);
@@ -202,28 +222,66 @@ describe('PgVectorCtrl.embRecall indexed transactions', () => {
   });
 });
 
-describe('PgVectorCtrl.refreshCreateTime', () => {
+describe('PgVectorCtrl.collection scope', () => {
   beforeEach(() => {
     vi.mocked(PgClient.query)
       .mockReset()
       .mockResolvedValue({ rows: [], rowCount: 0, command: 'UPDATE', oid: 0, fields: [] });
   });
 
-  it('updates only the selected team and IDs through bound parameters', async () => {
-    await new PgVectorCtrl().refreshCreateTime({ teamId: "team'", idList: ['1', '2'] });
-    expect(PgClient.query).toHaveBeenCalledWith(
-      'UPDATE modeldata SET createtime = CURRENT_TIMESTAMP WHERE team_id = $1 AND id = ANY($2::bigint[])',
-      ["team'", ['1', '2']]
-    );
-  });
-
-  it('skips empty lists and propagates database errors', async () => {
+  it('pages and deletes with all ownership predicates', async () => {
     const ctrl = new PgVectorCtrl();
-    await ctrl.refreshCreateTime({ teamId: 'team', idList: [] });
-    expect(PgClient.query).not.toHaveBeenCalled();
-    vi.mocked(PgClient.query).mockRejectedValue(new Error('offline'));
-    await expect(ctrl.refreshCreateTime({ teamId: 'team', idList: ['1'] })).rejects.toThrow(
-      'offline'
-    );
+    const scope = { teamId: "team'", datasetId: 'dataset', collectionId: 'one' };
+
+    await ctrl.listVectorIds({ ...scope, after: '123', limit: 50 });
+    expect(PgClient.query).toHaveBeenCalledWith(expect.stringContaining('ORDER BY'), [
+      scope.teamId,
+      'dataset',
+      'one',
+      '123',
+      50
+    ]);
+    await ctrl.delete({ ...scope, idList: ['456'] });
+    expect(PgClient.query).toHaveBeenCalledWith(expect.stringContaining('DELETE FROM'), [
+      scope.teamId,
+      'dataset',
+      'one',
+      ['456']
+    ]);
   });
+});
+
+it('binds reconciliation IDs and the keyset cursor without narrowing bigints', async () => {
+  const ctrl = new PgVectorCtrl();
+  const id = '9007199254740993';
+  const before = new Date();
+  vi.mocked(PgClient.query)
+    .mockReset()
+    .mockResolvedValueOnce({
+      rows: [{ id, teamId: 't', datasetId: 'd', collectionId: 'c' }],
+      rowCount: 1,
+      command: 'SELECT',
+      oid: 0,
+      fields: []
+    });
+  const nextId = '9007199254740994';
+  vi.mocked(PgClient.query).mockResolvedValueOnce({
+    rows: [{ vector_id: nextId, team_id: 't', dataset_id: 'd', collection_id: 'c' }],
+    rowCount: 1,
+    command: 'SELECT',
+    oid: 0,
+    fields: []
+  });
+  expect(await ctrl.listVectorRows({ ids: [id] })).toEqual([
+    { id, teamId: 't', datasetId: 'd', collectionId: 'c' }
+  ]);
+  expect(PgClient.query).toHaveBeenCalledWith(expect.stringContaining('ANY($1::bigint[])'), [[id]]);
+  expect(await ctrl.listVectorRows({ after: id, before, limit: 4 })).toEqual([
+    { id: nextId, teamId: 't', datasetId: 'd', collectionId: 'c' }
+  ]);
+  expect(PgClient.query).toHaveBeenCalledWith(expect.stringContaining('ORDER BY id LIMIT $3'), [
+    id,
+    before,
+    4
+  ]);
 });

@@ -1,7 +1,6 @@
 import React, { useCallback, useMemo } from 'react';
 import NodeCard from '../render/NodeCard';
-import { type NodeProps } from 'reactflow';
-import { type FlowNodeItemType } from '@fastgpt/global/core/workflow/type/node';
+import type { CanvasNodeProps } from '@/web/core/workflow/editor/canvas/canvasTypes';
 import { useTranslation } from 'next-i18next';
 import { Box, Button, Flex } from '@chakra-ui/react';
 import { type TUpdateListItem } from '@fastgpt/global/core/workflow/template/system/variableUpdate/type';
@@ -12,25 +11,25 @@ import {
   WorkflowIOValueTypeEnum
 } from '@fastgpt/global/core/workflow/constants';
 import { useContextSelector } from 'use-context-selector';
-import { FlowNodeInputTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import {
+  FlowNodeInputTypeEnum,
+  workflowSystemVariables
+} from '@fastgpt/global/core/workflow/node/constant';
 import Container from '../../components/Container';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { SmallAddIcon } from '@chakra-ui/icons';
-import type {
-  ReferenceItemValueType,
-  ReferenceValueType
-} from '@fastgpt/global/core/workflow/type/io';
+import type { ReferenceItemValueType } from '@fastgpt/global/core/workflow/type/io';
+import { isOptionalVariableUpdateText } from '@fastgpt/global/common/workflow/variableUpdate';
 import { getRefData } from '@/web/core/workflow/utils';
 import { AppContext } from '@/pageComponents/app/detail/context';
+import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
 import { getEditorVariables } from '../../../utils';
-import { WorkflowBufferDataContext } from '../../../context/workflowInitContext';
 import { useSystemStore } from '@/web/common/system/useSystemStore';
 import {
   valueTypeToInputType,
   variableInputTypeToInputType
 } from '@/components/core/app/formRender/utils';
 import { InputTypeEnum } from '@/components/core/app/formRender/constant';
-import { WorkflowActionsContext } from '../../../context/workflowActionsContext';
 import { useMemoEnhance } from '@fastgpt/web/hooks/useMemoEnhance';
 import { useMemoizedFn } from 'ahooks';
 import ValueTypeLabel from '../render/ValueTypeLabel';
@@ -38,40 +37,49 @@ import FormLabel from '@fastgpt/web/components/common/MyBox/FormLabel';
 import NodeInputSelect from '@fastgpt/web/components/core/workflow/NodeInputSelect';
 import VariableSelector from './VariableSelector';
 import ValueRenderer from './ValueRenderer';
+import { useNodeWorkflowDocument } from '../render/useWorkflowDocument';
+import { useField } from '@/web/core/workflow/editor/react/useField';
+import { useNodeActions } from '@/web/core/workflow/editor/react/useNode';
+import { WorkflowFieldScope } from '@/web/core/workflow/editor/WorkflowFieldScope';
 
-// 切换目标变量时按新类型生成默认操作字段与初值，
-// 保证 UI 初始显示与 runtime 默认行为一致（否则 boolean 会出现 UI 显示"是" / runtime 写 false 的错配）
+/** 切换目标变量时按新类型初始化操作。布尔默认值和手动输入模式必须一起写入。 */
 const getDefaultsForValueType = (valueType?: WorkflowIOValueTypeEnum): Partial<TUpdateListItem> => {
   const isArray = typeof valueType === 'string' && valueType.startsWith('array');
+  const isBoolean = valueType === WorkflowIOValueTypeEnum.boolean;
   return {
     valueType,
+    ...(isBoolean ? { renderType: FlowNodeInputTypeEnum.input } : {}),
     numberOperator: valueType === WorkflowIOValueTypeEnum.number ? '=' : undefined,
-    booleanMode: valueType === WorkflowIOValueTypeEnum.boolean ? 'true' : undefined,
+    booleanMode: isBoolean ? 'true' : undefined,
     arrayMode: isArray ? 'equal' : undefined,
-    value:
-      valueType === WorkflowIOValueTypeEnum.boolean
-        ? (['', true] as unknown as ReferenceValueType)
-        : (['', ''] as ReferenceValueType)
+    value: isBoolean ? ['', true] : undefined
   };
 };
 
-const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => {
-  const { inputs = [], nodeId } = data;
+const NodeVariableUpdate = ({ data, selected }: CanvasNodeProps) => {
+  const { nodeId } = data;
   const { t } = useTranslation();
 
-  const onChangeNode = useContextSelector(WorkflowActionsContext, (v) => v.onChangeNode);
-  const { edges, getNodeById } = useContextSelector(WorkflowBufferDataContext, (v) => v);
+  // 变量列表只读本节点与其上游来源闭包：窄订阅让无关字段的提交不重算也不重渲染。
+  const { workflow, getNodeById, graph } = useNodeWorkflowDocument({ nodeId });
+  const updateListInput = useField(
+    { nodeId, fieldKey: NodeInputKeyEnum.updateList, kind: 'input' },
+    (field) => field?.data.input
+  );
+  const nodeActions = useNodeActions(nodeId);
   const appDetail = useContextSelector(AppContext, (v) => v.appDetail);
+  const chatConfig = (workflow?.chatConfig ?? appDetail.chatConfig) as AppChatConfigType;
 
   const variables = useMemoEnhance(() => {
+    if (!workflow || !graph) return [];
     return getEditorVariables({
       nodeId,
       getNodeById,
-      edges,
-      appDetail,
-      t
+      chatConfig: workflow.chatConfig,
+      t,
+      getSourceNodeIds: (sourceNodeId) => graph.getSourceNodeIds({ nodeId: sourceNodeId })
     });
-  }, [nodeId, getNodeById, edges, appDetail, t]);
+  }, [nodeId, getNodeById, graph, workflow, t]);
   const { feConfigs } = useSystemStore();
   const externalProviderWorkflowVariables = useMemo(() => {
     return (
@@ -82,41 +90,43 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
     );
   }, [feConfigs?.externalProviderWorkflowVariables]);
 
-  const updateList = useMemo(
-    () =>
-      (inputs.find((input) => input.key === NodeInputKeyEnum.updateList)
-        ?.value as TUpdateListItem[]) || [],
-    [inputs]
-  );
+  const updateListValue = updateListInput?.value;
+  const updateList = useMemo(() => (updateListValue as TUpdateListItem[]) || [], [updateListValue]);
 
+  /** 更新列表整体就是 updateList 字段的值：增删改都按完整数组提交，一次交互一条历史。 */
   const onUpdateList = useCallback(
-    (value: TUpdateListItem[]) => {
-      const updateListInput = inputs.find((input) => input.key === NodeInputKeyEnum.updateList);
-      if (!updateListInput) return;
-
-      onChangeNode({
-        nodeId,
-        type: 'updateInput',
-        key: NodeInputKeyEnum.updateList,
-        value: {
-          ...updateListInput,
-          value
-        }
-      });
+    (update: (items: TUpdateListItem[]) => TUpdateListItem[]) => {
+      nodeActions?.updateNode((current) => ({
+        inputs: current.inputs.map((input) =>
+          input.key === NodeInputKeyEnum.updateList
+            ? {
+                ...input,
+                value: update((input.value as TUpdateListItem[] | undefined) ?? [])
+              }
+            : input
+        )
+      }));
     },
-    [inputs, nodeId, onChangeNode]
+    [nodeActions]
   );
 
   const ValueRow = useMemoizedFn(
     ({ updateItem, index }: { updateItem: TUpdateListItem; index: number }) => {
       // 根据目标变量推断 string 分支的 inputType 与表单参数（select options 等）
-      const { inputType, formParams = {} } = (() => {
+      const {
+        inputType,
+        formParams = {},
+        variableType
+      } = (() => {
         const value = updateItem.variable;
         if (!value) {
           return { inputType: InputTypeEnum.input };
         }
         if (value[0] === VARIABLE_NODE_ID) {
-          const variableList = appDetail.chatConfig.variables || [];
+          if (workflowSystemVariables.some(({ key }) => key === value[1])) {
+            return { inputType: InputTypeEnum.input };
+          }
+          const variableList = chatConfig.variables || [];
           const variable = variableList.find((item) => item.key === value[1]);
           if (variable) {
             // 文件类型在变量更新节点中使用文本框（无运行时上下文）
@@ -126,6 +136,7 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
                 : variableInputTypeToInputType(variable.type, variable.valueType);
             return {
               inputType: it,
+              variableType: variable.type,
               formParams: {
                 appId: appDetail._id,
                 maxLength: variable.maxLength,
@@ -156,17 +167,21 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
       const { valueType } = getRefData({
         variable: updateItem.variable,
         getNodeById,
-        chatConfig: appDetail.chatConfig
+        chatConfig
       });
 
+      const optionalText = isOptionalVariableUpdateText(updateItem, {
+        valueType,
+        type: variableType
+      });
       const applyPatch = (patch: Partial<TUpdateListItem>) => {
-        onUpdateList(
-          updateList.map((update, i) => (i === index ? { ...update, ...patch } : update))
+        onUpdateList((current) =>
+          current.map((update, i) => (i === index ? { ...update, ...patch } : update))
         );
       };
 
       return (
-        <Container key={index} w={'full'} mx={0} pt={4}>
+        <Container w={'full'} mx={0} pt={4}>
           {/* 目标变量 */}
           <Flex className="nodrag" cursor={'default'} alignItems={'center'} position={'relative'}>
             <Flex alignItems={'center'} position={'relative'} fontWeight={'medium'}>
@@ -185,7 +200,7 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
                   const newValueType = getRefData({
                     variable: value as ReferenceItemValueType,
                     getNodeById,
-                    chatConfig: appDetail.chatConfig
+                    chatConfig
                   }).valueType;
                   applyPatch({
                     variable: value as ReferenceItemValueType,
@@ -199,20 +214,33 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
 
           {/* 值 */}
           <Flex mt={4} className="nodrag" cursor={'default'} alignItems={'center'}>
-            <FormLabel required color={'myGray.600'}>
+            <FormLabel required={!optionalText} color={'myGray.600'}>
               {t('common:value')}
             </FormLabel>
             <Box ml={2}>
               <NodeInputSelect
-                strategy="absolute"
                 renderTypeList={[inputType, FlowNodeInputTypeEnum.reference]}
-                selectedType={updateItem.renderType}
+                selectedType={
+                  updateItem.renderType === FlowNodeInputTypeEnum.reference
+                    ? FlowNodeInputTypeEnum.reference
+                    : inputType
+                }
                 onChange={(e) => {
                   const nt =
                     e === FlowNodeInputTypeEnum.reference
                       ? FlowNodeInputTypeEnum.reference
                       : FlowNodeInputTypeEnum.input;
-                  applyPatch({ renderType: nt, value: undefined });
+                  applyPatch(
+                    nt === FlowNodeInputTypeEnum.reference
+                      ? {
+                          renderType: nt,
+                          value: undefined,
+                          numberOperator: undefined,
+                          booleanMode: undefined,
+                          arrayMode: undefined
+                        }
+                      : { renderType: nt, ...getDefaultsForValueType(valueType) }
+                  );
                 }}
               />
             </Box>
@@ -224,7 +252,7 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
               valueType={valueType}
               stringInputType={inputType}
               stringFormParams={formParams}
-              value={updateItem.value}
+              value={optionalText && updateItem.value?.[1] === null ? undefined : updateItem.value}
               renderType={updateItem.renderType}
               numberOperator={updateItem.numberOperator}
               booleanMode={updateItem.booleanMode}
@@ -246,7 +274,7 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
               position={'absolute'}
               top={3}
               right={3}
-              onClick={() => onUpdateList(updateList.filter((_, i) => i !== index))}
+              onClick={() => onUpdateList((current) => current.filter((_, i) => i !== index))}
             />
           )}
         </Container>
@@ -258,11 +286,13 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
     return (
       <NodeCard selected={selected} minW={'524px'} maxW={'1000px'} {...data}>
         <Box px={4} pb={4}>
-          <Flex flexDirection={'column'} gap={4}>
-            {updateList.map((updateItem, index) => (
-              <ValueRow key={index} updateItem={updateItem} index={index} />
-            ))}
-          </Flex>
+          <WorkflowFieldScope nodeId={nodeId} fieldKey={NodeInputKeyEnum.updateList}>
+            <Flex flexDirection={'column'} gap={4}>
+              {updateList.map((updateItem, index) => (
+                <ValueRow key={index} updateItem={updateItem} index={index} />
+              ))}
+            </Flex>
+          </WorkflowFieldScope>
           <Flex className="nodrag" alignItems={'center'} mt={4}>
             <Button
               variant={'whiteBase'}
@@ -271,11 +301,10 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
               w={'full'}
               size={'sm'}
               onClick={() => {
-                onUpdateList([
-                  ...updateList,
+                onUpdateList((current) => [
+                  ...current,
                   {
                     variable: ['', ''],
-                    value: ['', ''],
                     renderType: FlowNodeInputTypeEnum.input
                   }
                 ]);
@@ -287,7 +316,7 @@ const NodeVariableUpdate = ({ data, selected }: NodeProps<FlowNodeItemType>) => 
         </Box>
       </NodeCard>
     );
-  }, [ValueRow, data, onUpdateList, selected, t, updateList]);
+  }, [ValueRow, data, nodeId, onUpdateList, selected, t, updateList]);
 
   return Render;
 };

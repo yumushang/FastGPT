@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { XLSX_CONTENT_TYPE } from '@fastgpt/global/common/file/constants';
 import { openAPIDocument } from '@fastgpt/global/openapi/provider/devapi';
 import { DevApiTagsMap } from '@fastgpt/global/openapi/tag';
 import {
@@ -25,6 +26,9 @@ import {
   UserSyncResponseSchema
 } from '@fastgpt/global/openapi/support/user/team/api';
 import {
+  DeleteTeamMemberQuerySchema,
+  ForbidTeamMemberBodySchema,
+  LeaveTeamQuerySchema,
   ListTeamMembersBodySchema,
   ListTeamMembersResponseSchema,
   RestoreTeamMemberBodySchema,
@@ -36,10 +40,20 @@ import {
   UpdateTeamCollaboratorBodySchema,
   UpdateTeamCollaboratorOneBodySchema
 } from '@fastgpt/global/openapi/support/user/team/collaborator/api';
+import { UpdateAppCollaboratorBodySchema } from '@fastgpt/global/openapi/support/permission/api';
+import { CollaboratorUpdateListSchema } from '@fastgpt/global/support/permission/collaborator.schema';
 import {
   AcceptInvitationWithMemberNameBodySchema,
-  GetInvitationLinkInfoResponseSchema
+  CreateInvitationLinkBodySchema,
+  GetInvitationLinkInfoResponseSchema,
+  GetInvitationLinkListResponseSchema
 } from '@fastgpt/global/openapi/support/user/team/invitationLink/api';
+import { ReferencedAppsResponseSchema } from '@fastgpt/global/core/app/type';
+import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import { ListSkillsResponseSchema } from '@fastgpt/global/openapi/core/ai/skill/api';
+import { AgentSkillSourceEnum, AgentSkillTypeEnum } from '@fastgpt/global/core/ai/skill/constants';
+import { GetUsageResponseSchema } from '@fastgpt/global/openapi/support/wallet/usage/api';
+import { UsageSourceEnum } from '@fastgpt/global/support/wallet/usage/constants';
 import { AuditEventEnum, TeamAuditEventList } from '@fastgpt/global/support/user/audit/constants';
 import { DatasetAuditEventEnum } from '@fastgpt/global/core/dataset/audit/constants/event';
 import { InformLevelEnum } from '@fastgpt/global/support/user/inform/constants';
@@ -54,8 +68,8 @@ describe('support user OpenAPI contracts', () => {
     expect(openAPIDocument.paths?.['/proApi/support/user/team/audit/list']?.post).toBeDefined();
     expect(
       openAPIDocument.paths?.['/proApi/support/user/team/audit/export']?.post?.responses?.[200]
-        ?.content?.['text/csv']
-    ).toBeDefined();
+        ?.content?.['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']?.schema
+    ).toMatchObject({ type: 'string', format: 'binary' });
     expect(openAPIDocument.paths?.['/proApi/support/user/inform/list']?.post).toBeDefined();
     expect(openAPIDocument.paths?.['/proApi/support/user/inform/countUnread']?.get).toBeDefined();
     expect(openAPIDocument.paths?.['/proApi/support/user/inform/read']?.get).toBeDefined();
@@ -111,9 +125,15 @@ describe('support user OpenAPI contracts', () => {
     expect(
       openAPIDocument.paths?.['/proApi/support/user/team/member/delete']?.delete?.tags
     ).toEqual([DevApiTagsMap.teamMember]);
-    expect(openAPIDocument.paths?.['/proApi/support/user/team/member/export']?.get?.tags).toEqual([
+    expect(openAPIDocument.paths?.['/proApi/support/user/team/member/forbid']?.post?.tags).toEqual([
       DevApiTagsMap.teamMember
     ]);
+    const memberExport = openAPIDocument.paths?.['/proApi/support/user/team/member/export']?.get;
+    expect(memberExport?.tags).toEqual([DevApiTagsMap.teamMember]);
+    expect(memberExport?.responses?.[200]?.content?.[XLSX_CONTENT_TYPE]?.schema).toMatchObject({
+      type: 'string',
+      format: 'binary'
+    });
     expect(openAPIDocument.paths?.['/proApi/support/user/team/member/leave']?.delete?.tags).toEqual(
       [DevApiTagsMap.teamMember]
     );
@@ -248,6 +268,112 @@ describe('support user OpenAPI contracts', () => {
         }
       ]
     });
+  });
+
+  it.each([
+    { event: AuditEventEnum.CREATE_APP_PUBLISH_CHANNEL, authProxy: true },
+    { event: AuditEventEnum.UPDATE_APP_PUBLISH_CHANNEL, authProxy: false }
+  ])(
+    'preserves the MCP identity proxy flag in list responses for $event',
+    ({ event, authProxy }) => {
+      const metadata = { channelName: '客服 MCP', authProxy };
+      const response = AuditListResponseSchema.parse({
+        total: 1,
+        list: [
+          {
+            _id: objectId,
+            sourceMember: { name: '张三', status: TeamMemberStatusEnum.active },
+            event,
+            timestamp: '2026-01-02T00:00:00.000Z',
+            metadata
+          }
+        ]
+      });
+
+      expect(response.list[0].metadata).toEqual(metadata);
+    }
+  );
+
+  it.each([
+    {
+      caseName: 'CREATE_TOOL_SECRET with private sharedCount 0',
+      event: AuditEventEnum.CREATE_TOOL_SECRET,
+      metadata: {
+        secretId: objectId,
+        secretName: 'bocha-private',
+        pluginId: 'bocha',
+        source: 'systemTool',
+        sharedCount: 0
+      }
+    },
+    {
+      caseName: 'UPDATE_TOOL_SECRET with shared collaborators and count',
+      event: AuditEventEnum.UPDATE_TOOL_SECRET,
+      metadata: {
+        secretId: objectId,
+        secretName: 'bocha-shared',
+        pluginId: 'bocha',
+        source: 'systemTool',
+        rotatedSecret: true,
+        collaboratorsUpdated: true,
+        sharedCount: 2,
+        tmbList: ['member-a', 'member-b']
+      }
+    },
+    {
+      caseName: 'UPDATE_TOOL_SECRET clearing collaborators to sharedCount 0',
+      event: AuditEventEnum.UPDATE_TOOL_SECRET,
+      metadata: {
+        secretId: objectId,
+        secretName: 'bocha-shared',
+        pluginId: 'bocha',
+        source: 'systemTool',
+        rotatedSecret: false,
+        collaboratorsUpdated: true,
+        sharedCount: 0
+      }
+    }
+  ])('preserves numeric metadata values in list responses for $caseName', ({ event, metadata }) => {
+    const response = AuditListResponseSchema.parse({
+      total: 1,
+      list: [
+        {
+          _id: objectId,
+          sourceMember: { name: '张三', status: TeamMemberStatusEnum.active },
+          event,
+          timestamp: '2026-01-02T00:00:00.000Z',
+          metadata
+        }
+      ]
+    });
+
+    expect(response.list[0].metadata).toEqual(metadata);
+    expect(typeof response.list[0].metadata.sharedCount).toBe('number');
+  });
+
+  it.each([
+    { caseName: 'NaN', invalidValue: Number.NaN },
+    { caseName: 'Infinity', invalidValue: Number.POSITIVE_INFINITY },
+    { caseName: 'null', invalidValue: null },
+    { caseName: 'nested object', invalidValue: { count: 1 } }
+  ])('rejects unsupported metadata value ($caseName) in list responses', ({ invalidValue }) => {
+    const parsed = AuditListResponseSchema.safeParse({
+      total: 1,
+      list: [
+        {
+          _id: objectId,
+          sourceMember: { name: '张三', status: TeamMemberStatusEnum.active },
+          event: AuditEventEnum.CREATE_TOOL_SECRET,
+          timestamp: '2026-01-02T00:00:00.000Z',
+          metadata: { sharedCount: invalidValue }
+        }
+      ]
+    });
+
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues[0]?.path).toEqual(['list', 0, 'metadata', 'sharedCount']);
+    }
   });
 
   it('parses inform list, unread summary, and read query', () => {
@@ -485,7 +611,29 @@ describe('support user OpenAPI contracts', () => {
     expect(GetTeamListQuerySchema.parse({ status: 'active' })).toEqual({ status: 'active' });
     expect(GetTeamListQuerySchema.parse({})).toEqual({});
     expect(SwitchTeamBodySchema.parse({ teamId: objectId })).toEqual({ teamId: objectId });
-    expect(SwitchTeamResponseSchema.parse('session-token')).toBe('session-token');
+    expect(
+      SwitchTeamResponseSchema.parse({
+        token: 'session-token',
+        session: {
+          sessionId: `${objectId}:device`,
+          serverTime: 1_762_752_000_000,
+          createdAt: 1_762_752_000_000,
+          accessExpiresAt: 1_762_752_900_000,
+          refreshExpiresAt: 1_763_356_800_000,
+          absoluteExpiresAt: 1_765_344_000_000,
+          generation: 2,
+          contextVersion: 2
+        }
+      })
+    ).toMatchObject({
+      token: 'session-token',
+      session: {
+        sessionId: `${objectId}:device`,
+        generation: 2,
+        contextVersion: 2
+      }
+    });
+    expect(() => SwitchTeamResponseSchema.parse('session-token')).toThrow();
     expect(
       UpdateNotificationAccountBodySchema.parse({
         account: 'team@example.com',
@@ -613,6 +761,93 @@ describe('support user OpenAPI contracts', () => {
     ).toBe(false);
   });
 
+  it('rejects duplicate collaborator targets across case variants and principal types', () => {
+    const duplicateCases = [
+      [
+        { tmbId: objectId.toLowerCase(), permission: 1 },
+        { tmbId: objectId.toUpperCase(), permission: 2 }
+      ],
+      [
+        { groupId: secondObjectId.toLowerCase(), permission: 1 },
+        { groupId: secondObjectId.toUpperCase(), permission: 2 }
+      ],
+      [
+        { orgId: thirdObjectId.toLowerCase(), permission: 1 },
+        { orgId: thirdObjectId.toUpperCase(), permission: 2 }
+      ],
+      [
+        { tmbId: objectId.toLowerCase(), permission: 1 },
+        { groupId: objectId.toLowerCase(), permission: 2 }
+      ],
+      [
+        { tmbId: objectId.toLowerCase(), permission: 1 },
+        { groupId: objectId.toUpperCase(), permission: 2 }
+      ],
+      [
+        { groupId: secondObjectId.toLowerCase(), permission: 1 },
+        { orgId: secondObjectId.toLowerCase(), permission: 2 }
+      ],
+      [
+        { groupId: secondObjectId.toLowerCase(), permission: 1 },
+        { orgId: secondObjectId.toUpperCase(), permission: 2 }
+      ]
+    ];
+
+    for (const collaborators of duplicateCases) {
+      const listResult = CollaboratorUpdateListSchema.safeParse(collaborators);
+      expect(listResult.success).toBe(false);
+      if (!listResult.success) {
+        expect(listResult.error.issues).toEqual([
+          expect.objectContaining({
+            code: 'custom',
+            path: [1],
+            message: 'The collaborator target must be unique'
+          })
+        ]);
+      }
+
+      const teamBodyResult = UpdateTeamCollaboratorBodySchema.safeParse({ collaborators });
+      expect(teamBodyResult.success).toBe(false);
+      if (!teamBodyResult.success) {
+        expect(teamBodyResult.error.issues).toEqual([
+          expect.objectContaining({
+            code: 'custom',
+            path: ['collaborators', 1],
+            message: 'The collaborator target must be unique'
+          })
+        ]);
+      }
+
+      const appBodyResult = UpdateAppCollaboratorBodySchema.safeParse({
+        appId: objectId,
+        collaborators
+      });
+      expect(appBodyResult.success).toBe(false);
+      if (!appBodyResult.success) {
+        expect(appBodyResult.error.issues).toEqual([
+          expect.objectContaining({
+            code: 'custom',
+            path: ['collaborators', 1],
+            message: 'The collaborator target must be unique'
+          })
+        ]);
+      }
+    }
+
+    const distinctCollaborators = [
+      { tmbId: objectId, permission: 1 },
+      { groupId: secondObjectId, permission: 2 },
+      { orgId: thirdObjectId, permission: 4 }
+    ];
+    expect(CollaboratorUpdateListSchema.safeParse(distinctCollaborators).success).toBe(true);
+    expect(
+      UpdateAppCollaboratorBodySchema.safeParse({
+        appId: objectId,
+        collaborators: distinctCollaborators
+      }).success
+    ).toBe(true);
+  });
+
   it('accepts the root organization value for team member filtering', () => {
     expect(
       ListTeamMembersBodySchema.parse({
@@ -639,6 +874,15 @@ describe('support user OpenAPI contracts', () => {
       }).tmbIds
     ).toEqual([objectId, secondObjectId]);
     expect(ListTeamMembersBodySchema.safeParse({ tmbIds: ['not-an-id'] }).success).toBe(false);
+  });
+
+  it('accepts statuses multi-status filter on team member list', () => {
+    expect(
+      ListTeamMembersBodySchema.parse({
+        statuses: [TeamMemberStatusEnum.pendingLeave, TeamMemberStatusEnum.leave]
+      }).statuses
+    ).toEqual([TeamMemberStatusEnum.pendingLeave, TeamMemberStatusEnum.leave]);
+    expect(ListTeamMembersBodySchema.safeParse({ statuses: ['invalid'] }).success).toBe(false);
   });
 
   it('requires a login username in team member responses', () => {
@@ -713,5 +957,312 @@ describe('support user OpenAPI contracts', () => {
       status: 'waiting',
       contact: null
     });
+  });
+
+  it('requires transferTmbId on member delete/leave and parses forbid body contracts', () => {
+    for (const action of ['remove', 'confirmLeave'] as const) {
+      expect(
+        DeleteTeamMemberQuerySchema.parse({
+          tmbId: objectId.toUpperCase(),
+          transferTmbId: secondObjectId.toUpperCase(),
+          action
+        })
+      ).toEqual({ tmbId: objectId, transferTmbId: secondObjectId, action });
+    }
+    for (const bad of [
+      { tmbId: objectId },
+      { tmbId: objectId, transferTmbId: secondObjectId, action: 'forbid' },
+      { tmbId: objectId, transferTmbId: secondObjectId, action: 'invalid' },
+      { tmbId: objectId, transferTmbId: 'invalid' }
+    ]) {
+      expect(DeleteTeamMemberQuerySchema.safeParse(bad).success).toBe(false);
+    }
+
+    expect(ForbidTeamMemberBodySchema.parse({ tmbId: objectId.toUpperCase() })).toEqual({
+      tmbId: objectId
+    });
+    expect(ForbidTeamMemberBodySchema.safeParse({}).success).toBe(false);
+
+    expect(LeaveTeamQuerySchema.parse({ transferTmbId: secondObjectId.toUpperCase() })).toEqual({
+      transferTmbId: secondObjectId
+    });
+    for (const bad of [{}, { transferTmbId: 'invalid' }]) {
+      expect(LeaveTeamQuerySchema.safeParse(bad).success).toBe(false);
+    }
+    expect(
+      openAPIDocument.paths?.['/proApi/support/user/team/member/leave']?.delete?.parameters
+    ).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: 'transferTmbId', required: true })])
+    );
+  });
+
+  it('distinguishes omitted vs explicit unknown member statuses, degrades unknown roles/limits, and rejects invalid writes', () => {
+    // 聚合搜索：历史缺省 status 仍按 active，显式未知状态降级为 unknown（绝不误判为 active）
+    const searchRes = SearchMembersOrgsGroupsResponseSchema.parse({
+      members: [
+        {
+          tmbId: objectId,
+          userId: objectId,
+          teamId: objectId,
+          name: 'Legacy',
+          memberName: 'Legacy',
+          createTime: '2026-01-01T00:00:00Z'
+        },
+        {
+          tmbId: secondObjectId,
+          userId: secondObjectId,
+          teamId: objectId,
+          name: 'Suspended',
+          memberName: 'Suspended',
+          status: 'future_suspended',
+          createTime: '2026-01-01T00:00:00Z'
+        }
+      ],
+      orgs: [],
+      groups: []
+    });
+    expect(searchRes.members.map((m) => m.status)).toEqual([
+      TeamMemberStatusEnum.active,
+      'unknown'
+    ]);
+
+    // 团队列表筛选严格拒绝非法状态；响应对未知状态降级 unknown，保留 role: null，未知 role 降级 undefined
+    expect(GetTeamListQuerySchema.safeParse({ status: 'future_status' }).success).toBe(false);
+    const teamList = GetTeamListResponseSchema.parse([
+      {
+        userId: objectId,
+        teamId: objectId,
+        teamName: 'T1',
+        memberName: 'M1',
+        tmbId: objectId,
+        role: null,
+        status: 'future_status',
+        permission: {
+          value: 0,
+          role: 0,
+          isOwner: false,
+          hasManagePer: false,
+          hasWritePer: false,
+          hasReadPer: false,
+          hasManageRole: false,
+          hasWriteRole: false,
+          hasReadRole: false
+        }
+      },
+      {
+        userId: objectId,
+        teamId: secondObjectId,
+        teamName: 'T2',
+        memberName: 'M2',
+        tmbId: secondObjectId,
+        role: 'future_role',
+        status: TeamMemberStatusEnum.active,
+        permission: {
+          value: 0,
+          role: 0,
+          isOwner: false,
+          hasManagePer: false,
+          hasWritePer: false,
+          hasReadPer: false,
+          hasManageRole: false,
+          hasWriteRole: false,
+          hasReadRole: false
+        }
+      }
+    ]);
+    expect(teamList[0]?.role).toBeNull();
+    expect(teamList[0]?.status).toBe('unknown');
+    expect(teamList[1]?.role).toBeUndefined();
+
+    // 成员列表：未知状态与未知 groupRole 均显式降级为 unknown，缺省 groupRole 保持 undefined
+    const memberPage = ListTeamMembersResponseSchema.parse({
+      total: 2,
+      list: [
+        {
+          userId: objectId,
+          username: 'u1',
+          tmbId: objectId,
+          teamId: objectId,
+          memberName: 'M1',
+          status: 'future_status',
+          groupRole: 'future_role',
+          createTime: '2026-01-01T00:00:00Z'
+        },
+        {
+          userId: secondObjectId,
+          username: 'u2',
+          tmbId: secondObjectId,
+          teamId: objectId,
+          memberName: 'M2',
+          status: 'waiting',
+          createTime: '2026-01-01T00:00:00Z'
+        }
+      ]
+    });
+    expect(memberPage.list[0]?.status).toBe('unknown');
+    expect(memberPage.list[0]?.groupRole).toBe('unknown');
+    expect(memberPage.list[1]?.status).toBe('waiting');
+    expect(memberPage.list[1]?.groupRole).toBeUndefined();
+
+    // 邀请链接：管理列表对未知数字 usedTimesLimit 降级为 undefined；邀请详情与创建写路径严格拒绝未知限制，同时保留存量缺省
+    const linkList = GetInvitationLinkListResponseSchema.parse([
+      {
+        _id: objectId,
+        linkId: 'link-1',
+        teamId: objectId,
+        usedTimesLimit: 99,
+        expires: '2026-08-26T00:00:00.000Z',
+        description: 'invite',
+        members: []
+      }
+    ]);
+    expect(linkList[0]?.usedTimesLimit).toBeUndefined();
+    expect(
+      GetInvitationLinkInfoResponseSchema.safeParse({
+        _id: objectId,
+        linkId: 'link-1',
+        teamId: objectId,
+        teamName: 'FastGPT Team',
+        alreadyJoined: false,
+        usedTimesLimit: 99,
+        expires: '2026-08-26T00:00:00.000Z',
+        description: 'invite',
+        members: []
+      }).success
+    ).toBe(false);
+    expect(
+      GetInvitationLinkInfoResponseSchema.parse({
+        _id: objectId,
+        linkId: 'link-1',
+        teamId: objectId,
+        teamName: 'FastGPT Team',
+        alreadyJoined: false,
+        expires: '2026-08-26T00:00:00.000Z',
+        description: 'invite',
+        members: []
+      }).usedTimesLimit
+    ).toBeUndefined();
+    expect(
+      CreateInvitationLinkBodySchema.safeParse({
+        description: 'invite',
+        expires: '99d',
+        usedTimesLimit: 1
+      }).success
+    ).toBe(false);
+    expect(
+      CreateInvitationLinkBodySchema.safeParse({
+        description: 'invite',
+        expires: '7d',
+        usedTimesLimit: 99
+      }).success
+    ).toBe(false);
+
+    // 用量、Skill 列表与应用引用列表经 SourceMemberSchema 复用成员状态读契约：保留历史 waiting，未知状态降级为 unknown 而不中断整页
+    const usagePage = GetUsageResponseSchema.parse({
+      total: 3,
+      list: [
+        {
+          id: objectId,
+          time: '2026-01-01T08:00:00.000Z',
+          appName: 'App 1',
+          source: UsageSourceEnum.fastgpt,
+          totalPoints: 1,
+          list: [],
+          sourceMember: { name: 'Legacy', avatar: null, status: 'waiting' }
+        },
+        {
+          id: secondObjectId,
+          time: '2026-01-01T08:01:00.000Z',
+          appName: 'App 2',
+          source: UsageSourceEnum.fastgpt,
+          totalPoints: 2,
+          list: [],
+          sourceMember: { name: 'Future', avatar: null, status: 'future_status' }
+        },
+        {
+          id: thirdObjectId,
+          time: '2026-01-01T08:02:00.000Z',
+          appName: 'App 3',
+          source: UsageSourceEnum.fastgpt,
+          totalPoints: 3,
+          list: [],
+          sourceMember: { name: 'Active', avatar: null, status: TeamMemberStatusEnum.active }
+        }
+      ]
+    });
+    expect(usagePage.list.map((item) => item.sourceMember.status)).toEqual([
+      'waiting',
+      'unknown',
+      TeamMemberStatusEnum.active
+    ]);
+
+    const skillPage = ListSkillsResponseSchema.parse({
+      total: 2,
+      list: [
+        {
+          _id: objectId,
+          name: 'Skill 1',
+          description: '',
+          category: [],
+          source: AgentSkillSourceEnum.personal,
+          type: AgentSkillTypeEnum.skill,
+          createTime: '2026-01-01T08:00:00.000Z',
+          updateTime: '2026-01-01T08:00:00.000Z',
+          permission: {
+            value: 0,
+            role: 0,
+            isOwner: true,
+            hasManagePer: true,
+            hasWritePer: true,
+            hasReadPer: true,
+            hasManageRole: true,
+            hasWriteRole: true,
+            hasReadRole: true
+          },
+          sourceMember: { name: 'Legacy', avatar: null, status: 'waiting' }
+        },
+        {
+          _id: secondObjectId,
+          name: 'Skill 2',
+          description: '',
+          category: [],
+          source: AgentSkillSourceEnum.personal,
+          type: AgentSkillTypeEnum.skill,
+          createTime: '2026-01-01T08:00:00.000Z',
+          updateTime: '2026-01-01T08:00:00.000Z',
+          permission: {
+            value: 0,
+            role: 0,
+            isOwner: true,
+            hasManagePer: true,
+            hasWritePer: true,
+            hasReadPer: true,
+            hasManageRole: true,
+            hasWriteRole: true,
+            hasReadRole: true
+          },
+          sourceMember: { name: 'Future', avatar: null, status: 'future_status' }
+        }
+      ]
+    });
+    expect(skillPage.list.map((item) => item.sourceMember?.status)).toEqual(['waiting', 'unknown']);
+
+    const referencedApps = ReferencedAppsResponseSchema.parse({
+      list: [
+        {
+          _id: objectId,
+          name: 'App 1',
+          intro: '',
+          tmbId: objectId,
+          type: AppTypeEnum.workflow,
+          updateTime: '2026-01-01T08:00:00.000Z',
+          sourceMember: { name: 'Future', avatar: null, status: 'future_status' }
+        }
+      ],
+      hiddenApps: [{ sourceMember: { name: 'Legacy', avatar: null, status: 'waiting' } }],
+      hiddenCount: 1
+    });
+    expect(referencedApps.list[0]?.sourceMember?.status).toBe('unknown');
+    expect(referencedApps.hiddenApps[0]?.sourceMember?.status).toBe('waiting');
   });
 });

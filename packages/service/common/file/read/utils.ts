@@ -1,28 +1,26 @@
-import FormData from 'form-data';
 import path from 'node:path';
+import type { ReadFileCaller } from '../../metrics/readFileWorker';
 import type { ReadFileResponse } from '../../../worker/readFile/type';
 import { UserError } from '@fastgpt/global/common/error/utils';
+import { throwIfAborted } from '@fastgpt/global/common/system/utils';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import type { IultmzhFileParseConfigType } from '@fastgpt/global/core/dataset/type';
-import { axios } from '../../api/axios';
 import { parseMarkdownBase64Images } from '@fastgpt/global/common/string/markdown';
 import { createPdfParseUsage } from '../../../support/wallet/usage/controller';
 import { useDoc2xServer } from '../../../thirdProvider/doc2x';
 import { useTextinServer } from '../../../thirdProvider/textin';
 import { useSomarkServer } from '../../../thirdProvider/somark';
 import { parseFromSangfor, useSangforParse } from '../../../thirdProvider/sangfor';
-import { appendIultmzhFileParseFields } from '../../../thirdProvider/sangfor/parseConfig';
+import { requestMultipartDocumentParse } from './customPdf';
 import { readRawContentFromBuffer, readRawContentFromSource } from '../../../worker/function';
 import { getLogger, LogCategories } from '../../logger';
-import { logInstanceConfigRead } from '../../system/migrationCoverageLog';
 import { getImageBuffer } from '../image/utils';
 import { uploadParsedPdfImage } from './image';
-import { getBackendFileOperationTimeoutMs } from '../parseTimeout';
+import { getPdfEnhancedParseTimeoutMs } from '../parseTimeout';
 import { getSystemInstanceConfig } from '../../system/systemInstanceConfig/runtime';
 import type { ChatNodeUsageType } from '@fastgpt/global/support/wallet/bill/type';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
-import type { FileSource } from './source';
-import type { FileSourceMetadata } from './source';
+import type { FileSource, FileSourceMetadata } from './source';
 import {
   materializeFileSource,
   resolveFileSourceDeclaredExtension,
@@ -86,17 +84,20 @@ export const readFileContentBySource = async ({
   teamId,
   tmbId,
   source,
+  caller,
   customPdfParse = false,
   sangforFileParseConfig,
   usageId,
   getFormatText = true,
   imageKeyOptions,
   onPdfParseUsage,
-  forceSystemParse
+  forceSystemParse,
+  signal
 }: {
   teamId: string;
   tmbId: string;
   source: FileSource;
+  caller?: ReadFileCaller;
   customPdfParse?: boolean;
   sangforFileParseConfig?: IultmzhFileParseConfigType;
   usageId?: string;
@@ -108,12 +109,14 @@ export const readFileContentBySource = async ({
   onPdfParseUsage?: (usage: ChatNodeUsageType) => void;
   /** 置 true 时忽略 sangfor 外部解析路由（结构化导入等需要内置解析产物的链路使用）。 */
   forceSystemParse?: boolean;
+  signal?: AbortSignal;
 }): Promise<Pick<ReadFileResponse, 'rawText' | 'tableInfo' | 'sourceMetadata'>> =>
   readFileContent({
     teamId,
     tmbId,
     extension: resolveFileSourceDeclaredExtension(source.metadata),
     source,
+    caller,
     encoding: source.metadata.encoding ?? '',
     customPdfParse,
     sangforFileParseConfig,
@@ -121,7 +124,8 @@ export const readFileContentBySource = async ({
     getFormatText,
     imageKeyOptions,
     onPdfParseUsage,
-    forceSystemParse
+    forceSystemParse,
+    signal
   });
 
 const readFileContent = async ({
@@ -130,6 +134,7 @@ const readFileContent = async ({
   extension: rawExtension,
   buffer: initialBuffer,
   source,
+  caller,
   encoding: initialEncoding,
   customPdfParse,
   sangforFileParseConfig,
@@ -137,13 +142,15 @@ const readFileContent = async ({
   getFormatText,
   imageKeyOptions,
   onPdfParseUsage,
-  forceSystemParse
+  forceSystemParse,
+  signal
 }: {
   teamId: string;
   tmbId: string;
   extension: string;
   buffer?: Buffer;
   source?: FileSource;
+  caller?: ReadFileCaller;
   encoding: string;
   customPdfParse: boolean;
   sangforFileParseConfig?: IultmzhFileParseConfigType;
@@ -155,10 +162,12 @@ const readFileContent = async ({
   };
   onPdfParseUsage?: (usage: ChatNodeUsageType) => void;
   forceSystemParse?: boolean;
+  signal?: AbortSignal;
 }): Promise<Pick<ReadFileResponse, 'rawText' | 'tableInfo' | 'sourceMetadata'>> => {
   if (!initialBuffer && !source) {
     throw new Error('File content or source is required');
   }
+  throwIfAborted(signal);
 
   // 归一化扩展名为小写，避免大写/混合大小写后缀（如 .PDF）无法匹配解析器（#6996）
   const extension = rawExtension.toLowerCase();
@@ -174,14 +183,14 @@ const readFileContent = async ({
     if (!materializedPromise) {
       materializedPromise = initialBuffer
         ? Promise.resolve({ buffer: initialBuffer, extension, encoding: initialEncoding })
-        : materializeFileSource(source!, { signal: new AbortController().signal }).then(
-            (materialized) => ({
-              buffer: materialized.buffer,
-              extension: resolveFileSourceExtension(materialized),
-              encoding: resolveFileSourceEncoding(materialized),
-              metadata: materialized.metadata
-            })
-          );
+        : materializeFileSource(source!, {
+            signal: signal ?? new AbortController().signal
+          }).then((materialized) => ({
+            buffer: materialized.buffer,
+            extension: resolveFileSourceExtension(materialized),
+            encoding: resolveFileSourceEncoding(materialized),
+            metadata: materialized.metadata
+          }));
     }
     return materializedPromise;
   };
@@ -218,15 +227,22 @@ const readFileContent = async ({
 
   const systemParse = () =>
     source
-      ? readRawContentFromSource({ source, imageKeyOptions })
+      ? readRawContentFromSource({
+          source,
+          caller,
+          imageKeyOptions,
+          signal,
+          ...(getFormatText === false ? { getFormatText: false } : {})
+        })
       : readRawContentFromBuffer({
           extension,
           encoding: initialEncoding,
           buffer: initialBuffer!,
-          imageKeyOptions
+          imageKeyOptions,
+          ...(getFormatText === false ? { getFormatText: false } : {})
         });
 
-  const reportPdfParseUsage = (pages: number) => {
+  const reportPdfParseUsage = async (pages: number) => {
     if (onPdfParseUsage) {
       onPdfParseUsage({
         moduleName: i18nT('account_usage:pdf_enhanced_parse'),
@@ -236,7 +252,7 @@ const readFileContent = async ({
       return;
     }
 
-    createPdfParseUsage({
+    await createPdfParseUsage({
       teamId,
       tmbId,
       pages,
@@ -263,26 +279,15 @@ const readFileContent = async ({
     const start = Date.now();
     logger.info('Start parsing file via external service', { extension, filename });
 
-    const data = new FormData();
-    data.append('file', buffer, {
-      filename
+    const response = await requestMultipartDocumentParse({
+      url,
+      key: token,
+      fileBuffer: buffer,
+      filename,
+      timeoutMs: getPdfEnhancedParseTimeoutMs(),
+      sangforFileParseConfig,
+      signal
     });
-    appendIultmzhFileParseFields(data, sangforFileParseConfig);
-    const { data: response } = await axios.post<{
-      pages: number;
-      markdown: string;
-      error?: object | string;
-    }>(url, data, {
-      timeout: getBackendFileOperationTimeoutMs(),
-      headers: {
-        ...data.getHeaders(),
-        Authorization: token ? `Bearer ${token}` : undefined
-      }
-    });
-
-    if (response.error) {
-      return Promise.reject(response.error);
-    }
 
     logger.info('External file parsing completed', {
       extension,
@@ -292,7 +297,7 @@ const readFileContent = async ({
 
     const text = await parseMarkdownImages(response.markdown);
 
-    reportPdfParseUsage(response.pages);
+    await reportPdfParseUsage(response.pages);
 
     return {
       rawText: text,
@@ -300,14 +305,18 @@ const readFileContent = async ({
     };
   };
   const parsePdfFromSomark = async (): Promise<ReadFileResponse> => {
-    const apiKey = getSystemInstanceConfig().providers.documentParse.customPdf?.somarkApiKey;
+    const customPdf = getSystemInstanceConfig().providers.documentParse.customPdf;
+    const apiKey = customPdf?.somarkApiKey;
     if (!apiKey) return systemParse();
 
     const { buffer } = await getMaterializedFile();
-    const { pages, text: rawText } = await useSomarkServer({ apiKey }).parsePDF(buffer);
+    const { pages, text: rawText } = await useSomarkServer({
+      apiKey,
+      baseUrl: customPdf?.somarkBaseUrl
+    }).parsePDF(buffer);
     const text = await parseMarkdownImages(rawText);
 
-    reportPdfParseUsage(pages);
+    await reportPdfParseUsage(pages);
 
     return {
       rawText: text,
@@ -345,7 +354,7 @@ const readFileContent = async ({
         : undefined
     });
 
-    reportPdfParseUsage(pages);
+    await reportPdfParseUsage(pages);
 
     return {
       rawText: text,
@@ -378,7 +387,7 @@ const readFileContent = async ({
         : undefined
     });
 
-    reportPdfParseUsage(pages);
+    await reportPdfParseUsage(pages);
 
     return {
       rawText: text,
@@ -395,7 +404,7 @@ const readFileContent = async ({
       sangforFileParseConfig
     });
 
-    reportPdfParseUsage(pages);
+    await reportPdfParseUsage(pages);
 
     return {
       rawText: text,
@@ -411,38 +420,6 @@ const readFileContent = async ({
     // 运行期只使用实例配置中的 provider 和凭据，不读取历史 ENV。
     const documentParse = getSystemInstanceConfig().providers.documentParse;
     const provider = documentParse.provider;
-
-    logInstanceConfigRead({
-      callsite: 'runtime.common.file.read.pdfParseFn',
-      source: 'instance-config',
-      fields: [
-        { path: 'providers.documentParse.provider', value: provider },
-        {
-          path: 'providers.documentParse.customPdf.url',
-          value: documentParse.customPdf.url
-        },
-        {
-          path: 'providers.documentParse.customPdf.key',
-          value: documentParse.customPdf.key
-        },
-        {
-          path: 'providers.documentParse.customPdf.somarkApiKey',
-          value: documentParse.customPdf.somarkApiKey
-        },
-        {
-          path: 'providers.documentParse.customPdf.textinAppId',
-          value: documentParse.customPdf.textinAppId
-        },
-        {
-          path: 'providers.documentParse.customPdf.textinSecretCode',
-          value: documentParse.customPdf.textinSecretCode
-        },
-        {
-          path: 'providers.documentParse.customPdf.doc2xKey',
-          value: documentParse.customPdf.doc2xKey
-        }
-      ]
-    });
 
     switch (provider) {
       case 'customPdf':

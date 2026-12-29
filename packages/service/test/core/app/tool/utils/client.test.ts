@@ -1,25 +1,32 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
+import type { AppRepository } from '@fastgpt/dal/db/repos/app/repo.type';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { PluginErrEnum } from '@fastgpt/global/common/error/code/plugin';
 import { getToolConfigStatus } from '@fastgpt/global/core/app/formEdit/utils';
 
 const mocks = vi.hoisted(() => ({
-  findById: vi.fn(),
-  findOne: vi.fn(),
-  find: vi.fn(),
+  findById: vi.fn<AppRepository['findById']>(),
+  findOne: vi.fn<AppRepository['findActiveById']>(),
   getAppVersionById: vi.fn(),
   getAppLatestVersion: vi.fn(),
   getSystemToolDetail: vi.fn()
 }));
 
-vi.mock('@fastgpt/service/core/app/schema', () => ({
-  MongoApp: {
-    findById: mocks.findById,
-    findOne: mocks.findOne,
-    find: mocks.find
-  }
-}));
+vi.mock('@fastgpt/dal/db/container', async () => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    vi.importActual<typeof import('@fastgpt/dal/db/container')>('@fastgpt/dal/db/container')
+  ]);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'AppRepository',
+    overrides: {
+      findById: mocks.findById,
+      findActiveById: mocks.findOne
+    }
+  });
+});
 
 vi.mock('@fastgpt/service/core/app/version/controller', () => ({
   getAppVersionById: mocks.getAppVersionById,
@@ -121,7 +128,7 @@ describe('getClientToolPreviewNode', () => {
         ]
       };
       const original = structuredClone(app);
-      mocks.findById.mockReturnValueOnce({ lean: vi.fn().mockResolvedValue(app) });
+      mocks.findById.mockResolvedValueOnce(app as any);
 
       const preview = await getClientToolPreviewNode({ appId: `${source}-${appId}/search` });
       expect(preview.inputs[0].defaultValue).toEqual(businessValue);
@@ -140,60 +147,58 @@ describe('getClientToolPreviewNode', () => {
       const appId = '507f1f77bcf86cd799439011';
       const businessValue = { requestSchema: { nested: [{ customJsonSchema: 'data' }] } };
       const toolSetKey = source === 'mcp' ? 'mcpToolSet' : 'httpToolSet';
-      mocks.findOne.mockReturnValueOnce({
-        lean: vi.fn().mockResolvedValue({
-          _id: appId,
-          teamId: '507f1f77bcf86cd799439012',
-          type: source === 'mcp' ? AppTypeEnum.mcpToolSet : AppTypeEnum.httpToolSet,
-          name: 'Tools',
-          avatar: 'tools.svg',
-          intro: '',
-          modules: [
-            {
-              flowNodeType: 'toolSet',
-              inputs: [
-                {
-                  key: 'payload',
-                  label: 'Payload',
-                  renderTypeList: ['input'],
-                  value: businessValue,
-                  defaultValue: businessValue,
-                  customJsonSchema: { type: 'object' }
-                }
-              ],
-              outputs: [
-                {
-                  id: 'result',
-                  key: 'result',
-                  label: 'Result',
-                  type: 'static',
-                  value: businessValue,
-                  defaultValue: businessValue
-                }
-              ],
-              toolConfig: {
-                [toolSetKey]: {
-                  url: 'https://mcp.example.com',
-                  apiSchemaStr: 'raw-schema',
-                  toolList: [
-                    {
-                      name: 'search',
-                      description: 'Search',
-                      path: '/search',
-                      method: 'POST',
-                      inputSchema: { type: 'object' },
-                      outputSchema: { type: 'object' },
-                      requestSchema: { type: 'object' },
-                      responseSchema: { type: 'object' },
-                      customJsonSchema: { type: 'object' }
-                    }
-                  ]
-                }
+      mocks.findOne.mockResolvedValueOnce({
+        _id: appId,
+        teamId: '507f1f77bcf86cd799439012',
+        type: source === 'mcp' ? AppTypeEnum.mcpToolSet : AppTypeEnum.httpToolSet,
+        name: 'Tools',
+        avatar: 'tools.svg',
+        intro: '',
+        modules: [
+          {
+            flowNodeType: 'toolSet',
+            inputs: [
+              {
+                key: 'payload',
+                label: 'Payload',
+                renderTypeList: ['input'],
+                value: businessValue,
+                defaultValue: businessValue,
+                customJsonSchema: { type: 'object' }
+              }
+            ],
+            outputs: [
+              {
+                id: 'result',
+                key: 'result',
+                label: 'Result',
+                type: 'static',
+                value: businessValue,
+                defaultValue: businessValue
+              }
+            ],
+            toolConfig: {
+              [toolSetKey]: {
+                url: 'https://mcp.example.com',
+                apiSchemaStr: 'raw-schema',
+                toolList: [
+                  {
+                    name: 'search',
+                    description: 'Search',
+                    path: '/search',
+                    method: 'POST',
+                    inputSchema: { type: 'object' },
+                    outputSchema: { type: 'object' },
+                    requestSchema: { type: 'object' },
+                    responseSchema: { type: 'object' },
+                    customJsonSchema: { type: 'object' }
+                  }
+                ]
               }
             }
-          ]
-        })
-      });
+          }
+        ]
+      } as any);
 
       const preview = await getClientToolPreviewNode({ appId });
       expect(preview.inputs[0]).not.toHaveProperty('customJsonSchema');
@@ -235,7 +240,8 @@ describe('getClientToolPreviewNode', () => {
       appId: 'systemTool-weather',
       versionId: '',
       lang: 'en',
-      source: 'debug:tmbId:tmb-1'
+      source: 'debug:tmbId:tmb-1',
+      tmbId: 'tmb-1'
     });
 
     expect(mocks.getSystemToolDetail).toHaveBeenCalledWith({
@@ -253,37 +259,56 @@ describe('getClientToolPreviewNode', () => {
     });
   });
 
+  it('rejects debug source preview when tmbId is missing or belongs to another member', async () => {
+    await expect(
+      getClientToolPreviewNode({
+        appId: 'systemTool-weather',
+        lang: 'en',
+        source: 'debug:tmbId:tmb-1'
+      })
+    ).rejects.toBe('plugin.debug_tmb_id_required');
+
+    await expect(
+      getClientToolPreviewNode({
+        appId: 'systemTool-weather',
+        lang: 'en',
+        source: 'debug:tmbId:tmb-1',
+        tmbId: 'tmb-2'
+      })
+    ).rejects.toBe('plugin.debug_source_forbidden');
+
+    expect(mocks.getSystemToolDetail).not.toHaveBeenCalled();
+  });
+
   it('omits runtime schema fields from client preview response', async () => {
-    mocks.findById.mockReturnValueOnce({
-      lean: vi.fn().mockResolvedValue({
-        _id: '507f1f77bcf86cd799439011',
-        teamId: '507f1f77bcf86cd799439012',
-        type: AppTypeEnum.httpToolSet,
-        name: 'HTTP Tools',
-        avatar: 'http.svg',
-        intro: 'HTTP toolset',
-        modules: [
-          {
-            toolConfig: {
-              httpToolSet: {
-                apiSchemaStr: '{"openapi":"3.1.0"}',
-                toolList: [
-                  {
-                    name: 'search',
-                    description: 'Search tool',
-                    requestSchema: { type: 'object', properties: { q: { type: 'string' } } },
-                    inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
-                    outputSchema: { type: 'object', properties: { result: { type: 'string' } } },
-                    path: '/search',
-                    method: 'GET'
-                  }
-                ]
-              }
+    mocks.findById.mockResolvedValueOnce({
+      _id: '507f1f77bcf86cd799439011',
+      teamId: '507f1f77bcf86cd799439012',
+      type: AppTypeEnum.httpToolSet,
+      name: 'HTTP Tools',
+      avatar: 'http.svg',
+      intro: 'HTTP toolset',
+      modules: [
+        {
+          toolConfig: {
+            httpToolSet: {
+              apiSchemaStr: '{"openapi":"3.1.0"}',
+              toolList: [
+                {
+                  name: 'search',
+                  description: 'Search tool',
+                  requestSchema: { type: 'object', properties: { q: { type: 'string' } } },
+                  inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+                  outputSchema: { type: 'object', properties: { result: { type: 'string' } } },
+                  path: '/search',
+                  method: 'GET'
+                }
+              ]
             }
           }
-        ]
-      })
-    });
+        }
+      ]
+    } as any);
 
     const result = await getClientToolPreviewNode({
       appId: 'http-507f1f77bcf86cd799439011/search',
@@ -345,7 +370,7 @@ describe('getClientToolPreviewNode', () => {
         ]
       };
       const original = structuredClone(app);
-      mocks.findOne.mockReturnValueOnce({ lean: async () => app });
+      mocks.findOne.mockResolvedValueOnce(app as any);
       mocks.getAppVersionById.mockResolvedValueOnce({
         nodes: [
           {
@@ -414,7 +439,7 @@ describe('getClientToolPreviewNode', () => {
       ]
     };
     const original = structuredClone(app);
-    mocks.findOne.mockReturnValueOnce({ lean: async () => app });
+    mocks.findOne.mockResolvedValueOnce(app as any);
     const preview = await getClientToolPreviewNode({ appId, versionId: '' });
     expect(preview.toolConfig?.mcpToolSet).toMatchObject({ toolId: appId });
     expect(getRuntimeSchemaFieldPaths(preview)).toEqual([]);
@@ -423,17 +448,15 @@ describe('getClientToolPreviewNode', () => {
 
   it('hydrates legacy MCP toolset data under toolConfig', async () => {
     const appId = '507f1f77bcf86cd799439031';
-    mocks.findOne.mockReturnValueOnce({
-      lean: vi.fn().mockResolvedValue({
-        _id: appId,
-        teamId: '507f1f77bcf86cd799439032',
-        type: AppTypeEnum.mcpToolSet,
-        name: 'Legacy MCP Tools',
-        avatar: 'mcp.svg',
-        intro: 'Legacy MCP toolset',
-        modules: [{ flowNodeType: 'toolSet', inputs: [] }]
-      })
-    });
+    mocks.findOne.mockResolvedValueOnce({
+      _id: appId,
+      teamId: '507f1f77bcf86cd799439032',
+      type: AppTypeEnum.mcpToolSet,
+      name: 'Legacy MCP Tools',
+      avatar: 'mcp.svg',
+      intro: 'Legacy MCP toolset',
+      modules: [{ flowNodeType: 'toolSet', inputs: [] }]
+    } as any);
     mocks.getAppVersionById.mockResolvedValueOnce({
       nodes: [
         {
@@ -471,31 +494,29 @@ describe('getClientToolPreviewNode', () => {
   });
 
   it('uses the MCP tool description for a standalone tool preview', async () => {
-    mocks.findById.mockReturnValueOnce({
-      lean: vi.fn().mockResolvedValue({
-        _id: '507f1f77bcf86cd799439013',
-        teamId: '507f1f77bcf86cd799439014',
-        type: AppTypeEnum.mcpToolSet,
-        name: 'MCP Tools',
-        avatar: 'mcp.svg',
-        modules: [
-          {
-            toolConfig: {
-              mcpToolSet: {
-                url: 'https://mcp.example.com',
-                toolList: [
-                  {
-                    name: 'search',
-                    description: 'MCP search tool',
-                    inputSchema: { type: 'object', properties: {} }
-                  }
-                ]
-              }
+    mocks.findById.mockResolvedValueOnce({
+      _id: '507f1f77bcf86cd799439013',
+      teamId: '507f1f77bcf86cd799439014',
+      type: AppTypeEnum.mcpToolSet,
+      name: 'MCP Tools',
+      avatar: 'mcp.svg',
+      modules: [
+        {
+          toolConfig: {
+            mcpToolSet: {
+              url: 'https://mcp.example.com',
+              toolList: [
+                {
+                  name: 'search',
+                  description: 'MCP search tool',
+                  inputSchema: { type: 'object', properties: {} }
+                }
+              ]
             }
           }
-        ]
-      })
-    });
+        }
+      ]
+    } as any);
 
     const result = await getClientToolPreviewNode({
       appId: 'mcp-507f1f77bcf86cd799439013/search',
@@ -507,16 +528,14 @@ describe('getClientToolPreviewNode', () => {
 
   it('applies defaultToAgentGenerated over a workflow plugin input selection', async () => {
     const appId = '507f1f77bcf86cd799439011';
-    mocks.findOne.mockReturnValueOnce({
-      lean: vi.fn().mockResolvedValue({
-        _id: appId,
-        teamId: '507f1f77bcf86cd799439012',
-        type: AppTypeEnum.workflowTool,
-        name: 'Workflow plugin',
-        avatar: 'plugin.svg',
-        intro: 'Workflow plugin'
-      })
-    });
+    mocks.findOne.mockResolvedValueOnce({
+      _id: appId,
+      teamId: '507f1f77bcf86cd799439012',
+      type: AppTypeEnum.workflowTool,
+      name: 'Workflow plugin',
+      avatar: 'plugin.svg',
+      intro: 'Workflow plugin'
+    } as any);
     mocks.getAppVersionById.mockResolvedValueOnce({
       nodes: [
         {
@@ -595,16 +614,14 @@ describe('getClientToolPreviewNode', () => {
 
   it('defaults an ordinary workflow user question to Agent generation', async () => {
     const appId = '507f1f77bcf86cd799439021';
-    mocks.findOne.mockReturnValueOnce({
-      lean: vi.fn().mockResolvedValue({
-        _id: appId,
-        teamId: '507f1f77bcf86cd799439022',
-        type: AppTypeEnum.workflow,
-        name: 'Workflow',
-        avatar: 'workflow.svg',
-        intro: ''
-      })
-    });
+    mocks.findOne.mockResolvedValueOnce({
+      _id: appId,
+      teamId: '507f1f77bcf86cd799439022',
+      type: AppTypeEnum.workflow,
+      name: 'Workflow',
+      avatar: 'workflow.svg',
+      intro: ''
+    } as any);
     mocks.getAppVersionById.mockResolvedValueOnce({
       nodes: [],
       edges: [],
@@ -626,16 +643,14 @@ describe('getClientToolPreviewNode', () => {
 
   it('omits history input and output for a chatAgent preview node', async () => {
     const appId = '507f1f77bcf86cd799439023';
-    mocks.findOne.mockReturnValueOnce({
-      lean: vi.fn().mockResolvedValue({
-        _id: appId,
-        teamId: '507f1f77bcf86cd799439022',
-        type: AppTypeEnum.chatAgent,
-        name: 'ChatAgent',
-        avatar: 'agent.svg',
-        intro: ''
-      })
-    });
+    mocks.findOne.mockResolvedValueOnce({
+      _id: appId,
+      teamId: '507f1f77bcf86cd799439022',
+      type: AppTypeEnum.chatAgent,
+      name: 'ChatAgent',
+      avatar: 'agent.svg',
+      intro: ''
+    } as any);
     mocks.getAppVersionById.mockResolvedValueOnce({
       nodes: [],
       edges: [],
@@ -653,14 +668,97 @@ describe('getClientToolPreviewNode', () => {
 
   it('rejects with unExist when app is soft-deleted or does not exist', async () => {
     const appId = '507f1f77bcf86cd799439099';
-    mocks.findOne.mockReturnValueOnce({
-      lean: vi.fn().mockResolvedValue(null)
-    });
+    mocks.findOne.mockResolvedValueOnce(null);
 
     await expect(getClientToolPreviewNode({ appId })).rejects.toBe(PluginErrEnum.unExist);
     expect(mocks.findOne).toHaveBeenCalledWith({
-      _id: appId,
-      deleteTime: null
+      id: appId
     });
+  });
+
+  it('resolves untyped V2 child tool ids strictly by full name for MCP and HTTP toolsets', async () => {
+    const mcpParentId = '507f1f77bcf86cd799439031';
+    const httpParentId = '507f1f77bcf86cd799439032';
+    const teamId = '507f1f77bcf86cd799439012';
+    const inputSchema = { type: 'object', properties: {} };
+    const mcpApp = {
+      _id: mcpParentId,
+      teamId,
+      type: AppTypeEnum.mcpToolSet,
+      name: 'MCP Set',
+      avatar: 'mcp.svg',
+      intro: '',
+      modules: [
+        {
+          toolConfig: {
+            mcpToolSet: {
+              url: 'https://mcp.example.com',
+              toolList: [{ name: 'get-weather', description: 'Weather', inputSchema }]
+            }
+          }
+        }
+      ]
+    };
+    const httpApp = {
+      _id: httpParentId,
+      teamId,
+      type: AppTypeEnum.httpToolSet,
+      name: 'HTTP Set',
+      avatar: 'http.svg',
+      intro: ''
+    };
+    const users = {
+      name: 'users',
+      description: 'Other users',
+      path: '/users',
+      method: 'GET',
+      inputSchema
+    };
+    const fullPathUsers = {
+      ...users,
+      name: '/api/v1/users',
+      description: 'List users',
+      path: '/api/v1/users'
+    };
+    const withHttpTools = (toolList: (typeof users)[]) => ({
+      ...httpApp,
+      modules: [{ toolConfig: { httpToolSet: { toolList } } }]
+    });
+    mocks.findOne
+      .mockResolvedValueOnce(mcpApp as any)
+      .mockResolvedValueOnce(mcpApp as any)
+      .mockResolvedValueOnce(withHttpTools([fullPathUsers, users]) as any)
+      .mockResolvedValueOnce(withHttpTools([users]) as any);
+
+    const mcpPreview = await getClientToolPreviewNode({ appId: `${mcpParentId}/get-weather` });
+    expect(mcpPreview.pluginId).toBe(`mcp-${mcpParentId}/get-weather`);
+    expect(mcpPreview.intro).toBe('Weather');
+    expect(mcpPreview.toolConfig).toEqual({
+      mcpTool: { toolId: `mcp-${mcpParentId}/get-weather` }
+    });
+    await expect(
+      getClientToolPreviewNode({ appId: `${mcpParentId}/catalog/get-weather` })
+    ).rejects.toBe(PluginErrEnum.unExist);
+
+    // 带类型前缀的旧三段式 mcp-appId/toolsetName/toolName 保持与主干一致的历史兼容（v4.14.8）
+    mocks.findById.mockResolvedValueOnce({ ...mcpApp, name: 'catalog' } as any);
+    const legacyTypedPreview = await getClientToolPreviewNode({
+      appId: `mcp-${mcpParentId}/catalog/get-weather`
+    });
+    expect(legacyTypedPreview.pluginId).toBe(`mcp-${mcpParentId}/catalog/get-weather`);
+    expect(legacyTypedPreview.toolConfig).toEqual({
+      mcpTool: { toolId: `mcp-${mcpParentId}/get-weather` }
+    });
+
+    const httpPreview = await getClientToolPreviewNode({ appId: `${httpParentId}//api/v1/users` });
+    expect(httpPreview.pluginId).toBe(`http-${httpParentId}//api/v1/users`);
+    expect(httpPreview.intro).toBe('List users');
+    expect(httpPreview.toolConfig).toEqual({
+      httpTool: { toolId: `http-${httpParentId}//api/v1/users` }
+    });
+
+    await expect(getClientToolPreviewNode({ appId: `${httpParentId}//api/v1/users` })).rejects.toBe(
+      PluginErrEnum.unExist
+    );
   });
 });

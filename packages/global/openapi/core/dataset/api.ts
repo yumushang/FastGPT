@@ -1,14 +1,24 @@
 import { z } from 'zod';
 import { DatasetSearchModeEnum, DatasetTypeEnum } from '../../../core/dataset/constants';
-import { ApiDatasetServerSchema } from '../../../core/dataset/apiDataset/type';
+import {
+  ApiDatasetServerPatchSchema,
+  ApiDatasetServerSchema
+} from '../../../core/dataset/apiDataset/type';
 import { ObjectIdSchema } from '../../../common/type/mongo';
-import { FolderAccessModeSchema, ParentIdSchema } from '../../../common/parentFolder/type';
+import {
+  FolderAccessModeSchema,
+  FolderPathTypeWriteSchema,
+  ParentIdSchema
+} from '../../../common/parentFolder/type';
 import { BoolSchema } from '../../../common/zod';
 import {
   ChunkSettingsSchema,
   DatasetItemSchema,
   DatasetSchema,
   DatasetListItemSchema,
+  DatasetSearchModeReadSchema,
+  DatasetSearchModeWriteSchema,
+  DatasetTypeWriteSchema,
   sangforFileParseConfigSchema,
   SearchDataResponseItemSchema
 } from '../../../core/dataset/type';
@@ -43,12 +53,12 @@ const RerankCandidateNumSchema = AppDatasetSearchParamsTypeSchema.shape.rerankCa
  * ============================================================================ */
 
 // 入参 Schema
-export const CreateDatasetBodySchema = z.object({
+const CreateDatasetBodyObjectSchema = z.object({
   parentId: ParentIdSchema.meta({
     example: '68ad85a7463006c963799a05',
     description: '父级文件夹 ID,不传则创建在根目录'
   }),
-  type: z.enum(DatasetTypeEnum).meta({
+  type: DatasetTypeWriteSchema.meta({
     example: DatasetTypeEnum.dataset,
     description: '知识库类型'
   }),
@@ -89,13 +99,37 @@ export const CreateDatasetBodySchema = z.object({
     description: '视觉语言模型标识',
     deprecated: true
   }),
+  audioModelId: z.string().trim().nullable().optional().meta({
+    description: '音频理解模型 ID；未传或 null/空字符串表示不设置',
+    example: null
+  }),
+  videoModelId: z.string().trim().nullable().optional().meta({
+    description: '视频理解模型 ID；未传或 null/空字符串表示不设置',
+    example: null
+  }),
   apiDatasetServer: ApiDatasetServerSchema.optional().meta({
-    description: '第三方知识库服务器配置(API/飞书/语雀/钉钉)'
+    description: '第三方知识库服务器配置(API/飞书/语雀/钉钉)',
+    example: {
+      apiServer: { baseUrl: 'https://example.com', authorization: 'Bearer token' },
+      permissionSync: true
+    }
   }),
   sangforFileParseConfig: sangforFileParseConfigSchema.optional().meta({
     description: '外部文档解析开关(页眉页脚/附录/图片识别/图转表),仅对 customPdfParse 解析路径生效'
   }),
   inheritPermission: InheritPermissionInputSchema
+});
+
+export const CreateDatasetBodySchema = CreateDatasetBodyObjectSchema.superRefine((data, ctx) => {
+  // folder 只承载子知识库、没有自己的 collection：托管开关不会被任何同步消费，
+  // 反而会让 ACL 级联把它当托管库剪掉整棵子树。
+  if (data.type === DatasetTypeEnum.folder && data.apiDatasetServer?.permissionSync === true) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['apiDatasetServer', 'permissionSync'],
+      message: 'permissionSync is not supported for folder datasets'
+    });
+  }
 });
 
 export type CreateDatasetBody = WithOptionalInheritPermission<
@@ -137,6 +171,14 @@ export const CreateDatasetWithFilesBodySchema = z.object({
         description: '视觉语言模型 ID；未传沿用默认，null 或空字符串表示不设置',
         example: ''
       }),
+      audioModelId: z.string().trim().nullable().optional().meta({
+        description: '音频理解模型 ID；未传或 null/空字符串表示不设置',
+        example: null
+      }),
+      videoModelId: z.string().trim().nullable().optional().meta({
+        description: '视频理解模型 ID；未传或 null/空字符串表示不设置',
+        example: null
+      }),
       sangforFileParseConfig: sangforFileParseConfigSchema.optional().meta({
         description:
           '外部文档解析开关(页眉页脚/附录/图片识别/图转表),仅对 customPdfParse 解析路径生效'
@@ -177,6 +219,10 @@ export const CreateDatasetWithFilesResponseSchema = z.object({
   }),
   vectorModel: z
     .object({
+      modelId: z.string().optional().meta({
+        example: '68ad85a7463006c963799a06',
+        description: '向量模型 ID'
+      }),
       model: z.string().meta({
         example: 'text-embedding-3-small',
         description: '向量模型名称'
@@ -229,7 +275,7 @@ export const GetDatasetListBodySchema = z
       description: '父级文件夹 ID,null 或不传表示根目录'
     }),
     type: z
-      .union([z.enum(DatasetTypeEnum), z.array(z.enum(DatasetTypeEnum))])
+      .union([DatasetTypeWriteSchema, z.array(DatasetTypeWriteSchema)])
       .optional()
       .meta({
         example: DatasetTypeEnum.dataset,
@@ -315,7 +361,7 @@ export const GetDatasetPathsQuerySchema = z.object({
     example: '68ad85a7463006c963799a05',
     description: '知识库 ID'
   }),
-  type: z.enum(['current', 'parent']).meta({
+  type: FolderPathTypeWriteSchema.meta({
     example: 'current',
     description: 'current: 包含自身路径; parent: 仅返回父级路径'
   })
@@ -492,6 +538,14 @@ export const UpdateDatasetBodySchema = z.object({
     description: '旧版视觉语言模型标识，仅未传 vlmModelId 时使用；null 或空字符串表示清空',
     deprecated: true
   }),
+  audioModelId: z.string().trim().nullable().optional().meta({
+    description: '音频理解模型 ID；未传不修改，null 或空字符串表示清空',
+    example: null
+  }),
+  videoModelId: z.string().trim().nullable().optional().meta({
+    description: '视频理解模型 ID；未传不修改，null 或空字符串表示清空',
+    example: null
+  }),
   websiteConfig: z
     .object({
       url: z.string().meta({ description: '网站 URL' }),
@@ -504,11 +558,16 @@ export const UpdateDatasetBodySchema = z.object({
   externalReadUrl: z.string().optional().meta({
     description: '外部读取 URL'
   }),
-  apiDatasetServer: ApiDatasetServerSchema.optional().meta({
+  // 局部 patch：组合不变量（permissionSync 依赖 apiServer）由更新接口在合并后校验
+  apiDatasetServer: ApiDatasetServerPatchSchema.optional().meta({
     description: '第三方知识库服务器配置(API/飞书/语雀/钉钉)'
   }),
   autoSync: z.boolean().optional().meta({
     description: '是否自动同步'
+  }),
+  syncAll: z.boolean().optional().meta({
+    description:
+      '是否开启第三方知识库整库全量同步（仅 API 知识库生效；开启后会同时恢复库内所有已暂停同步的子目录）'
   }),
   chunkSettings: ChunkSettingsSchema.optional().meta({
     description: '分块配置'
@@ -552,7 +611,7 @@ export type EnableCollectionPermissionResponse = z.infer<
   typeof EnableCollectionPermissionResponseSchema
 >;
 
-/** 关闭 collection 级权限：清理该 dataset 全部 collection 权限配置后置位开关。 */
+/** 关闭 collection 级权限：先关闭开关，再分批清理该 dataset 的 collection 权限配置。 */
 export const DisableCollectionPermissionBodySchema = z.object({
   datasetId: ObjectIdSchema.meta({
     example: '68ad85a7463006c963799a05',
@@ -631,7 +690,7 @@ const SearchDatasetTestOptionsSchema = z.object({
     default: 5000,
     description: '召回内容的最大 token 预算，并非结果条数。默认 5000，超过 20000 时按 20000 处理'
   }),
-  searchMode: z.enum(DatasetSearchModeEnum).optional().meta({
+  searchMode: DatasetSearchModeWriteSchema.optional().meta({
     example: DatasetSearchModeEnum.mixedRecall,
     default: DatasetSearchModeEnum.embedding,
     description:
@@ -727,7 +786,7 @@ export const SearchDatasetTestResponseSchema = z.object({
     example: 5000,
     description: '实际使用的召回 token 预算，上限 20000，并非结果条数'
   }),
-  searchMode: z.enum(DatasetSearchModeEnum).meta({
+  searchMode: DatasetSearchModeReadSchema.meta({
     description: '实际使用的搜索模式'
   }),
   usingReRank: z.boolean().meta({
@@ -745,7 +804,7 @@ export type SearchDatasetTestResponse = z.infer<typeof SearchDatasetTestResponse
 /* ============================================================================
  * API: 导出知识库全部数据
  * Route: GET /api/core/dataset/exportAll
- * Description: 流式输出 CSV 文件
+ * Description: 流式输出 XLSX 文件
  * ============================================================================ */
 export const ExportDatasetQuerySchema = z.object({
   datasetId: ObjectIdSchema.meta({

@@ -1,4 +1,17 @@
 import { getSystemCpuInfo } from '../common/system/resource';
+import { observeTokenWorker } from '../common/metrics/tokenWorker';
+import { getWorkerController, getWorkerResourceLimits, WorkerNameEnum } from './utils';
+import type {
+  CountGptMessagesTokensWorkerPayload,
+  CountGptMessagesTokensWorkerResult
+} from './countGptMessagesTokens/protocol';
+
+export const tokenWorkerResourceConstants = {
+  maxWorkers: 4,
+  // 计数任务短且词表初始化成本高，仅延长计数线程的复用周期，保留周期回收以释放内存。
+  maxTasksPerWorker: 10_000,
+  maxOldGenerationSizeMb: 1024
+} as const;
 
 /**
  * Token 计算 worker 数量跟随当前运行环境可用 CPU 数，最多保留 4 个。
@@ -9,5 +22,22 @@ import { getSystemCpuInfo } from '../common/system/resource';
  */
 export const getTokenWorkerCount = () => {
   const { availableCpuCount } = getSystemCpuInfo();
-  return Math.max(1, Math.min(availableCpuCount, 4));
+  return Math.max(1, Math.min(availableCpuCount, tokenWorkerResourceConstants.maxWorkers));
 };
+
+/** 返回 Token 计数 worker 的 Node 原生内存上限（固定封顶 1024 MB，小容器自动退让至一半内存）。 */
+export const getTokenWorkerResourceLimits = () =>
+  getWorkerResourceLimits({
+    maxOldGenerationSizeMbCap: tokenWorkerResourceConstants.maxOldGenerationSizeMb
+  });
+
+/** 预热与按需创建必须共享完整配置，WorkerPool 仅在首次建池时绑定观察者和回收策略。 */
+export const getTokenCountWorkerController = <T extends number | number[] = number | number[]>() =>
+  getWorkerController<CountGptMessagesTokensWorkerPayload, CountGptMessagesTokensWorkerResult<T>>({
+    name: WorkerNameEnum.countGptMessagesTokens,
+    maxReservedThreads: getTokenWorkerCount(),
+    maxTasksPerWorker: tokenWorkerResourceConstants.maxTasksPerWorker,
+    resourceLimits: getTokenWorkerResourceLimits,
+    getTaskType: ({ source }) => source ?? 'other',
+    observe: observeTokenWorker
+  });

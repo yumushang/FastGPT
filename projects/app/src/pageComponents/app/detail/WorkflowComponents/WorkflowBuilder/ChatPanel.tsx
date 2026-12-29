@@ -7,7 +7,9 @@ import ChatBox from '@/components/core/chat/ChatContainer/ChatBox';
 import { ChatTypeEnum } from '@/components/core/chat/ChatContainer/ChatBox/constants';
 import type { StartChatFnProps } from '@/components/core/chat/ChatContainer/type';
 import ChatItemContextProvider, { ChatItemContext } from '@/web/core/chat/context/chatItemContext';
-import ChatRecordContextProvider from '@/web/core/chat/context/chatRecordContext';
+import ChatRecordContextProvider, {
+  ChatRecordContext
+} from '@/web/core/chat/context/chatRecordContext';
 import ChatAIModelSelector from '@/pageComponents/chat/ChatWindow/ChatAIModelSelector';
 import { useSystemStore } from '@/web/common/system/useSystemStore';
 import { useAppBuilderChat } from '@/web/core/chat/useAppBuilderChat';
@@ -17,20 +19,22 @@ import { useModelDefault } from '@/web/core/ai/model/useModelDefault';
 import { useModelDetail } from '@/web/core/ai/model/useModelDetail';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
-import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
+import {
+  ChatSourceTypeEnum,
+  ChatGenerateStatusEnum,
+  ChatRoleEnum
+} from '@fastgpt/global/core/chat/constants';
 import type { AppDetailType } from '@fastgpt/global/core/app/type';
 import { WORKFLOW_BUILDER_CHAT_CONFIG } from '@fastgpt/global/core/workflow/builder/constants';
-import { WorkflowBufferDataContext } from '../context/workflowInitContext';
+import { useWorkflowRuntime } from '@/web/core/workflow/editor/session/workflowSession';
 import {
   appDetailToWorkflowDocumentApp,
-  reactFlowStateToWorkflowDocument
+  workflowRuntimeToWorkflowDocument
 } from '../adapters/document';
 import { getWorkflowChecksum } from '@fastgpt/workflow-core/domain/checksum';
 import { streamWorkflowBuilderChat } from './api';
 import type { WorkflowBuilderVersionActions } from '@/web/core/chat/context/chatItemContext';
 import type { WorkflowBuilderVersion } from '@fastgpt/global/core/workflow/builder/type';
-import { ChatRecordContext } from '@/web/core/chat/context/chatRecordContext';
-import { ChatGenerateStatusEnum, ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import type { WorkflowBuilderActivity } from './context';
 import { useTranslation } from 'next-i18next';
 import {
@@ -86,8 +90,7 @@ const WorkflowBuilderChatContent = ({
     (value) => value.isChatRecordsLoaded
   );
   const clearChatRecords = useContextSelector(ChatItemContext, (value) => value.clearChatRecords);
-  const getNodes = useContextSelector(WorkflowBufferDataContext, (value) => value.getNodes);
-  const edges = useContextSelector(WorkflowBufferDataContext, (value) => value.edges);
+  const runtime = useWorkflowRuntime();
   const modelStorageKey = `fastgpt:workflow-builder:model:${appId}`;
   const [selectedModelId, setSelectedModelId] = useLocalStorageState<string>(modelStorageKey, {
     defaultValue: ''
@@ -273,10 +276,17 @@ const WorkflowBuilderChatContent = ({
   ]);
 
   const onStartChat = useMemoizedFn(
-    async ({ messages, responseChatItemId, controller, generatingMessage }: StartChatFnProps) => {
-      const document = reactFlowStateToWorkflowDocument({
-        nodes: getNodes(),
-        edges,
+    async ({
+      messages,
+      responseChatItemId,
+      interruptId,
+      controller,
+      generatingMessage
+    }: StartChatFnProps) => {
+      if (!runtime || runtime.isDisposed())
+        throw new Error('Workflow Builder canvas is unavailable');
+      const document = workflowRuntimeToWorkflowDocument({
+        runtime,
         chatConfig: appDetail.chatConfig,
         app: appDetailToWorkflowDocumentApp(appDetail)
       });
@@ -286,6 +296,7 @@ const WorkflowBuilderChatContent = ({
           appId,
           chatId,
           responseChatItemId,
+          ...(interruptId ? { interruptId } : {}),
           messages: messages.slice(-1),
           model: selectedModelId || undefined,
           workflowContext: { document, checksum }

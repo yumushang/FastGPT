@@ -4,7 +4,11 @@ import { useRouter } from 'next/router';
 import { useUserStore } from '@/web/support/user/useUserStore';
 import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
-import SecondaryNavigationContainer from '@/pageComponents/common/SecondaryNavigationContainer';
+import SecondaryNavigationContainer, {
+  type SecondaryNavigationTab
+} from '@/pageComponents/common/SecondaryNavigationContainer';
+import { usePendingLeaveCount } from '@/web/support/user/team/usePendingLeaveCount';
+import { clearToken } from '@/web/support/user/auth';
 
 export enum TabEnum {
   'info' = 'info',
@@ -32,6 +36,7 @@ const AccountContainer = ({
   const { userInfo, setUserInfo } = useUserStore();
   const { feConfigs } = useSystemStore();
   const router = useRouter();
+  const pendingLeaveCount = usePendingLeaveCount();
 
   const showThirdPartyTab =
     feConfigs?.show_openai_account === true ||
@@ -42,7 +47,7 @@ const AccountContainer = ({
     return router.pathname.split('/').pop() as TabEnum;
   }, [router.pathname]);
 
-  const tabList = [
+  const primaryTabs: SecondaryNavigationTab<TabEnum>[] = [
     {
       icon: 'support/user/userLight',
       label: t('account:personal_information'),
@@ -53,7 +58,8 @@ const AccountContainer = ({
           {
             icon: 'support/user/usersLight',
             label: t('account:team'),
-            value: TabEnum.team
+            value: TabEnum.team,
+            showDot: pendingLeaveCount > 0
           },
           {
             icon: 'support/usage/usageRecordLight',
@@ -106,8 +112,10 @@ const AccountContainer = ({
             value: TabEnum.apikey
           }
         ]
-      : []),
+      : [])
+  ];
 
+  const secondaryTabs: SecondaryNavigationTab<TabEnum>[] = [
     ...(feConfigs.isPlus
       ? [
           {
@@ -129,6 +137,13 @@ const AccountContainer = ({
     }
   ];
 
+  const tabList: SecondaryNavigationTab<TabEnum>[] = [
+    ...primaryTabs.map((item, index) =>
+      index === primaryTabs.length - 1 ? { ...item, dividerAfter: true } : item
+    ),
+    ...secondaryTabs
+  ];
+
   const { openConfirm, ConfirmModal } = useConfirm({
     content: t('account:confirm_logout')
   });
@@ -137,8 +152,9 @@ const AccountContainer = ({
     (tab: string) => {
       if (tab === TabEnum.loginout) {
         openConfirm({
-          onConfirm: () => {
+          onConfirm: async () => {
             setUserInfo(null);
+            await clearToken({ revoke: true })?.catch(() => {});
             router.replace('/login');
           }
         })();

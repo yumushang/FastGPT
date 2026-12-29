@@ -5,9 +5,12 @@ import {
   PerResourceTypeEnum,
   ReadRoleVal
 } from '@fastgpt/global/support/permission/constant';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
-import { MongoTeamAudit } from '@fastgpt/service/support/user/audit/schema';
+import { findAppById, insertAppDoc } from '@test/utils/appFixture';
+import {
+  findResourcePermissions,
+  insertResourcePermissionDocs
+} from '@test/utils/resourcePermissionFixture';
+import { findOneTeamAuditDoc } from '@test/utils/teamAuditFixture';
 import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
 import { getFakeUsers } from '@test/datas/users';
 import { Call } from '@test/utils/request';
@@ -18,7 +21,7 @@ vi.unmock('@fastgpt/service/support/user/audit/util');
 describe('resume app inherit permission api', () => {
   it('restores inheritance for a root app and persists the flag', async () => {
     const users = await getFakeUsers(1);
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       name: 'resume-app',
       type: AppTypeEnum.simple,
       teamId: users.owner.teamId,
@@ -32,22 +35,22 @@ describe('resume app inherit permission api', () => {
     });
 
     expect(res.code).toBe(200);
-    await expect(MongoApp.findById(app._id).lean()).resolves.toMatchObject({
+    await expect(findAppById(app._id)).resolves.toMatchObject({
       inheritPermission: true
     });
 
     await vi.waitFor(async () => {
-      const audit = await MongoTeamAudit.findOne({
+      const audit = await findOneTeamAuditDoc({
         teamId: users.owner.teamId,
         event: AuditEventEnum.RESUME_INHERIT_PERMISSION
-      }).lean();
+      });
       expect(audit?.metadata).toEqual({ targetResource: 'resume-app' });
     });
   });
 
   it('rejects a caller without app manage permission', async () => {
     const users = await getFakeUsers(1);
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       name: 'protected-resume-app',
       type: AppTypeEnum.simple,
       teamId: users.owner.teamId,
@@ -61,20 +64,20 @@ describe('resume app inherit permission api', () => {
     });
 
     expect(res.code).not.toBe(200);
-    await expect(MongoApp.findById(app._id).lean()).resolves.toMatchObject({
+    await expect(findAppById(app._id)).resolves.toMatchObject({
       inheritPermission: false
     });
   });
 
   it('restores inheritance for a child app and materializes the parent ACL', async () => {
     const users = await getFakeUsers(2);
-    const parent = await MongoApp.create({
+    const parent = await insertAppDoc({
       name: 'resume-child-parent',
       type: AppTypeEnum.folder,
       teamId: users.owner.teamId,
       tmbId: users.owner.tmbId
     });
-    const child = await MongoApp.create({
+    const child = await insertAppDoc({
       name: 'resume-child-app',
       type: AppTypeEnum.simple,
       teamId: users.owner.teamId,
@@ -82,7 +85,7 @@ describe('resume app inherit permission api', () => {
       parentId: parent._id,
       inheritPermission: false
     });
-    await MongoResourcePermission.create([
+    await insertResourcePermissionDocs([
       {
         resourceType: PerResourceTypeEnum.app,
         teamId: users.owner.teamId,
@@ -112,15 +115,15 @@ describe('resume app inherit permission api', () => {
     });
 
     expect(res.code).toBe(200);
-    await expect(MongoApp.findById(child._id).lean()).resolves.toMatchObject({
+    await expect(findAppById(child._id)).resolves.toMatchObject({
       inheritPermission: true
     });
     await expect(
-      MongoResourcePermission.find({
+      findResourcePermissions({
         resourceType: PerResourceTypeEnum.app,
         teamId: users.owner.teamId,
         resourceId: String(child._id)
-      }).lean()
+      })
     ).resolves.toEqual(
       expect.arrayContaining([
         expect.objectContaining({ tmbId: users.owner.tmbId, permission: OwnerRoleVal }),
@@ -130,11 +133,17 @@ describe('resume app inherit permission api', () => {
 
     await vi.waitFor(
       async () => {
-        const audit = await MongoTeamAudit.findOne({
+        const audit = await findOneTeamAuditDoc({
           teamId: users.owner.teamId,
           event: AuditEventEnum.RESUME_INHERIT_PERMISSION
-        }).lean();
-        expect(audit?.resources).toEqual([{ appId: child._id }]);
+        });
+        expect(audit?.resources).toEqual([
+          expect.objectContaining({
+            type: 'app',
+            id: String(child._id),
+            name: 'resume-child-app'
+          })
+        ]);
         expect(audit?.metadata).toEqual({
           targetResource: 'resume-child-app',
           parentResource: 'resume-child-parent'

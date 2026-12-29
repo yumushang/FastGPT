@@ -1,14 +1,20 @@
 import json5 from 'json5';
 import safeRegex from 'safe-regex';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import {
   FROM_MIGRATION_CARRIER,
   type DatasetTagCompareOp
 } from '@fastgpt/global/core/dataset/constants';
 import { formatCollectionFilterMatchParam } from '@fastgpt/global/core/dataset/search/tagFilter';
-import { MongoDatasetCollection } from '../../collection/schema';
-import { MongoDatasetCollectionTagsV2 } from '../../tag/schemaV2';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import type {
+  DatasetCollectionTagLeafPrefilter,
+  DatasetCollectionTagPrefilterClause
+} from '@fastgpt/dal/db/repos/datasetCollection/repo.type';
+import { DatasetCollectionTagV2RepoToken } from '@fastgpt/dal/db/repos/datasetCollectionTagV2/repo';
 import { isCollectionTagValue } from '@fastgpt/global/core/dataset/tagUtils';
-import { readFromSecondary } from '../../../../common/mongo/utils';
 import { applySharedCollectionMetadataFilters } from './shared';
 
 /* ========== Key-Value 标签过滤类型 ========== */
@@ -79,12 +85,22 @@ export const isAbsentAllowedOp = (op: string): boolean => {
  * - array：支持包含、属于、等值等集合操作。
  * - string：支持正则、包含、前缀、后缀、等值比对。
  */
-export function checkValue(
-  op: DatasetTagCompareOp,
-  target: unknown,
-  storedVal: string | number | string[] | null | undefined,
-  tagType: string
-): boolean {
+export function checkValue({
+  op,
+  target,
+  storedVal,
+  tagType
+}: {
+  op: DatasetTagCompareOp;
+  target: unknown;
+  storedVal: string | number | string[] | null | undefined;
+  tagType: string;
+}): boolean {
+  // 未知或高版本标签类型无法确认比较语义，按 fail-closed 拒绝匹配（含 $empty/$notEmpty）。
+  if (tagType === UNKNOWN_ENUM_VALUE) {
+    return false;
+  }
+
   if (op === '$empty') {
     return tagType === 'array'
       ? !Array.isArray(storedVal) || storedVal.length === 0
@@ -219,32 +235,33 @@ export async function filterCollectionByKeyValueTags({
   }
   if (tagNames.size === 0) return undefined;
 
+  const normalizedTeamId = normalizeEntityId(String(teamId));
+  const normalizedDatasetIds = Array.from(
+    new Set(datasetIds.map((id) => normalizeEntityId(String(id))))
+  );
   const hasMigrationCondition = tagNames.has(FROM_MIGRATION_CARRIER);
-  const tagDocs = await MongoDatasetCollectionTagsV2.find(
-    {
-      teamId,
-      datasetId: { $in: datasetIds },
-      $or: [
-        { tag: { $in: [...tagNames] } },
-        ...(hasMigrationCondition ? [{ fromMigration: true }] : [])
-      ]
-    },
-    '_id datasetId tag tagType fromMigration',
-    { ...readFromSecondary }
-  ).lean();
+  const datasetCollectionTagV2Repo = injectRepo(DatasetCollectionTagV2RepoToken);
+  const tagDocs = await datasetCollectionTagV2Repo.findForCollectionFilter({
+    teamId: normalizedTeamId,
+    datasetIds: normalizedDatasetIds,
+    tags: [...tagNames],
+    includeMigrationCarrier: hasMigrationCondition,
+    useReadReplica: true
+  });
 
   const datasetTagMap = new Map<string, Map<string, { id: string; type: string }>>();
-  for (const dsId of datasetIds) {
+  for (const dsId of normalizedDatasetIds) {
     datasetTagMap.set(dsId, new Map());
   }
 
   const addToMap = (dsId: string, tagName: string, id: string, type: string) => {
-    const tagMap = datasetTagMap.get(dsId);
+    const normalizedDsId = normalizeEntityId(dsId);
+    const tagMap = datasetTagMap.get(normalizedDsId);
     if (tagMap) {
       tagMap.set(tagName, { id, type });
       return;
     }
-    datasetTagMap.set(dsId, new Map([[tagName, { id, type }]]));
+    datasetTagMap.set(normalizedDsId, new Map([[tagName, { id, type }]]));
   };
   for (const doc of tagDocs) {
     addToMap(String(doc.datasetId), doc.tag, String(doc._id), doc.tagType ?? 'string');
@@ -279,12 +296,21 @@ export async function filterCollectionByKeyValueTags({
       // 与集合级「缺少该标签」保持一致，避免多知识库检索时静默丢掉整个知识库。
       return isAbsentAllowedOp(op);
     }
+    // 已定义标签但类型无法识别时 fail-closed，避免 $ne/$empty 等否定操作符放行未打标集合。
+    if (tagInfo.type === UNKNOWN_ENUM_VALUE) {
+      return false;
+    }
 
     const entry = tagsArr.find((t) => t.tagId === tagInfo.id);
     if (!entry) {
       return isAbsentAllowedOp(op);
     }
-    return checkValue(op as DatasetTagCompareOp, opObj[op], entry.value, tagInfo.type);
+    return checkValue({
+      op: op as DatasetTagCompareOp,
+      target: opObj[op],
+      storedVal: entry.value,
+      tagType: tagInfo.type
+    });
   };
 
   const allCollectionIds: string[] = [];
@@ -328,12 +354,11 @@ export async function filterCollectionByKeyValueTags({
       }
     }
 
-    let tagIdQuery: Record<string, unknown> | undefined;
-    let useTagIndexHint = false;
+    let requiredAllTagIds: string[] | undefined;
+    let anyTagIds: string[] | undefined;
 
     if (positiveAndTagIds.length > 0) {
-      tagIdQuery = { 'tags.tagId': { $all: positiveAndTagIds } };
-      useTagIndexHint = true;
+      requiredAllTagIds = positiveAndTagIds;
     } else if ($and.length === 0 && $or.length > 0) {
       const allOrPositive = $or.every((cond) => {
         const tagName = Object.keys(cond)[0];
@@ -347,20 +372,31 @@ export async function filterCollectionByKeyValueTags({
           .map((cond) => tagMap.get(Object.keys(cond)[0])?.id)
           .filter((id): id is string => Boolean(id));
         if (positiveOrTagIds.length > 0) {
-          tagIdQuery = { 'tags.tagId': { $in: positiveOrTagIds } };
-          useTagIndexHint = true;
+          anyTagIds = positiveOrTagIds;
         }
       }
     }
 
+    const numericCompareOpMap: Record<
+      string,
+      Extract<DatasetCollectionTagLeafPrefilter, { kind: 'numericOrString' }>['op']
+    > = {
+      $eq: 'eq',
+      $gt: 'gt',
+      $gte: 'gte',
+      $lt: 'lt',
+      $lte: 'lte'
+    };
+
     /** 仅下推不会漏掉旧数据的必要条件，最终仍由 checkValue 保持原有精确语义。 */
-    const buildValueMatch = (condition: TagCondition): Record<string, unknown> | undefined => {
+    const buildValueMatch = (
+      condition: TagCondition
+    ): DatasetCollectionTagLeafPrefilter | undefined => {
       const tagName = Object.keys(condition)[0];
       const tag = tagMap.get(tagName);
       if (!tag) return;
       const op = Object.keys(condition[tagName])[0];
       const target = condition[tagName][op];
-      const matchValue = (value: unknown) => ({ tags: { $elemMatch: { tagId: tag.id, value } } });
 
       if (tag.type === 'array' && (op === '$contains' || op === '$is')) {
         const values = Array.isArray(target)
@@ -369,27 +405,30 @@ export async function filterCollectionByKeyValueTags({
             ? [target]
             : [];
         // 空数组的 $is/$in 允许命中空集合，不能用 $all:[] 预筛。
-        if (values.length > 0) return matchValue({ $all: values });
+        if (values.length > 0) {
+          return { kind: 'arrayAll', tagId: tag.id, values };
+        }
       }
 
-      if (
-        (tag.type === 'number' || tag.type === 'datetime') &&
-        ['$eq', '$gt', '$gte', '$lt', '$lte'].includes(op)
-      ) {
+      const mappedNumericOp = numericCompareOpMap[op];
+      if ((tag.type === 'number' || tag.type === 'datetime') && mappedNumericOp) {
         const numeric = toNumericOrTimestamp(target);
         if (!Number.isNaN(numeric)) {
           // 历史字符串可能是数字或日期，全部保留给 checkValue 转换，避免 BSON 类型比较漏项。
           return {
-            $or: [matchValue({ [op]: numeric }), matchValue({ $type: 'string' })]
+            kind: 'numericOrString',
+            tagId: tag.id,
+            op: mappedNumericOp,
+            value: numeric
           };
         }
       }
       // 字符串比较包含 String 转换；否定、空值等条件也保留原规则，避免预筛漏项。
     };
 
-    const valueMatches = $and
+    const andValueFilters: DatasetCollectionTagPrefilterClause[] = $and
       .map(buildValueMatch)
-      .filter((match): match is Record<string, unknown> => match !== undefined);
+      .filter((match): match is DatasetCollectionTagLeafPrefilter => match !== undefined);
     if (
       $or.length > 0 &&
       $or.every((cond) => {
@@ -400,30 +439,27 @@ export async function filterCollectionByKeyValueTags({
     ) {
       const orValueMatches = $or.map(buildValueMatch);
       if (orValueMatches.some((match) => match !== undefined)) {
-        const orMatches = $or
+        const branches = $or
           .map((cond, index) => {
             const tag = tagMap.get(Object.keys(cond)[0]);
-            return orValueMatches[index] ?? (tag ? { 'tags.tagId': tag.id } : undefined);
+            return (
+              orValueMatches[index] ??
+              (tag ? { kind: 'hasTag' as const, tagId: tag.id } : undefined)
+            );
           })
-          .filter((match): match is Record<string, unknown> => match !== undefined);
-        valueMatches.push({ $or: orMatches });
+          .filter((branch): branch is DatasetCollectionTagLeafPrefilter => branch !== undefined);
+        andValueFilters.push({ kind: 'orGroup', branches });
       }
     }
 
-    const findQuery = MongoDatasetCollection.find(
-      {
-        teamId,
-        datasetId: dsId,
-        ...(tagIdQuery ?? {}),
-        ...(valueMatches.length > 0 ? { $and: valueMatches } : {})
-      },
-      '_id tags',
-      { ...readFromSecondary }
-    );
-    if (useTagIndexHint && valueMatches.length === 0) {
-      findQuery.hint({ teamId: 1, datasetId: 1, 'tags.tagId': 1 });
-    }
-    const collections = await findQuery.lean();
+    const collections = await injectRepo(DatasetCollectionRepoToken).listTagPrefilterCandidates({
+      teamId: normalizedTeamId,
+      datasetId: String(dsId),
+      ...(requiredAllTagIds !== undefined ? { requiredAllTagIds } : {}),
+      ...(anyTagIds !== undefined ? { anyTagIds } : {}),
+      ...(andValueFilters.length > 0 ? { andValueFilters } : {}),
+      useReadReplica: true
+    });
 
     for (const col of collections) {
       const tagsArr = (col.tags ?? []).filter(isCollectionTagValue);
@@ -451,16 +487,10 @@ export const getForbidCollectionIdList = async ({
   teamId: string;
   datasetIds: string[];
 }) => {
-  const collections = await MongoDatasetCollection.find(
-    {
-      teamId,
-      datasetId: { $in: datasetIds },
-      forbid: true
-    },
-    '_id'
-  ).lean();
-
-  return collections.map((item) => String(item._id));
+  return injectRepo(DatasetCollectionRepoToken).listForbidIdsByDatasets({
+    teamId: String(teamId),
+    datasetIds: datasetIds.map(String)
+  });
 };
 
 /**

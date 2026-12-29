@@ -1,12 +1,18 @@
+import { getEventListeners } from 'node:events';
 import { describe, test, expect, beforeEach, afterEach, it, vi } from 'vitest';
 import { WorkflowStopSignalCache } from '@fastgpt/dal/redis/caches/workflowStopSignal';
 import { getErrText } from '@fastgpt/global/common/error/utils';
+import {
+  WORKFLOW_SHUTDOWN_STOP_REASON,
+  getWorkflowShutdownSignal,
+  resetWorkflowShutdownStop,
+  triggerWorkflowShutdownStop
+} from '@fastgpt/service/common/system/abort';
 import {
   createChatStopController,
   setAgentRuntimeStop,
   delAgentRuntimeStopSign,
   shouldWorkflowStop,
-  waitForWorkflowComplete,
   getRuntimeStatusKey
 } from '@fastgpt/service/core/chat/stop';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
@@ -16,12 +22,14 @@ describe('createChatStopController', () => {
   const controllers: Awaited<ReturnType<typeof createChatStopController>>[] = [];
 
   beforeEach(() => {
+    resetWorkflowShutdownStop();
     vi.useFakeTimers();
     vi.spyOn(WorkflowStopSignalCache.prototype, 'isStopping').mockResolvedValue(false);
     vi.spyOn(WorkflowStopSignalCache.prototype, 'clear').mockResolvedValue(undefined);
   });
   afterEach(async () => {
     for (const controller of controllers.splice(0)) await controller.cleanup();
+    resetWorkflowShutdownStop();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
@@ -83,6 +91,119 @@ describe('createChatStopController', () => {
     expect(read).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('aborts stopSignal immediately in the same process when setAgentRuntimeStop is called', async () => {
+    vi.spyOn(WorkflowStopSignalCache.prototype, 'set').mockResolvedValue(undefined);
+    const controller = await createChatStopController(params);
+    controllers.push(controller);
+
+    expect(controller.checkIsStopping()).toBe(false);
+    expect(controller.stopSignal.aborted).toBe(false);
+
+    const abortListener = vi.fn();
+    controller.stopSignal.addEventListener('abort', abortListener);
+
+    await setAgentRuntimeStop(params);
+
+    expect(controller.checkIsStopping()).toBe(true);
+    expect(controller.stopSignal.aborted).toBe(true);
+    expect(abortListener).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts stopSignal immediately with shutdown reason without writing Redis stop mark', async () => {
+    const setSpy = vi.spyOn(WorkflowStopSignalCache.prototype, 'set').mockResolvedValue(undefined);
+    const controller = await createChatStopController(params);
+    controllers.push(controller);
+
+    const abortListener = vi.fn();
+    controller.stopSignal.addEventListener('abort', abortListener);
+
+    triggerWorkflowShutdownStop();
+
+    expect(controller.checkIsStopping()).toBe(true);
+    expect(controller.stopSignal.aborted).toBe(true);
+    expect(controller.stopSignal.reason).toBe(WORKFLOW_SHUTDOWN_STOP_REASON);
+    expect(abortListener).toHaveBeenCalledTimes(1);
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(getEventListeners(getWorkflowShutdownSignal(), 'abort')).toHaveLength(0);
+  });
+
+  it('immediately aborts with shutdown reason when shutdown signal is already aborted before or during init', async () => {
+    const setSpy = vi.spyOn(WorkflowStopSignalCache.prototype, 'set').mockResolvedValue(undefined);
+
+    // 初始化前已触发 shutdown 信号
+    triggerWorkflowShutdownStop();
+    const alreadyShuttingDown = await createChatStopController(params);
+    controllers.push(alreadyShuttingDown);
+    expect(alreadyShuttingDown.checkIsStopping()).toBe(true);
+    expect(alreadyShuttingDown.stopSignal.aborted).toBe(true);
+    expect(alreadyShuttingDown.stopSignal.reason).toBe('shutdown');
+    expect(vi.getTimerCount()).toBe(0);
+    expect(setSpy).not.toHaveBeenCalled();
+
+    // 初始化异步查询期间触发 shutdown 信号
+    resetWorkflowShutdownStop();
+    const pendingRead = Promise.withResolvers<boolean>();
+    vi.mocked(WorkflowStopSignalCache.prototype.isStopping).mockImplementationOnce(
+      () => pendingRead.promise
+    );
+    const initPromise = createChatStopController({
+      ...params,
+      chatId: 'chat-init-race'
+    });
+    triggerWorkflowShutdownStop();
+    pendingRead.resolve(false);
+
+    const racedController = await initPromise;
+    controllers.push(racedController);
+    expect(racedController.checkIsStopping()).toBe(true);
+    expect(racedController.stopSignal.aborted).toBe(true);
+    expect(racedController.stopSignal.reason).toBe('shutdown');
+    expect(vi.getTimerCount()).toBe(0);
+    expect(setSpy).not.toHaveBeenCalled();
+  });
+
+  it('removes shutdown signal listeners on dispose and cleanup without leaking', async () => {
+    const shutdownSignal = getWorkflowShutdownSignal();
+    expect(getEventListeners(shutdownSignal, 'abort')).toHaveLength(0);
+
+    const disposedController = await createChatStopController({
+      ...params,
+      chatId: 'chat-dispose'
+    });
+    const cleanedController = await createChatStopController({ ...params, chatId: 'chat-cleanup' });
+    expect(getEventListeners(shutdownSignal, 'abort')).toHaveLength(2);
+
+    disposedController.dispose();
+    expect(getEventListeners(shutdownSignal, 'abort')).toHaveLength(1);
+
+    await cleanedController.cleanup();
+    expect(getEventListeners(shutdownSignal, 'abort')).toHaveLength(0);
+
+    // 释放后再触发本地停机信号，不应再改写已释放 controller 的状态。
+    triggerWorkflowShutdownStop();
+    expect(disposedController.checkIsStopping()).toBe(false);
+    expect(disposedController.stopSignal.aborted).toBe(false);
+    expect(cleanedController.checkIsStopping()).toBe(false);
+    expect(cleanedController.stopSignal.aborted).toBe(false);
+  });
+
+  it('isolates in-process localStopEmitter events by runId without detaching listeners for other runs', async () => {
+    vi.spyOn(WorkflowStopSignalCache.prototype, 'set').mockResolvedValue(undefined);
+    const controllerRun1 = await createChatStopController({ ...params, runId: 'run-1' });
+    const controllerRun2 = await createChatStopController({ ...params, runId: 'run-2' });
+    controllers.push(controllerRun1, controllerRun2);
+
+    // 针对 run-1 的停止请求不得中止或摘除 run-2 的监听器
+    await setAgentRuntimeStop({ ...params, runId: 'run-1' });
+    expect(controllerRun1.checkIsStopping()).toBe(true);
+    expect(controllerRun2.checkIsStopping()).toBe(false);
+
+    // 随后针对 run-2 的停止请求依然能够立即命中 run-2
+    await setAgentRuntimeStop({ ...params, runId: 'run-2' });
+    expect(controllerRun2.checkIsStopping()).toBe(true);
+  });
 });
 
 describe('Workflow Status Redis Functions', () => {
@@ -137,40 +258,6 @@ describe('Workflow Status Redis Functions', () => {
     expect(shouldStop).toBe(false);
   });
 
-  test('should wait for workflow completion', async () => {
-    // 设置初始停止标志
-    await setAgentRuntimeStop(statusParams);
-
-    // 模拟异步完成(删除停止标志)
-    setTimeout(async () => {
-      await delAgentRuntimeStopSign(statusParams);
-    }, 500);
-
-    // 等待完成，waitForWorkflowComplete 现在是 void 返回
-    await waitForWorkflowComplete({
-      ...statusParams,
-      timeout: 2000
-    });
-
-    // 验证停止标志已被删除
-    const shouldStop = await shouldWorkflowStop(statusParams);
-    expect(shouldStop).toBe(false);
-  });
-
-  test('should timeout when waiting too long', async () => {
-    await setAgentRuntimeStop(statusParams);
-
-    // 等待超时（不删除标志）
-    await waitForWorkflowComplete({
-      ...statusParams,
-      timeout: 100
-    });
-
-    // 验证停止标志仍然存在
-    const shouldStop = await shouldWorkflowStop(statusParams);
-    expect(shouldStop).toBe(true);
-  });
-
   test('should delete workflow stop sign', async () => {
     await setAgentRuntimeStop(statusParams);
     await delAgentRuntimeStopSign(statusParams);
@@ -185,6 +272,23 @@ describe('Workflow Status Redis Functions', () => {
     // 停止标志应该存在
     const shouldStop = await shouldWorkflowStop(statusParams);
     expect(shouldStop).toBe(true);
+  });
+
+  test('prevents stale run cleanup from deleting a newer run stop signal in Redis', async () => {
+    const run1Params = { ...statusParams, runId: 'run-old-1' };
+    const run2Params = { ...statusParams, runId: 'run-new-2' };
+
+    await setAgentRuntimeStop(run2Params);
+    expect(await shouldWorkflowStop(run1Params)).toBe(false);
+    expect(await shouldWorkflowStop(run2Params)).toBe(true);
+
+    // 旧代次清理绝不能误删新一轮 run-new-2 的停止信号
+    await delAgentRuntimeStopSign(run1Params);
+    expect(await shouldWorkflowStop(run2Params)).toBe(true);
+
+    // 新一轮自身清理可精确删除
+    await delAgentRuntimeStopSign(run2Params);
+    expect(await shouldWorkflowStop(run2Params)).toBe(false);
   });
 });
 

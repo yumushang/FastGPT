@@ -5,11 +5,15 @@ import {
   getServiceEdition,
   updateDomainConfig
 } from '../../../../common/system/systemInstanceConfig/controller';
-import { MongoSystemInstanceConfig } from '../../../../common/system/systemInstanceConfig/schema';
+import {
+  clearSystemInstanceConfigCollection,
+  findOneSystemInstanceConfigDoc,
+  seedSystemInstanceConfigDocs
+} from '@test/utils/systemInstanceConfigFixture';
 
 describe('service edition gating for Admin config APIs', () => {
   beforeEach(async () => {
-    await MongoSystemInstanceConfig.deleteMany({});
+    await clearSystemInstanceConfigCollection();
   });
 
   it('detects edition from PRO_URL presence (community by default in test env)', () => {
@@ -17,24 +21,37 @@ describe('service edition gating for Admin config APIs', () => {
     expect(getServiceEdition()).toBe('community');
   });
 
-  it('strips pro-only fields from community edition reads but keeps them for pro', async () => {
-    // 历史 teamMode 不再向任何管理端暴露，openApiKeyMaxCount 仍可编辑。
-    await updateDomainConfig({
+  it('strips pro-only and deprecated hidden fields on admin reads while preserving active pro fields', async () => {
+    await seedSystemInstanceConfigDocs({
       domain: 'auth',
-      expectedRevision: 0,
-      submittedOverrides: { teamMode: 'multi', openApiKeyMaxCount: 200 },
-      actor: { actor: 'system' }
+      schemaVersion: 1,
+      revision: 1,
+      overrides: {
+        teamMode: 'multi',
+        passwordExpiredMonth: 6,
+        allowMemberEditName: false,
+        openApiKeyMaxCount: 200
+      },
+      updatedBy: { actor: 'system' }
     });
 
     const community = await getDomainConfigForAdmin('auth', 'community');
     expect(community.effectiveConfig.teamMode).toBeUndefined();
     expect(community.overrides.teamMode).toBeUndefined();
+    expect(community.effectiveConfig.passwordExpiredMonth).toBeUndefined();
+    expect(community.overrides.passwordExpiredMonth).toBeUndefined();
+    expect(community.effectiveConfig.allowMemberEditName).toBeUndefined();
+    expect(community.overrides.allowMemberEditName).toBeUndefined();
     expect(community.effectiveConfig.openApiKeyMaxCount).toBe(200);
     expect(community).not.toHaveProperty('secretKeys');
 
     const pro = await getDomainConfigForAdmin('auth', 'pro');
     expect(pro.effectiveConfig.teamMode).toBeUndefined();
     expect(pro.overrides.teamMode).toBeUndefined();
+    expect(pro.effectiveConfig.passwordExpiredMonth).toBe(6);
+    expect(pro.overrides.passwordExpiredMonth).toBe(6);
+    expect(pro.effectiveConfig.allowMemberEditName).toBe(false);
+    expect(pro.overrides.allowMemberEditName).toBe(false);
   });
 
   it('returns inline secret markers only for the current edition', async () => {
@@ -59,7 +76,7 @@ describe('service edition gating for Admin config APIs', () => {
     expect(pro.effectiveConfig).toHaveProperty('loginProviders.github.clientId', 'cid');
     expect(pro).not.toHaveProperty('secretKeys');
     expect(pro).not.toHaveProperty('configuredSecretKeys');
-    const stored = await MongoSystemInstanceConfig.findOne({ domain: 'auth' }).lean();
+    const stored = await findOneSystemInstanceConfigDoc({ domain: 'auth' });
     const storedOverrides = stored?.overrides as
       | { loginProviders?: { github?: { secret?: { secret: string } } } }
       | undefined;
@@ -82,15 +99,23 @@ describe('service edition gating for Admin config APIs', () => {
   it('lists pro-only keys as offenders for community submissions', () => {
     const offenders = findOverridesNotAllowedByEdition({
       domain: 'auth',
-      submittedOverrides: { teamMode: 'multi', openApiKeyMaxCount: 100 },
+      submittedOverrides: {
+        teamMode: 'multi',
+        passwordExpiredMonth: 6,
+        allowMemberEditName: false,
+        openApiKeyMaxCount: 100
+      },
       edition: 'community'
     });
 
-    expect(offenders).toEqual(['teamMode']);
+    expect(offenders).toEqual(['teamMode', 'passwordExpiredMonth', 'allowMemberEditName']);
 
     const proOffenders = findOverridesNotAllowedByEdition({
       domain: 'auth',
-      submittedOverrides: { teamMode: 'multi', loginProviders: { github: { clientId: 'cid' } } },
+      submittedOverrides: {
+        passwordExpiredMonth: 6,
+        loginProviders: { github: { clientId: 'cid' } }
+      },
       edition: 'pro'
     });
     expect(proOffenders).toEqual([]);
@@ -131,7 +156,7 @@ describe('service edition gating for Admin config APIs', () => {
 
   it('hides pro-only commercial fields pre-seeded in DB from community reads', async () => {
     // 模拟历史上由商业版写入的文档：社区版部署读取时必须过滤
-    await MongoSystemInstanceConfig.create({
+    await seedSystemInstanceConfigDocs({
       domain: 'commercial',
       schemaVersion: 1,
       revision: 1,
@@ -149,7 +174,7 @@ describe('service edition gating for Admin config APIs', () => {
   });
 
   it('defaults the edition argument to the server-side authoritative detection', async () => {
-    await MongoSystemInstanceConfig.create({
+    await seedSystemInstanceConfigDocs({
       domain: 'commercial',
       schemaVersion: 1,
       revision: 1,

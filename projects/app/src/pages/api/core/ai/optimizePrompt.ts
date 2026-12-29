@@ -15,7 +15,7 @@ import { createLLMResponse } from '@fastgpt/service/core/ai/llm/request';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import { authCert } from '@fastgpt/service/support/permission/auth/common';
 import { assertAuthModels } from '@fastgpt/service/support/permission/model/auth';
-import { createUsage } from '@fastgpt/service/support/wallet/usage/controller';
+import { submitNewUsage } from '@fastgpt/service/support/wallet/usage/submit';
 import { formatModelChars2Points } from '@fastgpt/service/support/wallet/usage/utils';
 
 const getPromptOptimizerSystemPrompt = () => {
@@ -107,7 +107,7 @@ async function handler(req: ApiRequestProps<OptimizePromptBody>, res: ApiRespons
     ];
 
     const {
-      usage: { inputTokens, outputTokens }
+      usage: { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens }
     } = await createLLMResponse({
       teamId,
       saveLLMResponseRecord: false,
@@ -144,10 +144,12 @@ async function handler(req: ApiRequestProps<OptimizePromptBody>, res: ApiRespons
     const { totalPoints } = formatModelChars2Points({
       model: modelData,
       inputTokens,
-      outputTokens
+      outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens
     });
 
-    createUsage({
+    await submitNewUsage({
       teamId,
       tmbId,
       appName: i18nT('common:support.wallet.usage.Optimize Prompt'),
@@ -159,7 +161,9 @@ async function handler(req: ApiRequestProps<OptimizePromptBody>, res: ApiRespons
           amount: totalPoints,
           modelId: modelData.modelId,
           inputTokens,
-          outputTokens
+          outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens
         }
       ]
     });

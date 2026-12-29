@@ -1,24 +1,29 @@
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { SearchScoreTypeEnum } from '@fastgpt/global/core/dataset/constants';
-import type {
-  DatasetCollectionSchemaType,
-  DatasetDataSchemaType,
-  SearchDataResponseItemType
-} from '@fastgpt/global/core/dataset/type';
+import {
+  HNSW_EF_SEARCH_MIN,
+  HNSW_EF_SEARCH_MAX
+} from '@fastgpt/global/core/dataset/vectorData/constants';
+import type { SearchDataResponseItemType } from '@fastgpt/global/core/dataset/type';
 import { recallFromVectorStore } from '../../../../common/vectorDB/controller';
 import { getVectors } from '../../../ai/embedding';
 import { isImageEmbeddingModel } from '@fastgpt/global/core/ai/model/utils';
 import type { EmbeddingModelDataType } from '@fastgpt/global/core/ai/model/schema';
-import { MongoDatasetCollection } from '../../collection/schema';
-import { MongoDatasetData } from '../../data/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import type { DatasetCollectionRecallSourceDTO } from '@fastgpt/dal/db/repos/datasetCollection/repo.type';
+import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
+import type { DatasetDataRecallItemDTO } from '@fastgpt/dal/db/repos/datasetData/repo.type';
 import { getLogger, LogCategories } from '../../../../common/logger';
-import { readFromSecondary } from '../../../../common/mongo/utils';
 import { normalizeImageToBase64 } from '../utils';
 import { getMultipleDataToBase64 } from '../../../../common/system/constants';
-import { datasetCollectionSelectField, datasetDataSelectField } from './constant';
 import { buildSearchResultItem, concatRecallLists } from './result';
 import { getDatasetVectorSearchData } from '../../vectorData/service';
 import { getSystemInstanceConfig } from '../../../../common/system/systemInstanceConfig/runtime';
-import { logInstanceConfigRead } from '../../../../common/system/migrationCoverageLog';
+import {
+  recordDatasetVectorRoutePerf,
+  trackDatasetSearchStage
+} from '../../../../common/opsPerf/datasetSearch';
 
 const logger = getLogger(LogCategories.MODULE.DATASET.DATA);
 
@@ -45,16 +50,25 @@ const buildVectorRecallTasks = async ({
   model,
   textQueries,
   imageCaptionQueries,
-  imageQueries
+  imageQueries,
+  stopSignal
 }: {
   model: EmbeddingModelDataType;
   textQueries: string[];
   imageCaptionQueries: string[];
   imageQueries: string[];
+  stopSignal?: AbortSignal;
 }): Promise<{
   tasks: VectorRecallTask[];
   tokens: number;
 }> => {
+  if (stopSignal?.aborted) {
+    return {
+      tasks: [],
+      tokens: 0
+    };
+  }
+
   const embeddingModel = model;
   const textTasks = [
     ...textQueries.map((query) => ({ source: 'text' as const, query })),
@@ -110,27 +124,38 @@ const buildVectorRecallTasks = async ({
     vectorInputs.push(...imageInputs);
   }
 
-  if (vectorInputs.length === 0) {
+  if (vectorInputs.length === 0 || stopSignal?.aborted) {
     return {
       tasks: [],
       tokens: 0
     };
   }
 
-  const { tokens, vectors } = await getVectors({
-    model: embeddingModel,
-    inputs: vectorInputs.map((item) => item.input),
-    type: 'query'
-  });
-  const tasks = vectors.map((vector, index) => ({
-    source: vectorInputs[index].source,
-    vector
-  }));
+  try {
+    const { tokens, vectors } = await getVectors({
+      model: embeddingModel,
+      inputs: vectorInputs.map((item) => item.input),
+      type: 'query',
+      signal: stopSignal
+    });
+    const tasks = vectors.map((vector, index) => ({
+      source: vectorInputs[index].source,
+      vector
+    }));
 
-  return {
-    tasks,
-    tokens
-  };
+    return {
+      tasks,
+      tokens
+    };
+  } catch (error) {
+    if (stopSignal?.aborted) {
+      return {
+        tasks: [],
+        tokens: 0
+      };
+    }
+    throw error;
+  }
 };
 
 /**
@@ -148,7 +173,8 @@ export const embeddingRecall = async ({
   imageCaptionQueries,
   limit,
   forbidCollectionIdList,
-  filterCollectionIdList
+  filterCollectionIdList,
+  stopSignal
 }: {
   teamId: string;
   datasetIds: string[];
@@ -159,26 +185,30 @@ export const embeddingRecall = async ({
   limit: number;
   forbidCollectionIdList: string[];
   filterCollectionIdList?: string[];
+  stopSignal?: AbortSignal;
 }): Promise<
   ReturnType<typeof emptyEmbeddingRecallResult> & {
     tokens: number;
   }
 > => {
-  if (limit === 0) {
+  if (limit === 0 || stopSignal?.aborted) {
     return {
       ...emptyEmbeddingRecallResult(),
       tokens: 0
     };
   }
 
-  const { tasks, tokens } = await buildVectorRecallTasks({
-    model,
-    textQueries,
-    imageCaptionQueries,
-    imageQueries
-  });
+  const { tasks, tokens } = await trackDatasetSearchStage('embeddingApi', () =>
+    buildVectorRecallTasks({
+      model,
+      textQueries,
+      imageCaptionQueries,
+      imageQueries,
+      stopSignal
+    })
+  );
 
-  if (tasks.length === 0) {
+  if (tasks.length === 0 || stopSignal?.aborted) {
     return {
       ...emptyEmbeddingRecallResult(),
       tokens
@@ -187,14 +217,22 @@ export const embeddingRecall = async ({
 
   // 同一轮多 query 召回共用配置值，统一限制在 100～1000，provider 直接使用，不再按 limit 调整。
   const { hnswEfSearch: configuredHnswEfSearch } = getSystemInstanceConfig().vector;
-  const hnswEfSearch = Math.min(1000, Math.max(100, configuredHnswEfSearch));
-  logInstanceConfigRead({
-    callsite: 'runtime.core.dataset.search.embeddingRecall',
-    fields: [{ path: 'vector.hnswEfSearch', value: configuredHnswEfSearch }]
-  });
+  const hnswEfSearch = Math.min(
+    HNSW_EF_SEARCH_MAX,
+    Math.max(HNSW_EF_SEARCH_MIN, configuredHnswEfSearch)
+  );
 
   // 多个文本/图片 query 共用路由快照，避免每个向量都重复查询计数及索引状态。
-  const datasetVectorData = await getDatasetVectorSearchData({ teamId, datasetIds });
+  const datasetVectorData = await trackDatasetSearchStage('vectorRoute', () =>
+    getDatasetVectorSearchData({ teamId, datasetIds })
+  );
+  recordDatasetVectorRoutePerf({ datasetVectorData, hnswEfSearch });
+  if (stopSignal?.aborted) {
+    return {
+      ...emptyEmbeddingRecallResult(),
+      tokens
+    };
+  }
   const recallResults = await Promise.all(
     tasks.map(async ({ vector }) => {
       return await recallFromVectorStore({
@@ -209,9 +247,19 @@ export const embeddingRecall = async ({
       });
     })
   );
+  if (stopSignal?.aborted) {
+    return {
+      ...emptyEmbeddingRecallResult(),
+      tokens
+    };
+  }
 
   const collectionIdList = Array.from(
-    new Set(recallResults.map((item) => item.results.map((item) => item.collectionId)).flat())
+    new Set(
+      recallResults
+        .map((item) => item.results.map((hit) => normalizeEntityId(String(hit.collectionId))))
+        .flat()
+    )
   );
   const indexDataIds = Array.from(
     new Set(recallResults.map((item) => item.results.map((item) => item.id?.trim())).flat())
@@ -219,51 +267,50 @@ export const embeddingRecall = async ({
 
   // 结果回查防御（NFR-8）：数据回查再附加权限过滤集合，防止向量库过滤失效时越权取出 data。
   // 全快照模型下 filterCollectionIdList 已含权限 ∩ metadata 的有效集合；无过滤时保持原集合。
-  const recallFilterCollectionIdList = filterCollectionIdList
-    ? collectionIdList.filter((id) => filterCollectionIdList.includes(id))
+  const normalizedFilterCollectionIdSet = filterCollectionIdList
+    ? new Set(filterCollectionIdList.map((id) => normalizeEntityId(String(id))))
+    : undefined;
+  const recallFilterCollectionIdList = normalizedFilterCollectionIdSet
+    ? collectionIdList.filter((id) => normalizedFilterCollectionIdSet.has(id))
     : collectionIdList;
 
-  const [dataMaps, collectionMaps] = await Promise.all([
-    MongoDatasetData.find(
-      {
-        teamId,
-        datasetId: { $in: datasetIds },
-        collectionId: { $in: recallFilterCollectionIdList },
-        'indexes.dataId': { $in: indexDataIds }
-      },
-      datasetDataSelectField,
-      { ...readFromSecondary }
-    )
-      .lean()
-      .then((res) => {
-        const map = new Map<string, DatasetDataSchemaType>();
+  const [dataMaps, collectionMaps] = await trackDatasetSearchStage('vectorHydrate', () =>
+    Promise.all([
+      injectRepo(DatasetDataRepoToken)
+        .findRecallItemsByVectorIds({
+          teamId: String(teamId),
+          datasetIds: datasetIds.map(String),
+          collectionIds: recallFilterCollectionIdList.map(String),
+          vectorIds: indexDataIds.filter((id): id is string => typeof id === 'string'),
+          useReadReplica: true
+        })
+        .then((res) => {
+          const map = new Map<string, DatasetDataRecallItemDTO>();
 
-        res.forEach((item) => {
-          item.indexes.forEach((index) => {
-            map.set(String(index.dataId), item);
+          res.forEach((item) => {
+            item.indexes.forEach((index) => {
+              map.set(String(index.dataId), item);
+            });
           });
-        });
 
-        return map;
-      }),
-    MongoDatasetCollection.find(
-      {
-        _id: { $in: recallFilterCollectionIdList }
-      },
-      datasetCollectionSelectField,
-      { ...readFromSecondary }
-    )
-      .lean()
-      .then((res) => {
-        const map = new Map<string, DatasetCollectionSchemaType>();
+          return map;
+        }),
+      injectRepo(DatasetCollectionRepoToken)
+        .findRecallSourcesByIds({
+          ids: recallFilterCollectionIdList.map(String),
+          useReadReplica: true
+        })
+        .then((res) => {
+          const map = new Map<string, DatasetCollectionRecallSourceDTO>();
 
-        res.forEach((item) => {
-          map.set(String(item._id), item);
-        });
+          res.forEach((item) => {
+            map.set(normalizeEntityId(String(item._id)), item);
+          });
 
-        return map;
-      })
-  ]);
+          return map;
+        })
+    ])
+  );
 
   const groupedRecallLists: Record<EmbeddingRecallSource, SearchDataResponseItemType[][]> = {
     text: [],
@@ -278,7 +325,7 @@ export const embeddingRecall = async ({
     const list = (
       await Promise.all(
         recallResult.results.map((item, index) => {
-          const collection = collectionMaps.get(String(item.collectionId));
+          const collection = collectionMaps.get(normalizeEntityId(String(item.collectionId)));
           if (!collection) {
             logger.warn('Dataset collection not found during recall', {
               collectionId: item.collectionId,

@@ -17,10 +17,11 @@ describe('runAuxiliaryGenerationAgentLoop', () => {
     runAgentLoopMock.mockReset();
   });
 
-  it('uses ask without plan and preserves pause state', async () => {
+  it('uses ask without plan, preserves pause state, and forwards stop controls', async () => {
     const streamWriter = vi.fn();
     const executeTool = vi.fn();
-    const nextProviderState = { pendingMainContext: { askToolCallId: 'ask_2' } };
+    const abortController = new AbortController();
+    const checkIsStopping = vi.fn(() => abortController.signal.aborted);
     runAgentLoopMock.mockImplementation(async ({ runtime }) => {
       runtime.emitEvent({ type: 'reasoning_delta', text: '分析中' });
       runtime.emitEvent({ type: 'answer_delta', text: '处理中' });
@@ -48,7 +49,6 @@ describe('runAuxiliaryGenerationAgentLoop', () => {
             }
           }
         },
-        providerState: nextProviderState,
         completeMessages: [],
         assistantMessages: [
           { role: 'assistant', reasoning_content: '分析中' },
@@ -77,7 +77,9 @@ describe('runAuxiliaryGenerationAgentLoop', () => {
         }
       ],
       executeTool,
-      streamWriter
+      streamWriter,
+      checkIsStopping,
+      stopSignal: abortController.signal
     });
 
     expect(runAgentLoopMock).toHaveBeenCalledWith(
@@ -93,7 +95,9 @@ describe('runAuxiliaryGenerationAgentLoop', () => {
               })
             ])
           }),
-          executeTool
+          executeTool,
+          checkIsStopping,
+          stopSignal: abortController.signal
         }),
         input: {
           systemPrompt: 'helper prompt',
@@ -107,7 +111,6 @@ describe('runAuxiliaryGenerationAgentLoop', () => {
       expect.objectContaining({
         status: 'paused',
         pause: expect.objectContaining({ toolCallId: 'ask_2' }),
-        providerState: nextProviderState,
         answerText: '处理中',
         reasoningText: '分析中'
       })

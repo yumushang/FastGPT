@@ -3,36 +3,50 @@ import { isAxiosError } from 'axios';
 import { getSafeHttpErrorLog } from '../api/httpError';
 import type { NodeApiResponse, NodeHttpResponse } from '../../types/http';
 import { SseResponseEventEnum } from '@fastgpt/global/core/workflow/runtime/constants';
-import { proxyError, ERROR_RESPONSE, ERROR_ENUM } from '@fastgpt/global/common/error/errorCode';
+import { proxyError, ERROR_RESPONSE } from '@fastgpt/global/common/error/errorCode';
 import { replaceSensitiveText } from '@fastgpt/global/common/string/tools';
-import { getErrorMessage, isUserConfigError, UserError } from '@fastgpt/global/common/error/utils';
-import { clearCookie } from '../../support/permission/auth/common';
-import { ZodError } from 'zod';
+import {
+  getErrorMessage,
+  isServerConfigError,
+  isUserConfigError,
+  UserError
+} from '@fastgpt/global/common/error/utils';
+import type { ZodError } from 'zod';
 import type Stream from 'node:stream';
 import { getLogger, LogCategories } from '../logger';
-import { ApiRequestInputParseError, getZodError } from '../zod/requestParseError';
+import {
+  type ApiRequestInputParseError,
+  getZodError,
+  getZodParseErrorInputSource
+} from '../zod/requestParseError';
 import { markProfileError } from '../profiling';
 import { ChatGeneratingConflictError } from '@fastgpt/global/core/chat/error';
+import { getModelErrorRetryable } from '@fastgpt/global/common/error/model';
+import { FASTGPT_ERROR_RETRYABLE_HEADER } from '@fastgpt/global/common/system/constants';
 import { translateApiMessage } from '../i18n/request';
+import {
+  getWorkflowServiceUnavailableI18nMessage,
+  isWorkflowServiceUnavailableError,
+  isWorkflowTransportError
+} from '../../core/workflow/transport/errors';
 
 const logger = getLogger(LogCategories.HTTP.ERROR);
 
-export interface ResponseType<T = any> {
+export type ResponseType<T = any> = {
   code: number;
   message: string;
   data: T;
   errorType?: string;
-}
+};
 
-export interface ProcessedError {
+export type ProcessedError = {
   code: number;
   statusText: string;
   message: string;
-  shouldClearCookie: boolean;
   httpStatus: number;
   data?: any;
   zodError?: any;
-}
+};
 
 /**
  * 业务 JSON `code` 与 HTTP 状态码解耦：多数业务码为 5xxxxx，不能当作 HTTP status。
@@ -44,6 +58,10 @@ function resolveHttpStatusForApiError(
 ): number {
   const { code: propsCode = 200, error } = props;
   const bc = processedError.code;
+
+  if (isServerConfigError(error)) {
+    return 500;
+  }
 
   if (isUserConfigError(error)) {
     return 400;
@@ -59,11 +77,6 @@ function resolveHttpStatusForApiError(
     processedError.httpStatus <= 599
   ) {
     return processedError.httpStatus;
-  }
-
-  const raw = typeof error === 'string' ? error : error?.message;
-  if (raw === 'EntityTooLarge') {
-    return 413;
   }
 
   if (typeof propsCode === 'number' && propsCode >= 400 && propsCode <= 499) {
@@ -96,6 +109,35 @@ export function processError(params: {
   const { error, url, defaultCode = 500 } = params;
   let zodError;
 
+  // 0. 优先处理工作流调度 503 过载保护与跨进程已脱敏结构化错误（不重复刷 ERROR 级系统日志）
+  if (isWorkflowServiceUnavailableError(error)) {
+    const diagnosticMessage = replaceSensitiveText(error.message);
+    logger.warn('Workflow service unavailable', {
+      url,
+      code: error.code,
+      reason: error.reason,
+      message: diagnosticMessage
+    });
+    return {
+      code: error.code,
+      statusText: error.statusText,
+      message: error.displayMessage || getWorkflowServiceUnavailableI18nMessage(error.reason),
+      data: { reason: error.reason },
+      httpStatus: error.httpStatus
+    };
+  }
+  if (isWorkflowTransportError(error)) {
+    const safeMessage = replaceSensitiveText(error.message);
+    return {
+      code: error.code,
+      statusText: error.statusText,
+      message: safeMessage,
+      data: error.data,
+      httpStatus: error.httpStatus,
+      zodError: error.zodError
+    };
+  }
+
   // 服务间响应的 message 可能已经翻译；只有业务码与登记项同时匹配才按 statusText 识别。
   const errResponseKey =
     typeof error?.statusText === 'string' &&
@@ -109,7 +151,6 @@ export function processError(params: {
 
   // 1. 处理特定的业务错误（ERROR_RESPONSE）
   if (ERROR_RESPONSE[errResponseKey]) {
-    const shouldClearCookie = errResponseKey === ERROR_ENUM.unAuthorization;
     const message =
       error instanceof UserError && error.displayMessage
         ? replaceSensitiveText(error.displayMessage)
@@ -129,16 +170,38 @@ export function processError(params: {
       data: ERROR_RESPONSE[errResponseKey].data
     });
 
+    // 优先尊重 ServerConfigError(500)、UserConfigError(400) 与 ChatGeneratingConflictError(409)，
+    // 其次使用登记的 HTTP 状态码；若扩展条目缺失有效值，则保留调用方显式传入的 4xx defaultCode，避免被误覆盖为 500。
+    const configuredHttpStatus = ERROR_RESPONSE[errResponseKey].httpStatus;
+    const resolvedHttpStatus = (() => {
+      if (isServerConfigError(error)) {
+        return 500;
+      }
+      if (isUserConfigError(error)) {
+        return 400;
+      }
+      if (error instanceof ChatGeneratingConflictError) {
+        return 409;
+      }
+      if (
+        typeof configuredHttpStatus === 'number' &&
+        configuredHttpStatus >= 400 &&
+        configuredHttpStatus <= 599
+      ) {
+        return configuredHttpStatus;
+      }
+      if (typeof defaultCode === 'number' && defaultCode >= 400 && defaultCode <= 499) {
+        return defaultCode;
+      }
+      return 500;
+    })();
+
     return {
       code: ERROR_RESPONSE[errResponseKey].code || defaultCode,
       statusText: ERROR_RESPONSE[errResponseKey].statusText || 'error',
       message,
       data,
-      httpStatus:
-        error instanceof ChatGeneratingConflictError
-          ? 409
-          : (ERROR_RESPONSE[errResponseKey].httpStatus ?? 500),
-      shouldClearCookie
+      httpStatus: resolvedHttpStatus
     };
   }
 
@@ -150,15 +213,20 @@ export function processError(params: {
   }
 
   // 3. 根据错误类型记录不同级别的日志
-  if (isUserConfigError(error)) {
+  // ServerConfigError 继承自 UserError，必须先于 UserError 匹配，保留 5xx 告警日志。
+  if (isServerConfigError(error)) {
+    msg = error.displayMessage || msg;
+    logger.error('System unexpected error', { url, message: msg, error });
+  } else if (isUserConfigError(error)) {
     msg = typeof error.displayMessage === 'string' ? error.displayMessage || msg : msg;
   } else if (error instanceof UserError) {
     msg = error.displayMessage || msg;
     logger.info('Request error', { url, message: msg });
-  } else if (error instanceof ZodError || error instanceof ApiRequestInputParseError) {
+  } else if (getZodError(error)) {
     zodError = parseZodErrorMessage(error);
 
-    if (!(error instanceof ApiRequestInputParseError)) {
+    // Next/Turbopack 的多个 bundle 可能持有不同类实例，沿用请求错误的稳定标识。
+    if (!getZodParseErrorInputSource(error)) {
       logger.error('Zod validation error', { url, data: zodError, error });
     }
 
@@ -176,7 +244,6 @@ export function processError(params: {
     code: defaultResolvedCode,
     statusText: 'error',
     message: replaceSensitiveText(msg),
-    shouldClearCookie: false,
     httpStatus: defaultResolvedCode,
     zodError
   };
@@ -190,20 +257,34 @@ export const jsonRes = <T = any>(
     data?: T;
     error?: any;
     url?: string;
+    /** 仅在已通过内部服务间鉴权的 RPC 边界显式启用，避免向公开接口透出内部重试标记头。 */
+    includeRetryableHeader?: boolean;
   }
 ) => {
-  const { code = 200, message = '', data = null, error, url } = props || {};
+  const {
+    code = 200,
+    message = '',
+    data = null,
+    error,
+    url,
+    includeRetryableHeader = false
+  } = props || {};
 
   // 如果有错误，使用统一的错误处理逻辑
   if (error) {
     const processedError = processError({ error, url, defaultCode: code });
-
-    // 如果需要清除 cookie
-    if (processedError.shouldClearCookie) {
-      clearCookie(res);
-    }
-
     const httpStatus = resolveHttpStatusForApiError(processedError, { code, error });
+    if (includeRetryableHeader) {
+      const modelErrorRetryable = getModelErrorRetryable(error);
+      // 仅对已通过服务间鉴权的内部 RPC 模型请求错误写入重试标记头，不改动公共 JSON 响应结构。
+      if (
+        modelErrorRetryable !== undefined &&
+        !res.headersSent &&
+        typeof res.setHeader === 'function'
+      ) {
+        res.setHeader(FASTGPT_ERROR_RETRYABLE_HEADER, String(modelErrorRetryable));
+      }
+    }
 
     res.status(httpStatus).json({
       code: processedError.code,
@@ -211,7 +292,10 @@ export const jsonRes = <T = any>(
       message: translateApiMessage(message || processedError.message, res),
       data: processedError.data !== undefined ? processedError.data : null,
       zodError: processedError.zodError,
-      errorType: error instanceof UserError ? 'UserError' : undefined
+      errorType:
+        error instanceof UserError || (isWorkflowTransportError(error) && error.isUserError)
+          ? 'UserError'
+          : undefined
     });
 
     return;
@@ -227,10 +311,13 @@ export const jsonRes = <T = any>(
 };
 
 export const sseErrRes = (res: NodeHttpResponse, error: any) => {
-  const { event, data, shouldClearCookie } = getSseErrorResponse(error, res);
-  if (shouldClearCookie) {
-    clearCookie(res);
+  // 鉴权/校验在建流前失败时响应头尚未写入，补齐 SSE 头，
+  // 让前端 fetchWithSession 按 text/event-stream 首帧识别过期并触发续约重试。
+  if (!res.headersSent && typeof res.setHeader === 'function') {
+    res.setHeader('Content-Type', 'text/event-stream;charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
   }
+  const { event, data } = getSseErrorResponse(error, res);
   responseWrite({
     res,
     event,
@@ -244,7 +331,6 @@ export const getSseErrorResponse = (
 ): {
   event: SseResponseEventEnum.error;
   data: string;
-  shouldClearCookie: boolean;
 } => {
   // SSE 错误按协议以 HTTP 200 正常结束，共享入口只能按状态码/断流判断成败，
   // 因此在这个唯一的 SSE 错误载荷出口标记采集失败（v1、v2、pro 等入口共享）。
@@ -255,21 +341,23 @@ export const getSseErrorResponse = (
   const errorResponse = ERROR_RESPONSE[processedError.statusText];
 
   if (errorResponse) {
+    // SSE 建连后 HTTP 响应头固定为 200，在 error 帧中显式携带等价 httpStatus，
+    // 保持与 v1/v2 Chat OpenAPI 示例兼容并方便客户端区分流内 4xx/5xx 语义。
     return {
       event: SseResponseEventEnum.error,
       data: JSON.stringify({
-        ...errorResponse,
+        code: errorResponse.code,
+        statusText: errorResponse.statusText,
         message: translateApiMessage(processedError.message, res),
-        data: processedError.data
-      }),
-      shouldClearCookie: processedError.shouldClearCookie
+        data: processedError.data,
+        httpStatus: processedError.httpStatus
+      })
     };
   }
 
   return {
     event: SseResponseEventEnum.error,
-    data: JSON.stringify({ message: translateApiMessage(processedError.message, res) }),
-    shouldClearCookie: processedError.shouldClearCookie
+    data: JSON.stringify({ message: translateApiMessage(processedError.message, res) })
   };
 };
 
@@ -301,9 +389,7 @@ export function responseWrite({
   event?: string;
   data: string;
 }) {
-  const Write = res?.write;
-
-  if (!Write) return;
+  if (!res?.write) return;
 
   // 直接写出 error 事件（如 workflowSseEvent.error）同样意味着请求失败；
   // 与 getSseErrorResponse 的标记互为兜底，重复调用只保留第一个错误。
@@ -311,10 +397,12 @@ export function responseWrite({
     markProfileError(data);
   }
 
+  let ok = true;
   if (event) {
-    Write(`event: ${event}\n`);
+    if (res.write(`event: ${event}\n`) === false) ok = false;
   }
-  Write(`data: ${data}\n\n`);
+  if (res.write(`data: ${data}\n\n`) === false) ok = false;
+  return ok;
 }
 
 export const responseWriteNodeStatus = ({

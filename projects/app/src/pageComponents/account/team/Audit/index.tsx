@@ -1,3 +1,4 @@
+import Pagination from '@fastgpt/web/components/common/Pagination';
 import { getLocalDateRange } from '@fastgpt/global/common/time/dateRange';
 import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
 import { Box, Button, Flex, Table, Tbody, Td, Th, Thead, Tr } from '@chakra-ui/react';
@@ -7,11 +8,12 @@ import MyBox from '@fastgpt/web/components/common/MyBox';
 import { usePagination } from '@fastgpt/web/hooks/usePagination';
 import { getOperationLogs } from '@/web/support/user/team/operantionLog/api';
 import { auditLogMap } from '@fastgpt/web/support/user/audit/constants';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import {
   TeamAuditEventList,
   type TeamAuditEvent
 } from '@fastgpt/global/support/user/audit/constants';
-import { formatTime2YMDHMS } from '@fastgpt/global/common/string/time';
+import { formatTime2YMDHMS, formatToISOWithTimezone } from '@fastgpt/global/common/string/time';
 import UserBox from '@fastgpt/web/components/common/UserBox';
 import {
   MultiSelectFilter,
@@ -20,18 +22,20 @@ import {
   type MultiSelectFilterValue,
   useCommonFilterLabels
 } from '@fastgpt/web/components/common/TagFilter';
-import { processAuditMetadata } from '@fastgpt/web/support/user/audit/processors';
+import {
+  formatAuditSummary,
+  resolveAuditResources
+} from '@fastgpt/web/support/user/audit/presenter';
 import TeamMemberFilter from '@/components/support/user/TeamMemberFilter';
 import DateRangePicker, {
   type DateRangeType
 } from '@fastgpt/web/components/common/DateRangePicker';
 import EmptyTip from '@fastgpt/web/components/common/EmptyTip';
-import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
-import { formatToISOWithTimezone } from '@fastgpt/global/common/string/time';
 import { downloadFetch } from '@/web/common/system/utils';
-import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { parseLocale } from '@fastgpt/global/common/i18n/utils';
 import dayjs from 'dayjs';
+import AuditExportButton from '@/components/support/user/audit/AuditExportButton';
+import AuditResourceLink from '@/components/support/user/audit/AuditResourceLink';
 
 function AuditLog({ Tabs }: { Tabs: React.ReactNode }) {
   /** 最近七个本地自然日含今天，按日历日期计算并补齐首尾边界。 */
@@ -45,7 +49,6 @@ function AuditLog({ Tabs }: { Tabs: React.ReactNode }) {
   const labels = useCommonFilterLabels();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [dateRange, setDateRange] = useState(getDefaultAuditDateRange);
-  const exportInProgress = useRef(false);
   const [memberFilter, setMemberFilter] = useState(createMultiSelectFilter());
   const [eventFilter, setEventFilter] =
     useState<MultiSelectFilterValue<TeamAuditEvent>>(createMultiSelectFilter());
@@ -75,29 +78,21 @@ function AuditLog({ Tabs }: { Tabs: React.ReactNode }) {
     isLoading: loadingLogs,
     total,
     pageSize,
-    Pagination
+    paginationProps
   } = usePagination(getOperationLogs, {
-    defaultPageSize: 20,
     pageSizeOptions: [20, 50, 100, 200],
     pageSizeCacheKey: 'account-team-audit',
-    refreshDeps: [searchParams],
     params: searchParams,
     scrollContainerRef
   });
 
-  const { run: exportLogs, loading: exporting } = useRequest(async () => {
-    if (exportInProgress.current) return;
-    exportInProgress.current = true;
-    try {
-      await downloadFetch({
-        url: '/api/proApi/support/user/team/audit/export',
-        filename: `${t('account_team:audit_export_filename')}_${dayjs(dateRange.from).format('YYYY-MM-DD')}_${dayjs(dateRange.to).format('YYYY-MM-DD')}_${dayjs().format('YYYY-MM-DD_HH-mm-ss')}.csv`,
-        body: { ...searchParams, locale: parseLocale(i18n.language) ?? 'en' }
-      });
-    } finally {
-      exportInProgress.current = false;
-    }
-  });
+  const exportLogs = async () => {
+    await downloadFetch({
+      url: '/api/proApi/support/user/team/audit/export',
+      filename: `${t('account_team:audit_export_filename')}_${dayjs(dateRange.from).format('YYYY-MM-DD')}_${dayjs(dateRange.to).format('YYYY-MM-DD')}_${dayjs().format('YYYY-MM-DD_HH-mm-ss')}.xlsx`,
+      body: { ...searchParams, locale: parseLocale(i18n.language) ?? 'en' }
+    });
+  };
   const isLoading = loadingLogs;
 
   return (
@@ -141,18 +136,7 @@ function AuditLog({ Tabs }: { Tabs: React.ReactNode }) {
             labels={labels}
             showSearch
           />
-          <MyTooltip label={total === 0 ? t('account_team:audit_empty') : ''}>
-            <Box>
-              <Button
-                variant={'whitePrimary'}
-                isLoading={exporting}
-                isDisabled={isLoading || total === 0}
-                onClick={exportLogs}
-              >
-                {t('common:Export')}
-              </Button>
-            </Box>
-          </MyTooltip>
+          <AuditExportButton total={total} isLoading={isLoading} onExport={exportLogs} />
         </Flex>
       </Flex>
 
@@ -176,7 +160,7 @@ function AuditLog({ Tabs }: { Tabs: React.ReactNode }) {
             <>
               {total > pageSize && (
                 <Flex flexShrink={0} mt={3} px={6} justifyContent={'center'}>
-                  <Pagination />
+                  <Pagination {...paginationProps} />
                 </Flex>
               )}
             </>
@@ -185,16 +169,19 @@ function AuditLog({ Tabs }: { Tabs: React.ReactNode }) {
           <Table w={'100%'} minW={['900px', '100%']} sx={{ tableLayout: 'fixed' }}>
             <Thead>
               <Tr bgColor={'white !important'}>
-                <Th w={'18%'} borderLeftRadius="6px" bgColor="myGray.100">
-                  {t('account_team:log_user')}
-                </Th>
-                <Th w={'20%'} bgColor="myGray.100">
+                <Th w={'16%'} borderLeftRadius="6px" bgColor="myGray.100">
                   {t('account_team:log_time')}
                 </Th>
-                <Th w={'18%'} bgColor="myGray.100">
+                <Th w={'14%'} bgColor="myGray.100">
+                  {t('account_team:log_user')}
+                </Th>
+                <Th w={'15%'} bgColor="myGray.100">
                   {t('account_team:log_type')}
                 </Th>
-                <Th w={'44%'} bgColor="myGray.100">
+                <Th w={'25%'} bgColor="myGray.100">
+                  {t('account_team:log_resource')}
+                </Th>
+                <Th w={'30%'} bgColor="myGray.100">
                   {t('account_team:log_details')}
                 </Th>
               </Tr>
@@ -202,34 +189,48 @@ function AuditLog({ Tabs }: { Tabs: React.ReactNode }) {
             <Tbody>
               {auditLog.length === 0 && !isLoading && (
                 <Tr>
-                  <Td colSpan={4}>
+                  <Td colSpan={5}>
                     <EmptyTip
                       text={
-                        <>
+                        <Flex direction="column" alignItems="center">
                           <Box>{t('account_team:audit_empty')}</Box>
                           <Button
-                            variant={'link'}
+                            variant={'whiteBase'}
                             mt={3}
-                            onClick={() => setDateRange(getDefaultAuditDateRange())}
+                            onClick={() => {
+                              setDateRange(getDefaultAuditDateRange());
+                              setMemberFilter(createMultiSelectFilter());
+                              setEventFilter(createMultiSelectFilter());
+                            }}
                           >
-                            {t('account_team:audit_reset_time')}
+                            {t('account_team:audit_reset_filters')}
                           </Button>
-                        </>
+                        </Flex>
                       }
                     />
                   </Td>
                 </Tr>
               )}
               {auditLog.map((log) => {
-                const i18nData = auditLogMap[log.event];
-                const metadata: Record<string, unknown> = processAuditMetadata({
+                const i18nData =
+                  log.event !== UNKNOWN_ENUM_VALUE && Object.hasOwn(auditLogMap, log.event)
+                    ? auditLogMap[log.event]
+                    : undefined;
+                const resources = resolveAuditResources({
                   event: log.event,
+                  resources: log.resources,
+                  metadata: log.metadata
+                });
+                const summary = formatAuditSummary({
+                  event: log.event,
+                  resources: log.resources,
                   metadata: log.metadata,
                   t
                 });
 
-                return i18nData ? (
+                return (
                   <Tr key={log._id} overflow={'unset'}>
+                    <Td>{formatTime2YMDHMS(log.timestamp)}</Td>
                     <Td>
                       <UserBox
                         sourceMember={log.sourceMember}
@@ -238,17 +239,42 @@ function AuditLog({ Tabs }: { Tabs: React.ReactNode }) {
                         spacing={0.5}
                       />
                     </Td>
-                    <Td>{formatTime2YMDHMS(log.timestamp)}</Td>
-                    <Td>{t(i18nData.typeLabel)}</Td>
+                    <Td>{i18nData ? t(i18nData.typeLabel) : t('common:UnKnow')}</Td>
+                    <Td whiteSpace="normal" overflowWrap="anywhere">
+                      {resources.length > 0 ? (
+                        <Flex direction="column" align="flex-start" gap={1}>
+                          {resources.map((resource) => (
+                            <AuditResourceLink key={resource.key} resource={resource} />
+                          ))}
+                        </Flex>
+                      ) : (
+                        '-'
+                      )}
+                    </Td>
                     <Td
-                      whiteSpace={['nowrap', 'normal']}
+                      whiteSpace={['pre', 'pre-line']}
                       wordBreak={['normal', 'break-word']}
                       overflowWrap={['normal', 'anywhere']}
                     >
-                      {t(i18nData.content, metadata)}
+                      {log.transferTargetMember ? (
+                        <Flex align="center" gap={1} minW={0}>
+                          <Box as="span" flexShrink={0}>
+                            {t('account_team:audit_detail_transfer_recipient_label')}
+                          </Box>
+                          <UserBox
+                            sourceMember={log.transferTargetMember}
+                            fontSize="sm"
+                            avatarSize="1rem"
+                            spacing={0.5}
+                            minW={0}
+                          />
+                        </Flex>
+                      ) : (
+                        summary
+                      )}
                     </Td>
                   </Tr>
-                ) : null;
+                );
               })}
             </Tbody>
           </Table>

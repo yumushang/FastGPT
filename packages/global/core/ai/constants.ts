@@ -1,6 +1,7 @@
 import { i18nT } from '../../common/i18n/utils';
 import type { I18nStringType } from '../../common/i18n/type';
-import type { CompletionUsage, ReasoningEffort } from './llm/type';
+import type { CompletionUsage } from 'openai/resources';
+import type { ReasoningEffort } from './llm/type';
 import type { EmbeddingModelDataType, LLMModelDataType, STTModelDataType } from './model/schema';
 
 /** 工具参数可能被输出上限截断时，回填给模型的未执行说明及重试指引。 */
@@ -11,7 +12,22 @@ export const LLM_TOOL_CALL_ARGUMENTS_TRUNCATED_RESPONSE: I18nStringType = {
   'zh-Hant':
     '工具未執行：模型達到輸出 token 上限，工具參數可能不完整。本次回應中的工具呼叫均未執行。請使用更短且完整的參數重試，或將任務拆分為更小的步驟。',
   'ko-KR':
-    '도구가 실행되지 않았습니다. 모델이 출력 토큰 한도에 도달하여 도구 인수가 불완전할 수 있습니다. 이 응답의 도구 호출은 모두 실행되지 않았습니다. 더 짧고 완전한 인수로 다시 시도하거나 작업을 더 작은 단계로 나누세요.'
+    '도구가 실행되지 않았습니다. 모델이 출력 토큰 한도에 도달하여 도구 인수가 불완전할 수 있습니다. 이 응답의 도구 호출은 모두 실행되지 않았습니다. 더 짧고 완전한 인수로 다시 시도하거나 작업을 더 작은 단계로 나누세요.',
+  'tr-TR':
+    'Araç çalıştırılmadı: model çıktı token sınırına ulaştı, bu nedenle araç argümanları eksik olabilir. Bu yanıttaki hiçbir araç çalıştırılmadı. Daha kısa ve eksiksiz argümanlarla yeniden deneyin ya da görevi daha küçük adımlara bölün.',
+  ar: 'لم تُنفَّذ الأداة: وصل النموذج إلى الحد الأقصى لرموز الإخراج، لذا قد تكون معاملات الأداة غير مكتملة. لم تُنفَّذ أي أداة في هذا الرد. أعد المحاولة بمعاملات أقصر وكاملة، أو قسّم المهمة إلى خطوات أصغر.'
+};
+
+/** 工具参数不是合法 JSON 对象时，回填给模型的未执行说明及重试指引。 */
+export const LLM_TOOL_CALL_ARGUMENTS_INVALID_RESPONSE: I18nStringType = {
+  en: 'Tool not executed: the tool arguments are not a valid JSON object. Retry with valid JSON object arguments.',
+  'zh-CN': '工具未执行：工具参数不是合法的 JSON 对象。请使用合法的 JSON 对象参数重试。',
+  'zh-Hant': '工具未執行：工具參數不是合法的 JSON 物件。請使用合法的 JSON 物件參數重試。',
+  'ko-KR':
+    '도구가 실행되지 않았습니다. 도구 인수가 유효한 JSON 객체가 아닙니다. 유효한 JSON 객체 인수로 다시 시도하세요.',
+  'tr-TR':
+    'Araç çalıştırılmadı: araç argümanları geçerli bir JSON nesnesi değil. Geçerli JSON nesnesi argümanlarıyla yeniden deneyin.',
+  ar: 'لم تُنفَّذ الأداة: معاملات الأداة ليست كائن JSON صالحاً. أعد المحاولة بمعاملات كائن JSON صالح.'
 };
 
 export const getLLMDefaultUsage = (): CompletionUsage => {
@@ -50,7 +66,6 @@ export const defaultQAModels: LLMModelDataType[] = [
       maxResponse: 16000,
       quoteMaxToken: 13000,
       maxTemperature: 1.2,
-      censor: false,
       vision: true,
       toolChoice: true,
       functionCall: false,
@@ -116,6 +131,16 @@ export enum EmbeddingTypeEnm {
   query = 'query',
   db = 'db'
 }
+
+/** AI Proxy 对齐的模型思考等级全集（按思考强度从低到高排序）。 */
+export const REASONING_EFFORT_LEVELS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh'
+] as const;
 
 export const reasoningEffortList: { label: string; value: ReasoningEffort }[] = [
   { label: i18nT('common:reasoning_effort.default'), value: null },

@@ -1,13 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createNextHttpContext } from '@test/utils/httpFixture';
 import { z } from 'zod';
 import { ApiRequestInputParseError } from '../../../common/zod/requestParseError';
-import { UserError, UserConfigError } from '@fastgpt/global/common/error/utils';
+import { getOpenTelemetrySink } from '@fastgpt-sdk/otel/logger';
+import { ServerConfigError, UserError, UserConfigError } from '@fastgpt/global/common/error/utils';
+import { parseSupportedOutboundProxyUrl } from '@fastgpt/global/common/proxy/utils';
 import { ERROR_ENUM, ERROR_RESPONSE } from '@fastgpt/global/common/error/errorCode';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { UserErrEnum } from '@fastgpt/global/common/error/code/user';
 import { SandboxErrEnum } from '@fastgpt/global/common/error/code/sandbox';
 import { ModelErrEnum } from '@fastgpt/global/common/error/code/model';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
+import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
+import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
 import { EventEmitter } from 'node:events';
 import {
   ChatEntryModerationError,
@@ -16,6 +21,8 @@ import {
 } from '@fastgpt/global/core/chat/error';
 import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
 import { S3ErrEnum } from '@fastgpt/global/common/error/code/s3';
+import { FASTGPT_ERROR_RETRYABLE_HEADER } from '@fastgpt/global/common/system/constants';
+import { ModelRequestError } from '../../../core/ai/error';
 import {
   MODERATION_BLOCKED_ERROR_MESSAGE,
   MODERATION_ERROR_BLOCKED_MESSAGE
@@ -46,13 +53,24 @@ vi.mock('@fastgpt/service/common/profiling', () => profilingMocks);
 const { getSseErrorResponse, jsonRes, processError, responseWrite, sseErrRes } =
   await import('../../../common/response');
 
+type JsonResResponse = Parameters<typeof jsonRes>[0];
+
+const createMockJsonResponse = (): JsonResResponse => {
+  const partial: Partial<JsonResResponse> = {
+    status: vi.fn<JsonResResponse['status']>().mockReturnThis(),
+    json: vi.fn<JsonResResponse['json']>(),
+    setHeader: vi.fn<JsonResResponse['setHeader']>()
+  };
+  return partial as JsonResResponse;
+};
+
 describe('chat generating conflict recovery target', () => {
   it.each([{ responseChatItemId: 'active-A' }, { reusePreviousAi: true as const }])(
     'preserves the recovery target in both JSON and SSE errors: %o',
     (data) => {
       const error = new ChatGeneratingConflictError(data);
-      const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
-      jsonRes(res as unknown as Parameters<typeof jsonRes>[0], { code: 409, error });
+      const res = createMockJsonResponse();
+      jsonRes(res, { code: 409, error });
       expect(res.status).toHaveBeenCalledWith(409);
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -82,8 +100,8 @@ describe('chat generating conflict recovery target', () => {
     'marks ChatEntryModerationError with chatEntryModerationBlocked in JSON and SSE while keeping ordinary moderation errors distinct: %s',
     (moderationMessage) => {
       const entryError = new ChatEntryModerationError(moderationMessage);
-      const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
-      jsonRes(res as unknown as Parameters<typeof jsonRes>[0], { code: 500, error: entryError });
+      const res = createMockJsonResponse();
+      jsonRes(res, { code: 500, error: entryError });
       expect(res.status).toHaveBeenCalledWith(400);
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -134,6 +152,19 @@ describe('processError zod logging', () => {
     expect(processed.httpStatus).toBe(400);
     expect(processed.zodError).toBeTruthy();
     expect(logger.info).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps field errors when the request error comes from another module instance', () => {
+    const error = new ApiRequestInputParseError(buildZodError(), { inputSource: 'body' });
+    // 模拟热更新或其他 bundle 的类身份：Symbol.for 标识与字段仍存在，instanceof 不再成立。
+    Object.setPrototypeOf(error, Error.prototype);
+    expect(error).not.toBeInstanceOf(ApiRequestInputParseError);
+    const processed = processError({ error, url: '/api/test', defaultCode: 400 });
+    expect(processed.httpStatus).toBe(400);
+    expect(processed.zodError).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: ['name'] })])
+    );
     expect(logger.error).not.toHaveBeenCalled();
   });
 
@@ -213,9 +244,7 @@ describe('processError HTTP status mapping', () => {
       statusText: ModelErrEnum.unExist,
       message: 'Model is disabled: GPT-5'
     });
-    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() } as unknown as Parameters<
-      typeof jsonRes
-    >[0];
+    const res = createMockJsonResponse();
     jsonRes(res, { error });
     expect(res.json).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -247,9 +276,7 @@ describe('processError HTTP status mapping', () => {
     expect(processed.httpStatus).toBe(400);
     expect(processed.code).toBe(400);
 
-    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() } as unknown as Parameters<
-      typeof jsonRes
-    >[0];
+    const res = createMockJsonResponse();
     jsonRes(res, { error, code: 500 });
     expect(res.status).toHaveBeenCalledWith(400);
     expect(res.json).toHaveBeenCalledWith(
@@ -268,24 +295,45 @@ describe('processError HTTP status mapping', () => {
     expect(processed.code).toBe(507002);
     expect(processed.httpStatus).toBe(404);
   });
+
+  it('returns HTTP 403 with the existing business code for unauthorized files', () => {
+    const res = createMockJsonResponse();
+    jsonRes(res, {
+      code: 403,
+      error: CommonErrEnum.unAuthFile
+    });
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 507003, statusText: CommonErrEnum.unAuthFile })
+    );
+  });
 });
 
 describe('jsonRes HTTP status mapping', () => {
-  const createResponse = () =>
-    ({
-      status: vi.fn().mockReturnThis(),
-      json: vi.fn()
-    }) as unknown as Parameters<typeof jsonRes>[0];
+  const createResponse = () => createMockJsonResponse();
 
   it.each([
+    [ERROR_ENUM.unAuthApiKey, 401],
+    [ERROR_ENUM.insufficientQuota, 402],
+    [TeamErrEnum.aiPointsNotEnough, 402],
+    [ModelErrEnum.unAuthModel, 403],
+    [ModelErrEnum.unConfigured, 500],
+    [AppErrEnum.unAuthApp, 403],
+    [DatasetErrEnum.unExist, 404],
+    [DatasetErrEnum.externalChunkNotConfigured, 503],
+    [ChatErrEnum.chatIsGenerating, 409],
     [UserErrEnum.invalidVerificationCode, 400],
     [UserErrEnum.sendVerificationCodeTooFrequently, 429],
     [UserErrEnum.verifyCodeTooFrequently, 429],
     [UserErrEnum.captchaRenderQueueFull, 429],
     [UserErrEnum.captchaRenderQueueTimeout, 503],
+    [UserErrEnum.verifiedAccountMismatch, 403],
     [SandboxErrEnum.agentSandboxInitializing, 409],
     [SandboxErrEnum.agentSandboxLimitReached, 409],
     [SandboxErrEnum.agentSandboxTeamLimitReached, 409],
+    [SandboxErrEnum.agentSandboxMigrationInProgress, 409],
+    [SandboxErrEnum.agentSandboxDiskQuotaExceeded, 403],
     [AppErrEnum.workflowBuilderVersionExpired, 410],
     [AppErrEnum.workflowBuilderVersionNotFound, 404]
   ] as const)('uses the configured HTTP status for %s', (errorKey, httpStatus) => {
@@ -304,20 +352,128 @@ describe('jsonRes HTTP status mapping', () => {
     );
   });
 
-  it.each([
-    [S3ErrEnum.invalidUploadFileType, 510000],
-    [S3ErrEnum.uploadFileTypeMismatch, 510001],
-    [S3ErrEnum.fileUploadDisabled, 510002],
-    [S3ErrEnum.emptyUploadFile, 510003]
-  ] as const)('returns HTTP 400 for registered upload validation error %s', (errorKey, code) => {
+  it('only sets x-fastgpt-error-retryable header when includeRetryableHeader is explicitly enabled', () => {
+    const modelError = new ModelRequestError(ModelErrEnum.imageDownloadFailed, {
+      category: 'imageDownloadFailed',
+      retryable: false,
+      errorCode: ModelErrEnum.imageDownloadFailed,
+      upstreamStatus: 400
+    });
+
+    // 默认公开路径不得向外透出内部重试标记头
+    const publicRes = createResponse();
+    jsonRes(publicRes, { error: modelError });
+    expect(publicRes.status).toHaveBeenCalledWith(502);
+    expect(publicRes.setHeader).not.toHaveBeenCalledWith(
+      FASTGPT_ERROR_RETRYABLE_HEADER,
+      expect.anything()
+    );
+
+    const permanentRes = createResponse();
+    jsonRes(permanentRes, {
+      error: modelError,
+      includeRetryableHeader: true
+    });
+
+    expect(permanentRes.status).toHaveBeenCalledWith(502);
+    expect(permanentRes.setHeader).toHaveBeenCalledWith(FASTGPT_ERROR_RETRYABLE_HEADER, 'false');
+    expect(permanentRes.json).toHaveBeenCalledWith({
+      code: ERROR_RESPONSE[ModelErrEnum.imageDownloadFailed].code,
+      statusText: ModelErrEnum.imageDownloadFailed,
+      message: ERROR_RESPONSE[ModelErrEnum.imageDownloadFailed].message,
+      data: null,
+      zodError: undefined,
+      errorType: undefined
+    });
+
+    const retryableRes = createResponse();
+    jsonRes(retryableRes, {
+      error: new ModelRequestError(ModelErrEnum.imageDownloadFailed, {
+        category: 'imageDownloadFailed',
+        retryable: true,
+        errorCode: ModelErrEnum.imageDownloadFailed,
+        upstreamStatus: 400
+      }),
+      includeRetryableHeader: true
+    });
+    expect(retryableRes.setHeader).toHaveBeenCalledWith(FASTGPT_ERROR_RETRYABLE_HEADER, 'true');
+
+    const userRes = createResponse();
+    jsonRes(userRes, { error: new UserError(ModelErrEnum.unExist), includeRetryableHeader: true });
+    expect(userRes.setHeader).not.toHaveBeenCalledWith(
+      FASTGPT_ERROR_RETRYABLE_HEADER,
+      expect.anything()
+    );
+  });
+
+  it('logs verifiedAccountMismatch at info level and responds with HTTP 403', () => {
+    logger.info.mockClear();
+    logger.error.mockClear();
     const res = createResponse();
 
-    // 上传代理已经将这些错误分类为 400，JSON 包装不能再覆盖成默认 500。
-    jsonRes(res, { code: 400, error: new Error(errorKey) });
+    jsonRes(res, {
+      code: 500,
+      url: '/api/support/user/account/password/authorization',
+      error: new UserError(UserErrEnum.verifiedAccountMismatch)
+    });
 
-    expect(res.status).toHaveBeenCalledWith(400);
-    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ code, statusText: errorKey }));
+    expect(logger.info).toHaveBeenCalledWith(
+      'API response error',
+      expect.objectContaining({
+        url: '/api/support/user/account/password/authorization',
+        code: 503017,
+        statusText: UserErrEnum.verifiedAccountMismatch
+      })
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 503017,
+        statusText: UserErrEnum.verifiedAccountMismatch
+      })
+    );
   });
+
+  it.each([
+    [S3ErrEnum.invalidUploadFileType, 510000, 400],
+    [S3ErrEnum.uploadFileTypeMismatch, 510001, 400],
+    [S3ErrEnum.fileUploadDisabled, 510002, 400],
+    [S3ErrEnum.emptyUploadFile, 510003, 400],
+    [S3ErrEnum.entityTooLarge, 510004, 413]
+  ] as const)(
+    'returns configured business status and info log for registered upload validation error %s',
+    (errorKey, code, httpStatus) => {
+      logger.info.mockClear();
+      logger.error.mockClear();
+      const res = createResponse();
+
+      jsonRes(res, {
+        code: 500,
+        error: new Error(errorKey),
+        url: '/api/core/chat/file/presignChatFilePostUrl'
+      });
+
+      expect(res.status).toHaveBeenCalledWith(httpStatus);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code,
+          statusText: errorKey,
+          message: ERROR_RESPONSE[errorKey].message
+        })
+      );
+      expect(logger.info).toHaveBeenCalledWith(
+        'API response error',
+        expect.objectContaining({
+          url: '/api/core/chat/file/presignChatFilePostUrl',
+          code,
+          statusText: errorKey,
+          message: ERROR_RESPONSE[errorKey].message
+        })
+      );
+      expect(logger.error).not.toHaveBeenCalled();
+    }
+  );
 
   it('keeps an explicitly configured server status for an S3 business error', () => {
     const entry = ERROR_RESPONSE[S3ErrEnum.uploadFileTypeMismatch];
@@ -329,8 +485,155 @@ describe('jsonRes HTTP status mapping', () => {
       jsonRes(res, { code: 400, error: new Error(S3ErrEnum.uploadFileTypeMismatch) });
       expect(res.status).toHaveBeenCalledWith(503);
     } finally {
-      if (original === undefined) delete entry.httpStatus;
-      else entry.httpStatus = original;
+      entry.httpStatus = original;
+    }
+  });
+
+  it('logs System unexpected error and maps unregistered ServerConfigError to HTTP 500', () => {
+    logger.info.mockClear();
+    logger.error.mockClear();
+
+    const serverError = new ServerConfigError('Invalid outbound proxy URL configuration');
+    const processed = processError({ error: serverError, url: '/api/test', defaultCode: 500 });
+
+    expect(processed).toMatchObject({
+      code: 500,
+      httpStatus: 500,
+      message: 'Invalid outbound proxy URL configuration'
+    });
+    expect(logger.error).toHaveBeenCalledWith(
+      'System unexpected error',
+      expect.objectContaining({
+        url: '/api/test',
+        message: 'Invalid outbound proxy URL configuration',
+        error: serverError
+      })
+    );
+    expect(logger.info).not.toHaveBeenCalled();
+
+    const res = createResponse();
+    jsonRes(res, { code: 500, error: serverError, url: '/api/test' });
+    expect(res.status).toHaveBeenCalledWith(500);
+  });
+
+  it('logs sanitized OTel payloads when ServerConfigError originates from an invalid proxy URL', () => {
+    logger.info.mockClear();
+    logger.error.mockClear();
+
+    let proxyError: unknown;
+    try {
+      parseSupportedOutboundProxyUrl('http://user:proxy-secret@bad host:8080');
+    } catch (error) {
+      proxyError = error;
+    }
+
+    const processed = processError({
+      error: proxyError,
+      url: '/api/core/app/httpTools/getApiSchemaByUrl',
+      defaultCode: 500
+    });
+
+    expect(processed.httpStatus).toBe(500);
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    const [logMessage, logProps] = logger.error.mock.calls[0];
+
+    const emittedRecords: unknown[] = [];
+    const sink = getOpenTelemetrySink({
+      loggerProvider: {
+        getLogger: () => ({
+          emit: (record: unknown) => {
+            emittedRecords.push(record);
+          }
+        })
+      } as any
+    });
+    sink({
+      category: ['http', 'error'],
+      level: 'error',
+      timestamp: Date.now(),
+      message: [logMessage],
+      rawMessage: logMessage,
+      properties: logProps
+    });
+
+    const serialized = JSON.stringify(emittedRecords);
+    expect(serialized).toContain('ERR_INVALID_URL');
+    expect(serialized).not.toContain('proxy-secret');
+    expect(serialized).not.toContain('bad host');
+  });
+
+  it('maps ServerConfigError(ModelErrEnum.unExist) to HTTP 500 while keeping explicit UserError at 404', () => {
+    const serverError = new ServerConfigError(ModelErrEnum.unExist, 'Model is disabled: GPT-5');
+    const explicitError = new UserError(ModelErrEnum.unExist, 'Model is disabled: GPT-5');
+
+    expect(processError({ error: serverError })).toMatchObject({
+      code: 513000,
+      statusText: ModelErrEnum.unExist,
+      message: 'Model is disabled: GPT-5',
+      httpStatus: 500
+    });
+    expect(processError({ error: explicitError })).toMatchObject({
+      code: 513000,
+      statusText: ModelErrEnum.unExist,
+      message: 'Model is disabled: GPT-5',
+      httpStatus: 404
+    });
+
+    const serverRes = createResponse();
+    jsonRes(serverRes, { code: 500, error: serverError });
+    expect(serverRes.status).toHaveBeenCalledWith(500);
+    expect(serverRes.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 513000,
+        statusText: ModelErrEnum.unExist,
+        message: 'Model is disabled: GPT-5'
+      })
+    );
+
+    const explicitRes = createResponse();
+    jsonRes(explicitRes, { code: 500, error: explicitError });
+    expect(explicitRes.status).toHaveBeenCalledWith(404);
+  });
+
+  it('maps UserConfigError(ModelErrEnum.unConfigured) to HTTP 400 while preserving code 513001', () => {
+    const error = new UserConfigError(ModelErrEnum.unConfigured);
+    const processed = processError({ error });
+
+    expect(processed).toMatchObject({
+      code: 513001,
+      statusText: ModelErrEnum.unConfigured,
+      httpStatus: 400
+    });
+
+    const res = createResponse();
+    jsonRes(res, { code: 500, error });
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 513001,
+        statusText: ModelErrEnum.unConfigured
+      })
+    );
+  });
+
+  it('preserves caller-provided 4xx status when a runtime error entry lacks httpStatus', () => {
+    const syntheticKey = 'syntheticMissingHttpStatusTestError';
+    const res = createResponse();
+    (ERROR_RESPONSE as Record<string, any>)[syntheticKey] = {
+      code: 599999,
+      statusText: syntheticKey,
+      message: 'Synthetic validation failure',
+      data: null
+    };
+
+    try {
+      jsonRes(res, { code: 403, error: syntheticKey });
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 599999, statusText: syntheticKey })
+      );
+    } finally {
+      delete (ERROR_RESPONSE as Record<string, any>)[syntheticKey];
     }
   });
 
@@ -340,6 +643,36 @@ describe('jsonRes HTTP status mapping', () => {
     jsonRes(res, { code: 510001, error: new Error('Unexpected storage failure') });
 
     expect(res.status).toHaveBeenCalledWith(500);
+  });
+
+  it('logs IP rate-limit 429 UserError at info level instead of System unexpected error', () => {
+    logger.info.mockClear();
+    logger.error.mockClear();
+
+    const res = createResponse();
+    const message = 'Too many request, request 10 times every 60 seconds';
+    const error = new UserError(ERROR_ENUM.tooManyRequest, message);
+
+    jsonRes(res, { code: 429, error });
+
+    expect(logger.info).toHaveBeenCalledWith('API response error', {
+      url: undefined,
+      code: 429,
+      message,
+      statusText: ERROR_ENUM.tooManyRequest,
+      data: null
+    });
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(429);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 429,
+        statusText: ERROR_ENUM.tooManyRequest,
+        message,
+        data: null,
+        errorType: 'UserError'
+      })
+    );
   });
 
   it.each(['httpStatus', 'statusCode'] as const)(
@@ -389,14 +722,26 @@ describe('getSseErrorResponse logging', () => {
     expect(logger.info).not.toHaveBeenCalled();
   });
 
-  it('keeps specified error responses unchanged for UserError', () => {
-    const error = new UserError(ERROR_ENUM.unAuthorization);
+  it('keeps specified SSE error fields including httpStatus consistent without clearing newer session cookies', () => {
+    const authError = new UserError(ERROR_ENUM.unAuthorization);
+    const authResponse = getSseErrorResponse(authError);
+    const authRes = createMockJsonResponse();
+    jsonRes(authRes, { error: authError });
 
-    const response = getSseErrorResponse(error);
-
-    expect(JSON.parse(response.data)).toEqual(ERROR_RESPONSE[ERROR_ENUM.unAuthorization]);
-    expect(response.shouldClearCookie).toBe(true);
+    expect(JSON.parse(authResponse.data)).toEqual(ERROR_RESPONSE[ERROR_ENUM.unAuthorization]);
+    expect(authRes.setHeader).not.toHaveBeenCalledWith('Set-Cookie', expect.anything());
     expect(logger.error).not.toHaveBeenCalled();
+
+    const initError = new UserError(SandboxErrEnum.agentSandboxInitializing);
+    const initPayload = JSON.parse(getSseErrorResponse(initError).data);
+
+    expect(initPayload).toEqual({
+      code: 511001,
+      statusText: SandboxErrEnum.agentSandboxInitializing,
+      message: ERROR_RESPONSE[SandboxErrEnum.agentSandboxInitializing].message,
+      data: null,
+      httpStatus: 409
+    });
   });
 });
 
@@ -414,22 +759,18 @@ describe('Provider error response messages', () => {
       message: 'Request failed with status code 429',
       response: { status: 429, statusText: 'Too Many Requests', data }
     };
-    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() } as unknown as Parameters<
-      typeof jsonRes
-    >[0];
+    const res = createMockJsonResponse();
     jsonRes(res, { code: 500, error });
     expect(res.status).toHaveBeenCalledWith(500);
     expect(res.json).toHaveBeenCalledWith(
       expect.objectContaining({ code: 500, message: expected, data: null })
     );
-    expect(processError({ error }).shouldClearCookie).toBe(false);
+    expect(res.setHeader).not.toHaveBeenCalledWith('Set-Cookie', expect.anything());
     expect(JSON.parse(getSseErrorResponse(error).data).message).toBe(expected);
   });
 
   it('上游原因仍经过统一脱敏，不返回请求配置', () => {
-    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() } as unknown as Parameters<
-      typeof jsonRes
-    >[0];
+    const res = createMockJsonResponse();
     jsonRes(res, {
       code: 500,
       error: {
@@ -516,5 +857,28 @@ describe('SSE error response profiling', () => {
 
     expect(res.write).toHaveBeenCalled();
     expect(profilingMocks.markProfileError).toHaveBeenCalledWith(error);
+  });
+
+  it('sets SSE headers before writing when headers have not been sent and skips them once sent', () => {
+    const { res: unsent } = createNextHttpContext();
+    const unsentSetHeader = vi.spyOn(unsent, 'setHeader');
+    const unsentWrite = vi.spyOn(unsent, 'write').mockReturnValue(true);
+
+    sseErrRes(unsent, 'session_access_expired');
+    expect(unsentSetHeader).toHaveBeenCalledWith('Content-Type', 'text/event-stream;charset=utf-8');
+    expect(unsentSetHeader).toHaveBeenCalledWith('Cache-Control', 'no-cache, no-transform');
+    expect(unsent.getHeader('Content-Type')).toBe('text/event-stream;charset=utf-8');
+    expect(unsent.getHeader('Cache-Control')).toBe('no-cache, no-transform');
+    expect(unsentWrite).toHaveBeenCalledWith(expect.stringContaining('session_access_expired'));
+
+    const { res: sent } = createNextHttpContext();
+    sent.flushHeaders();
+    expect(sent.headersSent).toBe(true);
+    const sentSetHeader = vi.spyOn(sent, 'setHeader');
+    const sentWrite = vi.spyOn(sent, 'write').mockReturnValue(true);
+
+    sseErrRes(sent, 'session_access_expired');
+    expect(sentSetHeader).not.toHaveBeenCalled();
+    expect(sentWrite).toHaveBeenCalledWith(expect.stringContaining('session_access_expired'));
   });
 });

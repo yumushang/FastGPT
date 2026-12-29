@@ -1,12 +1,9 @@
-import { ChatIdSchema } from '../../../core/chat/schema';
+import { ChatGenerateStatusReadSchema, ChatIdSchema } from '../../../core/chat/schema';
 import { ObjectIdSchema } from '../../../common/type/mongo';
 import z from 'zod';
+import { strictEnum } from '../../../common/zod/enum';
 import { OpenObjectOpenApiMeta } from '../../../common/zod/openapi';
-import {
-  ChatGenerateStatusSchema,
-  createOutLinkChatTargetQuerySchema,
-  transformChatAuthTargetInput
-} from '../chat/api';
+import { createOutLinkChatTargetQuerySchema, transformChatAuthTargetInput } from '../chat/api';
 import { OutLinkChatAuthQuerySchema } from '../../../support/permission/chat';
 
 /* ============================================================================
@@ -65,9 +62,14 @@ export const LLMRequestRecordSchema = z.object({
   response: z.record(z.string(), z.any()).meta({
     description: 'LLM 响应内容'
   }),
-  createdAt: z.coerce.date().meta({
+  createdAt: z.coerce.date().optional().meta({
+    deprecated: true,
     example: '2024-01-01T00:00:00.000Z',
-    description: '创建时间'
+    description: '已弃用：旧版创建时间字段，仅存量历史记录可能包含'
+  }),
+  expiredTime: z.coerce.date().optional().meta({
+    example: '2024-01-01T06:00:00.000Z',
+    description: '过期时间'
   })
 });
 
@@ -78,7 +80,9 @@ export type LLMRequestRecordSchemaType = z.infer<typeof LLMRequestRecordSchema>;
  * ============================================================================ */
 
 export const ChatMessageSchema = z.object({
-  role: z.enum(['user', 'assistant', 'system', 'tool', 'function']).meta({
+  role: strictEnum(['user', 'assistant', 'system', 'tool', 'function'] as const, {
+    reason: 'OpenAI 风格对话消息角色为协议入参强校验边界，拒绝非法角色进入模型调用链'
+  }).meta({
     example: 'user',
     description: '消息角色'
   }),
@@ -132,7 +136,7 @@ export const StreamResumeCompletedRecordsSchema = z.object({
 });
 
 export const StreamNoNeedToBeResumeSchema = z.object({
-  chatGenerateStatus: ChatGenerateStatusSchema.meta({
+  chatGenerateStatus: ChatGenerateStatusReadSchema.meta({
     example: 1
   }),
   hasBeenRead: z.boolean().meta({

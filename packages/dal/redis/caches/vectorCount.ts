@@ -1,6 +1,7 @@
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { asRedisLogicalKey, redisCacheAdapter, type RedisCacheAdapter } from '../adapter';
+import { runWithTimeout } from '../runtime/timeout';
 import type { RedisCacheLogger } from '../types';
-import { withTimeout } from '@fastgpt/global/common/system/utils';
 
 const VECTOR_COUNT_CACHE_TTL_MS = 30 * 60 * 1000;
 const VECTOR_COUNT_CACHE_OPERATION_TIMEOUT_MS = 3000;
@@ -23,10 +24,11 @@ export class VectorCountCache {
 
   /** 保留历史团队 key；知识库 key 同时隔离团队，避免错误团队的零值污染其他团队的查询。 */
   private getKey({ teamId, datasetId }: VectorCountScope) {
+    const normalizedTeamId = normalizeEntityId(String(teamId));
     return asRedisLogicalKey(
       datasetId === undefined
-        ? `cache:team_vector_count:${teamId}`
-        : `cache:dataset_vector_count:${teamId}:${datasetId}`
+        ? `cache:team_vector_count:${normalizedTeamId}`
+        : `cache:dataset_vector_count:${normalizedTeamId}:${normalizeEntityId(String(datasetId))}`
     );
   }
 
@@ -43,11 +45,11 @@ export class VectorCountCache {
     const target = scope.datasetId === undefined ? 'team' : 'dataset';
     const name = `${operation} ${target} vector count cache`;
     try {
-      return await withTimeout(
-        action(),
-        VECTOR_COUNT_CACHE_OPERATION_TIMEOUT_MS,
-        `${name} timed out after ${VECTOR_COUNT_CACHE_OPERATION_TIMEOUT_MS}ms`
-      );
+      return await runWithTimeout({
+        operation: action(),
+        timeoutMs: VECTOR_COUNT_CACHE_OPERATION_TIMEOUT_MS,
+        timeoutMessage: `${name} timed out after ${VECTOR_COUNT_CACHE_OPERATION_TIMEOUT_MS}ms`
+      });
     } catch (error) {
       this.logger.warn(`Failed to ${operation.toLowerCase()} ${target} vector count cache`, {
         ...scope,

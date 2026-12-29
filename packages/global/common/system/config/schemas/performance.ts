@@ -19,11 +19,34 @@ const ParsePerformanceConfigSchema = z.strictObject({
   maxHtmlTransformChars: nonNegativeInteger(1_000_000)
 });
 
-const DatasetPerformanceConfigSchema = z.strictObject({
-  parseMaxProcess: positiveInteger(10),
-  vectorMaxProcess: positiveInteger(10),
-  qaMaxProcess: positiveInteger(10),
-  vlmMaxProcess: positiveInteger(10)
+export const DATASET_TRAINING_CONCURRENCY_MAX = 100;
+
+const DatasetTrainingConcurrencySchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(DATASET_TRAINING_CONCURRENCY_MAX);
+
+const DatasetPerformanceConfigSchema = z.object({
+  documentMaxProcess: DatasetTrainingConcurrencySchema.default(10),
+  documentChunkMaxProcess: DatasetTrainingConcurrencySchema.default(2),
+  // 保留已弃用字段标记，供历史配置读取与管理 DTO 映射。
+  parseMaxProcess: positiveInteger(10).meta({
+    deprecated: true,
+    description: '旧训练队列并发，文档队列使用 documentMaxProcess'
+  }),
+  vectorMaxProcess: positiveInteger(10).meta({
+    deprecated: true,
+    description: '旧训练队列并发，文档队列使用 documentMaxProcess'
+  }),
+  qaMaxProcess: positiveInteger(10).meta({
+    deprecated: true,
+    description: '旧训练队列并发，文档队列使用 documentMaxProcess'
+  }),
+  vlmMaxProcess: positiveInteger(10).meta({
+    deprecated: true,
+    description: '旧训练队列并发，文档队列使用 documentMaxProcess'
+  })
 });
 
 const ChatPerformanceConfigSchema = z.strictObject({
@@ -31,8 +54,24 @@ const ChatPerformanceConfigSchema = z.strictObject({
   maxQpm: nonNegativeInteger(5000)
 });
 
-const TrackingPerformanceConfigSchema = z.strictObject({
-  retentionHours: positiveInteger(6)
+export const LLM_TRACE_RETENTION_MIN_HOURS = 1;
+export const LLM_TRACE_RETENTION_MAX_HOURS = 1000;
+export const LLM_TRACE_RETENTION_DEFAULT_HOURS = 6;
+
+/** 将历史越界保留时长（如旧版 0 或 >1000）就近收口到合法区间 [1, 1000]。 */
+export const clampLlmTraceRetentionHours = (hours: number): number =>
+  Math.min(
+    LLM_TRACE_RETENTION_MAX_HOURS,
+    Math.max(LLM_TRACE_RETENTION_MIN_HOURS, Math.trunc(hours))
+  );
+
+const TrackingPerformanceConfigSchema = z.object({
+  retentionHours: z
+    .number()
+    .int()
+    .min(LLM_TRACE_RETENTION_MIN_HOURS)
+    .max(LLM_TRACE_RETENTION_MAX_HOURS)
+    .default(LLM_TRACE_RETENTION_DEFAULT_HOURS)
 });
 
 export const PerformanceConfigBaseSchema = z.strictObject({

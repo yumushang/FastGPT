@@ -1,7 +1,5 @@
 /** @deprecated 使用 /api/core/dataset/listV2，旧接口仅保留兼容。 */
 import { NextAPI } from '@/service/middleware/entry';
-import { parseParentIdInMongo } from '@fastgpt/global/common/parentFolder/utils';
-import { replaceRegChars } from '@fastgpt/global/common/string/tools';
 import {
   PerResourceTypeEnum,
   ReadPermissionVal
@@ -11,7 +9,6 @@ import type { ApiRequestProps } from '@fastgpt/next/type';
 import { getTeamModelHandle } from '@fastgpt/service/core/ai/model/catalog/service';
 import { desensitizeModel } from '@fastgpt/service/core/ai/model/transform';
 import { getDatasetModelReference } from '@fastgpt/service/core/dataset/model';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
 import { authDataset } from '@fastgpt/service/support/permission/dataset/auth';
 import { getGroupsByTmbId } from '@fastgpt/service/support/permission/memberGroup/controllers';
 import { getOrgIdSetWithParentByTmbId } from '@fastgpt/service/support/permission/org/controllers';
@@ -25,9 +22,16 @@ import {
   type GetDatasetListResponse
 } from '@fastgpt/global/openapi/core/dataset/api';
 import { isPrivateResourceByCollaborators, sumPer } from '@fastgpt/global/support/permission/utils';
-import { Types } from '@fastgpt/service/common/mongo';
+import { getEntityIdTimestamp } from '@fastgpt/global/common/string/entityId';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
-import { getResourcePermissionsByTeam } from '@fastgpt/service/support/permission/resourcePermissionService';
+import {
+  isDisableSuperAdmin,
+  isSuperAdminBypassDisabled
+} from '@fastgpt/service/support/permission/dataset/disableSuperAdmin';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import type { DatasetAccessScope, DatasetListSort } from '@fastgpt/dal/db/repos/dataset/repo.type';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 
 async function handler(req: ApiRequestProps): Promise<GetDatasetListResponse> {
   const { parentId, type, searchKey, sort, tmbIds } = parseApiInput({
@@ -54,8 +58,14 @@ async function handler(req: ApiRequestProps): Promise<GetDatasetListResponse> {
     return GetDatasetListResponseSchema.parse([]);
   }
 
+  // 部署开关只收紧 API 文件库：普通知识库仍按团队 owner 旁路，API 文件库改走 ACL 可读范围。
+  const teamOwnerFullAccess = teamPer.isOwner && !isSuperAdminBypassDisabled();
+
   const [roleList, myGroupMap, myOrgSet] = await Promise.all([
-    getResourcePermissionsByTeam({ resourceType: PerResourceTypeEnum.dataset, teamId }),
+    injectRepo(ResourcePermissionRepoToken).findByTeam({
+      resourceType: PerResourceTypeEnum.dataset,
+      teamId: String(teamId)
+    }),
     getGroupsByTmbId({ tmbId, teamId }).then((item) => {
       const map = new Map<string, 1>();
       item.forEach((item) => {
@@ -79,39 +89,34 @@ async function handler(req: ApiRequestProps): Promise<GetDatasetListResponse> {
       myOrgSet.has(String(item.orgId))
   );
 
-  const findDatasetQuery = (() => {
-    const idList = { _id: { $in: myRoles.map((item) => item.resourceId) } };
-    const datasetPerQuery = teamPer.isOwner ? {} : idList;
-    const searchMatch = searchKey
+  const myRoleDatasetIds = myRoles.map((item) => String(item.resourceId));
+  const access: DatasetAccessScope = teamOwnerFullAccess
+    ? { kind: 'all' }
+    : teamPer.isOwner
       ? {
-          $or: [
-            { name: { $regex: new RegExp(`${replaceRegChars(searchKey)}`, 'i') } },
-            { intro: { $regex: new RegExp(`${replaceRegChars(searchKey)}`, 'i') } }
-          ]
+          kind: 'teamOwnerWithoutApiDataset',
+          ownerTmbId: String(tmbId),
+          datasetIds: myRoleDatasetIds
         }
-      : {};
-    const typeMatch = type ? (Array.isArray(type) ? { type: { $in: type } } : { type }) : {};
-    const creatorMatch = tmbIds ? { tmbId: { $in: tmbIds } } : {};
-    const baseQuery = {
-      ...datasetPerQuery,
-      teamId,
-      deleteTime: null,
-      ...typeMatch,
-      ...creatorMatch
-    };
-    if (searchKey) return { $and: [baseQuery, searchMatch] };
-    return {
-      ...baseQuery,
-      ...parseParentIdInMongo(parentId)
-    };
-  })();
-
-  const datasetSort = ((): Record<string, 1 | -1> => {
-    if (sort === AppListSortEnum.createTimeAsc) return { _id: 1 };
-    if (sort === AppListSortEnum.createTimeDesc) return { _id: -1 };
-    return { updateTime: -1, _id: -1 };
-  })();
-  const myDatasets = await MongoDataset.find(findDatasetQuery).sort(datasetSort).lean();
+      : { kind: 'ids', datasetIds: myRoleDatasetIds };
+  const datasetSort: DatasetListSort =
+    sort === AppListSortEnum.createTimeAsc
+      ? 'createTimeAsc'
+      : sort === AppListSortEnum.createTimeDesc
+        ? 'createTimeDesc'
+        : 'updateTimeDesc';
+  const myDatasets = await injectRepo(DatasetRepoToken).listActiveForList({
+    teamId: String(teamId),
+    access,
+    parentScope:
+      searchKey || parentId === undefined
+        ? { kind: 'any' }
+        : { kind: 'exact', parentId: parentId ? String(parentId) : null },
+    ...(type ? { types: Array.isArray(type) ? type : [type] } : {}),
+    ...(tmbIds ? { creatorTmbIds: tmbIds.map(String) } : {}),
+    ...(searchKey ? { searchKey } : {}),
+    sort: datasetSort
+  });
   const modelHandle = await getTeamModelHandle({ teamId });
   const formatDatasets = myDatasets
     .map((dataset) => {
@@ -133,7 +138,9 @@ async function handler(req: ApiRequestProps): Promise<GetDatasetListResponse> {
           );
           return new DatasetPermission({
             role: tmbRole ?? groupAndOrgRole,
-            isOwner: String(dataset.tmbId) === String(tmbId) || teamPer.isOwner
+            isOwner:
+              String(dataset.tmbId) === String(tmbId) ||
+              (teamPer.isOwner && !isDisableSuperAdmin(dataset.apiDatasetServer))
           });
         };
         const resourceClbs = roleListMap.get(String(dataset._id)) ?? [];
@@ -151,7 +158,7 @@ async function handler(req: ApiRequestProps): Promise<GetDatasetListResponse> {
         vectorModel: vectorModel ? desensitizeModel(vectorModel) : undefined,
         inheritPermission: dataset.inheritPermission,
         tmbId: dataset.tmbId,
-        createTime: dataset.createTime ?? new Types.ObjectId(String(dataset._id)).getTimestamp(),
+        createTime: dataset.createTime ?? getEntityIdTimestamp(String(dataset._id)),
         updateTime: dataset.updateTime,
         permission: Per,
         private: privateDataset

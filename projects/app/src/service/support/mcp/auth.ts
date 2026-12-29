@@ -1,14 +1,33 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
 import { ERROR_ENUM } from '@fastgpt/global/common/error/errorCode';
+import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
 import {
   McpAuthProxySchema,
   type McpAuthProxyType
 } from '@fastgpt/global/openapi/support/mcpServer/api';
 import { McpAuthProxyHeader, type McpKeyType } from '@fastgpt/global/support/mcp/type';
-import { notLeaveStatus } from '@fastgpt/global/support/user/team/constant';
-import { MongoUser } from '@fastgpt/service/support/user/schema';
-import { MongoTeamMember } from '@fastgpt/service/support/user/team/teamMemberSchema';
+import { ApiRequestInputParseError } from '@fastgpt/service/common/zod/requestParseError';
+import { getTmbInfoByTmbId } from '@fastgpt/service/support/user/team/controller';
 
 type HeaderValue = string | string[] | undefined;
+
+/** 在已通过应用管理鉴权的前提下，校验开启 Outlink 身份代理的权限。 */
+export const assertCanEnableOutLinkMcpAuthProxy = async ({
+  tmbId,
+  teamId,
+  isAppOwner
+}: {
+  tmbId: string;
+  teamId: string;
+  isAppOwner: boolean;
+}): Promise<void> => {
+  if (isAppOwner) return;
+
+  const member = await getTmbInfoByTmbId({ tmbId });
+  if (member.teamId !== teamId || !member.permission.isOwner) throw AppErrEnum.unAuthApp;
+};
 
 /** 从 MCP transport 请求头中解析可选的身份代理参数。 */
 export const getMcpAuthProxyFromHeaders = (
@@ -23,7 +42,11 @@ export const getMcpAuthProxyFromHeaders = (
   const tmbId = getHeader(McpAuthProxyHeader.tmbId);
   if (!username && !tmbId) return undefined;
 
-  return McpAuthProxySchema.parse({ username, tmbId });
+  const parsed = McpAuthProxySchema.safeParse({ username, tmbId });
+  if (!parsed.success) {
+    throw new ApiRequestInputParseError(parsed.error, { inputSource: 'header' });
+  }
+  return parsed.data;
 };
 
 /**
@@ -47,49 +70,40 @@ export const resolveMcpEffectiveTmbId = async ({
     return Promise.reject(ERROR_ENUM.unAuthorization);
   }
 
+  const teamMemberRepo = injectRepo(TeamMemberRepoToken);
   const username = authProxy.username?.trim();
-  const [memberByTmbId, memberByUsername] = await Promise.all([
+  const [memberIdByTmbId, memberIdByUsername] = await Promise.all([
     authProxy.tmbId
-      ? MongoTeamMember.findOne({
-          _id: authProxy.tmbId,
-          teamId: mcp.teamId,
-          status: notLeaveStatus
+      ? teamMemberRepo.findActiveIdByIdAndTeam({
+          id: String(authProxy.tmbId),
+          teamId: String(mcp.teamId)
         })
-          .select('_id')
-          .lean()
       : null,
     username
       ? (async () => {
-          const user = await MongoUser.findOne({ username }).select('_id').lean();
-          if (!user) return null;
+          const userId = await injectRepo(UserRepoToken).findIdByUsername({ username });
+          if (!userId) return null;
 
-          return MongoTeamMember.findOne({
-            teamId: mcp.teamId,
-            userId: user._id,
-            status: notLeaveStatus
-          })
-            .select('_id')
-            .lean();
+          return teamMemberRepo.findActiveIdByTeamAndUser({
+            teamId: String(mcp.teamId),
+            userId
+          });
         })()
       : null
   ]);
 
-  if ((authProxy.tmbId && !memberByTmbId) || (username && !memberByUsername)) {
+  if ((authProxy.tmbId && !memberIdByTmbId) || (username && !memberIdByUsername)) {
     return Promise.reject(ERROR_ENUM.unAuthorization);
   }
 
-  if (
-    memberByTmbId &&
-    memberByUsername &&
-    String(memberByTmbId._id) !== String(memberByUsername._id)
-  ) {
+  if (memberIdByTmbId && memberIdByUsername && memberIdByTmbId !== memberIdByUsername) {
     return Promise.reject(ERROR_ENUM.unAuthorization);
   }
 
-  const member = memberByTmbId || memberByUsername;
-  if (!member) {
+  const resolvedTmbId = memberIdByTmbId || memberIdByUsername;
+  if (!resolvedTmbId) {
     return Promise.reject(ERROR_ENUM.unAuthorization);
   }
 
-  return String(member._id);
+  return resolvedTmbId;
 };

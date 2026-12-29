@@ -18,7 +18,19 @@ import AdminFormItem from '@/pageComponents/admin/settings/AdminFormItem';
 import AdminNumberInput from '@/pageComponents/admin/settings/AdminNumberInput';
 import type { SettingTOCItem } from '@/pageComponents/admin/settings/AdminSettingTOC';
 import type { SystemInstanceConfigDomainMap } from '@fastgpt/global/common/system/config/schema';
-import { ResourceConfigSchema } from '@fastgpt/global/common/system/config/schemas/resource';
+import {
+  ResourceConfigSchema,
+  TEAM_MODEL_MAX_CHANNELS_DEFAULT,
+  TEAM_MODEL_MAX_CHANNELS_LIMIT,
+  TEAM_MODEL_MAX_MODELS_DEFAULT,
+  TEAM_MODEL_MAX_MODELS_LIMIT
+} from '@fastgpt/global/common/system/config/schemas/resource';
+import {
+  DATASET_TRAINING_CONCURRENCY_MAX,
+  LLM_TRACE_RETENTION_DEFAULT_HOURS,
+  LLM_TRACE_RETENTION_MAX_HOURS,
+  LLM_TRACE_RETENTION_MIN_HOURS
+} from '@fastgpt/global/common/system/config/schemas/performance';
 
 type LimitsConfigForm = SystemInstanceConfigDomainMap['resource'] &
   SystemInstanceConfigDomainMap['performance'] & {
@@ -70,8 +82,11 @@ const LimitsSettingComponent = () => {
   const showExportCooldown = isFieldVisible('resource.exportDatasetLimitMinutes');
   const showWebsiteSyncCooldown = isFieldVisible('resource.websiteSyncLimitMinuted');
   const showEvaluationConcurrency = isFieldVisible('performance.task.evalConcurrency');
+  const showTeamModelMaxModels = isFieldVisible('resource.teamModel.maxModelsPerMember');
+  const showTeamModelMaxChannels = isFieldVisible('resource.teamModel.maxChannelsPerMember');
   const showExportSync = showExportCooldown || showWebsiteSyncCooldown;
   const showTask = showEvaluationMaxRows || showEvaluationConcurrency;
+  const showTeamModelLimits = showTeamModelMaxModels || showTeamModelMaxChannels;
   const tocItems: SettingTOCItem[] = useMemo(
     () => [
       { id: 'requestAndText', label: t('admin:request_text_limits') },
@@ -86,9 +101,10 @@ const LimitsSettingComponent = () => {
       { id: 'dataset', label: t('admin:dataset_processing_concurrency') },
       { id: 'vectorIndex', label: t('admin:vector_index_parameters') },
       { id: 'chatAndTracking', label: t('admin:chat_rate_limiting_tracking') },
-      ...(showTask ? [{ id: 'task', label: t('admin:task_concurrency') }] : [])
+      ...(showTask ? [{ id: 'task', label: t('admin:task_concurrency') }] : []),
+      ...(showTeamModelLimits ? [{ id: 'teamModel', label: t('admin:team_model_limits') }] : [])
     ],
-    [t, showExportSync, showTask]
+    [t, showExportSync, showTask, showTeamModelLimits]
   );
   const resource = useDomainConfig('resource');
   const performance = useDomainConfig('performance');
@@ -103,7 +119,7 @@ const LimitsSettingComponent = () => {
     storage.isLoading ||
     vector.isLoading;
 
-  const { control, handleSubmit, reset } = useForm<LimitsConfigForm>({
+  const form = useForm<LimitsConfigForm>({
     defaultValues: {
       ...resource.effectiveConfig,
       ...performance.effectiveConfig,
@@ -113,6 +129,7 @@ const LimitsSettingComponent = () => {
       vectorRecallConcurrency: 0
     }
   });
+  const { control, handleSubmit, reset } = form;
 
   useEffect(() => {
     if (isLoading) return;
@@ -136,6 +153,22 @@ const LimitsSettingComponent = () => {
 
   const { runAsync: onSave, loading: isSaving } = useAdminConfigSaveRequest(
     async (formData: LimitsConfigForm) => {
+      // 服务端会记录显式恢复默认值的操作，未修改的生效叶子不能回写。
+      const teamModelOverrides = {
+        ...(showTeamModelMaxModels &&
+        formData.teamModel?.maxModelsPerMember !== undefined &&
+        formData.teamModel.maxModelsPerMember !==
+          resource.effectiveConfig.teamModel?.maxModelsPerMember
+          ? { maxModelsPerMember: formData.teamModel.maxModelsPerMember }
+          : {}),
+        ...(showTeamModelMaxChannels &&
+        formData.teamModel?.maxChannelsPerMember !== undefined &&
+        formData.teamModel.maxChannelsPerMember !==
+          resource.effectiveConfig.teamModel?.maxChannelsPerMember
+          ? { maxChannelsPerMember: formData.teamModel.maxChannelsPerMember }
+          : {})
+      };
+
       // 跨域原子提交：resource、performance、auth、storage、vector 五个域合并为单个事务请求
       await updateDomainConfigApi({
         items: [
@@ -143,6 +176,10 @@ const LimitsSettingComponent = () => {
             domain: 'resource',
             expectedRevision: resource.revision,
             overrides: {
+              // 服务端会记录显式恢复默认值的操作，未修改的生效值不能回写。
+              ...(formData.outLinkMaxCount !== resource.effectiveConfig.outLinkMaxCount
+                ? { outLinkMaxCount: formData.outLinkMaxCount }
+                : {}),
               serviceRequestMaxContentLength: Number(formData.serviceRequestMaxContentLength) || 10,
               serviceAxiosMaxContentLength: formData.serviceAxiosMaxContentLength,
               systemMaxStringLengthM: Number(formData.systemMaxStringLengthM) || 100,
@@ -152,6 +189,9 @@ const LimitsSettingComponent = () => {
               uploadFileMaxSize: Number(formData.uploadFileMaxSize) || 1000,
               uploadFileMaxAmount: Number(formData.uploadFileMaxAmount) || 1000,
               ...(showEvaluationMaxRows ? { evaluationMaxRows: formData.evaluationMaxRows } : {}),
+              ...(Object.keys(teamModelOverrides).length > 0
+                ? { teamModel: teamModelOverrides }
+                : {}),
               // 清空的输入由 Schema 补齐默认值，避免页面另维护一套归档限制。
               datasetArchive: ResourceConfigSchema.shape.datasetArchive.parse(
                 formData.datasetArchive
@@ -170,7 +210,10 @@ const LimitsSettingComponent = () => {
             overrides: {
               workflow: formData.workflow,
               parse: formData.parse,
-              dataset: formData.dataset,
+              dataset: {
+                documentMaxProcess: formData.dataset.documentMaxProcess,
+                documentChunkMaxProcess: formData.dataset.documentChunkMaxProcess
+              },
               chat: formData.chat,
               tracking: formData.tracking,
               ...(showEvaluationConcurrency ? { task: formData.task } : {})
@@ -227,6 +270,7 @@ const LimitsSettingComponent = () => {
 
   return (
     <AdminSettingPage
+      form={form}
       headerTitle={t('admin:page_title_limits')}
       tocItems={tocItems}
       isLoading={isLoading}
@@ -235,7 +279,7 @@ const LimitsSettingComponent = () => {
     >
       {/* 1. 请求与文本限制 */}
       <AdminSettingSection id="requestAndText" title={t('admin:request_text_limits')}>
-        <SimpleGrid columns={[1, 2]} spacing={5}>
+        <SimpleGrid columns={[1, 2, 3]} spacing={5}>
           <AdminFormItem
             label={t('admin:service_http_response_max_size_mib')}
             tooltip={t('admin:service_http_response_max_size_tip')}
@@ -276,6 +320,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={500}
@@ -302,6 +347,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={100}
@@ -328,11 +374,42 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={10000}
                   value={field.value ?? 100}
                   onChange={(_, val) => field.onChange(val || 100)}
+                >
+                  <NumberInputField />
+                  <NumberInputStepper>
+                    <NumberIncrementStepper />
+                    <NumberDecrementStepper />
+                  </NumberInputStepper>
+                </NumberInput>
+              )}
+            />
+          </AdminFormItem>
+
+          <AdminFormItem
+            label={t('admin:outlink_max_count')}
+            tooltip={t('admin:outlink_max_count_tip')}
+            isRequired
+          >
+            <Controller
+              name="outLinkMaxCount"
+              control={control}
+              rules={{ required: true, min: 1, validate: Number.isInteger }}
+              render={({ field, fieldState }) => (
+                <NumberInput
+                  {...numberInputProps}
+                  min={1}
+                  clampValueOnBlur={false}
+                  isInvalid={Boolean(fieldState.error)}
+                  value={field.value ?? ''}
+                  onChange={(text, value) =>
+                    field.onChange(text.trim() === '' || Number.isNaN(value) ? undefined : value)
+                  }
                 >
                   <NumberInputField />
                   <NumberInputStepper>
@@ -359,6 +436,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={2}
                   max={20}
@@ -385,6 +463,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={0}
                   max={10000}
@@ -414,6 +493,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={0}
                   max={10000}
@@ -447,6 +527,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={10000}
@@ -473,6 +554,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={5000}
@@ -499,6 +581,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <AdminNumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   maxW={'400px'}
                   min={0.01}
                   max={3650}
@@ -526,6 +609,7 @@ const LimitsSettingComponent = () => {
                 control={control}
                 render={({ field }) => (
                   <NumberInput
+                    isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                     {...numberInputProps}
                     min={1}
                     precision={0}
@@ -568,6 +652,7 @@ const LimitsSettingComponent = () => {
                   control={control}
                   render={({ field }) => (
                     <NumberInput
+                      isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                       {...numberInputProps}
                       min={0}
                       max={10000}
@@ -596,6 +681,7 @@ const LimitsSettingComponent = () => {
                   control={control}
                   render={({ field }) => (
                     <NumberInput
+                      isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                       {...numberInputProps}
                       min={0}
                       max={10000}
@@ -629,6 +715,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={0}
                   max={5000}
@@ -658,6 +745,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={0}
                   max={1000}
@@ -686,6 +774,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={100}
@@ -717,6 +806,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={60}
                   max={6000}
@@ -743,6 +833,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={1048576}
@@ -769,6 +860,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={16384}
@@ -795,6 +887,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={10000000}
@@ -821,6 +914,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
                   max={5000000}
@@ -847,6 +941,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={0}
                   max={10000000}
@@ -875,18 +970,19 @@ const LimitsSettingComponent = () => {
       >
         <SimpleGrid columns={[1, 3]} spacing={5}>
           <AdminFormItem
-            label={t('admin:document_parsing_concurrency_2')}
-            tooltip={t('admin:max_parallel_file_parsing_processes_in_the_dataset_queue')}
+            label={t('admin:document_training_concurrency')}
+            tooltip={t('admin:max_concurrent_dataset_training_documents')}
             isRequired
           >
             <Controller
-              name="dataset.parseMaxProcess"
+              name="dataset.documentMaxProcess"
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={1}
-                  max={100}
+                  max={DATASET_TRAINING_CONCURRENCY_MAX}
                   value={field.value ?? 10}
                   onChange={(_, val) => field.onChange(val || 10)}
                 >
@@ -901,79 +997,23 @@ const LimitsSettingComponent = () => {
           </AdminFormItem>
 
           <AdminFormItem
-            label={t('admin:vectorization_concurrency')}
-            tooltip={t('admin:max_concurrent_embedding_tasks_for_dataset_vectorization')}
+            label={t('admin:document_chunk_training_concurrency')}
+            tooltip={t('admin:max_concurrent_training_chunks_per_document')}
             isRequired
           >
             <Controller
-              name="dataset.vectorMaxProcess"
+              name="dataset.documentChunkMaxProcess"
               control={control}
               render={({ field }) => (
-                <NumberInput
+                <AdminNumberInput
                   {...numberInputProps}
                   min={1}
-                  max={100}
-                  value={field.value ?? 10}
-                  onChange={(_, val) => field.onChange(val || 10)}
-                >
-                  <NumberInputField />
-                  <NumberInputStepper>
-                    <NumberIncrementStepper />
-                    <NumberDecrementStepper />
-                  </NumberInputStepper>
-                </NumberInput>
-              )}
-            />
-          </AdminFormItem>
-
-          <AdminFormItem
-            label={t('admin:qa_auto_generation_concurrency')}
-            tooltip={t('admin:concurrency_for_auto_qa_pair_splitting_and_generation')}
-            isRequired
-          >
-            <Controller
-              name="dataset.qaMaxProcess"
-              control={control}
-              render={({ field }) => (
-                <NumberInput
-                  {...numberInputProps}
-                  min={1}
-                  max={100}
-                  value={field.value ?? 10}
-                  onChange={(_, val) => field.onChange(val || 10)}
-                >
-                  <NumberInputField />
-                  <NumberInputStepper>
-                    <NumberIncrementStepper />
-                    <NumberDecrementStepper />
-                  </NumberInputStepper>
-                </NumberInput>
-              )}
-            />
-          </AdminFormItem>
-
-          <AdminFormItem
-            label={t('admin:multimodal_understanding_concurrency')}
-            tooltip={t('admin:max_concurrency_for_vlm_image_understanding_and_description')}
-            isRequired
-          >
-            <Controller
-              name="dataset.vlmMaxProcess"
-              control={control}
-              render={({ field }) => (
-                <NumberInput
-                  {...numberInputProps}
-                  min={1}
-                  max={100}
-                  value={field.value ?? 10}
-                  onChange={(_, val) => field.onChange(val || 10)}
-                >
-                  <NumberInputField />
-                  <NumberInputStepper>
-                    <NumberIncrementStepper />
-                    <NumberDecrementStepper />
-                  </NumberInputStepper>
-                </NumberInput>
+                  max={DATASET_TRAINING_CONCURRENCY_MAX}
+                  value={field.value}
+                  fallbackValue={2}
+                  onChange={field.onChange}
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
+                />
               )}
             />
           </AdminFormItem>
@@ -993,6 +1033,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={100}
                   max={1000}
@@ -1020,6 +1061,7 @@ const LimitsSettingComponent = () => {
                 control={control}
                 render={({ field }) => (
                   <NumberInput
+                    isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                     {...numberInputProps}
                     min={0}
                     max={1000}
@@ -1059,6 +1101,7 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
                   min={0}
                   max={50000}
@@ -1088,11 +1131,12 @@ const LimitsSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <NumberInput
+                  isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                   {...numberInputProps}
-                  min={1}
-                  max={720}
-                  value={field.value ?? 6}
-                  onChange={(_, val) => field.onChange(val || 6)}
+                  min={LLM_TRACE_RETENTION_MIN_HOURS}
+                  max={LLM_TRACE_RETENTION_MAX_HOURS}
+                  value={field.value ?? LLM_TRACE_RETENTION_DEFAULT_HOURS}
+                  onChange={(_, val) => field.onChange(val || LLM_TRACE_RETENTION_DEFAULT_HOURS)}
                 >
                   <NumberInputField />
                   <NumberInputStepper>
@@ -1152,6 +1196,7 @@ const LimitsSettingComponent = () => {
                   control={control}
                   render={({ field }) => (
                     <NumberInput
+                      isInvalid={Boolean(form.getFieldState(field.name, form.formState).error)}
                       {...numberInputProps}
                       min={1}
                       max={50}
@@ -1166,6 +1211,73 @@ const LimitsSettingComponent = () => {
                         <NumberDecrementStepper />
                       </NumberInputStepper>
                     </NumberInput>
+                  )}
+                />
+              </AdminFormItem>
+            )}
+          </SimpleGrid>
+        </AdminSettingSection>
+      )}
+      {/* 11. 团队模型限制 */}
+      {showTeamModelLimits && (
+        <AdminSettingSection id="teamModel" title={t('admin:team_model_limits')} showDivider>
+          <SimpleGrid columns={[1, 2]} spacing={5}>
+            {showTeamModelMaxModels && (
+              <AdminFormItem
+                label={t('admin:team_model_max_models_per_member')}
+                tooltip={t('admin:team_model_max_models_per_member_tooltip')}
+                isRequired
+              >
+                <Controller
+                  name="teamModel.maxModelsPerMember"
+                  control={control}
+                  rules={{
+                    validate: (value) =>
+                      Number.isSafeInteger(value) &&
+                      value >= 1 &&
+                      value <= TEAM_MODEL_MAX_MODELS_LIMIT
+                  }}
+                  render={({ field, fieldState }) => (
+                    <AdminNumberInput
+                      {...numberInputProps}
+                      min={1}
+                      max={TEAM_MODEL_MAX_MODELS_LIMIT}
+                      precision={0}
+                      value={field.value}
+                      fallbackValue={TEAM_MODEL_MAX_MODELS_DEFAULT}
+                      onChange={field.onChange}
+                      isInvalid={Boolean(fieldState.error)}
+                    />
+                  )}
+                />
+              </AdminFormItem>
+            )}
+            {showTeamModelMaxChannels && (
+              <AdminFormItem
+                label={t('admin:team_model_max_channels_per_member')}
+                tooltip={t('admin:team_model_max_channels_per_member_tooltip')}
+                isRequired
+              >
+                <Controller
+                  name="teamModel.maxChannelsPerMember"
+                  control={control}
+                  rules={{
+                    validate: (value) =>
+                      Number.isSafeInteger(value) &&
+                      value >= 1 &&
+                      value <= TEAM_MODEL_MAX_CHANNELS_LIMIT
+                  }}
+                  render={({ field, fieldState }) => (
+                    <AdminNumberInput
+                      {...numberInputProps}
+                      min={1}
+                      max={TEAM_MODEL_MAX_CHANNELS_LIMIT}
+                      precision={0}
+                      value={field.value}
+                      fallbackValue={TEAM_MODEL_MAX_CHANNELS_DEFAULT}
+                      onChange={field.onChange}
+                      isInvalid={Boolean(fieldState.error)}
+                    />
                   )}
                 />
               </AdminFormItem>

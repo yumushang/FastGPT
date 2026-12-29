@@ -1,22 +1,31 @@
 name: 'Test Code-sandbox'
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     paths:
       - 'projects/code-sandbox/**'
+      - '.github/workflows/test-sandbox.yaml'
   workflow_dispatch:
+
+concurrency:
+  group: >-
+    test-sandbox-${{ github.event_name }}-${{
+      github.event.action == 'closed' && !github.event.pull_request.merged && format('closed-{0}', github.run_id) ||
+      github.event.pull_request.number || github.run_id
+    }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.ref || github.ref }}
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           persist-credentials: false
 
       - uses: pnpm/action-setup@v4
@@ -37,4 +46,4 @@ jobs:
         run: pip install -r projects/code-sandbox/requirements.txt
 
       - name: Run Unit Tests
-        run: pnpm --filter=code-sandbox test
+        run: pnpm --filter @fastgpt/code-sandbox test

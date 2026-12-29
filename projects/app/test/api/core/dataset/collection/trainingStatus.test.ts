@@ -36,55 +36,44 @@
 import listHandler from '@/pages/api/core/dataset/collection/listV2';
 import detailHandler from '@/pages/api/core/dataset/collection/detail';
 import trainingDetailHandler from '@/pages/api/core/dataset/collection/trainingDetail';
+import dataListHandler from '@/pages/api/core/dataset/data/v2/list';
+import dataDetailHandler from '@/pages/api/core/dataset/data/detail';
 import type { ListCollectionV2ResponseType } from '@fastgpt/global/openapi/core/dataset/collection/api';
 import {
   CollectionTrainingStatusEnum,
   DatasetCollectionTypeEnum,
   TrainingModeEnum
 } from '@fastgpt/global/core/dataset/constants';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { MongoDatasetTraining } from '@fastgpt/service/core/dataset/training/schema';
-import { MongoDatasetData } from '@fastgpt/service/core/dataset/data/schema';
-import { DatasetDataIndexStatusEnum } from '@fastgpt/global/core/dataset/data/constants';
-import { enqueueNextDatasetSynonymRebuildTask } from '@/service/core/dataset/queues/rebuildSynonym';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
+import { datasetQaTrainingService } from '@fastgpt/service/core/dataset/training/qaService';
+import {
+  findDatasetDataDocById,
+  insertDatasetDataDoc,
+  insertDatasetDataDocs
+} from '@test/utils/datasetDataFixture';
+import {
+  DatasetDataIndexStageEnum,
+  DatasetDataIndexStatusEnum
+} from '@fastgpt/global/core/dataset/data/constants';
 import queueHandler from '@/pages/api/core/dataset/training/getDatasetTrainingQueue';
 import { createDatasetCollectionFixture } from '@test/datas/dataset';
-import { enqueueNextDatasetRebuildTask } from '@/service/core/dataset/queues/rebuild';
-import { serviceEnv } from '@fastgpt/service/env';
-import { MongoDatasetSynonym } from '@fastgpt/service/core/dataset/synonym/schema';
-import { Types } from '@fastgpt/service/common/mongo';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
+import { insertResourcePermissionDocs } from '@test/utils/resourcePermissionFixture';
 import {
   PerResourceTypeEnum,
   ReadRoleVal,
   WriteRoleVal
 } from '@fastgpt/global/support/permission/constant';
-import { getFakeUsers, getRootUser } from '@test/datas/users';
+import { getFakeUsers } from '@test/datas/users';
 import { Call } from '@test/utils/request';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.unmock(import('@fastgpt/service/common/mongo/sessionRun'));
 
 describe('collection training status api', () => {
-  const rebuildModes = [
-    {
-      mode: TrainingModeEnum.rebuildIndex,
-      pending: DatasetDataIndexStatusEnum.rebuildIndexPending,
-      running: DatasetDataIndexStatusEnum.rebuildIndexRunning,
-      failed: DatasetDataIndexStatusEnum.rebuildIndexFailed,
-      enqueue: enqueueNextDatasetRebuildTask
-    },
-    {
-      mode: TrainingModeEnum.rebuildSynonym,
-      pending: DatasetDataIndexStatusEnum.rebuildSynonymPending,
-      running: DatasetDataIndexStatusEnum.rebuildSynonymRunning,
-      failed: DatasetDataIndexStatusEnum.rebuildSynonymFailed,
-      enqueue: enqueueNextDatasetSynonymRebuildTask
-    }
-  ];
-
-  /** 对照列表、详情、状态弹窗与队列入口，验证重建计数只取 data，不随 training 重复计数。 */
   const readStatus = async ({
     root,
     dataset,
@@ -100,146 +89,69 @@ describe('collection training status api', () => {
     return { list: list.data.list[0], detail: detail.data, modal: modal.data, queue: queue.data };
   };
 
-  it.each(rebuildModes)(
-    'counts $mode once before and after queue admission',
-    async ({ mode, pending, running, failed, enqueue }) => {
-      const otherMode =
-        mode === TrainingModeEnum.rebuildIndex
-          ? TrainingModeEnum.rebuildSynonym
-          : TrainingModeEnum.rebuildIndex;
+  it.each([
+    [
+      TrainingModeEnum.rebuildIndex,
+      DatasetDataIndexStageEnum.rebuildIndexPending,
+      DatasetDataIndexStageEnum.rebuildIndexRunning,
+      DatasetDataIndexStatusEnum.rebuildIndexFailed
+    ],
+    [
+      TrainingModeEnum.rebuildSynonym,
+      DatasetDataIndexStageEnum.rebuildSynonymPending,
+      DatasetDataIndexStageEnum.rebuildSynonymRunning,
+      DatasetDataIndexStatusEnum.rebuildSynonymFailed
+    ]
+  ] as const)(
+    'reports $0 phases and compatible public status values',
+    async (mode, pending, running, failed) => {
       const context = await createDatasetCollectionFixture();
-      const { root, dataset, scope } = context;
-      Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: true });
-      if (mode === TrainingModeEnum.rebuildSynonym) {
-        await MongoDatasetSynonym.create({
-          teamId: root.teamId,
-          datasetId: dataset._id,
-          version: 2,
-          enabled: true
-        });
-      }
-      const datas = await MongoDatasetData.create(
-        [
-          pending,
-          pending,
-          pending,
-          running,
-          running,
-          failed,
-          DatasetDataIndexStatusEnum.indexing,
-          DatasetDataIndexStatusEnum.indexed,
-          undefined
-        ].map((indexStatus, chunkIndex) => ({
-          ...scope,
-          q: 'saved content',
-          indexes: [],
-          chunkIndex,
-          indexStatus,
-          synonymVersion: 2
-        }))
-      );
-      await MongoDatasetData.create({
-        ...scope,
-        collectionId: new Types.ObjectId(),
-        q: 'outside',
-        indexStatus: pending
-      });
-      await MongoDatasetTraining.create([
-        { ...scope, billId: 'test', mode, dataId: datas[3]._id, lockTime: new Date(0) },
-        { ...scope, billId: 'test', mode, dataId: datas[4]._id, lockTime: new Date() },
-        { ...scope, billId: 'test', mode, dataId: datas[5]._id, retryCount: 0, errorMsg: 'failed' },
-        { ...scope, billId: 'test', mode, dataId: datas[7]._id, retryCount: 0, errorMsg: 'stale' }
+      const { root, scope } = context;
+      const [waiting, processing, error] = await insertDatasetDataDocs([
+        { ...scope, q: 'Waiting', indexStatus: pending },
+        { ...scope, q: 'Processing', indexStatus: running },
+        { ...scope, q: 'Failed', indexStatus: running, indexError: true }
       ]);
-      const check = async (queued: number, processing: number) => {
-        const status = await readStatus(context);
-        for (const result of [status.list, status.detail]) {
-          expect(result).toMatchObject({
-            trainingAmount: 6,
-            activeTrainingAmount: 5,
-            finalErrorAmount: 1,
-            hasError: true,
-            slowestTrainingMode: mode,
-            slowestTrainingStatus: CollectionTrainingStatusEnum.running
-          });
-        }
-        expect(status.modal).toMatchObject({
-          queuedCounts: { [mode]: queued, [otherMode]: 0, index: 0 },
-          trainingCounts: { [mode]: processing, [otherMode]: 0, index: 0 },
-          errorCounts: { [mode]: 1, [otherMode]: 0, index: 0 },
-          trainedCount: 2
-        });
-        expect(status.queue).toEqual({ hasTrainingTask: true });
-      };
-      await check(3, 2);
-      await enqueue({ ...scope, datasetId: String(dataset._id), billId: 'test' });
-      await check(2, 3);
-    }
-  );
 
-  it.each(rebuildModes)(
-    'uses $mode data for orphan failures and ignores stale tasks',
-    async ({ mode, pending, running, failed }) => {
-      const otherMode =
-        mode === TrainingModeEnum.rebuildIndex
-          ? TrainingModeEnum.rebuildSynonym
-          : TrainingModeEnum.rebuildIndex;
-      const context = await createDatasetCollectionFixture();
-      const { dataset, scope } = context;
-      const datas = await MongoDatasetData.create(
-        [pending, running, failed, DatasetDataIndexStatusEnum.indexed, undefined].map(
-          (indexStatus) => ({ ...scope, q: 'saved content', indexes: [], indexStatus })
-        )
-      );
-      await MongoDatasetData.create({
-        ...scope,
-        collectionId: new Types.ObjectId(),
-        q: 'outside',
-        indexStatus: failed
+      const [{ modal }, list, detail, failedDetail] = await Promise.all([
+        readStatus(context),
+        Call(dataListHandler, {
+          auth: root,
+          body: { collectionId: scope.collectionId, pageNum: 1, pageSize: 10 }
+        }),
+        Call(dataDetailHandler, { auth: root, query: { id: String(processing._id) } }),
+        Call(dataDetailHandler, { auth: root, query: { id: String(error._id) } })
+      ]);
+      expect(modal).toMatchObject({
+        queuedCounts: { [mode]: 1 },
+        trainingCounts: { [mode]: 1 },
+        errorCounts: { [mode]: 1 }
       });
-      await MongoDatasetTraining.create({
-        ...scope,
-        billId: 'test',
-        mode,
-        dataId: datas[3]._id,
-        retryCount: 0,
-        errorMsg: 'stale'
-      });
-      const check = async (failedCount: number, ready: number) => {
-        const status = await readStatus(context);
-        for (const result of [status.list, status.detail]) {
-          expect(result).toMatchObject({
-            trainingAmount: 2 + failedCount,
-            activeTrainingAmount: 2,
-            finalErrorAmount: failedCount,
-            hasError: failedCount > 0,
-            slowestTrainingMode: mode,
-            slowestTrainingStatus: CollectionTrainingStatusEnum.running
-          });
+      expect(list).toMatchObject({
+        code: 200,
+        data: {
+          list: expect.arrayContaining([
+            expect.objectContaining({ _id: String(waiting._id), indexStatus: pending }),
+            expect.objectContaining({ _id: String(processing._id), indexStatus: running }),
+            expect.objectContaining({
+              _id: String(error._id),
+              indexStatus: failed
+            })
+          ])
         }
-        expect(status.modal).toMatchObject({
-          queuedCounts: { [mode]: 1, [otherMode]: 0 },
-          trainingCounts: { [mode]: 1, [otherMode]: 0 },
-          errorCounts: { [mode]: failedCount, [otherMode]: 0 },
-          trainedCount: ready
-        });
-      };
-      await check(1, 2);
-      await MongoDatasetTraining.updateMany(
-        { datasetId: dataset._id },
-        { $set: { retryCount: 3, lockTime: new Date() } }
-      );
-      await check(1, 2);
-      await MongoDatasetData.updateOne(
-        { _id: datas[2]._id },
-        { $set: { indexStatus: DatasetDataIndexStatusEnum.indexed } }
-      );
-      await check(0, 3);
+      });
+      expect(detail).toMatchObject({ code: 200, data: { indexStatus: running } });
+      expect(failedDetail).toMatchObject({
+        code: 200,
+        data: { indexStatus: failed }
+      });
+      expect((await findDatasetDataDocById(processing._id))?.indexStatus).toBe(running);
     }
   );
 
   it('shows pending rebuild status without any training task', async () => {
     const context = await createDatasetCollectionFixture();
-    await MongoDatasetData.create({
+    await insertDatasetDataDoc({
       ...context.scope,
       q: 'pending',
       indexStatus: DatasetDataIndexStatusEnum.rebuildIndexPending
@@ -258,22 +170,29 @@ describe('collection training status api', () => {
   it('returns each collection effective permission instead of the dataset permission', async () => {
     const users = await getFakeUsers(1);
     const member = users.members[0];
-    const dataset = await MongoDataset.create({
-      name: 'permission-test',
-      teamId: users.owner.teamId,
-      tmbId: users.owner.tmbId,
-      vectorModel: 'test',
-      agentModel: 'test',
-      collectionPermissionEnabled: true
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        name: 'permission-test',
+        teamId: String(users.owner.teamId),
+        tmbId: String(users.owner.tmbId),
+        vectorModel: 'test',
+        agentModel: 'test',
+        collectionPermissionEnabled: true
+      }
     });
-    const collection = await MongoDatasetCollection.create({
-      name: 'writable-collection',
-      type: DatasetCollectionTypeEnum.file,
-      teamId: users.owner.teamId,
-      tmbId: users.owner.tmbId,
-      datasetId: dataset._id
+    const [collection] = await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          name: 'writable-collection',
+          nameSortKey: buildDatasetCollectionNameSortKey('writable-collection'),
+          type: DatasetCollectionTypeEnum.file,
+          teamId: String(users.owner.teamId),
+          tmbId: String(users.owner.tmbId),
+          datasetId: dataset._id
+        }
+      ]
     });
-    await MongoResourcePermission.create([
+    await insertResourcePermissionDocs([
       {
         resourceType: PerResourceTypeEnum.dataset,
         teamId: users.owner.teamId,
@@ -330,16 +249,19 @@ describe('collection training status api', () => {
 
   it('should expose unified active/final error/slowest status in list and detail', async () => {
     const { root, dataset, collection } = await createDatasetCollectionFixture();
-    const [emptyCollection, readyCollection] = await MongoDatasetCollection.create(
-      ['empty', 'ready'].map((name) => ({
+    const [emptyCollection, readyCollection] = await injectRepo(
+      DatasetCollectionRepoToken
+    ).createMany({
+      items: ['empty', 'ready'].map((name) => ({
         name,
+        nameSortKey: buildDatasetCollectionNameSortKey(name),
         type: DatasetCollectionTypeEnum.file,
-        teamId: root.teamId,
-        tmbId: root.tmbId,
+        teamId: String(root.teamId),
+        tmbId: String(root.tmbId),
         datasetId: dataset._id
       }))
-    );
-    await MongoDatasetData.create(
+    });
+    await insertDatasetDataDocs(
       ['ready-1', 'ready-2'].map((q) => ({
         teamId: root.teamId,
         tmbId: root.tmbId,
@@ -350,38 +272,28 @@ describe('collection training status api', () => {
       }))
     );
 
-    const rebuildData = await MongoDatasetData.create({
+    await insertDatasetDataDoc({
       teamId: root.teamId,
       tmbId: root.tmbId,
       datasetId: dataset._id,
       collectionId: collection._id,
       q: 'saved content',
-      indexes: [],
-      indexStatus: DatasetDataIndexStatusEnum.rebuildIndexFailed
+      indexStatus: DatasetDataIndexStageEnum.rebuildIndexRunning,
+      indexError: true
     });
-
-    await MongoDatasetTraining.create([
+    await connectionMongo.connection.db!.collection('dataset_collections').updateOne(
+      { _id: new Types.ObjectId(collection._id) },
       {
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id,
-        collectionId: collection._id,
-        billId: 'test',
-        mode: TrainingModeEnum.parse,
-        retryCount: 3
-      },
-      {
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id,
-        collectionId: collection._id,
-        billId: 'test',
-        mode: TrainingModeEnum.rebuildIndex,
-        dataId: rebuildData._id,
-        retryCount: 0,
-        errorMsg: 'final error'
+        $set: {
+          training: {
+            status: 'active',
+            usageId: String(new Types.ObjectId()),
+            revision: 1,
+            parse: { status: 'active' }
+          }
+        }
       }
-    ]);
+    );
 
     const listRes = await Call<unknown, unknown, ListCollectionV2ResponseType>(listHandler, {
       auth: root,
@@ -440,137 +352,58 @@ describe('collection training status api', () => {
     });
   });
 
-  it('should split current collection queued/running counts and final errors', async () => {
-    const { root, dataset, collection } = await createDatasetCollectionFixture();
-
-    const rebuildData = await MongoDatasetData.create({
-      teamId: root.teamId,
-      tmbId: root.tmbId,
-      datasetId: dataset._id,
-      collectionId: collection._id,
-      q: 'saved content',
-      indexes: [],
-      indexStatus: DatasetDataIndexStatusEnum.rebuildIndexFailed
+  it('counts QA and parsing for the authorized collection only', async () => {
+    const current = await createDatasetCollectionFixture();
+    const foreign = await createDatasetCollectionFixture();
+    await connectionMongo.connection.db!.collection('dataset_collections').updateOne(
+      { _id: new Types.ObjectId(current.collection._id) },
+      {
+        $set: {
+          training: {
+            status: 'active',
+            usageId: String(new Types.ObjectId()),
+            revision: 1,
+            parse: { status: 'active' }
+          }
+        }
+      }
+    );
+    await datasetQaTrainingService.createMany({
+      items: [
+        {
+          teamId: String(current.scope.teamId),
+          tmbId: String(current.scope.tmbId),
+          datasetId: String(current.scope.datasetId),
+          collectionId: String(current.scope.collectionId),
+          q: 'source',
+          status: 'active'
+        },
+        {
+          teamId: String(foreign.scope.teamId),
+          tmbId: String(foreign.scope.tmbId),
+          datasetId: String(foreign.scope.datasetId),
+          collectionId: String(foreign.scope.collectionId),
+          q: 'source',
+          status: 'active'
+        },
+        {
+          teamId: String(foreign.scope.teamId),
+          tmbId: String(foreign.scope.tmbId),
+          datasetId: String(foreign.scope.datasetId),
+          collectionId: String(foreign.scope.collectionId),
+          q: 'failed source',
+          status: 'error',
+          errorMsg: 'failed'
+        }
+      ]
     });
 
-    await MongoDatasetTraining.create([
-      {
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id,
-        collectionId: collection._id,
-        billId: 'test',
-        mode: TrainingModeEnum.qa,
-        retryCount: 3,
-        lockTime: new Date(),
-        errorMsg: 'temporary failed'
-      },
-      {
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id,
-        collectionId: collection._id,
-        billId: 'test',
-        mode: TrainingModeEnum.parse,
-        retryCount: 3,
-        lockTime: new Date('2000')
-      },
-      {
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id,
-        collectionId: collection._id,
-        billId: 'test',
-        mode: TrainingModeEnum.rebuildIndex,
-        dataId: rebuildData._id,
-        retryCount: 0,
-        errorMsg: 'final failed'
-      }
-    ]);
-
-    const res = await Call(trainingDetailHandler, {
-      auth: root,
-      query: {
-        collectionId: collection._id
+    expect(await readStatus(current)).toMatchObject({
+      modal: {
+        queuedCounts: { qa: 1, parse: 1 },
+        trainingCounts: { qa: 0, parse: 0 },
+        errorCounts: { qa: 0, parse: 0 }
       }
     });
-
-    expect(res.code).toBe(200);
-    expect(res.data.queuedCounts.parse).toBe(1);
-    expect(res.data.trainingCounts.parse).toBe(0);
-    expect(res.data.queuedCounts.qa).toBe(0);
-    expect(res.data.trainingCounts.qa).toBe(1);
-    expect(res.data.errorCounts.qa).toBe(0);
-    expect(res.data.errorCounts.rebuildIndex).toBe(1);
-  });
-
-  it('should not include other dataset training records in collection queued counts', async () => {
-    const root = await getRootUser();
-    const [dataset, otherDataset] = await MongoDataset.create([
-      {
-        name: 'current',
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        vectorModel: 'test',
-        agentModel: 'test'
-      },
-      {
-        name: 'other',
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        vectorModel: 'test',
-        agentModel: 'test'
-      }
-    ]);
-    const [collection, otherCollection] = await MongoDatasetCollection.create([
-      {
-        name: 'current',
-        type: DatasetCollectionTypeEnum.file,
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id
-      },
-      {
-        name: 'other',
-        type: DatasetCollectionTypeEnum.file,
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: otherDataset._id
-      }
-    ]);
-
-    await MongoDatasetTraining.create([
-      ...Array.from({ length: 6 }).map(() => ({
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: otherDataset._id,
-        collectionId: otherCollection._id,
-        billId: 'test',
-        mode: TrainingModeEnum.rebuildIndex,
-        retryCount: 3,
-        lockTime: new Date('2000')
-      })),
-      {
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id,
-        collectionId: collection._id,
-        billId: 'test',
-        mode: TrainingModeEnum.parse,
-        retryCount: 3,
-        lockTime: new Date('2000')
-      }
-    ]);
-
-    const res = await Call(trainingDetailHandler, {
-      auth: root,
-      query: {
-        collectionId: collection._id
-      }
-    });
-
-    expect(res.code).toBe(200);
-    expect(res.data.queuedCounts.parse).toBe(1);
-    expect(res.data.queuedCounts.rebuildIndex).toBe(0);
   });
 });

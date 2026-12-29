@@ -2,24 +2,43 @@ import * as commonAuth from '@fastgpt/service/support/permission/auth/common';
 import * as chatIdentity from '@fastgpt/service/core/chat/identity';
 import { MarkChatReadBodySchema } from '@fastgpt/global/openapi/core/chat/history/api';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { authChatTargetCrud, assertChatAccess } from '@fastgpt/service/core/chat/auth';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
-import { AuthUserTypeEnum } from '@fastgpt/global/support/permission/constant';
+import {
+  assertChatInterruptWriteAccess,
+  authChatTargetCrud,
+  assertChatAccess
+} from '@fastgpt/service/core/chat/auth';
+import { ApiKeyTypeEnum } from '@fastgpt/global/support/openapi/constants';
+import {
+  AuthUserTypeEnum,
+  ReadPermissionVal,
+  WritePermissionVal
+} from '@fastgpt/global/support/permission/constant';
 import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
 import { authApp, authAppByTmbId } from '@fastgpt/service/support/permission/app/auth';
 import { authSkill } from '@fastgpt/service/support/permission/skill/auth';
 import { authOutLink } from '@fastgpt/service/support/permission/publish/authChat';
 import { AppPermission } from '@fastgpt/global/support/permission/app/controller';
+import { AppReadChatLogPerVal } from '@fastgpt/global/support/permission/app/constant';
 import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
 import type { ShareOutLinkSchemaType } from '@fastgpt/global/support/outLink/type';
-import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
-import { ReadPermissionVal, WritePermissionVal } from '@fastgpt/global/support/permission/constant';
+import { ChatSourceEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 
-vi.mock('@fastgpt/service/core/chat/chatSchema', () => ({
-  MongoChat: {
-    findOne: vi.fn()
-  }
+const chatRepoMocks = vi.hoisted(() => ({
+  findInitDetailBySourceChatId: vi.fn()
 }));
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fastgpt/dal/db/container')>();
+  return {
+    ...actual,
+    injectRepo: (token: { name?: string }) => {
+      if (token?.name === 'ChatRepository') {
+        return chatRepoMocks;
+      }
+      return actual.injectRepo(token as Parameters<typeof actual.injectRepo>[0]);
+    }
+  };
+});
 
 vi.mock('@fastgpt/service/support/permission/app/auth');
 vi.mock('@fastgpt/service/support/permission/skill/auth');
@@ -156,9 +175,7 @@ describe('authChatTargetCrud App and share access', () => {
         appId: 'app1'
       });
 
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: () => Promise.resolve(mockChat)
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(mockChat);
 
       const result = await authChatTargetCrud({
         sourceId: 'app1',
@@ -192,9 +209,7 @@ describe('authChatTargetCrud App and share access', () => {
         appId: 'app1'
       });
 
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: () => Promise.resolve(null)
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(null);
 
       const result = await authChatTargetCrud({
         sourceId: 'app1',
@@ -235,9 +250,7 @@ describe('authChatTargetCrud App and share access', () => {
         appId: 'app1'
       });
 
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: () => Promise.resolve(mockChat)
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(mockChat);
 
       await expect(
         authChatTargetCrud({
@@ -354,9 +367,7 @@ describe('authChatTargetCrud App and share access', () => {
         tmbId: 'tmb1'
       };
 
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: () => Promise.resolve(mockChat)
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(mockChat);
 
       const result = await authChatTargetCrud({
         sourceId: 'app1',
@@ -397,9 +408,7 @@ describe('authChatTargetCrud App and share access', () => {
         authType: AuthUserTypeEnum.token
       } as any);
 
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: () => Promise.resolve(mockChat)
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(mockChat);
 
       const result = await authChatTargetCrud({
         sourceId: 'app1',
@@ -424,9 +433,7 @@ describe('authChatTargetCrud App and share access', () => {
     });
 
     it('should handle missing chat for cookie auth', async () => {
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: () => Promise.resolve(null)
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(null);
 
       const result = await authChatTargetCrud({
         sourceId: 'app1',
@@ -456,9 +463,7 @@ describe('authChatTargetCrud App and share access', () => {
         tmbId: 'tmb1'
       };
 
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: () => Promise.resolve(mockChat)
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(mockChat);
 
       await expect(
         authChatTargetCrud({
@@ -488,9 +493,7 @@ describe('authChatTargetCrud App and share access', () => {
         authType: AuthUserTypeEnum.token
       } as any);
 
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: () => Promise.resolve(mockChat)
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(mockChat);
 
       await expect(
         authChatTargetCrud({
@@ -521,7 +524,7 @@ describe('authChatTargetCrud', () => {
       uid: 'user1',
       appId: 'app1'
     });
-    vi.mocked(MongoChat.findOne).mockReturnValue({ lean: async () => null } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(null);
 
     const result = await authChatTargetCrud({ req, authToken: true, authApiKey: true, ...target });
 
@@ -589,9 +592,7 @@ describe('authChatTargetCrud', () => {
       tmbId: 'tmb1',
       authType: AuthUserTypeEnum.token
     } as any);
-    vi.mocked(MongoChat.findOne).mockReturnValue({
-      lean: () => Promise.resolve(mockChat)
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(mockChat);
 
     const result = await authChatTargetCrud({
       req: {} as any,
@@ -606,8 +607,8 @@ describe('authChatTargetCrud', () => {
         skillId: '507f1f77bcf86cd799439021'
       })
     );
-    expect(MongoChat.findOne).toHaveBeenCalledWith({
-      appId: '507f1f77bcf86cd799439021',
+    expect(chatRepoMocks.findInitDetailBySourceChatId).toHaveBeenCalledWith({
+      sourceId: '507f1f77bcf86cd799439021',
       sourceType: ChatSourceTypeEnum.skillEdit,
       chatId: 'chat1'
     });
@@ -630,14 +631,11 @@ describe('authChatTargetCrud', () => {
       tmbId: 'tmb1',
       authType: AuthUserTypeEnum.token
     } as any);
-    vi.mocked(MongoChat.findOne).mockReturnValue({
-      lean: () =>
-        Promise.resolve({
-          appId: '507f1f77bcf86cd799439021',
-          sourceType: ChatSourceTypeEnum.skillEdit,
-          teamId: 'other-team'
-        })
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue({
+      appId: '507f1f77bcf86cd799439021',
+      sourceType: ChatSourceTypeEnum.skillEdit,
+      teamId: 'other-team'
+    });
 
     await expect(
       authChatTargetCrud({
@@ -664,9 +662,7 @@ describe('authChatTargetCrud', () => {
       permission: new AppPermission({ isOwner: true }),
       authType: AuthUserTypeEnum.token
     } as any);
-    vi.mocked(MongoChat.findOne).mockReturnValue({
-      lean: () => Promise.resolve(mockChat)
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(mockChat);
 
     const result = await authChatTargetCrud({
       req: {} as any,
@@ -682,8 +678,8 @@ describe('authChatTargetCrud', () => {
         per: WritePermissionVal
       })
     );
-    expect(MongoChat.findOne).toHaveBeenCalledWith({
-      appId: '507f1f77bcf86cd799439021',
+    expect(chatRepoMocks.findInitDetailBySourceChatId).toHaveBeenCalledWith({
+      sourceId: '507f1f77bcf86cd799439021',
       sourceType: ChatSourceTypeEnum.workflowBuilder,
       chatId: 'chat1'
     });
@@ -705,15 +701,12 @@ describe('authChatTargetCrud', () => {
       permission: new AppPermission({ isOwner: true }),
       authType: AuthUserTypeEnum.token
     } as any);
-    vi.mocked(MongoChat.findOne).mockReturnValue({
-      lean: () =>
-        Promise.resolve({
-          appId: '507f1f77bcf86cd799439021',
-          sourceType: ChatSourceTypeEnum.workflowBuilder,
-          teamId: 'team1',
-          tmbId: 'other-member'
-        })
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue({
+      appId: '507f1f77bcf86cd799439021',
+      sourceType: ChatSourceTypeEnum.workflowBuilder,
+      teamId: 'team1',
+      tmbId: 'other-member'
+    });
 
     await expect(
       authChatTargetCrud({
@@ -745,7 +738,7 @@ describe('authChatTargetCrud resource context', () => {
       tmbId: 'member-1',
       skill: { name: 'Skill' }
     } as any);
-    vi.mocked(MongoChat.findOne).mockReturnValue({ lean: async () => undefined } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(null);
   });
 
   it('checks the resource once and permits a new chat without querying a chat record', async () => {
@@ -761,7 +754,7 @@ describe('authChatTargetCrud resource context', () => {
     expect(authApp).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ per: WritePermissionVal })
     );
-    expect(MongoChat.findOne).not.toHaveBeenCalled();
+    expect(chatRepoMocks.findInitDetailBySourceChatId).not.toHaveBeenCalled();
   });
 
   it('does not treat a foreign Builder chat as a new conversation even with log permission', async () => {
@@ -770,9 +763,10 @@ describe('authChatTargetCrud resource context', () => {
       tmbId: 'member-1',
       permission: new AppPermission({ isOwner: true })
     } as any);
-    vi.mocked(MongoChat.findOne).mockReturnValueOnce({
-      lean: async () => ({ teamId: 'team-1', tmbId: 'member-2' })
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValueOnce({
+      teamId: 'team-1',
+      tmbId: 'member-2'
+    });
     await expect(
       authChatTargetCrud({
         ...params,
@@ -790,13 +784,15 @@ describe('authChatTargetCrud resource context', () => {
       chat: undefined,
       scope: { teamId: 'team-1', tmbId: 'member-1' }
     });
-    vi.mocked(MongoChat.findOne).mockReturnValueOnce({
-      lean: async () => ({ teamId: 'team-1', tmbId: 'member-1' })
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValueOnce({
+      teamId: 'team-1',
+      tmbId: 'member-1'
+    });
     await expect(authChatTargetCrud(target)).resolves.toMatchObject({ uid: 'member-1' });
-    vi.mocked(MongoChat.findOne).mockReturnValueOnce({
-      lean: async () => ({ teamId: 'team-1', tmbId: 'member-2' })
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValueOnce({
+      teamId: 'team-1',
+      tmbId: 'member-2'
+    });
     await expect(authChatTargetCrud(target)).rejects.toBe(ChatErrEnum.unAuthChat);
   });
 
@@ -809,9 +805,11 @@ describe('authChatTargetCrud resource context', () => {
         userId: 'user-1',
         permission: new AppPermission({ isOwner: true })
       } as any);
-      vi.mocked(MongoChat.findOne).mockReturnValueOnce({
-        lean: async () => ({ teamId: 'team-1', tmbId: 'member-2', outLinkUid: 'external-user' })
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValueOnce({
+        teamId: 'team-1',
+        tmbId: 'member-2',
+        outLinkUid: 'external-user'
+      });
       const result = await authChatTargetCrud({ ...params, sourceType, chatId: 'chat-1' });
       expect(result.scope).toEqual({ teamId: 'team-1' });
       expect(result.uid).toBe(sourceType === ChatSourceTypeEnum.app ? 'external-user' : 'member-2');
@@ -840,9 +838,10 @@ describe('authChatTargetCrud resource context', () => {
       authProxy: { tmbId: 'member-2' }
     };
     try {
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: async () => ({ teamId: 'team-1', tmbId: 'member-2' })
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue({
+        teamId: 'team-1',
+        tmbId: 'member-2'
+      });
       await expect(authChatTargetCrud(target)).resolves.toMatchObject({
         tmbId: 'member-2',
         userId: 'user-2',
@@ -856,9 +855,10 @@ describe('authChatTargetCrud resource context', () => {
       vi.mocked(authAppByTmbId).mockResolvedValue({
         app: { _id: 'app-1', permission: new AppPermission({ role: 4 }) }
       } as any);
-      vi.mocked(MongoChat.findOne).mockReturnValue({
-        lean: async () => ({ teamId: 'team-1', tmbId: 'creator' })
-      } as any);
+      chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue({
+        teamId: 'team-1',
+        tmbId: 'creator'
+      });
       await expect(authChatTargetCrud(target)).rejects.toBe(ChatErrEnum.unAuthChat);
     } finally {
       cert.mockRestore();
@@ -871,6 +871,7 @@ describe('authChatTargetCrud resource context', () => {
       teamId: 'team-1',
       tmbId: 'member-1',
       authType: AuthUserTypeEnum.apikey,
+      apiKeyType: 'app',
       app: { _id: 'app-1' },
       appId: 'app-1',
       permission: new AppPermission({ isOwner: true })
@@ -881,18 +882,21 @@ describe('authChatTargetCrud resource context', () => {
       chatId: 'chat-1',
       customUid: 'external'
     };
-    vi.mocked(MongoChat.findOne).mockReturnValue({
-      lean: async () => ({ teamId: 'team-1', tmbId: 'member-2', outLinkUid: 'external' })
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue({
+      teamId: 'team-1',
+      tmbId: 'member-2',
+      outLinkUid: 'external'
+    });
     await expect(authChatTargetCrud(target)).resolves.toMatchObject({
       uid: 'external',
       scope: { teamId: 'team-1', outLinkUid: 'external' }
     });
-    vi.mocked(MongoChat.findOne).mockReturnValue({
-      lean: async () => ({ teamId: 'team-1', tmbId: 'external' })
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue({
+      teamId: 'team-1',
+      tmbId: 'external'
+    });
     await expect(authChatTargetCrud(target)).rejects.toBe(ChatErrEnum.unAuthChat);
-    vi.mocked(MongoChat.findOne).mockReturnValue({ lean: async () => undefined } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValue(null);
     await expect(authChatTargetCrud(target)).rejects.toBe(ChatErrEnum.unAuthChat);
     await expect(authChatTargetCrud({ ...target, allowMissingChat: true })).resolves.toMatchObject({
       uid: 'external'
@@ -918,9 +922,10 @@ describe('authChatTargetCrud resource context', () => {
   });
 
   it('keeps Skill chats team-scoped and uses the authenticated member for its identity', async () => {
-    vi.mocked(MongoChat.findOne).mockReturnValueOnce({
-      lean: async () => ({ teamId: 'team-1', tmbId: 'member-2' })
-    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValueOnce({
+      teamId: 'team-1',
+      tmbId: 'member-2'
+    });
     const result = await authChatTargetCrud({
       ...params,
       sourceType: ChatSourceTypeEnum.skillEdit,
@@ -932,6 +937,24 @@ describe('authChatTargetCrud resource context', () => {
       skill: { name: 'Skill' }
     });
     expect(authApp).not.toHaveBeenCalled();
+  });
+
+  it('permits legacy chats missing tmbId and outLinkUid for team-scoped access while preserving undefined uid', async () => {
+    vi.mocked(authApp).mockResolvedValueOnce({
+      teamId: 'team-1',
+      tmbId: 'member-1',
+      permission: new AppPermission({ role: AppReadChatLogPerVal })
+    } as any);
+    chatRepoMocks.findInitDetailBySourceChatId.mockResolvedValueOnce({
+      teamId: 'team-1'
+    });
+    const result = await authChatTargetCrud({
+      ...params,
+      sourceType: ChatSourceTypeEnum.app,
+      chatId: 'legacy-chat'
+    });
+    expect(result.uid).toBeUndefined();
+    expect(result.scope).toEqual({ teamId: 'team-1' });
   });
 
   it('rejects helper access without an authenticated user and empty resource targets', async () => {
@@ -952,8 +975,79 @@ describe('assertChatAccess', () => {
     {
       chat: { teamId: 'team-1', tmbId: 'member-2' },
       scope: { teamId: 'team-1', tmbId: 'member-1' }
+    },
+    {
+      chat: { teamId: 'team-1' },
+      scope: { teamId: 'team-1', tmbId: 'member-1' }
     }
   ])('rejects records outside the authorized scope: $chat', (params) => {
     expect(() => assertChatAccess(params)).toThrow(ChatErrEnum.unAuthChat);
+  });
+});
+
+describe('assertChatInterruptWriteAccess', () => {
+  it.each([
+    { source: ChatSourceEnum.online },
+    { source: ChatSourceEnum.share, publishSource: { type: ChatSourceEnum.share } },
+    { source: ChatSourceEnum.feishu, publishSource: { type: ChatSourceEnum.feishu } },
+    { source: ChatSourceEnum.wecom, publishSource: { type: ChatSourceEnum.wecom } }
+  ])('rejects App API Key cross-channel write on non-api chat: %j', (chat) => {
+    expect(() =>
+      assertChatInterruptWriteAccess({
+        chat: { tmbId: 'other-tmb', ...chat },
+        authType: AuthUserTypeEnum.apikey,
+        apiKeyType: ApiKeyTypeEnum.app,
+        tmbId: 'key-owner',
+        isRoot: false,
+        canWrite: true
+      })
+    ).toThrow(ChatErrEnum.unAuthChat);
+  });
+
+  it('allows App API Key on api-channel and legacy sourceless chats, and exempts outLink authType', () => {
+    for (const chat of [
+      {
+        tmbId: 'other-tmb',
+        source: ChatSourceEnum.api,
+        publishSource: { type: ChatSourceEnum.api }
+      },
+      { tmbId: 'other-tmb' }
+    ]) {
+      expect(() =>
+        assertChatInterruptWriteAccess({
+          chat,
+          authType: AuthUserTypeEnum.apikey,
+          apiKeyType: ApiKeyTypeEnum.app,
+          tmbId: 'key-owner',
+          isRoot: false,
+          canWrite: true
+        })
+      ).not.toThrow();
+    }
+
+    expect(() =>
+      assertChatInterruptWriteAccess({
+        chat: { tmbId: 'previous-owner', source: ChatSourceEnum.share },
+        authType: AuthUserTypeEnum.outLink,
+        tmbId: 'new-owner',
+        isRoot: false,
+        canWrite: false
+      })
+    ).not.toThrow();
+  });
+
+  it('rejects proxied cross-member write even when isRoot is true', () => {
+    const base = {
+      chat: { tmbId: 'other-tmb', source: ChatSourceEnum.api },
+      authType: AuthUserTypeEnum.apikey,
+      apiKeyType: ApiKeyTypeEnum.personal,
+      tmbId: 'proxied-member',
+      isRoot: true,
+      canWrite: true
+    };
+    expect(() => assertChatInterruptWriteAccess({ ...base, isProxy: true })).toThrow(
+      ChatErrEnum.unAuthChat
+    );
+    expect(() => assertChatInterruptWriteAccess({ ...base, isProxy: false })).not.toThrow();
   });
 });

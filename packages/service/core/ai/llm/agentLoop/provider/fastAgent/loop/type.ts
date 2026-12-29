@@ -12,7 +12,10 @@ import type { SandboxClient } from '../../../../../sandbox/application/runtime/c
 import type { SandboxToolCallValidator } from '../../../../../sandbox/application/toolCall/type';
 import type { AgentLoopToolCatalog } from '../tools';
 import type { AgentLoopDatasetSearchExecutor } from '../../../domain/systemTool/datasetSearch';
+import type { AgentToolOutputSpillStore } from '../../../domain/systemTool/toolOutput/store';
 import type { AgentLoopSystemTools } from '../../../domain/tool';
+import type { AgentLoopLeafConcurrencyRunner } from '../../../domain/runtime';
+import type { StopChildSchedulerTracker } from '../../../../../../../common/system/abort';
 import type {
   AgentLoopChildrenInteractiveParams,
   AgentLoopCompletionPolicy,
@@ -53,11 +56,19 @@ export type AgentLoopRuntime<TChildrenResponse = unknown> = {
   fileContext?: FileClassificationContext;
   lang?: localeType;
   maxRunAgentTimes?: number;
+  consumeStep?: () => boolean;
   completionPolicy?: AgentLoopCompletionPolicy;
   /** 真正压缩时读取业务恢复入口，结果随 checkpoint 固化。 */
   getCheckpointContext?: () => Promise<string>;
   batchToolSize?: number;
   checkIsStopping?: () => boolean;
+  stopSignal?: AbortSignal;
+  leafStopGraceMs?: number;
+  enterChildScheduler?: () => () => void;
+  runInToolSchedulerScope?: <T>(
+    fn: (childTracker: StopChildSchedulerTracker) => Promise<T>
+  ) => Promise<T>;
+  runWithLeafConcurrency?: AgentLoopLeafConcurrencyRunner;
   systemTools?: AgentLoopSystemTools;
   toolCatalog: AgentLoopToolCatalog;
   executeTool: (e: {
@@ -65,7 +76,7 @@ export type AgentLoopRuntime<TChildrenResponse = unknown> = {
     messages: ChatCompletionMessageParam[];
   }) => Promise<AgentLoopToolExecutionResult<TChildrenResponse>>;
   executeInteractiveTool?: (
-    e: AgentLoopInteractiveToolExecuteParams<TChildrenResponse>
+    e: AgentLoopInteractiveToolExecuteParams
   ) => Promise<AgentLoopToolExecutionResult<TChildrenResponse>>;
   sandboxToolContext?: {
     client: SandboxClient;
@@ -74,16 +85,19 @@ export type AgentLoopRuntime<TChildrenResponse = unknown> = {
   executeReadFileTool?: AgentLoopReadFileExecutor;
   executeDatasetSearchTool?: AgentLoopDatasetSearchExecutor;
   datasetSearchCurrentInputFiles?: string[];
+  toolOutputSpillStore?: AgentToolOutputSpillStore;
+  getToolVisibility?: (
+    call: ChatCompletionMessageToolCall
+  ) => { internalOnly?: boolean; hideInUI?: boolean } | undefined;
   usagePush?: (usages: AgentLoopUsage[]) => void;
   emitEvent?: (event: AgentLoopEvent) => void;
 };
 
-export type FastAgentLoopInput<TChildrenResponse = unknown> = {
+export type FastAgentLoopInput<_TChildrenResponse = unknown> = {
   messages: ChatCompletionMessageParam[];
   systemPrompt?: string;
   activePlan?: AgentPlanType;
-  userAnswer?: string;
-  childrenInteractiveParams?: AgentLoopChildrenInteractiveParams<TChildrenResponse>;
+  childrenInteractiveParams?: AgentLoopChildrenInteractiveParams;
 };
 
 export type FastAgentLoopResultBase = {
@@ -92,10 +106,13 @@ export type FastAgentLoopResultBase = {
   assistantMessages: ChatCompletionMessageParam[];
   inputTokens?: number;
   outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
   llmTotalPoints?: number;
   finishReason?: CompletionFinishReason;
   requestIds: string[];
   contextCheckpoint?: string;
+  contextCheckpointTail?: ChatCompletionMessageParam[];
 };
 
 export type FastAgentLoopResult<TChildrenResponse = unknown> =

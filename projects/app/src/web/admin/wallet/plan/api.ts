@@ -1,5 +1,11 @@
+import { normalizeListResponse } from '@/web/common/api/readBoundary';
+import {
+  StandardSubLevelReadSchema,
+  type StandardSubLevelReadType
+} from '@fastgpt/global/support/wallet/sub/type';
 import { POST } from '@/web/admin/common/request';
-import type { PaginationProps, PaginationResponse } from '@fastgpt/global/openapi/api';
+import type { GetPlansBodyType } from '@fastgpt/global/openapi/admin/wallet/plan/api';
+import type { PaginationResponse } from '@fastgpt/global/openapi/api';
 import type {
   StandardSubLevelEnum,
   SubTypeEnum
@@ -23,6 +29,7 @@ export type AdminPlanType = {
   maxDataset?: number;
   maxDatasetSize?: number;
   requestsPerMinute?: number;
+  teamModelRequestsPerMinute?: number | null;
   websiteSyncPerDataset?: number;
   chatHistoryStoreDuration?: number;
   appRegistrationCount?: number;
@@ -52,12 +59,29 @@ export type AdminUpdatePlanData = Partial<AdminPlanType> & {
   price: number;
 };
 
-export const getPlans = (data: PaginationProps<{ search?: string }>) =>
-  POST<PaginationResponse<AdminPlanType>>('/proApi/admin/wallet/plan/getPlans', data, {
-    maxQuantity: 1
-  });
+type AdminPlanListItem = Omit<AdminPlanType, 'level' | 'startTime' | 'expiredTime'> & {
+  level: StandardSubLevelReadType;
+  startTime?: string | null;
+  expiredTime?: string | null;
+};
 
-export const addPlan = (data: AdminAddPlanData) => POST('/proApi/admin/wallet/plan/addPlans', data);
+export const getPlans = (data: GetPlansBodyType) =>
+  POST<PaginationResponse<AdminPlanListItem>>({
+    url: '/proApi/admin/wallet/plan/getPlans',
+    data: { ...data, levelFormat: 'extended' },
+    config: {
+      maxQuantity: 1
+    }
+  }).then((response) =>
+    normalizeListResponse(response, (plan) =>
+      plan.type === 'standard'
+        ? { ...plan, level: StandardSubLevelReadSchema.parse(plan.level) }
+        : plan
+    )
+  );
+
+export const addPlan = (data: AdminAddPlanData) =>
+  POST({ url: '/proApi/admin/wallet/plan/addPlans', data });
 
 export const updatePlan = (data: AdminUpdatePlanData) =>
-  POST('/proApi/admin/wallet/plan/updatePlan', data);
+  POST({ url: '/proApi/admin/wallet/plan/updatePlan', data });

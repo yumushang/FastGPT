@@ -96,8 +96,14 @@ export type ResetToolRuntimeConfigBodyType = z.infer<typeof ResetToolRuntimeConf
 export const UpdateToolOrderBodySchema = z.object({
   plugins: z.array(
     z.object({
-      pluginId: z.string(),
-      pluginOrder: z.number()
+      pluginId: z.string().min(1).meta({
+        description: '系统工具 ID',
+        example: 'systemTool-googleSearch'
+      }),
+      pluginOrder: z.number().finite().meta({
+        description: '工具排序值（服务端实际按 plugins 数组下标顺序写入排序）',
+        example: 1
+      })
     })
   )
 });
@@ -163,7 +169,7 @@ export const CreateAppToolBodySchema = UpdateWorkflowToolBodySchema.omit({
   id: true
 }).extend({
   name: z.string(),
-  avatar: z.string(),
+  avatar: z.string().optional(),
   intro: z.string(),
   associatedPluginId: z.string(),
   originCost: z.number().optional()
@@ -179,7 +185,7 @@ export type GetAllSystemAppsBodyType = z.infer<typeof GetAllSystemAppsBodySchema
 export const GetAllSystemAppsResponseSchema = z.array(
   z.object({
     _id: z.string(),
-    avatar: z.string(),
+    avatar: z.string().optional(),
     name: z.string()
   })
 );

@@ -14,115 +14,69 @@ const createMigration = (id: string): SystemMigration => ({
 });
 
 describe('validateSystemMigrationRegistry', () => {
-  it('appends system configuration migration while prioritizing it in the startup plan', () => {
-    expect(systemMigrations.map(({ id }) => id)).toEqual([
-      '20261022_initialize_dataset_vector_indexes',
-      '20261104_backfill_chat_publish_source',
-      '20261104_backfill_openapi_key_type',
-      '20261112_backfill_stt_pricing_type',
-      '20261116_migrate_system_configs'
-    ]);
+  it('keeps storage reconciliation manual and outside the startup chain', () => {
     const tasks: readonly SystemMigration[] = systemMigrations;
-    expect(tasks.filter((task) => task.blockStartup).map(({ id }) => id)).toEqual([
-      '20261116_migrate_system_configs'
-    ]);
-    expect(tasks.filter((task) => task.delay || task.manual || task.resumable)).toEqual([]);
-
-    const configMigration = tasks.find(({ id }) => id === '20261116_migrate_system_configs');
-    expect(configMigration).toMatchObject({
-      version: '4.18.0',
-      blockStartup: true,
-      progressSteps: [
-        { key: 'inspect' },
-        { key: 'migrate' },
-        { key: 'cleanup' },
-        { key: 'backfill' },
-        { key: 'validate' }
-      ]
+    const task = tasks.find(({ id }) => id === '20261213_reconcile_dataset_storage');
+    expect(task).toMatchObject({
+      version: '4.19.0',
+      manual: true,
+      requiresLegacyMongo: true,
+      progressSteps: [{ key: 'chunks' }, { key: 'vectors' }, { key: 'files' }]
     });
-    expect(configMigration).not.toHaveProperty('dependsOn');
-    expect(configMigration).not.toHaveProperty('independent');
-    expect(configMigration).not.toHaveProperty('resumable', true);
     const plan = createSystemMigrationPlan(tasks);
-    expect(plan.startupMigrations.map(({ id }) => id)).toEqual(['20261116_migrate_system_configs']);
-    expect(plan.backgroundMigrations.map(({ id }) => id)).toEqual([
-      '20261022_initialize_dataset_vector_indexes',
-      '20261104_backfill_chat_publish_source',
-      '20261104_backfill_openapi_key_type',
-      '20261112_backfill_stt_pricing_type'
-    ]);
+    expect(plan.backgroundMigrations).toContain(task);
+    expect(plan.startupMigrations).not.toContain(task);
+    const interactiveTask = tasks.find(
+      ({ id }) => id === '20261210_migrate_chat_interactive_checkpoints'
+    );
+    expect(interactiveTask).toMatchObject({
+      version: '4.19.0',
+      requiresLegacyMongo: true,
+      manual: true,
+      progressSteps: [{ key: 'scan' }]
+    });
+    expect(interactiveTask?.delay).toBeUndefined();
+    expect(plan.backgroundMigrations).toContain(interactiveTask);
+    expect(plan.startupMigrations).not.toContain(interactiveTask);
     expect(() => validateSystemMigrationRegistry(systemMigrations)).not.toThrow();
   });
 
-  it('keeps dataset index initialization as a non-blocking automatic task', () => {
-    const task = systemMigrations.find(
-      ({ id }) => id === '20261022_initialize_dataset_vector_indexes'
-    );
-    expect(task).toMatchObject({
-      id: '20261022_initialize_dataset_vector_indexes',
-      version: '4.18.0',
-      blockStartup: false,
-      progressSteps: [{ key: 'legacyIndex' }, { key: 'datasets' }]
-    });
-    expect(task).not.toHaveProperty('manual');
-    expect(task).not.toHaveProperty('independent');
-    expect(task).not.toHaveProperty('dependsOn');
-    expect(task).not.toHaveProperty('onFailure');
-  });
-
-  it('保留聊天来源回填为无依赖的独立自动任务', () => {
-    const task = systemMigrations.find(({ id }) => id === '20261104_backfill_chat_publish_source');
-    expect(task).toMatchObject({
-      id: '20261104_backfill_chat_publish_source',
-      version: '4.18.0',
-      independent: true,
-      progressSteps: [{ key: 'chats' }, { key: 'chatLogs' }, { key: 'validation' }]
-    });
-    expect(task).not.toHaveProperty('blockStartup', true);
-    expect(task).not.toHaveProperty('dependsOn');
-    expect(task).not.toHaveProperty('manual');
-    expect(task).not.toHaveProperty('delay');
-  });
-
-  it('在4.18.0登记独立自动 Key 类型回填，保持启动非阻塞且无依赖', () => {
-    const task = systemMigrations.find(({ id }) => id === '20261104_backfill_openapi_key_type');
-    expect(task).toMatchObject({
-      id: '20261104_backfill_openapi_key_type',
-      version: '4.18.0',
-      independent: true,
-      progressSteps: [{ key: 'keys' }, { key: 'validation' }]
-    });
-    expect(task).not.toHaveProperty('blockStartup', true);
-    expect(task).not.toHaveProperty('dependsOn');
-    expect(task).not.toHaveProperty('manual');
-    expect(task).not.toHaveProperty('delay');
-  });
-
-  it('appends STT pricing backfill as non-blocking background work', () => {
+  it('switches model indexes before startup and runs reference repair independently', () => {
+    const { startupMigrations, backgroundMigrations } = createSystemMigrationPlan(systemMigrations);
     expect(
-      systemMigrations.find(({ id }) => id === '20261112_backfill_stt_pricing_type')
+      startupMigrations.find(({ id }) => id === '20261209_cleanup_mongo_indexes')
     ).toMatchObject({
-      id: '20261112_backfill_stt_pricing_type',
-      version: '4.18.0',
-      blockStartup: false,
-      progressSteps: [{ key: 'models' }, { key: 'validation' }]
+      version: '4.19.0',
+      requiresLegacyMongo: true,
+      blockStartup: true
     });
     expect(
-      systemMigrations.find(({ id }) => id === '20261112_backfill_stt_pricing_type')
-    ).not.toHaveProperty('dependsOn');
-    expect(
-      systemMigrations.find(({ id }) => id === '20261112_backfill_stt_pricing_type')
-    ).not.toHaveProperty('independent');
+      backgroundMigrations.find(
+        ({ id }) => id === '20261208_cleanup_invalid_models_and_init_issues'
+      )
+    ).toMatchObject({
+      version: '4.19.0',
+      independent: true,
+      blockStartup: false,
+      requiresLegacyMongo: true
+    });
+    expect(systemMigrations.map(({ id }) => id)).not.toContain('20261123_cleanup_mongo_indexes');
+    expect(() => validateSystemMigrationRegistry(systemMigrations)).not.toThrow();
   });
 
-  it('runs only the selected production tasks independently', () => {
-    const independentTasks = systemMigrations.filter((task: SystemMigration) => task.independent);
-    expect(independentTasks.map((task) => task.id)).toEqual([
-      '20261104_backfill_chat_publish_source',
-      '20261104_backfill_openapi_key_type'
-    ]);
+  it('appends user external account backfill as an independent v4.19.0 task', () => {
+    const task = systemMigrations.find(({ id }) => id === '20261203_backfill_user_external_accounts');
+    expect(task).toMatchObject({
+      id: '20261203_backfill_user_external_accounts',
+      version: '4.19.0',
+      independent: true,
+      progressSteps: [{ key: 'users' }, { key: 'validation' }]
+    });
+    expect(task).not.toHaveProperty('dependsOn');
+    expect(task).not.toHaveProperty('blockStartup');
+    expect(task).not.toHaveProperty('manual');
+    expect(task).not.toHaveProperty('delay');
   });
-
   it('rejects delayed manual execution', () => {
     expect(() =>
       validateSystemMigrationRegistry([

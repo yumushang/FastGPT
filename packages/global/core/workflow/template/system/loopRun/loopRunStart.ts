@@ -1,7 +1,8 @@
 import {
   FlowNodeInputTypeEnum,
   FlowNodeOutputTypeEnum,
-  FlowNodeTypeEnum
+  FlowNodeTypeEnum,
+  LoopRunModeEnum
 } from '../../../node/constant';
 import { type FlowNodeTemplateType } from '../../../type/node';
 import {
@@ -11,7 +12,6 @@ import {
   WorkflowIOValueTypeEnum
 } from '../../../constants';
 import { i18nT } from '../../../../../common/i18n/utils';
-import { LoopRunModeEnum } from '../../../node/constant';
 
 export const LoopRunStartNode: FlowNodeTemplateType = {
   id: FlowNodeTypeEnum.loopRunStart,
@@ -66,6 +66,7 @@ export const LoopRunStartNode: FlowNodeTemplateType = {
       valueType: WorkflowIOValueTypeEnum.any
     },
     {
+      // Core/CLI 直接从模板创建输出，编辑器 Runtime 再按当前循环模式收窄。
       id: NodeOutputKeyEnum.currentIteration,
       key: NodeOutputKeyEnum.currentIteration,
       label: i18nT('workflow:current_iteration'),

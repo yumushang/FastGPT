@@ -13,7 +13,6 @@ import {
   HStack,
   Radio,
   Table,
-  Tbody,
   Td,
   Th,
   Thead,
@@ -42,7 +41,8 @@ import Avatar from '@fastgpt/web/components/common/Avatar';
 import EmptyTip from '@fastgpt/web/components/common/EmptyTip';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
-import { useStaticVirtualList } from '@fastgpt/web/hooks/useVirtualList';
+import { useVirtualListView } from '@fastgpt/web/hooks/useVirtualView';
+import VirtualTableBody from '@fastgpt/web/components/common/VirtualList/VirtualTableBody';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import { useLockFn } from 'ahooks';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -57,6 +57,9 @@ import ModelCapabilityTags from '@/components/core/ai/ModelCapabilityTags';
 import TestModeBetaTag from '@/components/core/ai/TestModeBetaTag';
 
 const EditChannelModal = dynamic(() => import('./Channel/EditChannelModal'), { ssr: false });
+const ImportModelFromChannelModal = dynamic(() => import('./ImportModelFromChannelModal'), {
+  ssr: false
+});
 
 /** 空白模型只使用固定默认值；数值草稿的 NaN 表示未填写，提交时再补齐引用上限。 */
 const createBlankModelData = ({
@@ -109,7 +112,7 @@ const createBlankModelData = ({
     };
   }
   if (type === ModelTypeEnum.tts) {
-    return { ...base, type, config: { voices: [] } };
+    return { ...base, type, config: { voices: [] }, pricing: { type: 'characters' } };
   }
   if (type === ModelTypeEnum.stt)
     return { ...base, type, config: {}, pricing: { type: 'duration' } };
@@ -119,11 +122,13 @@ const createBlankModelData = ({
 const AddModelButton = ({
   onCreateFromBlank,
   onCreateFromTemplate,
+  onCreateFromChannel,
   buttonBoxProps,
   ...props
 }: {
   onCreateFromBlank: () => void;
   onCreateFromTemplate?: () => void;
+  onCreateFromChannel: () => void;
   buttonBoxProps?: BoxProps;
 } & ButtonProps) => {
   const { t } = useSafeTranslation();
@@ -140,6 +145,10 @@ const AddModelButton = ({
       menuList={[
         {
           children: [
+            {
+              label: t('config_model:create_from_channel'),
+              onClick: onCreateFromChannel
+            },
             ...(onCreateFromTemplate
               ? [
                   {
@@ -567,7 +576,7 @@ const TemplateCreateModal = ({
     topPlaceholderHeight: templateTopPlaceholderHeight,
     bottomPlaceholderHeight: templateBottomPlaceholderHeight,
     scrollToTop: scrollTemplateListToTop
-  } = useStaticVirtualList({
+  } = useVirtualListView({
     data: templates,
     itemHeight: 80,
     overscan: 6
@@ -756,17 +765,11 @@ const TemplateCreateModal = ({
                   renderBody={() => (
                     <Table w="100%" sx={{ tableLayout: 'fixed' }}>
                       <TemplateTableColumns />
-                      <Tbody>
-                        {templateTopPlaceholderHeight > 0 && (
-                          <Tr h={`${templateTopPlaceholderHeight}px`} aria-hidden>
-                            <Td
-                              colSpan={3}
-                              h={`${templateTopPlaceholderHeight}px`}
-                              p={0}
-                              border={0}
-                            />
-                          </Tr>
-                        )}
+                      <VirtualTableBody
+                        colSpan={3}
+                        topPlaceholderHeight={templateTopPlaceholderHeight}
+                        bottomPlaceholderHeight={templateBottomPlaceholderHeight}
+                      >
                         {virtualTemplates.map(({ data: model }) => {
                           const key = `${model.type}:${model.model}`;
                           const typeLabel = modelTypeList.find(
@@ -832,16 +835,6 @@ const TemplateCreateModal = ({
                             </Tr>
                           );
                         })}
-                        {templateBottomPlaceholderHeight > 0 && (
-                          <Tr h={`${templateBottomPlaceholderHeight}px`} aria-hidden>
-                            <Td
-                              colSpan={3}
-                              h={`${templateBottomPlaceholderHeight}px`}
-                              p={0}
-                              border={0}
-                            />
-                          </Tr>
-                        )}
                         {!loading && templates.length === 0 && (
                           <Tr>
                             <Td colSpan={3} border={0}>
@@ -849,7 +842,7 @@ const TemplateCreateModal = ({
                             </Td>
                           </Tr>
                         )}
-                      </Tbody>
+                      </VirtualTableBody>
                     </Table>
                   )}
                 />
@@ -914,6 +907,7 @@ const AddModel = ({
 } & ButtonProps) => {
   const [showBlankCreate, setShowBlankCreate] = useState(false);
   const [showTemplateCreate, setShowTemplateCreate] = useState(false);
+  const [showChannelImport, setShowChannelImport] = useState(false);
   const [templateForConfig, setTemplateForConfig] = useState<AIModelDocumentDataType | null>(null);
   const getBlankModelData = useCallback(
     (type: ModelTypeEnum) => createBlankModelData({ type, channelType }),
@@ -927,6 +921,7 @@ const AddModel = ({
         buttonBoxProps={buttonBoxProps}
         onCreateFromBlank={() => setShowBlankCreate(true)}
         onCreateFromTemplate={() => setShowTemplateCreate(true)}
+        onCreateFromChannel={() => setShowChannelImport(true)}
       />
       {showBlankCreate && (
         <BlankModelCreateModal
@@ -936,6 +931,17 @@ const AddModel = ({
           channelType={channelType}
           onClose={() => setShowBlankCreate(false)}
           onRefreshChannels={onSuccess}
+          onSuccess={onSuccess}
+        />
+      )}
+      {showChannelImport && (
+        <ImportModelFromChannelModal
+          channelType={channelType}
+          channels={channels}
+          installedModels={installedModels}
+          providers={providers}
+          createModelData={getBlankModelData}
+          onClose={() => setShowChannelImport(false)}
           onSuccess={onSuccess}
         />
       )}

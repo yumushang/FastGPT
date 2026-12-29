@@ -5,8 +5,9 @@ import { useRouter } from 'next/router';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import FolderPath from '@/components/common/folder/Path';
 import List from '@/pageComponents/dataset/list/List';
-import { DatasetsContext } from '../../../pageComponents/dataset/list/context';
-import DatasetContextProvider from '../../../pageComponents/dataset/list/context';
+import DatasetContextProvider, {
+  DatasetsContext
+} from '../../../pageComponents/dataset/list/context';
 import { useContextSelector } from 'use-context-selector';
 import MultipleMenu from '@fastgpt/web/components/common/MyMenu/Multiple';
 import { AddIcon } from '@chakra-ui/icons';
@@ -36,6 +37,7 @@ import {
 import { ReadRoleVal } from '@fastgpt/global/support/permission/constant';
 import ProModal from '@/components/ProTip/ProModal';
 import DatasetListFilters from '@/pageComponents/dataset/list/ListFilters';
+import ModelIssuesBanner from '@/pageComponents/model/ModelIssuesBanner';
 
 const EditFolderModal = dynamic(
   () => import('@fastgpt/web/components/common/MyModal/EditFolderModal')
@@ -68,7 +70,11 @@ const Dataset = () => {
   const { userInfo } = useUserStore();
   const { feConfigs } = useSystemStore();
   const maxFolderDepth = feConfigs?.limit?.maxFolderDepth ?? DEFAULT_MAX_FOLDER_DEPTH;
-  const canCreateFolder = canCreateSubFolder(parentId, paths, maxFolderDepth);
+  const canCreateFolder = canCreateSubFolder({
+    parentId,
+    pathsOrLength: paths,
+    maxFolderLevel: maxFolderDepth
+  });
   const hasCreatePer = parentId
     ? Boolean(folderDetail?.permission.hasWritePer)
     : !!userInfo?.team?.permission.hasDatasetCreatePer;
@@ -125,7 +131,9 @@ const Dataset = () => {
           <Flex alignItems={'center'} gap={3} minW={0} flexWrap={'wrap'} flexShrink={0}>
             <Box flexShrink={0}>
               <FolderPath
+                rootName={t('common:navbar.Datasets')}
                 paths={paths}
+                hoverStyle={{ bg: 'myGray.200' }}
                 FirstPathDom={
                   <Flex alignItems={'center'}>
                     <Box
@@ -275,6 +283,7 @@ const Dataset = () => {
 
           {!isPc && <Box mt={2}>{RenderSearchInput}</Box>}
 
+          <ModelIssuesBanner category={'dataset'} onReplaced={loadMyDatasets} />
           <MyBox flex={'1 0 0'} minH={0}>
             <List />
           </MyBox>

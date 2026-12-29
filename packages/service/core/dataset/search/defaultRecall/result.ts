@@ -2,6 +2,8 @@ import { hashStr } from '@fastgpt/global/common/string/tools';
 import { DatasetSearchModeEnum, SearchScoreTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { getCollectionSourceData } from '@fastgpt/global/core/dataset/collection/utils';
 import { datasetSearchResultConcat } from '@fastgpt/global/core/dataset/search/utils';
+import { formatMediaChunkContextText } from '@fastgpt/global/core/dataset/utils';
+import type { DatasetDataRecallItemDTO } from '@fastgpt/dal/db/repos/datasetData/repo.type';
 import type {
   DatasetCollectionSchemaType,
   DatasetDataSchemaType,
@@ -21,8 +23,13 @@ export const buildSearchResultItem = ({
   score,
   includeIndexes = false
 }: {
-  data: DatasetDataSchemaType;
-  collection: DatasetCollectionSchemaType;
+  data: DatasetDataRecallItemDTO | DatasetDataSchemaType;
+  collection: Pick<
+    DatasetCollectionSchemaType,
+    'name' | 'fileId' | 'rawLink' | 'apiFileId' | 'externalFileId' | 'externalFileUrl'
+  > & {
+    type?: DatasetCollectionSchemaType['type'];
+  };
   score: SearchDataResponseItemType['score'];
   includeIndexes?: boolean;
 }): SearchDataResponseItemType => {
@@ -53,6 +60,7 @@ export const buildSearchResultItem = ({
     ...(data.metadata ? { metadata: data.metadata } : {}),
     datasetId: String(data.datasetId),
     collectionId: String(data.collectionId),
+    ...(collection.type ? { collectionType: collection.type } : {}),
     ...getCollectionSourceData(collection),
     score
   };
@@ -77,8 +85,9 @@ export const removeDuplicateSearchResults = (data: SearchDataResponseItemType[])
   const set = new Set<string>();
 
   return data.filter((item) => {
-    // 文本保留原有标点/空白归一化规则；可选回答为空时不拼入字面量 undefined。
-    const text = `${item.q}${item.a ?? ''}`.replace(/[^\p{L}\p{N}]/gu, '');
+    // 文本保留原有标点/空白归一化规则；媒体分块附带时间与标题避免不同时段同正文被误去重。
+    const effectiveQ = formatMediaChunkContextText({ q: item.q, metadata: item.metadata });
+    const text = `${effectiveQ}${item.a ?? ''}`.replace(/[^\p{L}\p{N}]/gu, '');
     // 归一化文本不含冒号，首个冒号可唯一确定字段边界，无需 JSON 序列化。
     const str = hashStr(`${text}:${item.imageId ?? ''}`);
     if (set.has(str)) return false;
@@ -90,17 +99,25 @@ export const removeDuplicateSearchResults = (data: SearchDataResponseItemType[])
 export const filterSearchResultsByScore = ({
   data,
   usingReRank,
+  isAutoReRank = false,
   searchMode,
-  similarity
+  similarity,
+  disableEmbeddingSimilarityFilter = false
 }: {
   data: SearchDataResponseItemType[];
   usingReRank: boolean;
+  /** 自动触发默认重排时一律跳过原向量余弦 similarity 阈值过滤，仅用户显式开启重排时按重排分过滤。 */
+  isAutoReRank?: boolean;
   searchMode: DatasetSearchModeEnum;
   similarity: number;
+  /** 跨模型/跨源融合且未成功执行重排时，不同源的裸向量分数尺度不可比，禁止按 embedding 分数做阈值过滤。 */
+  disableEmbeddingSimilarityFilter?: boolean;
 }) => {
   const scoreType = usingReRank
-    ? SearchScoreTypeEnum.reRank
-    : searchMode === DatasetSearchModeEnum.embedding
+    ? isAutoReRank
+      ? undefined
+      : SearchScoreTypeEnum.reRank
+    : !disableEmbeddingSimilarityFilter && searchMode === DatasetSearchModeEnum.embedding
       ? SearchScoreTypeEnum.embedding
       : undefined;
 

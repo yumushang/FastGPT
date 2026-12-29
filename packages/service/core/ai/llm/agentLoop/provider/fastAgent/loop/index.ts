@@ -6,18 +6,22 @@ import { runAgentLoop } from './base';
 import { parseAgentAskToolCall } from '../../../domain/systemTool/ask';
 import type { AgentAskInteractive } from '@fastgpt/global/core/ai/agent/type';
 import { applyPlanUpdate, applySetPlan } from '../../../domain/systemTool/plan';
-import type { AgentLoopEvent } from './type';
-import { normalizeAgentLoopUsages, type AgentLoopUsage } from '../../../domain';
-import { getToolsForFastAgentLoop, normalizeToolCatalog } from '../tools';
-import { toSandboxToolName } from '../../../domain/systemTool/sandbox';
-import { patchDatasetSearchParams } from '../../../domain/systemTool/datasetSearch';
-import { AgentUsageModuleName } from '../../../domain/usage';
 import type {
+  AgentLoopEvent,
   AgentLoopRuntime,
   AgentLoopToolExecutionResult,
   FastAgentLoopInput,
   FastAgentLoopResult
 } from './type';
+import { normalizeAgentLoopUsages, type AgentLoopUsage } from '../../../domain';
+import { getToolsForFastAgentLoop, normalizeToolCatalog } from '../tools';
+import { toSandboxToolName } from '../../../domain/systemTool/sandbox';
+import { patchDatasetSearchParams } from '../../../domain/systemTool/datasetSearch';
+import {
+  createPerLoopSpillReader,
+  executeReadToolOutputTool
+} from '../../../domain/systemTool/toolOutput';
+import { AgentUsageModuleName } from '../../../domain/usage';
 import { runSandboxTools } from '../../../../../sandbox/application/toolCall';
 import {
   isModerationBlockErrorMessage,
@@ -29,6 +33,10 @@ import {
   markToolResultModerated,
   sanitizeModeratedToolNodeResponse
 } from '../../../../../../plugin/moderation/modelInput';
+import {
+  createPollingAbortSignal,
+  isStopRequested
+} from '../../../../../../../common/system/abort';
 
 /**
  * 创建工具执行结果的最小结构。
@@ -126,7 +134,6 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
     toolCatalog: normalized
   };
 
-  // FastAgent 完全使用 ChatItem 重建后的消息；旧 providerState 不参与恢复。
   const messages = buildInitialMessages({ input });
   let activePlan = input.activePlan;
   // control 工具只影响 Agent 内部状态，不作为普通工具卡片向前端展示。
@@ -136,6 +143,10 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
   const updatePlanToolName = runtime.toolCatalog.updatePlanTool?.function.name;
   const readFileToolName = runtime.toolCatalog.readFileTool?.function.name;
   const datasetSearchToolName = runtime.toolCatalog.datasetSearchTool?.function.name;
+  const readToolOutputToolName = runtime.toolCatalog.readToolOutputTool?.function.name;
+  const spillReader = runtime.toolOutputSpillStore
+    ? createPerLoopSpillReader({ store: runtime.toolOutputSpillStore })
+    : undefined;
   const sandboxToolNames = new Set(
     (runtime.toolCatalog.sandboxTools ?? []).map((tool) => tool.function.name)
   );
@@ -149,6 +160,7 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
       updatePlanToolName,
       readFileToolName,
       datasetSearchToolName,
+      readToolOutputToolName,
       ...sandboxToolNames
     ].filter(Boolean)
   );
@@ -162,29 +174,48 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
       return;
     }
 
+    const applyModerationBlock = () => {
+      toolResult.response = MODERATION_BLOCKED_REPLACE_TEXT;
+      toolResult.content = undefined;
+      toolResult.errorMessage = undefined;
+      toolResult.assistantMessages = [];
+      toolResult.assistantResponses = undefined;
+      toolResult.subAgentRef = undefined;
+      toolResult.formatModelResponse = undefined;
+      toolResult.skipResponseCompress = true;
+      toolResult.metadata = sanitizeModeratedToolNodeResponse(toolResult.metadata);
+    };
+
+    if (isModerationBlockErrorMessage(toolResult.errorMessage)) {
+      applyModerationBlock();
+      markToolResultModerated(toolResult);
+      return;
+    }
+
+    if (isStopRequested(runtime)) {
+      return;
+    }
+
     const originalResponse = toolResult.response;
     const moderatedResponse = originalResponse
       ? await checkToolResultModeration({
           response: originalResponse,
-          context: { teamId: runtime.teamId }
+          context: { teamId: runtime.teamId },
+          signal: runtime.stopSignal
         })
       : originalResponse;
-    const hitModeration =
-      moderatedResponse !== originalResponse ||
-      isModerationBlockErrorMessage(toolResult.errorMessage);
-    if (hitModeration) {
-      toolResult.response = MODERATION_BLOCKED_REPLACE_TEXT;
-      toolResult.errorMessage = undefined;
-      toolResult.assistantMessages = [];
-      toolResult.assistantResponses = undefined;
-      toolResult.skipResponseCompress = true;
-      toolResult.metadata = sanitizeModeratedToolNodeResponse(toolResult.metadata);
+    if (isStopRequested(runtime)) {
+      return;
+    }
+    if (moderatedResponse !== originalResponse) {
+      applyModerationBlock();
     }
     markToolResultModerated(toolResult);
   };
 
-  const result = await runAgentLoop({
+  const result = await runAgentLoop<TChildrenResponse>({
     maxRunAgentTimes: runtime.maxRunAgentTimes ?? 100,
+    consumeStep: runtime.consumeStep,
     lang: runtime.lang,
     completionPolicy: runtime.completionPolicy,
     getCheckpointContext: runtime.getCheckpointContext,
@@ -214,12 +245,27 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
     teamId: runtime.teamId,
     userKey: runtime.userKey,
     isAborted: runtime.checkIsStopping,
+    stopSignal: runtime.stopSignal,
+    leafStopGraceMs: runtime.leafStopGraceMs,
+    enterChildScheduler: runtime.enterChildScheduler,
+    runInToolSchedulerScope: runtime.runInToolSchedulerScope,
+    runWithLeafConcurrency: runtime.runWithLeafConcurrency,
     getActivePlan: () => activePlan,
-    // 内置工具会修改本地状态或依赖串行上下文，不能参与普通 runtime tool 的批量并发。
-    canBatchTool: (call) => !internalToolNames.has(call.function.name),
+    toolOutputSpillStore: runtime.toolOutputSpillStore,
+    getToolVisibility: runtime.getToolVisibility,
+    onPrimeSpillCache: spillReader?.prime,
+    // read_tool_output 是无状态只读工具且内部有并发去重，允许并发批处理；其他内置工具保持串行。
+    canBatchTool: (call) =>
+      call.function.name === readToolOutputToolName || !internalToolNames.has(call.function.name),
     onReasoning: ({ text }) => runtime.emitEvent?.({ type: 'reasoning_delta', text }),
     onStreaming: ({ text }) => runtime.emitEvent?.({ type: 'answer_delta', text }),
-    onAfterCompressContext: ({ usage, requestIds, seconds, contextCheckpoint }) => {
+    onAfterCompressContext: ({
+      usage,
+      requestIds,
+      seconds,
+      contextCheckpoint,
+      contextCheckpointTail
+    }) => {
       pushAgentLoopUsages(runtime, [usage]);
       emitAgentLoopEvent(runtime, {
         type: 'after_message_compress',
@@ -227,7 +273,24 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
         usages: normalizeAgentLoopUsages([usage]),
         requestIds,
         seconds,
-        contextCheckpoint
+        contextCheckpoint,
+        contextCheckpointTail
+      });
+    },
+    onAfterContextPrune: ({
+      prunedToolCount,
+      offloadedMediaCount,
+      beforeTokens,
+      afterTokens,
+      prunedToolCalls
+    }) => {
+      emitAgentLoopEvent(runtime, {
+        type: 'after_context_prune',
+        prunedToolCount,
+        offloadedMediaCount,
+        beforeTokens,
+        afterTokens,
+        prunedToolCalls
       });
     },
     onLLMRequestStart: ({ requestIndex, modelName, responseId }) =>
@@ -258,7 +321,9 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
             modelId: runtime.model.modelId,
             totalPoints: usage.totalPoints,
             inputTokens: usage.inputTokens,
-            outputTokens: usage.outputTokens
+            outputTokens: usage.outputTokens,
+            cacheReadTokens: usage.cacheReadTokens,
+            cacheCreationTokens: usage.cacheCreationTokens
           }
         : undefined;
       pushAgentLoopUsages(runtime, [agentCallUsage]);
@@ -280,13 +345,6 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
       });
     },
     onToolCall: ({ call }) => {
-      if (call.function.name === setPlanToolName || call.function.name === updatePlanToolName) {
-        emitAgentLoopEvent(runtime, {
-          type: 'plan_status',
-          status: call.function.name === setPlanToolName ? 'generating' : 'updating'
-        });
-      }
-
       if (controlToolNames.has(call.function.name)) return;
 
       emitAgentLoopEvent(runtime, { type: 'tool_call', call });
@@ -311,6 +369,7 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
     onToolRunEnd: ({
       call,
       response,
+      content,
       assistantMessages,
       assistantResponses,
       seconds,
@@ -318,8 +377,11 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
       usages,
       toolResponseCompress,
       metadata,
+      subAgentRef,
       hideInUI,
+      internalOnly,
       resumed,
+      modelResponseId,
       interactive
     }) => {
       pushAgentLoopUsages(runtime, usages);
@@ -327,19 +389,23 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
       emitAgentLoopEvent(runtime, {
         type: 'tool_run_end',
         resumed,
+        ...(modelResponseId ? { modelResponseId } : {}),
         hideInUI: hideInUI || controlToolNames.has(call.function.name),
+        ...(internalOnly ? { internalOnly: true } : {}),
         call,
         response,
+        content,
         assistantMessages,
         assistantResponses,
         seconds,
         errorMessage,
         usages,
         toolResponseCompress,
-        metadata
+        metadata,
+        subAgentRef
       });
     },
-    onRunTool: async ({ call, messages }) => {
+    onRunTool: async ({ call, messages, attachedMediaUrls }) => {
       const toolResult = await (async (): Promise<
         AgentLoopToolExecutionResult<TChildrenResponse | AgentAskInteractive>
       > => {
@@ -411,15 +477,25 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
             return createToolResponse(response, { skipResponseCompress: true });
           }
 
+          const { checkIsStopping, sandboxToolContext, stopSignal } = runtime;
+          const { signal: effectiveSignal, cleanup: cleanupSignalBridge } =
+            createPollingAbortSignal({
+              stopSignal,
+              checkIsStopping,
+              pollIntervalMs: 100
+            });
+
           const sandboxResult = await runSandboxTools({
             toolName: sandboxToolName,
             args: call.function.arguments ?? '',
-            sandboxClient: runtime.sandboxToolContext.client,
-            validate: runtime.sandboxToolContext.validate
-          });
+            sandboxClient: sandboxToolContext.client,
+            validate: sandboxToolContext.validate,
+            signal: effectiveSignal
+          }).finally(cleanupSignalBridge);
           return createToolResponse(sandboxResult.response, {
             skipResponseCompress: true,
-            errorMessage: sandboxResult.success ? undefined : sandboxResult.response
+            errorMessage: sandboxResult.success ? undefined : sandboxResult.response,
+            content: sandboxResult.content
           });
         }
 
@@ -431,14 +507,38 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
 
           const fileResult = await runtime.executeReadFileTool({
             call,
-            messages
+            messages,
+            ...(attachedMediaUrls ? { attachedMediaUrls } : {})
           });
 
           return createToolResponse(fileResult.response, {
             usages: fileResult.usages,
-            skipResponseCompress: true,
+            // 启用外置快照后允许超大 read_files 结果进入 L1 落盘+预览，避免单次大文件直接撑爆上下文。
+            skipResponseCompress: !runtime.toolOutputSpillStore,
             errorMessage: fileResult.error ? getErrText(fileResult.error) : undefined,
             metadata: fileResult.metadata
+          });
+        }
+
+        if (call.function.name === readToolOutputToolName) {
+          if (!spillReader) {
+            const response = 'Tool output snapshot store is not available.';
+            return createToolResponse(response, {
+              skipResponseCompress: true,
+              errorMessage: response
+            });
+          }
+
+          const readResult = await executeReadToolOutputTool({
+            rawArgs: call.function.arguments ?? '',
+            reader: spillReader
+          });
+
+          return createToolResponse(readResult.response, {
+            skipResponseCompress: true,
+            errorMessage: readResult.errorMessage,
+            ...(readResult.internalOnly ? { internalOnly: true } : {}),
+            ...(readResult.hideInUI ? { hideInUI: true } : {})
           });
         }
 
@@ -497,8 +597,10 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
     }
   });
 
-  // 用户 abort
-  if (runtime.checkIsStopping?.()) {
+  const isModerationBlocked = isModerationBlockErrorMessage(getErrText(result.error, ''));
+
+  // 用户 abort；内容审核阻断优先级高于用户停止。
+  if (!isModerationBlocked && isStopRequested(runtime)) {
     return {
       status: 'aborted',
       activePlan,
@@ -506,10 +608,13 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
       assistantMessages: result.assistantMessages,
       inputTokens: result.inputTokens,
       outputTokens: result.outputTokens,
+      cacheReadTokens: result.cacheReadTokens,
+      cacheCreationTokens: result.cacheCreationTokens,
       llmTotalPoints: result.llmTotalPoints,
       finishReason: result.finish_reason,
       requestIds: result.requestIds,
-      contextCheckpoint: result.contextCheckpoint
+      contextCheckpoint: result.contextCheckpoint,
+      contextCheckpointTail: result.contextCheckpointTail
     };
   }
 
@@ -522,10 +627,13 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
       assistantMessages: result.assistantMessages,
       inputTokens: result.inputTokens,
       outputTokens: result.outputTokens,
+      cacheReadTokens: result.cacheReadTokens,
+      cacheCreationTokens: result.cacheCreationTokens,
       llmTotalPoints: result.llmTotalPoints,
       finishReason: result.finish_reason,
       requestIds: result.requestIds,
-      contextCheckpoint: result.contextCheckpoint
+      contextCheckpoint: result.contextCheckpoint,
+      contextCheckpointTail: result.contextCheckpointTail
     };
   }
 
@@ -538,10 +646,13 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
       assistantMessages: result.assistantMessages,
       inputTokens: result.inputTokens,
       outputTokens: result.outputTokens,
+      cacheReadTokens: result.cacheReadTokens,
+      cacheCreationTokens: result.cacheCreationTokens,
       llmTotalPoints: result.llmTotalPoints,
       finishReason: result.finish_reason,
       requestIds: result.requestIds,
-      contextCheckpoint: result.contextCheckpoint
+      contextCheckpoint: result.contextCheckpoint,
+      contextCheckpointTail: result.contextCheckpointTail
     };
   }
 
@@ -552,9 +663,12 @@ export const runFastAgentMainLoop = async <TChildrenResponse = unknown>({
     assistantMessages: result.assistantMessages,
     inputTokens: result.inputTokens,
     outputTokens: result.outputTokens,
+    cacheReadTokens: result.cacheReadTokens,
+    cacheCreationTokens: result.cacheCreationTokens,
     llmTotalPoints: result.llmTotalPoints,
     finishReason: result.finish_reason,
     requestIds: result.requestIds,
-    contextCheckpoint: result.contextCheckpoint
+    contextCheckpoint: result.contextCheckpoint,
+    contextCheckpointTail: result.contextCheckpointTail
   };
 };

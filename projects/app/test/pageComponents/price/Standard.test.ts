@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => {
   return {
     feConfigs: {
       show_outlink_brand: true,
+      enable_team_model: false,
       limit: { uploadFileMaxSize: 10, uploadFileMaxAmount: 5 }
     },
     subPlans: {
@@ -41,6 +42,9 @@ vi.mock('@fastgpt/web/hooks/useSafeTranslation', () => ({
 }));
 vi.mock('@fastgpt/web/hooks/useRequest', () => ({
   useRequest: () => ({ data: [], runAsync: vi.fn(), loading: false })
+}));
+vi.mock('@fastgpt/web/hooks/useToast', () => ({
+  useToast: () => ({ toast: vi.fn() })
 }));
 vi.mock('next-i18next', () => ({ Trans: () => null }));
 vi.mock('next/dynamic', () => ({
@@ -96,6 +100,7 @@ beforeEach(() => {
     scrollOptions.push(options);
   };
   mocks.feConfigs.show_outlink_brand = true;
+  mocks.feConfigs.enable_team_model = false;
   for (const plan of Object.values(mocks.subPlans.standard)) plan.canHideShareBrand = true;
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -304,5 +309,42 @@ describe('StandardPlanContentList team entitlements', () => {
       )
     );
     expect(container.querySelector('[data-plan-feature="share-brand"]')).toBeNull();
+  });
+
+  it('shows team model QPM only when enable_team_model is enabled and the effective limit is positive', async () => {
+    mocks.feConfigs.enable_team_model = false;
+    await act(async () =>
+      root.render(
+        React.createElement(StandardPlanContentList, {
+          level: 'advanced',
+          mode: 'month',
+          standplan: { teamModelRequestsPerMinute: 300 } as TeamPlanStandardType
+        })
+      )
+    );
+    expect(container.textContent).not.toContain('common:n_team_model_qpm');
+
+    mocks.feConfigs.enable_team_model = true;
+    await act(async () =>
+      root.render(
+        React.createElement(StandardPlanContentList, {
+          level: 'advanced',
+          mode: 'month',
+          standplan: { teamModelRequestsPerMinute: 0 } as TeamPlanStandardType
+        })
+      )
+    );
+    expect(container.textContent).not.toContain('common:n_team_model_qpm');
+
+    await act(async () =>
+      root.render(
+        React.createElement(StandardPlanContentList, {
+          level: 'advanced',
+          mode: 'month',
+          standplan: { teamModelRequestsPerMinute: 300 } as TeamPlanStandardType
+        })
+      )
+    );
+    expect(container.textContent).toContain('common:n_team_model_qpm');
   });
 });

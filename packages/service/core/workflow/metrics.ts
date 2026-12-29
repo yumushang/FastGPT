@@ -1,3 +1,4 @@
+import { isUserConfigError } from '@fastgpt/global/common/error/utils';
 import { getMeter } from '../../common/metrics';
 
 type MetricAttributeValue = string | number | boolean;
@@ -10,6 +11,7 @@ type ObservationState = {
 
 type ObserveMetricOptions<T> = {
   getStatus?: (result: T) => ObservationStatus;
+  getErrorStatus?: (error: unknown) => ObservationStatus;
 };
 
 export type WorkflowRunMetricAttributes = {
@@ -92,7 +94,9 @@ async function observeOperation<T>({
     onFinish(status, result, observationState);
     return result;
   } catch (error) {
-    onFinish('error', undefined, observationState);
+    const status =
+      options?.getErrorStatus?.(error) ?? (isUserConfigError(error) ? 'user_error' : 'error');
+    onFinish(status, undefined, observationState);
     throw error;
   }
 }
@@ -121,11 +125,15 @@ const stepExecutions = meter.createCounter(`${prefix}.step.count`, {
   description: 'Workflow step execution count'
 });
 
-export async function observeWorkflowRun<T>(
-  attributes: WorkflowRunMetricAttributes,
-  fn: () => Promise<T> | T,
-  options?: ObserveWorkflowRunOptions<T>
-): Promise<T> {
+export async function observeWorkflowRun<T>({
+  attributes,
+  fn,
+  options
+}: {
+  attributes: WorkflowRunMetricAttributes;
+  fn: () => Promise<T> | T;
+  options?: ObserveWorkflowRunOptions<T>;
+}): Promise<T> {
   const baseAttributes = toRunMetricAttributes(attributes);
 
   return observeOperation({
@@ -150,11 +158,15 @@ export async function observeWorkflowRun<T>(
   });
 }
 
-export async function observeWorkflowStep<T>(
-  attributes: WorkflowStepMetricAttributes,
-  fn: () => Promise<T> | T,
-  options?: ObserveMetricOptions<T>
-): Promise<T> {
+export async function observeWorkflowStep<T>({
+  attributes,
+  fn,
+  options
+}: {
+  attributes: WorkflowStepMetricAttributes;
+  fn: () => Promise<T> | T;
+  options?: ObserveMetricOptions<T>;
+}): Promise<T> {
   return observeOperation({
     fn,
     options,

@@ -7,12 +7,18 @@ import { authChatTargetCrud } from '@fastgpt/service/core/chat/auth';
 import { pushAudioSpeechUsage } from '@/service/support/wallet/usage/push';
 import { authType2UsageSource } from '@/service/support/wallet/usage/utils';
 import { text2Speech } from '@fastgpt/service/core/ai/audio/speech';
+import { getTTSBillableUsage } from '@fastgpt/service/core/ai/audio/utils';
 
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import { GetChatSpeechBodySchema } from '@fastgpt/global/openapi/core/chat/record/api';
 import { type ApiRequestProps } from '@fastgpt/next/type';
-import { MongoTTSBuffer } from '@fastgpt/service/common/buffer/tts/schema';
+import {
+  buildTTSBufferCacheKey,
+  ttsBufferService
+} from '@fastgpt/service/common/buffer/tts/service';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
+import { getSafeHttpErrorFields } from '@fastgpt/service/common/api/httpError';
+import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 import { authTargetModelResource } from '@fastgpt/service/core/app/resource/service';
 
 /*
@@ -91,22 +97,21 @@ async function handler(req: ApiRequestProps, res: NextApiResponse) {
       throw new Error('voice not found');
     }
 
-    const bufferId = `${ttsModel.model}-${ttsConfig.voice}`;
+    const cacheKey = buildTTSBufferCacheKey({
+      model: ttsModel.model,
+      voice: ttsConfig.voice,
+      text: input,
+      speed: ttsConfig.speed
+    });
 
     /* get audio from buffer */
-    const ttsBuffer = await MongoTTSBuffer.findOne(
-      {
-        bufferId,
-        text: JSON.stringify({ text: input, speed: ttsConfig.speed })
-      },
-      'buffer'
-    );
+    const ttsBuffer = await ttsBufferService.getAudioBuffer(cacheKey);
 
     // 声明音频类型即可让 NextAPI 跳过默认 JSON；不提前 flush，首包前失败仍可返回 JSON。
     res.setHeader('Content-Type', 'audio/mpeg');
 
-    if (ttsBuffer?.buffer) {
-      return res.end(new Uint8Array(ttsBuffer.buffer.buffer));
+    if (ttsBuffer) {
+      return res.end(ttsBuffer);
     }
 
     /* request audio */
@@ -116,24 +121,42 @@ async function handler(req: ApiRequestProps, res: NextApiResponse) {
       model: ttsModel,
       voice: ttsConfig.voice,
       speed: ttsConfig.speed,
-      onSuccess: async ({ model, buffer }) => {
+      onSuccess: async ({ model, buffer, usage }) => {
+        const logger = getLogger(LogCategories.MODULE.WALLET.USAGE);
+        // 首包已经发送，登记和缓存各自记录故障，不能再向音频流写入错误响应。
         try {
-          /* bill */
-          pushAudioSpeechUsage({
-            model: model,
-            charsLength: input.length,
+          await pushAudioSpeechUsage({
+            model,
+            usage: getTTSBillableUsage({
+              pricing: model.pricing,
+              charsLength: input.length,
+              usage
+            }),
             tmbId,
             teamId,
             source: authType2UsageSource({ authType })
           });
-
-          /* create buffer */
-          await MongoTTSBuffer.create({
-            bufferId,
-            text: JSON.stringify({ text: input, speed: ttsConfig.speed }),
+        } catch (error) {
+          logger.error('TTS usage registration failed', {
+            teamId,
+            modelId: model.modelId,
+            error: new Error('TTS usage registration failed'),
+            ...getSafeHttpErrorFields({ error, statusSource: 'responseOrDirect' })
+          });
+        }
+        try {
+          await ttsBufferService.saveAudioBuffer({
+            ...cacheKey,
             buffer
           });
-        } catch {}
+        } catch (error) {
+          logger.warn('TTS buffer save failed', {
+            teamId,
+            modelId: model.modelId,
+            error: new Error('TTS buffer save failed'),
+            ...getSafeHttpErrorFields({ error, statusSource: 'responseOrDirect' })
+          });
+        }
       },
       onError: writeSpeechError
     });

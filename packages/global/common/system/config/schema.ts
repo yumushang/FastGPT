@@ -1,4 +1,6 @@
 import z from 'zod';
+import { optionalNullToUndefined } from '../../zod';
+import { fallbackEnum, strictEnum } from '../../zod/enum';
 import { AuthConfigSchema } from './schemas/auth';
 import { CommercialConfigSchema } from './schemas/commercial';
 import { FeatureConfigSchema } from './schemas/feature';
@@ -34,7 +36,9 @@ export const SYSTEM_INSTANCE_CONFIG_DOMAINS = [
 
 export type SystemInstanceConfigDomainKey = (typeof SYSTEM_INSTANCE_CONFIG_DOMAINS)[number];
 
-export const SystemInstanceConfigDomainKeySchema = z.enum(SYSTEM_INSTANCE_CONFIG_DOMAINS);
+export const SystemInstanceConfigDomainKeySchema = strictEnum(SYSTEM_INSTANCE_CONFIG_DOMAINS, {
+  reason: '实例配置业务域标识，供管理端读写 API 参数与配置域白名单强校验'
+});
 
 /** 持久化 scope 包含 11 个业务域及 6 个辅助系统配置；辅助 scope 不参与表单和业务域初始化。 */
 export const SYSTEM_INSTANCE_CONFIG_SCOPES = [
@@ -46,7 +50,9 @@ export const SYSTEM_INSTANCE_CONFIG_SCOPES = [
   'moderationPolicy',
   'operations'
 ] as const;
-export const SystemInstanceConfigScopeKeySchema = z.enum(SYSTEM_INSTANCE_CONFIG_SCOPES);
+export const SystemInstanceConfigScopeKeySchema = strictEnum(SYSTEM_INSTANCE_CONFIG_SCOPES, {
+  reason: '实例配置持久化 scope 主键枚举，供 DAL 读写契约与域寻址白名单强校验'
+});
 export type SystemInstanceConfigScopeKey = z.infer<typeof SystemInstanceConfigScopeKeySchema>;
 
 /**
@@ -54,13 +60,15 @@ export type SystemInstanceConfigScopeKey = z.infer<typeof SystemInstanceConfigSc
  */
 export const makeDomainOverrideSchema = <T extends z.ZodRawShape>(
   schema: z.ZodObject<T>,
-  options?: { strict?: boolean }
-): z.ZodObject<{ [K in keyof T]: z.ZodTypeAny }> => {
+  options?: { strict?: boolean; excludePaths?: ReadonlySet<string>; pathPrefix?: string }
+): z.ZodObject<{ [K in keyof T]: z.ZodOptional<z.ZodTypeAny> }> => {
   const shape = schema.shape;
   const newShape: Record<string, z.ZodTypeAny> = {};
 
   for (const key in shape) {
-    newShape[key] = makeFieldPartial(shape[key] as any, options);
+    const fieldPath = options?.pathPrefix ? `${options.pathPrefix}.${key}` : key;
+    if (options?.excludePaths?.has(fieldPath)) continue;
+    newShape[key] = makeFieldPartial(shape[key] as any, { ...options, pathPrefix: fieldPath });
   }
 
   return (options?.strict === false ? z.object(newShape) : z.strictObject(newShape)) as any;
@@ -68,7 +76,7 @@ export const makeDomainOverrideSchema = <T extends z.ZodRawShape>(
 
 const makeFieldPartial = (
   fieldSchema: z.ZodTypeAny,
-  options?: { strict?: boolean }
+  options?: { strict?: boolean; excludePaths?: ReadonlySet<string>; pathPrefix?: string }
 ): z.ZodTypeAny => {
   const type = (fieldSchema as any)?.type ?? (fieldSchema as any)?._def?.type;
 
@@ -154,23 +162,174 @@ export const systemInstanceConfigDomainOverrideSchemaMap = {
   subservice: makeDomainOverrideSchema(SubserviceConfigBaseSchema)
 } as const;
 
-/**
- * 宽容模式（lenient）稀疏 Overrides 校验 Schema 映射表。
- * 用于读取数据库存量文档：剥离未识别或废弃字段，防止启动阶段因存量旧字段未清理而崩溃死锁。
- */
-export const systemInstanceConfigDomainLenientOverrideSchemaMap = {
-  site: makeDomainOverrideSchema(SiteConfigSchema, { strict: false }),
-  auth: makeDomainOverrideSchema(AuthConfigSchema, { strict: false }),
-  security: makeDomainOverrideSchema(SecurityConfigSchema, { strict: false }),
-  feature: makeDomainOverrideSchema(FeatureConfigSchema, { strict: false }),
-  commercial: makeDomainOverrideSchema(CommercialConfigSchema, { strict: false }),
-  resource: makeDomainOverrideSchema(ResourceConfigSchema, { strict: false }),
-  performance: makeDomainOverrideSchema(PerformanceConfigBaseSchema, { strict: false }),
-  storage: makeDomainOverrideSchema(StorageConfigSchema, { strict: false }),
-  vector: makeDomainOverrideSchema(VectorConfigSchema, { strict: false }),
-  providers: makeDomainOverrideSchema(ProvidersConfigBaseSchema, { strict: false }),
-  subservice: makeDomainOverrideSchema(SubserviceConfigBaseSchema, { strict: false })
+const systemInstanceConfigDomainBaseSchemaMap = {
+  site: SiteConfigSchema,
+  auth: AuthConfigSchema,
+  security: SecurityConfigSchema,
+  feature: FeatureConfigSchema,
+  commercial: CommercialConfigSchema,
+  resource: ResourceConfigSchema,
+  performance: PerformanceConfigBaseSchema,
+  storage: StorageConfigSchema,
+  vector: VectorConfigSchema,
+  providers: ProvidersConfigBaseSchema,
+  subservice: SubserviceConfigBaseSchema
 } as const;
+
+/**
+ * 只读弃用字段路径表：仅保留在持久化/读契约中并标注 `deprecated: true`（兼容历史库值与 Pro DTO 映射），
+ * 禁止通过 Admin 写入边界显式提交。
+ */
+export const SYSTEM_INSTANCE_CONFIG_READONLY_DEPRECATED_PATHS: Readonly<
+  Partial<Record<SystemInstanceConfigDomainKey, readonly string[]>>
+> = {
+  auth: ['teamMode', 'loginProviders.sms.register'],
+  performance: [
+    'dataset.parseMaxProcess',
+    'dataset.vectorMaxProcess',
+    'dataset.qaMaxProcess',
+    'dataset.vlmMaxProcess'
+  ]
+};
+
+const buildAdminOverrideSchema = (domain: SystemInstanceConfigDomainKey) => {
+  const excludePaths = SYSTEM_INSTANCE_CONFIG_READONLY_DEPRECATED_PATHS[domain];
+  return makeDomainOverrideSchema(
+    systemInstanceConfigDomainBaseSchemaMap[domain] as z.ZodObject<any>,
+    {
+      excludePaths: excludePaths ? new Set(excludePaths) : undefined
+    }
+  );
+};
+
+export const systemInstanceConfigDomainAdminOverrideSchemaMap = {
+  site: buildAdminOverrideSchema('site'),
+  auth: buildAdminOverrideSchema('auth'),
+  security: buildAdminOverrideSchema('security'),
+  feature: buildAdminOverrideSchema('feature'),
+  commercial: buildAdminOverrideSchema('commercial'),
+  resource: buildAdminOverrideSchema('resource'),
+  performance: buildAdminOverrideSchema('performance'),
+  storage: buildAdminOverrideSchema('storage'),
+  vector: buildAdminOverrideSchema('vector'),
+  providers: buildAdminOverrideSchema('providers'),
+  subservice: buildAdminOverrideSchema('subservice')
+} as const;
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' &&
+  value !== null &&
+  !Array.isArray(value) &&
+  !(value instanceof Date) &&
+  !(value instanceof RegExp);
+
+const unwrapFieldSchema = (fieldSchema: z.ZodTypeAny): z.ZodTypeAny => {
+  const type = (fieldSchema as any)?.type ?? (fieldSchema as any)?._def?.type;
+  if (type === 'default' || type === 'prefault' || type === 'optional' || type === 'nullable') {
+    const inner = (fieldSchema as any)?.def?.innerType ?? (fieldSchema as any)?._def?.innerType;
+    return inner ? unwrapFieldSchema(inner) : fieldSchema;
+  }
+  if (type === 'effects' || type === 'transform') {
+    const inner = (fieldSchema as any)?.def?.schema ?? (fieldSchema as any)?._def?.schema;
+    return inner ? unwrapFieldSchema(inner) : fieldSchema;
+  }
+  return fieldSchema;
+};
+
+/**
+ * 读取模式下仅按 Schema 已知字段树剥离未知/废弃字段，不做业务约束校验。
+ * 这样即便同域内同时残留未知旧键与不合规旧值，读取也不会报错或丢弃待修字段，
+ * 保存前合并时也始终能剔除未知旧键，避免管理员无法保存修复。
+ */
+const pickKnownFieldValue = (fieldSchema: z.ZodTypeAny, value: unknown): unknown => {
+  if (value === null || value === undefined) return value;
+
+  const inner = unwrapFieldSchema(fieldSchema);
+  const type = (inner as any)?.type ?? (inner as any)?._def?.type;
+
+  if (type === 'object') {
+    return isPlainRecord(value)
+      ? pickKnownObjectFields(inner as z.ZodObject<any>, value)
+      : structuredClone(value);
+  }
+
+  if (type === 'array') {
+    if (!Array.isArray(value)) return structuredClone(value);
+    const element =
+      (inner as any)?.element ?? (inner as any)?.def?.type ?? (inner as any)?._def?.type;
+    return element
+      ? value.map((item) => pickKnownFieldValue(element, item))
+      : structuredClone(value);
+  }
+
+  if (type === 'pipe') {
+    const parsed = inner.safeParse(value);
+    return parsed.success ? parsed.data : structuredClone(value);
+  }
+
+  return structuredClone(value);
+};
+
+const pickKnownObjectFields = (
+  schema: z.ZodObject<any>,
+  input: unknown
+): Record<string, unknown> => {
+  if (!isPlainRecord(input)) return {};
+
+  const shape = schema.shape;
+  const output: Record<string, unknown> = {};
+  for (const key of Object.keys(shape)) {
+    if (!Object.hasOwn(input, key) || input[key] === undefined) continue;
+    output[key] = pickKnownFieldValue(shape[key], input[key]);
+  }
+  return output;
+};
+
+/**
+ * 生效配置合成时递归补齐数组元素与嵌套子对象上缺失的 Schema 默认值，
+ * 同时原样保留已存在的合法或异常字段值，不做整域抛错。
+ */
+const fillMissingFieldDefaults = (fieldSchema: z.ZodTypeAny, value: unknown): unknown => {
+  if (value === undefined) {
+    const defaultParsed = fieldSchema.safeParse(undefined);
+    return defaultParsed.success ? defaultParsed.data : undefined;
+  }
+  if (value === null) return null;
+
+  const inner = unwrapFieldSchema(fieldSchema);
+  const type = (inner as any)?.type ?? (inner as any)?._def?.type;
+
+  if (type === 'object') {
+    return isPlainRecord(value)
+      ? fillMissingObjectDefaults(inner as z.ZodObject<any>, value)
+      : value;
+  }
+
+  if (type === 'array') {
+    if (!Array.isArray(value)) return value;
+    const element =
+      (inner as any)?.element ?? (inner as any)?.def?.type ?? (inner as any)?._def?.type;
+    return element ? value.map((item) => fillMissingFieldDefaults(element, item)) : value;
+  }
+
+  return value;
+};
+
+const fillMissingObjectDefaults = (
+  schema: z.ZodObject<any>,
+  input: Record<string, unknown>
+): Record<string, unknown> => {
+  const shape = schema.shape;
+  const output: Record<string, unknown> = { ...input };
+  for (const key of Object.keys(shape)) {
+    const existing = Object.hasOwn(input, key) ? input[key] : undefined;
+    const filled = fillMissingFieldDefaults(shape[key], existing);
+    if (filled !== undefined) {
+      output[key] = filled;
+    }
+  }
+  return output;
+};
 
 /**
  * 获取指定 Domain 的完整内置默认配置。
@@ -184,8 +343,9 @@ export const getDomainDefaultConfig = <T extends SystemInstanceConfigDomainKey>(
 
 /**
  * 阶段 1 校验：校验提交的 overrides 形态与字段类型。
- * - 默认 strict 模式：拒绝未知字段，用于 Admin API 输入检验；
- * - strict: false 模式：剥离未知字段，用于数据库快照读取。
+ * - 默认 strict 模式：拒绝未知字段与非法类型，用于 Admin 保存边界；
+ * - strict: false 模式：未配置返回空对象，普通对象按已知字段树剥离未知键；
+ *   非普通对象的损坏根值原样保留，避免被当成合法空配置而关闭运行时安全限制。
  */
 export const parseDomainOverrides = <T extends SystemInstanceConfigDomainKey>({
   domain,
@@ -196,18 +356,43 @@ export const parseDomainOverrides = <T extends SystemInstanceConfigDomainKey>({
   overrides: unknown;
   options?: { strict?: boolean };
 }): DeepPartial<SystemInstanceConfigDomainMap[T]> => {
-  const schema =
-    options?.strict === false
-      ? systemInstanceConfigDomainLenientOverrideSchemaMap[domain]
-      : systemInstanceConfigDomainOverrideSchemaMap[domain];
-  return schema.parse(overrides ?? {}) as DeepPartial<SystemInstanceConfigDomainMap[T]>;
+  if (options?.strict === false) {
+    if (overrides === undefined) {
+      return {} as DeepPartial<SystemInstanceConfigDomainMap[T]>;
+    }
+    if (!isPlainRecord(overrides)) {
+      return structuredClone(overrides) as DeepPartial<SystemInstanceConfigDomainMap[T]>;
+    }
+    return pickKnownObjectFields(
+      systemInstanceConfigDomainBaseSchemaMap[domain],
+      overrides
+    ) as DeepPartial<SystemInstanceConfigDomainMap[T]>;
+  }
+  return systemInstanceConfigDomainOverrideSchemaMap[domain].parse(overrides ?? {}) as DeepPartial<
+    SystemInstanceConfigDomainMap[T]
+  >;
 };
 
 /**
- * 两阶段校验核心：
- * 1. 阶段 1 校验 overrides 自身形态；
- * 2. 深度合并默认值与 overrides；
- * 3. 阶段 2 执行完整 DomainSchema（含 superRefine 跨字段校验）终审并返回生效配置。
+ * Admin 提交写入边界专用的稀疏 overrides 校验：
+ * 复用域严格 override 结构并剔除只读弃用字段，保留库内历史读取与合并兼容的同时拒绝显式新写入。
+ */
+export const parseAdminDomainOverrides = <T extends SystemInstanceConfigDomainKey>({
+  domain,
+  overrides
+}: {
+  domain: T;
+  overrides: unknown;
+}): DeepPartial<SystemInstanceConfigDomainMap[T]> =>
+  systemInstanceConfigDomainAdminOverrideSchemaMap[domain].parse(overrides ?? {}) as DeepPartial<
+    SystemInstanceConfigDomainMap[T]
+  >;
+
+/**
+ * 合成单个 Domain 的生效配置：
+ * - strict: false（启动/轮询/读取）：剥离未知字段并合并默认值（含数组元素默认字段），保留损坏根值；
+ * - skipConsistencyCheck: true（defaultConfig.json 初始化）：严格校验字段类型、数组结构与未知键，但跳过跨字段/启用态必填一致性的 `.superRefine` 校验；
+ * - 默认 strict（保存边界）：严格校验 overrides 形态及合并后的完整 DomainSchema。
  */
 export const resolveDomainEffectiveConfig = <T extends SystemInstanceConfigDomainKey>({
   domain,
@@ -216,13 +401,22 @@ export const resolveDomainEffectiveConfig = <T extends SystemInstanceConfigDomai
 }: {
   domain: T;
   overrides?: unknown;
-  options?: { strict?: boolean };
+  options?: { strict?: boolean; skipConsistencyCheck?: boolean };
 }): SystemInstanceConfigDomainMap[T] => {
   const defaultValues = getDomainDefaultConfig(domain);
   const parsedOverrides = parseDomainOverrides({ domain, overrides, options });
   const merged = deepMergeConfig(defaultValues, parsedOverrides);
-  const fullSchema = systemInstanceConfigDomainSchemaMap[domain];
-  return fullSchema.parse(merged) as SystemInstanceConfigDomainMap[T];
+  if (options?.strict === false) {
+    return (
+      isPlainRecord(merged)
+        ? fillMissingObjectDefaults(systemInstanceConfigDomainBaseSchemaMap[domain], merged)
+        : merged
+    ) as SystemInstanceConfigDomainMap[T];
+  }
+  const domainSchema = options?.skipConsistencyCheck
+    ? systemInstanceConfigDomainBaseSchemaMap[domain]
+    : systemInstanceConfigDomainSchemaMap[domain];
+  return domainSchema.parse(merged) as SystemInstanceConfigDomainMap[T];
 };
 
 /**
@@ -264,6 +458,31 @@ export const resolveSystemInstanceConfig = (
   }> = {},
   options?: { strict?: boolean }
 ): SystemInstanceConfig => {
+  /** 辅助 scope 与业务域遵循同一读取边界；只有缺省字段合并默认值。 */
+  const readScope = <
+    K extends Exclude<SystemInstanceConfigScopeKey, SystemInstanceConfigDomainKey>
+  >(
+    scope: K
+  ): SystemInstanceConfig[K] => {
+    const schema = SystemInstanceConfigSchema.shape[scope];
+    const value = domainOverridesMap[scope];
+    if (options?.strict !== false) {
+      return schema.parse(value) as SystemInstanceConfig[K];
+    }
+    const result = schema.safeParse(value);
+    if (result.success) return result.data as SystemInstanceConfig[K];
+    const retained = deepMergeConfig(schema.parse(undefined), value);
+    if (scope === 'license' && retained && typeof retained === 'object') {
+      // 授权缓存仍须遵循原有失效规则；配置容错不能恢复无效授权能力。
+      const license = retained as SystemInstanceConfig['license'];
+      const cache = RuntimeLicenseDataSchema.safeParse(license.data);
+      return {
+        ...license,
+        data: cache.success ? cache.data : undefined
+      } as SystemInstanceConfig[K];
+    }
+    return retained as SystemInstanceConfig[K];
+  };
   return {
     site: resolveDomainEffectiveConfig({
       domain: 'site',
@@ -320,23 +539,34 @@ export const resolveSystemInstanceConfig = (
       overrides: domainOverridesMap.subservice,
       options
     }),
-    proEnv: SystemInstanceConfigSchema.shape.proEnv.parse(domainOverridesMap.proEnv),
-    license: SystemInstanceConfigSchema.shape.license.parse(domainOverridesMap.license),
-    instanceId: SystemInstanceConfigSchema.shape.instanceId.parse(domainOverridesMap.instanceId),
-    modelStatusProbe: SystemInstanceConfigSchema.shape.modelStatusProbe.parse(
-      domainOverridesMap.modelStatusProbe
-    ),
-    moderationPolicy: SystemInstanceConfigSchema.shape.moderationPolicy.parse(
-      domainOverridesMap.moderationPolicy
-    ),
-    operations: SystemInstanceConfigSchema.shape.operations.parse(domainOverridesMap.operations)
+    proEnv: readScope('proEnv'),
+    license: readScope('license'),
+    instanceId: readScope('instanceId'),
+    modelStatusProbe: readScope('modelStatusProbe'),
+    moderationPolicy: readScope('moderationPolicy'),
+    operations: readScope('operations')
   };
 };
 
+export const SYSTEM_INSTANCE_CONFIG_ACTORS = ['admin', 'migration', 'system'] as const;
+
 export const SystemInstanceConfigUpdatedBySchema = z.strictObject({
   userId: z.string().min(1).max(128).optional(),
-  actor: z.enum(['admin', 'migration', 'system']),
+  actor: strictEnum(SYSTEM_INSTANCE_CONFIG_ACTORS, {
+    reason: '实例配置修改来源枚举，供写契约与 Mongo 集合枚举单一事实源强校验'
+  }),
   username: z.string().min(1).max(128).optional()
+});
+
+/**
+ * 持久化与管理端读取共享的修改来源 Schema：
+ * 兼容历史或未来版本新增来源（降级为 `'unknown'`）、可空/宽松长度字段及未知扩展键，
+ * 避免元信息差异阻断管理端读取配置域；写契约与 Mongo 集合枚举仍复用严格 `SystemInstanceConfigUpdatedBySchema`。
+ */
+export const SystemInstanceConfigUpdatedByReadSchema = z.object({
+  userId: optionalNullToUndefined(z.string()),
+  actor: fallbackEnum(SYSTEM_INSTANCE_CONFIG_ACTORS),
+  username: optionalNullToUndefined(z.string())
 });
 
 /**

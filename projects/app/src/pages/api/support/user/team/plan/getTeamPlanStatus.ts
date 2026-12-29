@@ -1,16 +1,17 @@
+import { getClientPlanLevel } from '@fastgpt/global/support/wallet/sub/utils';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { authCert } from '@fastgpt/service/support/permission/auth/common';
 import { getTeamPlanStatus } from '@fastgpt/service/support/wallet/sub/utils';
-import { getTeamCanHideShareBrand } from '@fastgpt/service/support/wallet/sub/service';
+import { getTeamPlanEntitlements } from '@fastgpt/service/support/wallet/sub/service';
 import { NextAPI } from '@/service/middleware/entry';
-import type { ClientTeamPlanStatusType } from '@fastgpt/global/support/wallet/sub/type';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { AppTypeList } from '@fastgpt/global/core/app/constants';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { getVectorCountByTeamId } from '@fastgpt/service/common/vectorDB/controller';
 import { countEffectiveTeamMembers } from '@fastgpt/service/support/user/team/controller';
-import { MongoAppRegistration } from '@fastgpt/service/support/appRegistration/schema';
+import { appRegistrationService } from '@fastgpt/service/support/appRegistration/service';
 import {
   GetTeamPlanStatusQuerySchema,
   GetTeamPlanStatusResponseSchema,
@@ -23,18 +24,22 @@ async function handler(
   req: NextApiRequest,
   _res: NextApiResponse<any>
 ): Promise<GetTeamPlanStatusApiResponse> {
-  const { scope } = parseApiInput({ req, querySchema: GetTeamPlanStatusQuerySchema }).query;
+  const { scope, levelFormat } = parseApiInput({
+    req,
+    querySchema: GetTeamPlanStatusQuerySchema
+  }).query;
 
   // 权益模式只读当前团队套餐，资源统计故障不应影响权限判断。
   if (scope === 'entitlements') {
     const { teamId } = await authCert({ req, authToken: true, allowAccountCancellation: true });
+    const entitlements = await getTeamPlanEntitlements(teamId);
     return GetTeamPlanEntitlementsResponseSchema.parse({
       scope,
-      canHideShareBrand: await getTeamCanHideShareBrand(teamId)
+      ...entitlements
     });
   }
 
-  const planStatusResult: ClientTeamPlanStatusType | undefined = await (async () => {
+  const planStatusResult = await (async () => {
     try {
       const { teamId } = await authCert({
         req,
@@ -42,8 +47,10 @@ async function handler(
         allowAccountCancellation: true
       });
 
+      const teamRepo = injectRepo(TeamRepoToken);
       const [
         planStatus,
+        team,
         usedMember,
         usedAppAmount,
         usedDatasetSize,
@@ -53,32 +60,42 @@ async function handler(
         getTeamPlanStatus({
           teamId
         }),
+        teamRepo.findPointNoticeById?.({ id: teamId, useReadReplica: false }),
         countEffectiveTeamMembers(teamId),
-        MongoApp.countDocuments({
-          teamId,
-          type: {
-            $in: AppTypeList
-          }
+        injectRepo(AppRepoToken).count({
+          teamId: String(teamId),
+          types: AppTypeList
         }),
-        MongoDataset.countDocuments({
-          teamId,
-          type: { $ne: DatasetTypeEnum.folder }
+        injectRepo(DatasetRepoToken).count({
+          teamId: String(teamId),
+          excludeFolder: true
         }),
         getVectorCountByTeamId(teamId),
-        MongoAppRegistration.countDocuments({
-          teamId
-        })
+        appRegistrationService.countTeamRegistrations({ teamId })
       ]);
 
       return {
         ...planStatus,
+        pointReminder:
+          !team ||
+          planStatus.defaultPointThreshold === undefined ||
+          planStatus.remainingPoints === null
+            ? undefined
+            : (team.pointReminder ?? 'default'),
+        standard: planStatus.standard && {
+          ...planStatus.standard,
+          currentSubLevel: getClientPlanLevel(planStatus.standard.currentSubLevel, levelFormat),
+          nextSubLevel: getClientPlanLevel(planStatus.standard.nextSubLevel, levelFormat)
+        },
         usedMember,
         usedAppAmount,
         usedDatasetSize,
         usedDatasetIndexSize,
         usedRegistrationCount
       };
-    } catch (error) {}
+    } catch {
+      return undefined;
+    }
   })();
 
   return GetTeamPlanStatusResponseSchema.parse(planStatusResult);

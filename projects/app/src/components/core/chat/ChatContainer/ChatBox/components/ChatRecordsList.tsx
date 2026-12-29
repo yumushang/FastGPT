@@ -9,9 +9,8 @@ import type { AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
 import ChatBoxDivider from '../../../Divider';
 import DeletedItemsCollapse from '../../DeletedItemsCollapse';
 import { formatChatValue2InputType } from '../utils/chatValue';
-import type { ChatSiteItemType } from '../type';
+import type { ChatSiteItemType, ChatBoxInputType } from '../type';
 import ChatItem from './ChatItem';
-import type { ChatBoxInputType } from '../type';
 import {
   hasAiAnswerContent,
   hasAiInteractiveContent,
@@ -80,6 +79,10 @@ const ChatRecordsList = ({
   const onCloseCustomFeedback = useContextSelector(
     ChatFeedbackContext,
     (value) => value?.onCloseCustomFeedback
+  );
+  const pendingFeedbackIds = useContextSelector(
+    ChatFeedbackContext,
+    (value) => value?.pendingFeedbackIds
   );
 
   const canMergeAiProcessingRecord = useCallback((item: ChatSiteItemType) => {
@@ -250,6 +253,8 @@ const ChatRecordsList = ({
                                   label={t('common:core.app.feedback.close custom feedback')}
                                 >
                                   <Checkbox
+                                    isChecked={false}
+                                    isDisabled={pendingFeedbackIds?.includes(item.dataId)}
                                     onChange={onCloseCustomFeedback?.(item, i)}
                                     icon={<MyIcon name={'common/check'} w={'12px'} />}
                                   >

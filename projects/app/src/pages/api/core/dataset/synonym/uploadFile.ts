@@ -15,7 +15,7 @@ import { decodeMultipartFilename } from '@fastgpt/service/common/s3/filename';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { parseSynonymFile } from '@fastgpt/service/core/dataset/synonym/utils';
 import { createDatasetSynonymMutation } from '@/service/core/dataset/synonym/mutation';
-import { assertDatasetSynonymEnabled } from '@fastgpt/service/core/dataset/synonym/entity';
+import { assertDatasetSynonymEnabled } from '@fastgpt/service/core/dataset/synonym/service';
 
 async function handler(req: ApiRequestProps): Promise<DatasetSynonymMutationResponse> {
   assertDatasetSynonymEnabled();
@@ -34,9 +34,10 @@ async function handler(req: ApiRequestProps): Promise<DatasetSynonymMutationResp
       bodySchema: UploadDatasetSynonymFileBodySchema
     }).body;
     const fileName = path.basename(decodeMultipartFilename(result.fileMetadata.originalname));
+    const extension = path.extname(fileName).toLowerCase();
     const mappings = parseSynonymFile({
       buffer: result.getBuffer(),
-      extension: path.extname(fileName)
+      extension
     });
     return DatasetSynonymMutationResponseSchema.parse(
       await createDatasetSynonymMutation({

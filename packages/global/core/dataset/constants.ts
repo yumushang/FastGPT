@@ -1,4 +1,13 @@
 import { i18nT } from '../../common/i18n/utils';
+import type { DatasetModelSlot } from '../ai/model/issue';
+
+export const datasetModelSlots = {
+  agent: 'agentModelId',
+  vlm: 'vlmModelId',
+  audio: 'audioModelId',
+  video: 'videoModelId',
+  embedding: 'vectorModelId'
+} as const satisfies Record<DatasetModelSlot, string>;
 
 /* ------------ dataset -------------- */
 export enum DatasetTypeEnum {
@@ -53,6 +62,9 @@ export const ApiDatasetTypeMap: Record<
     courseUrl: '/guide/dataset/third-party/dingtalk_dataset'
   }
 };
+/** 知识库定时同步周期，Mongo 计划和 BullMQ 调度使用同一个间隔。 */
+export const datasetSyncIntervalMs = 24 * 60 * 60 * 1000;
+
 export const DatasetTypeMap: Record<
   `${DatasetTypeEnum}`,
   {
@@ -121,7 +133,9 @@ export enum DatasetCollectionTypeEnum {
   link = 'link', // one link
   externalFile = 'externalFile',
   apiFile = 'apiFile',
-  images = 'images'
+  images = 'images',
+  audio = 'audio',
+  video = 'video'
 }
 export const DatasetCollectionTypeMap = {
   [DatasetCollectionTypeEnum.folder]: {
@@ -144,6 +158,12 @@ export const DatasetCollectionTypeMap = {
   },
   [DatasetCollectionTypeEnum.images]: {
     name: i18nT('dataset:core.dataset.Image collection')
+  },
+  [DatasetCollectionTypeEnum.audio]: {
+    name: i18nT('dataset:core.dataset.Audio collection')
+  },
+  [DatasetCollectionTypeEnum.video]: {
+    name: i18nT('dataset:core.dataset.Video collection')
   }
 };
 
@@ -391,7 +411,9 @@ export enum ImportDataSourceEnum {
   externalFile = 'externalFile',
   apiDataset = 'apiDataset',
   reTraining = 'reTraining',
-  imageDataset = 'imageDataset'
+  imageDataset = 'imageDataset',
+  audioDataset = 'audioDataset',
+  videoDataset = 'videoDataset'
 }
 
 export enum TrainingModeEnum {
@@ -407,8 +429,18 @@ export enum TrainingModeEnum {
   imageParse = 'imageParse'
 }
 
-export const DatasetSynonymCollectionName = 'dataset_synonyms';
-export const DatasetSynonymMappingCollectionName = 'dataset_synonym_mappings';
+/** 文档训练状态与异常分页共用的阶段顺序。 */
+export const trainingModeRankMap: Record<TrainingModeEnum, number> = {
+  [TrainingModeEnum.chunk]: 5,
+  [TrainingModeEnum.parse]: 0,
+  [TrainingModeEnum.imageParse]: 1,
+  [TrainingModeEnum.qa]: 2,
+  [TrainingModeEnum.image]: 3,
+  [TrainingModeEnum.auto]: 4,
+  [TrainingModeEnum.rebuildIndex]: 5,
+  [TrainingModeEnum.rebuildSynonym]: 5,
+  [TrainingModeEnum.index]: 5
+};
 
 export enum CollectionTrainingStatusEnum {
   running = 'running',

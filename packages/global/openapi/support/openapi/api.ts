@@ -4,6 +4,7 @@ import { ObjectIdSchema } from '../../../common/type/mongo';
 import { getErrorResponse } from '../../type';
 import { OpenApiTagSchema, OpenApiTagsInputSchema } from './tag';
 import { BoolSchema, queryArrayParam } from '../../../common/zod';
+import { strictEnum } from '../../../common/zod/enum';
 import { ApiKeyTypeSchema } from '../../../support/openapi/schema';
 import { ApiKeyTypeEnum } from '../../../support/openapi/constants';
 import { SourceMemberSchema } from '../../../support/user/type';
@@ -25,7 +26,12 @@ export const ApiKeyLimitSchema = z
   .optional()
   .meta({ description: 'API Key 使用限制' });
 
-export const ApiKeyListSortBySchema = z.enum(['createTime', 'lastUsedTime', 'remainingPoints']);
+export const ApiKeyListSortBySchema = strictEnum(
+  ['createTime', 'lastUsedTime', 'remainingPoints'],
+  {
+    reason: 'API Key 列表查询排序字段入参强校验，拒绝未知排序维度并返回 400'
+  }
+);
 export type ApiKeyListSortByType = z.infer<typeof ApiKeyListSortBySchema>;
 
 export const OpenApiKeySchema = z.object({
@@ -52,6 +58,10 @@ export const OpenApiKeySchema = z.object({
   }),
   authProxy: z.boolean().default(false).meta({
     description: '是否允许 API Key 在应用对话及对话管理请求中通过 authProxy 代理团队成员身份'
+  }),
+  disabled: z.boolean().default(false).meta({
+    example: false,
+    description: '是否已停用；成员离职后其个人 API Key 会被停用且不可再调用'
   }),
   appName: z.string().optional().meta({
     example: '客服助手',

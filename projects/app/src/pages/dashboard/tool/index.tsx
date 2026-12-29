@@ -15,6 +15,7 @@ import { delAppById, resumeInheritPer } from '@/web/core/app/api';
 import { AppRoleList } from '@fastgpt/global/support/permission/app/constant';
 import { getCollaboratorList, postUpdateAppCollaborators } from '@/web/core/app/api/collaborator';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import { isStandardAppFolderType } from '@fastgpt/global/core/app/type';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import JsonImportModal from '@/pageComponents/dashboard/agent/JsonImportModal';
@@ -33,6 +34,7 @@ import {
   DEFAULT_MAX_FOLDER_DEPTH
 } from '@fastgpt/global/common/parentFolder/depth';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
+import ModelIssuesBanner from '@/pageComponents/model/ModelIssuesBanner';
 
 const EditFolderModal = dynamic(
   () => import('@fastgpt/web/components/common/MyModal/EditFolderModal')
@@ -61,11 +63,15 @@ const MyTools = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
   const { userInfo } = useUserStore();
   const { feConfigs } = useSystemStore();
   const maxFolderDepth = feConfigs?.limit?.maxFolderDepth ?? DEFAULT_MAX_FOLDER_DEPTH;
-  const canCreateFolder = canCreateSubFolder(parentId, paths, maxFolderDepth);
+  const canCreateFolder = canCreateSubFolder({
+    parentId,
+    pathsOrLength: paths,
+    maxFolderLevel: maxFolderDepth
+  });
   const folderDepthLimitTip = t('common:folder_depth_limit_tip');
   // 与 Agent 列表一致：目录内只看该目录的写权限，避免详情未返回时退回团队创建权限。
   const hasCreatePer = parentId
-    ? Boolean(folderDetail?.permission.hasWritePer && folderDetail.type !== AppTypeEnum.httpPlugin)
+    ? Boolean(folderDetail?.permission.hasWritePer && isStandardAppFolderType(folderDetail.type))
     : Boolean(userInfo?.team.permission.hasAppCreatePer);
 
   const {
@@ -84,7 +90,7 @@ const MyTools = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
     onSuccess() {
       loadMyApps();
     },
-    errorToast: 'Error'
+    errorToast: 'common:Error'
   });
   const { runAsync: onDeleFolder } = useRequest(delAppById, {
     onSuccess(data) {
@@ -98,7 +104,7 @@ const MyTools = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
         }
       });
     },
-    errorToast: 'Error'
+    errorToast: 'common:Error'
   });
 
   return (
@@ -119,6 +125,7 @@ const MyTools = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
             {isPc && paths.length > 0 ? (
               <Box flexShrink={0}>
                 <FolderPath
+                  rootName={t('app:tools')}
                   paths={paths}
                   hoverStyle={{ bg: 'myGray.200' }}
                   forbidLastClick
@@ -208,6 +215,7 @@ const MyTools = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
               {paths.length > 0 && (
                 <Box overflowX={'auto'}>
                   <FolderPath
+                    rootName={t('app:tools')}
                     paths={paths}
                     forbidLastClick
                     onClick={(parentId) => {
@@ -226,6 +234,7 @@ const MyTools = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
             </Flex>
           )}
 
+          <ModelIssuesBanner category={'tool'} onReplaced={loadMyApps} />
           <MyBox flex={'1 0 0'} minH={0}>
             <List />
           </MyBox>

@@ -1,9 +1,7 @@
-import { isValidInteractive } from '@fastgpt/global/core/workflow/runtime/utils';
 import React, { useCallback, useMemo } from 'react';
 import { Box, Button, Card, Flex } from '@chakra-ui/react';
 import { useTranslation } from 'next-i18next';
 import MyIcon from '@fastgpt/web/components/common/Icon';
-import { useContextSelector } from 'use-context-selector';
 import EmptyTip from '@fastgpt/web/components/common/EmptyTip';
 import { WholeResponseContent } from '@/components/core/chat/components/WholeResponseModal';
 import type { FlowNodeItemType } from '@fastgpt/global/core/workflow/type/node';
@@ -11,15 +9,14 @@ import {
   FormInputComponent,
   SelectOptionsComponent
 } from '@/components/core/chat/components/Interactive/InteractiveComponents';
-import { type UserInputInteractive } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import {
-  type ChatItemMiniType,
-  type UserChatItemValueItemType
-} from '@fastgpt/global/core/chat/type';
-import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+  ClientInteractiveCardSchema,
+  type ClientInteractiveCard
+} from '@fastgpt/global/core/workflow/template/system/interactive/type';
+import type { UserChatItemValueItemType } from '@fastgpt/global/core/chat/type';
 import PopoverConfirm from '@fastgpt/web/components/common/MyPopover/PopoverConfirm';
-import { WorkflowActionsContext } from '../../../../context/workflowActionsContext';
-import { WorkflowDebugContext } from '../../../../context/workflowDebugContext';
+import { useWorkflowOverlayActions } from '@/web/core/workflow/editor/session/workflowSession';
+import { useWorkflowDebugValue } from '../../../../debug/workflowDebugSession';
 
 type NodeDebugResponseProps = {
   nodeId: string;
@@ -30,7 +27,7 @@ const RenderUserFormInteractive = function RenderFormInput({
   interactive,
   onNext
 }: {
-  interactive: UserInputInteractive;
+  interactive: Extract<ClientInteractiveCard, { type: 'userInput' }>;
   onNext: (val: string) => void;
 }) {
   const { t } = useTranslation();
@@ -45,8 +42,10 @@ const RenderUserFormInteractive = function RenderFormInput({
   return (
     <Box className="nodrag" px={4} py={4} bg="white" borderRadius="md">
       <FormInputComponent
+        key={interactive.interruptId}
         defaultValues={defaultValues}
         interactiveParams={interactive.params}
+        isDisabled={interactive.status !== 'pending'}
         SubmitButton={({ onSubmit, isFileUploading, hasFileError }) => (
           <Button
             leftIcon={<MyIcon name="core/workflow/debugNext" />}
@@ -69,11 +68,11 @@ const RenderUserFormInteractive = function RenderFormInput({
 const NodeDebugResponse = ({ nodeId, debugResult }: NodeDebugResponseProps) => {
   const { t } = useTranslation();
 
-  const { onStopNodeDebug, onNextNodeDebug, workflowDebugData } = useContextSelector(
-    WorkflowDebugContext,
-    (v) => v
-  );
-  const { onChangeNode } = useContextSelector(WorkflowActionsContext, (v) => v);
+  // 按字段订阅：debug context 里还有 debugChatId、onOpenNodeDebug 等本组件不读的字段。
+  const onStopNodeDebug = useWorkflowDebugValue((v) => v.onStopNodeDebug);
+  const onNextNodeDebug = useWorkflowDebugValue((v) => v.onNextNodeDebug);
+  const workflowDebugData = useWorkflowDebugValue((v) => v.workflowDebugData);
+  const patchViewData = useWorkflowOverlayActions();
 
   const statusData = {
     running: {
@@ -100,11 +99,11 @@ const NodeDebugResponse = ({ nodeId, debugResult }: NodeDebugResponseProps) => {
 
   const response = debugResult?.response;
 
-  const rawInteractive = debugResult?.interactiveResponse;
-  const interactive = isValidInteractive(rawInteractive) ? rawInteractive : undefined;
+  const parsedInteractive = ClientInteractiveCardSchema.safeParse(debugResult?.interactiveResponse);
+  const interactive = parsedInteractive.success ? parsedInteractive.data : undefined;
   const onNextInteractive = useCallback(
     (userContent: string) => {
-      if (!workflowDebugData || !workflowDebugData || !interactive) return;
+      if (!workflowDebugData || !interactive) return;
 
       const updatedQuery: UserChatItemValueItemType[] = [
         {
@@ -112,27 +111,10 @@ const NodeDebugResponse = ({ nodeId, debugResult }: NodeDebugResponseProps) => {
         }
       ];
 
-      const mockHistory: ChatItemMiniType[] = [
-        {
-          obj: ChatRoleEnum.AI,
-          value: [
-            {
-              interactive: {
-                ...interactive,
-                entryNodeIds: workflowDebugData.entryNodeIds,
-                memoryEdges: [],
-                nodeOutputs: []
-              }
-            }
-          ]
-        }
-      ];
-
       onNextNodeDebug({
         ...workflowDebugData,
-        runtimeEdges: workflowDebugData.runtimeEdges,
         query: updatedQuery,
-        history: mockHistory
+        interruptId: interactive.interruptId
       });
     },
     [workflowDebugData, interactive, onNextNodeDebug]
@@ -153,15 +135,12 @@ const NodeDebugResponse = ({ nodeId, debugResult }: NodeDebugResponseProps) => {
             cursor={'pointer'}
             fontSize={'sm'}
             onClick={() =>
-              onChangeNode({
-                nodeId,
-                type: 'attr',
-                key: 'debugResult',
-                value: {
-                  ...debugResult,
-                  showResult: !debugResult.showResult
+              patchViewData([
+                {
+                  nodeId,
+                  values: { debugResult: { ...debugResult, showResult: !debugResult.showResult } }
                 }
-              })
+              ])
             }
           >
             {debugResult.showResult
@@ -243,12 +222,13 @@ const NodeDebugResponse = ({ nodeId, debugResult }: NodeDebugResponseProps) => {
                   {debugResult.message}
                 </Box>
               )}
-              {interactive && onNextInteractive && (
+              {interactive && (
                 <>
                   {interactive.type === 'userSelect' && (
                     <Box px={4} py={3}>
                       <SelectOptionsComponent
                         interactiveParams={interactive.params}
+                        isDisabled={interactive.status !== 'pending'}
                         onSelect={(val) => {
                           onNextInteractive(val);
                         }}
@@ -260,6 +240,25 @@ const NodeDebugResponse = ({ nodeId, debugResult }: NodeDebugResponseProps) => {
                       interactive={interactive}
                       onNext={onNextInteractive}
                     />
+                  )}
+                  {interactive.type === 'paymentPause' && (
+                    <Box px={4} py={3}>
+                      {interactive.params.description && (
+                        <Box color={'myGray.500'} mb={2}>
+                          {t(interactive.params.description)}
+                        </Box>
+                      )}
+                      {interactive.status === 'pending' && (
+                        <Button
+                          maxW={'250px'}
+                          onClick={() => {
+                            onNextInteractive('Continue');
+                          }}
+                        >
+                          {t('chat:continue_run')}
+                        </Button>
+                      )}
+                    </Box>
                   )}
                 </>
               )}

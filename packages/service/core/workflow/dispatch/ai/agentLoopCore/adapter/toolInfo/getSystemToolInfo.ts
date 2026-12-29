@@ -1,7 +1,10 @@
 import { getSystemToolInfo } from '@fastgpt/global/core/workflow/node/agent/constants';
 import { getSandboxToolInfo } from '../../../../../../ai/sandbox/application/toolCall';
-import { READ_FILES_TOOL_NAME } from '../../../../../../ai/llm/agentLoop/interface';
-import { DATASET_SEARCH_TOOL_NAME } from '../../../../../../ai/llm/agentLoop/interface';
+import {
+  READ_FILES_TOOL_NAME,
+  DATASET_SEARCH_TOOL_NAME
+} from '../../../../../../ai/llm/agentLoop/interface';
+import { READ_TOOL_OUTPUT_TOOL_NAME } from '../../../../../../ai/llm/agentLoop/domain/systemTool/toolOutput';
 import type {
   AgentLoopCoreSystemToolInfo,
   GetAgentLoopCoreToolInfoParams
@@ -22,18 +25,26 @@ export const getAgentLoopCoreSystemToolInfo = ({
     return {
       type: 'sandbox',
       name: sandboxToolInfo.name,
-      avatar: sandboxToolInfo.avatar,
-      toolDescription: sandboxToolInfo.toolDescription
+      avatar: sandboxToolInfo.avatar
     };
   }
 
-  if (name === READ_FILES_TOOL_NAME || name === DATASET_SEARCH_TOOL_NAME) {
+  if (
+    name === READ_FILES_TOOL_NAME ||
+    name === DATASET_SEARCH_TOOL_NAME ||
+    name === READ_TOOL_OUTPUT_TOOL_NAME
+  ) {
     const info = getSystemToolInfo(name, lang);
+    const type =
+      name === READ_FILES_TOOL_NAME
+        ? 'file'
+        : name === DATASET_SEARCH_TOOL_NAME
+          ? 'datasetSearch'
+          : 'toolOutput';
     return {
-      type: name === READ_FILES_TOOL_NAME ? 'file' : 'datasetSearch',
+      type,
       name: info?.name || name,
-      avatar: info?.avatar,
-      toolDescription: info?.toolDescription || info?.name || name
+      avatar: info?.avatar
     };
   }
 

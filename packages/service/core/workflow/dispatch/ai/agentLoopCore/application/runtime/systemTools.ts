@@ -4,6 +4,11 @@ import type {
 } from '../../../../../../ai/llm/agentLoop/domain/tool';
 import type { SandboxClient } from '../../../../../../ai/sandbox/application/runtime/client';
 import type { AgentLoopDatasetSearchExecutor } from '../../../../../../ai/llm/agentLoop/domain/systemTool/datasetSearch';
+import type { AgentToolOutputSpillStore } from '../../../../../../ai/llm/agentLoop/domain/systemTool/toolOutput/store';
+import {
+  createScopedToolOutputSpillStore,
+  type CreateScopedToolOutputSpillStoreParams
+} from '../../../../../../../common/s3/sources/toolOutputSpill';
 import { getErrText } from '@fastgpt/global/common/error/utils';
 import {
   isModerationBlockErrorMessage,
@@ -16,6 +21,8 @@ import {
   sanitizeModeratedToolNodeResponse
 } from '../../../../../../plugin/moderation/modelInput';
 import type { CheckContentByPolicyParams } from '@fastgpt/global/core/plugin/moderation/type';
+import { isWorkflowStopping, WorkflowContext } from '../../../../context';
+import { STOPPED_TOOL_RESPONSE_TEXT } from '../../../../../../../common/system/abort';
 
 export type CreateAgentLoopCoreSystemToolsParams = {
   planEnabled: boolean;
@@ -31,7 +38,21 @@ export type CreateAgentLoopCoreSystemToolsParams = {
     execute: AgentLoopDatasetSearchExecutor;
     currentInputFiles?: string[];
   };
+  toolOutputSpill?: {
+    enabled: boolean;
+    store: AgentToolOutputSpillStore;
+  };
 };
+
+/**
+ * 为 agent-loop 调用方统一创建双轨工具输出外置快照配置（有持久化 chatId 走 S3，无 chatId 走内存）。
+ */
+export const createAgentLoopCoreToolOutputSpill = (
+  params: CreateScopedToolOutputSpillStoreParams
+): NonNullable<AgentLoopSystemTools['toolOutputSpill']> => ({
+  enabled: true,
+  store: createScopedToolOutputSpillStore(params)
+});
 
 /**
  * 统一拼装 agent-loop systemTools。
@@ -45,7 +66,8 @@ export const createAgentLoopCoreSystemTools = (
     askEnabled,
     sandboxClient,
     readFile,
-    datasetSearch
+    datasetSearch,
+    toolOutputSpill
   }: CreateAgentLoopCoreSystemToolsParams,
   context?: CheckContentByPolicyParams['context']
 ): AgentLoopSystemTools => {
@@ -55,24 +77,45 @@ export const createAgentLoopCoreSystemTools = (
   >(
     res: TResult
   ): Promise<TResult> => {
-    if (!isToolResultModerated(res)) {
-      const originalResponse = res.response;
-      const moderatedResponse = originalResponse
-        ? await checkToolResultModeration({
-            response: originalResponse,
-            context
-          })
-        : originalResponse;
-      const hitModeration =
-        moderatedResponse !== originalResponse ||
-        (res.error !== undefined && isModerationBlockErrorMessage(getErrText(res.error)));
-      if (hitModeration) {
-        res.response = MODERATION_BLOCKED_REPLACE_TEXT;
-        res.error = undefined;
-        res.metadata = sanitizeModeratedToolNodeResponse(res.metadata);
-      }
+    if (isToolResultModerated(res)) return res;
+
+    const applyModerationBlock = () => {
+      res.response = MODERATION_BLOCKED_REPLACE_TEXT;
+      res.error = undefined;
+      res.metadata = sanitizeModeratedToolNodeResponse(res.metadata);
+    };
+    const applyStopped = () => {
+      res.response = STOPPED_TOOL_RESPONSE_TEXT;
+      res.error = undefined;
+      return res;
+    };
+
+    if (res.error !== undefined && isModerationBlockErrorMessage(getErrText(res.error))) {
+      applyModerationBlock();
       markToolResultModerated(res);
+      return res;
     }
+
+    const workflowStore = WorkflowContext.getStore();
+    if (isWorkflowStopping(workflowStore)) {
+      return applyStopped();
+    }
+
+    const originalResponse = res.response;
+    const moderatedResponse = originalResponse
+      ? await checkToolResultModeration({
+          response: originalResponse,
+          context,
+          signal: workflowStore?.stopSignal
+        })
+      : originalResponse;
+    if (isWorkflowStopping(workflowStore)) {
+      return applyStopped();
+    }
+    if (moderatedResponse !== originalResponse) {
+      applyModerationBlock();
+    }
+    markToolResultModerated(res);
     return res;
   };
 
@@ -106,6 +149,14 @@ export const createAgentLoopCoreSystemTools = (
             enabled: true,
             currentInputFiles: datasetSearch.currentInputFiles,
             execute: async (params) => moderateSystemToolResult(await datasetSearch.execute(params))
+          }
+        }
+      : {}),
+    ...(toolOutputSpill?.enabled
+      ? {
+          toolOutputSpill: {
+            enabled: true,
+            store: toolOutputSpill.store
           }
         }
       : {})

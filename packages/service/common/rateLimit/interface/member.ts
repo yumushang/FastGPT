@@ -1,4 +1,5 @@
 import { ERROR_ENUM } from '@fastgpt/global/common/error/errorCode';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { defineRateLimitInterface } from '../core';
 import { RateLimitSceneEnum } from '../type';
 
@@ -14,10 +15,14 @@ export const MemberRateLimitPolicy = {
   ExportUsage: 'export-usage',
   ExportDataset: 'export-dataset',
   DownloadDatasetArchive: 'download-dataset-archive',
-  ExportChatLogs: 'export-chat-logs'
+  ExportChatLogs: 'export-chat-logs',
+  ModelManageMutate: 'model-manage-mutate',
+  ModelManageQuery: 'model-manage-query',
+  ModelTest: 'model-test'
 } as const;
 
-type MemberRateLimitPolicy = (typeof MemberRateLimitPolicy)[keyof typeof MemberRateLimitPolicy];
+export type MemberRateLimitPolicy =
+  (typeof MemberRateLimitPolicy)[keyof typeof MemberRateLimitPolicy];
 
 type MemberRateLimitParams = {
   policy: MemberRateLimitPolicy;
@@ -27,7 +32,7 @@ type MemberRateLimitParams = {
 /** 成员场景的额度统一在接口层维护，避免业务路由自行声明窗口或额度。 */
 const memberRateLimitConfig = {
   // 查看单条 LLM 请求记录，避免高频查询明细。
-  [MemberRateLimitPolicy.GetLlmRequestRecord]: { limit: 1, seconds: 1 },
+  [MemberRateLimitPolicy.GetLlmRequestRecord]: { limit: 5, seconds: 1 },
   // Chat Agent 辅助生成，限制同一成员触发补全的频率。
   [MemberRateLimitPolicy.ChatAgentHelperCompletions]: { limit: 10, seconds: 60 },
   // 音频转写，限制同一成员提交语音识别任务的频率。
@@ -49,14 +54,20 @@ const memberRateLimitConfig = {
   // 下载知识库原始文件 ZIP；与数据块 CSV 导出使用独立额度。
   [MemberRateLimitPolicy.DownloadDatasetArchive]: { limit: 1, seconds: 60 },
   // 导出应用对话日志。
-  [MemberRateLimitPolicy.ExportChatLogs]: { limit: 1, seconds: 60 }
+  [MemberRateLimitPolicy.ExportChatLogs]: { limit: 1, seconds: 60 },
+  // 模型与渠道重型批量写操作（渠道上游模型批量导入、团队/个人模型引用批量替换），按成员限流 QPS=2。
+  [MemberRateLimitPolicy.ModelManageMutate]: { limit: 2, seconds: 1 },
+  // 模型与渠道外部穿透与大表查询（上游模型探测预览、AI Proxy 渠道日志/详情/监控），按成员限流 QPS=2。
+  [MemberRateLimitPolicy.ModelManageQuery]: { limit: 2, seconds: 1 },
+  // 模型连通性测试（兼容渠道批量测试弹窗 5 并发），单成员独立限流 QPS=5。
+  [MemberRateLimitPolicy.ModelTest]: { limit: 5, seconds: 1 }
 } satisfies Record<MemberRateLimitPolicy, { limit: number; seconds: number }>;
 
 const memberRateLimit = defineRateLimitInterface<MemberRateLimitParams>({
   scene: RateLimitSceneEnum.Member,
   policy: ({ policy }) => policy,
   failureMode: 'open',
-  getKeySegments: ({ memberId }) => ['member', memberId],
+  getKeySegments: ({ memberId }) => ['member', normalizeEntityId(String(memberId))],
   getLimit: ({ policy }) => memberRateLimitConfig[policy].limit,
   getWindowSeconds: ({ policy }) => memberRateLimitConfig[policy].seconds,
   createError: () => ERROR_ENUM.tooManyRequest

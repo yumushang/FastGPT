@@ -4,36 +4,159 @@ import {
   type SelectedToolItemType,
   type AppFormEditFormType
 } from '@fastgpt/global/core/app/formEdit/type';
+import { isKnownAgentSkillSource } from '@fastgpt/global/core/ai/skill/utils';
 import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
-import type { StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node';
+import type {
+  FlowNodeTemplateType,
+  StoreNodeItemType
+} from '@fastgpt/global/core/workflow/type/node';
 import {
   FlowNodeInputTypeEnum,
+  FlowNodeOutputTypeEnum,
   FlowNodeTypeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
 import {
   NodeInputKeyEnum,
   NodeOutputKeyEnum,
+  VARIABLE_NODE_ID,
   WorkflowIOValueTypeEnum
 } from '@fastgpt/global/core/workflow/constants';
 import type { StoreEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
+import {
+  normalizeWorkflowSourceHandle,
+  normalizeWorkflowTargetHandle
+} from '@fastgpt/global/common/workflow/connection';
+import {
+  getHandleId,
+  getSelectedInputRenderType,
+  isWorkflowReferenceItem
+} from '@fastgpt/global/common/workflow/reference';
 import { WorkflowStart } from '@fastgpt/global/core/workflow/template/system/workflowStart';
 import { userFilesInput } from '@fastgpt/global/core/workflow/template/output';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import { workflowStartNodeId } from '@/web/core/app/constants';
 import { AgentNode } from '@fastgpt/global/core/workflow/template/system/agent/index';
-import { getDefaultAppForm } from '@fastgpt/global/core/app/utils';
-import type { FlowNodeInputItemType } from '@fastgpt/global/core/workflow/type/io';
+import {
+  getDefaultAppForm,
+  hasDebugToolInNodes,
+  hasEnabledFileSelect
+} from '@fastgpt/global/core/app/utils';
+import {
+  StoredSelectedDatasetSchema,
+  type FlowNodeInputItemType
+} from '@fastgpt/global/core/workflow/type/io';
 import { getAppChatConfig } from '@fastgpt/global/common/app/chat';
 import { Input_Template_File_Link } from '@fastgpt/global/core/workflow/template/input';
 import {
+  resolvePersistedReasoningEffort,
   serializeAgentTool,
+  splitPersistedReasoningEffort,
   validateToolConfiguration
 } from '@fastgpt/global/core/app/formEdit/utils';
 import { getNewToolPreviewNode } from '@/web/core/app/api/tool';
 import type { AppFileSelectConfigType } from '@fastgpt/global/core/app/type/config.schema';
 import { DatasetSearchModeEnum } from '@fastgpt/global/core/dataset/constants';
 import { inheritToolInputConfig } from '../FormComponent/ToolSelector/utils';
-import { getToolIdentityKey } from '@fastgpt/global/core/app/tool/utils';
+import {
+  getAgentToolSource,
+  isSystemOrCommercialToolId
+} from '@fastgpt/global/core/app/tool/utils';
+import { parseV2RefKey } from '@fastgpt/global/core/workflow/node/agent/promptRef/protocol';
+import { toLegacyToolLookup } from '@fastgpt/global/core/workflow/node/agent/promptRef/legacy';
+import {
+  getAgentToolIdentityKey,
+  getPromptRefToolId
+} from '@fastgpt/global/core/workflow/node/agent/promptRef/registry';
+import {
+  CanonicalSelectedAgentToolSchema,
+  type CanonicalWorkflowData
+} from '@fastgpt/global/core/workflow/migration/schema';
+import type { TFunction } from 'next-i18next';
+
+const agentImportToolsSchema = CanonicalSelectedAgentToolSchema.array();
+const agentImportFormSchema = AppFormEditFormV1TypeSchema.pick({ aiSettings: true }).extend({
+  dataset: AppFormEditFormV1TypeSchema.shape.dataset.extend({
+    datasets: StoredSelectedDatasetSchema.array()
+  })
+});
+
+const createAgentStartEdge = (source: string, target: string): StoreEdgeItemType => ({
+  source,
+  target,
+  sourceHandle: getHandleId({ nodeId: source, type: 'source', key: 'right' }),
+  targetHandle: getHandleId({ nodeId: target, type: 'target', key: 'left' })
+});
+
+/** 导入首版前，验证 Start 可把本轮问题传给 Agent，且 V2 编辑器能回填表单。 */
+export const validateAgentImportWorkflow = (
+  { nodes, edges, chatConfig }: Pick<CanonicalWorkflowData, 'nodes' | 'edges' | 'chatConfig'>,
+  t: TFunction
+) => {
+  const start = nodes.find((node) => node.flowNodeType === FlowNodeTypeEnum.workflowStart);
+  const agent = nodes.find((node) => node.flowNodeType === FlowNodeTypeEnum.agent);
+  const [edge] = edges;
+  if (
+    nodes.length !== 2 ||
+    !start ||
+    !agent ||
+    start.nodeId === agent.nodeId ||
+    start.nodeId === VARIABLE_NODE_ID ||
+    start.parentNodeId ||
+    agent.parentNodeId ||
+    edges.length !== 1 ||
+    edge.source !== start.nodeId ||
+    edge.target !== agent.nodeId
+  ) {
+    throw new Error(t('app:type_not_recognized'));
+  }
+
+  const executionEdge = createAgentStartEdge(start.nodeId, agent.nodeId);
+  if (
+    normalizeWorkflowSourceHandle(edge.sourceHandle, start) !== executionEdge.sourceHandle ||
+    normalizeWorkflowTargetHandle(edge.targetHandle, agent.nodeId) !== executionEdge.targetHandle
+  ) {
+    throw new Error(t('app:type_not_recognized'));
+  }
+
+  // 首版直接执行导入图。Start 写入问题输出的 key，Agent 按输出 id 解析引用。
+  const questionOutput = start.outputs.find(({ id }) => id === NodeOutputKeyEnum.userChatInput);
+  const questionInputs = agent.inputs.filter(({ key }) => key === NodeInputKeyEnum.userChatInput);
+  const [questionInput] = questionInputs;
+  if (
+    questionOutput?.key !== NodeOutputKeyEnum.userChatInput ||
+    questionOutput.type !== FlowNodeOutputTypeEnum.static ||
+    questionOutput.valueType !== WorkflowIOValueTypeEnum.string ||
+    questionOutput.invalid === true ||
+    questionInputs.length !== 1 ||
+    getSelectedInputRenderType(questionInput) !== FlowNodeInputTypeEnum.reference ||
+    questionInput.valueType !== WorkflowIOValueTypeEnum.string ||
+    !isWorkflowReferenceItem(questionInput.value) ||
+    questionInput.value[0] !== start.nodeId ||
+    questionInput.value[1] !== questionOutput.id
+  ) {
+    throw new Error(t('app:type_not_recognized'));
+  }
+
+  // 通用工作流允许用变量引用工具列表，V2 表单要求静态列表。
+  if (
+    agent.inputs.some(
+      ({ key, value }) =>
+        key === NodeInputKeyEnum.selectedTools && !agentImportToolsSchema.safeParse(value).success
+    )
+  ) {
+    throw new Error(t('app:type_not_recognized'));
+  }
+
+  // 只检验表单读取的设置。工具和知识库展示数据由目标环境按权限回填。
+  const form = appWorkflow2AgentForm({ nodes, chatConfig });
+  if (!agentImportFormSchema.safeParse(form).success) {
+    throw new Error(t('app:type_not_recognized'));
+  }
+
+  if (hasDebugToolInNodes(nodes)) {
+    throw new Error(t('app:publish_remove_debug_tool_tip'));
+  }
+};
 
 /* format app nodes to edit form */
 export const appWorkflow2AgentForm = ({
@@ -66,9 +189,13 @@ export const appWorkflow2AgentForm = ({
         inputMap.get(NodeInputKeyEnum.history) ?? defaultAppForm.aiSettings.maxHistories;
       defaultAppForm.aiSettings.aiChatReasoning =
         inputMap.get(NodeInputKeyEnum.aiChatReasoning) ?? true;
-      defaultAppForm.aiSettings.aiChatReasoningEffort = inputMap.get(
-        NodeInputKeyEnum.aiChatReasoningEffort
+      const { aiChatReasoningEffort, rawAiChatReasoningEffort } = splitPersistedReasoningEffort(
+        inputMap.get(NodeInputKeyEnum.aiChatReasoningEffort)
       );
+      defaultAppForm.aiSettings.aiChatReasoningEffort = aiChatReasoningEffort;
+      if (rawAiChatReasoningEffort !== undefined) {
+        defaultAppForm.aiSettings.rawAiChatReasoningEffort = rawAiChatReasoningEffort;
+      }
       defaultAppForm.aiSettings.aiChatTopP = inputMap.get(NodeInputKeyEnum.aiChatTopP);
       const useAgentSandbox = inputMap.get(NodeInputKeyEnum.useAgentSandbox);
       defaultAppForm.aiSettings.useAgentSandbox = useAgentSandbox;
@@ -239,7 +366,7 @@ export function agentForm2AppWorkflow(
               renderTypeList: [FlowNodeInputTypeEnum.hidden],
               label: '',
               valueType: WorkflowIOValueTypeEnum.string,
-              value: data.aiSettings.aiChatReasoningEffort
+              value: resolvePersistedReasoningEffort(data.aiSettings)
             },
             {
               key: NodeInputKeyEnum.userChatInput,
@@ -248,7 +375,7 @@ export function agentForm2AppWorkflow(
               label: i18nT('common:core.module.input.label.user question'),
               required: true,
               toolDescription: i18nT('common:core.module.input.label.user question'),
-              value: [workflowStartNodeId, NodeInputKeyEnum.userChatInput]
+              value: [workflowStartNodeId, NodeOutputKeyEnum.userChatInput]
             },
             {
               key: NodeInputKeyEnum.selectedTools,
@@ -306,8 +433,9 @@ export function agentForm2AppWorkflow(
                     label: '',
                     valueType: WorkflowIOValueTypeEnum.arrayObject,
                     value: data.selectedAgentSkills.map(
-                      ({ skillId, name, description, avatar }) => ({
+                      ({ skillId, source, name, description, avatar }) => ({
                         skillId,
+                        ...(isKnownAgentSkillSource(source) ? { source } : {}),
                         name,
                         description,
                         ...(avatar === undefined ? {} : { avatar })
@@ -320,14 +448,7 @@ export function agentForm2AppWorkflow(
           outputs: AgentNode.outputs
         }
       ],
-      edges: [
-        {
-          source: workflowStartNodeId,
-          target: aiChatNodeId,
-          sourceHandle: `${workflowStartNodeId}-source-right`,
-          targetHandle: `${aiChatNodeId}-target-left`
-        }
-      ]
+      edges: [createAgentStartEdge(workflowStartNodeId, aiChatNodeId)]
     };
   }
 
@@ -363,65 +484,141 @@ export const getEmptyAgentConfig = (t: any) => {
   );
 };
 
-/** 加载辅助生成的工具，按来源复用已有配置；旧引用未记录来源时按 system 匹配。 */
+/** 按规范工具身份键更新或头插已选工具，避免隐式 source 或旧三段式子工具 ID 导致重复或误覆盖。 */
+export const upsertSelectedTool = (
+  selectedTools: SelectedToolItemType[],
+  tool: SelectedToolItemType
+): SelectedToolItemType[] => {
+  const toolKey = getAgentToolIdentityKey(tool);
+  const exists = selectedTools.some((item) => getAgentToolIdentityKey(item) === toolKey);
+  return exists
+    ? selectedTools.map((item) => (getAgentToolIdentityKey(item) === toolKey ? tool : item))
+    : [tool, ...selectedTools];
+};
+
+/** 按规范工具身份键从已选工具列表中移除目标工具。 */
+export const removeSelectedTool = (
+  selectedTools: SelectedToolItemType[],
+  target: { id?: string; pluginId?: string; source?: string }
+): SelectedToolItemType[] => {
+  const targetKey = getAgentToolIdentityKey(target);
+  return selectedTools.filter((item) => getAgentToolIdentityKey(item) !== targetKey);
+};
+
+export type VerifiedToolPreviewResult =
+  | { status: 'missing' }
+  | { status: 'existing'; tool: SelectedToolItemType }
+  | { status: 'preview'; tool: FlowNodeTemplateType };
+
+/**
+ * 统一解析并校验工具预览（@ 菜单与辅助生成共用）：
+ * - 非 MCP/HTTP 子工具命中已有配置时直接复用，避免重复请求；
+ * - MCP/HTTP 子工具先经实时预览校验规范身份，防止已删子工具借历史回退误复用或误插入。
+ */
+export const resolveVerifiedToolPreview = async ({
+  toolId,
+  source,
+  existsTools = []
+}: {
+  toolId: string;
+  source?: string;
+  existsTools?: SelectedToolItemType[];
+}): Promise<VerifiedToolPreviewResult> => {
+  const identityKey = getAgentToolIdentityKey({ id: toolId, source });
+  const isSameTool = (tool: FlowNodeTemplateType) => getAgentToolIdentityKey(tool) === identityKey;
+
+  const isMcpOrHttpChild =
+    toolId.startsWith('mcp-') ||
+    toolId.startsWith('http-') ||
+    (toolId.includes('/') && !isSystemOrCommercialToolId(toolId) && !source);
+
+  const existTool = existsTools.find(isSameTool);
+  if (existTool && !isMcpOrHttpChild) {
+    return { status: 'existing', tool: existTool };
+  }
+
+  const preview = await getNewToolPreviewNode({
+    appId: toolId,
+    source
+  });
+  if (
+    isMcpOrHttpChild &&
+    !isSameTool({ ...preview, source: getAgentToolSource(preview) ?? source })
+  ) {
+    return { status: 'missing' };
+  }
+
+  if (existTool) {
+    return { status: 'existing', tool: existTool };
+  }
+
+  return { status: 'preview', tool: preview };
+};
+
+/** 加载辅助生成的工具，同时兼容 V2 canonicalKey 与旧格式 { id, source } / string 引用。 */
 export const loadGeneratedTools = async ({
   newToolIds,
   existsTools = [],
-  generatedSelectedTools = [],
   fileSelectConfig
 }: {
   newToolIds: Array<string | { id: string; source?: string }>; // 新的，完整的 toolId
   existsTools?: SelectedToolItemType[];
-  generatedSelectedTools?: SelectedToolItemType[];
   fileSelectConfig?: AppFileSelectConfigType;
 }): Promise<SelectedToolItemType[]> => {
   const results = (
     await Promise.all(
       newToolIds.map<Promise<SelectedToolItemType | undefined>>(async (toolRef) => {
-        const toolId = typeof toolRef === 'string' ? toolRef : toolRef.id;
-        const source = typeof toolRef === 'string' ? undefined : toolRef.source;
-        const identityKey = getToolIdentityKey(toolId, source);
-        // 已经存在的工具，直接返回
-        const existTool = existsTools.find(
-          (tool) => getToolIdentityKey(tool.pluginId, tool.source) === identityKey
-        );
-        if (existTool) {
-          // 新提示词使用带来源的引用；复用旧配置时也要补齐来源，才能与运行时引用一致。
-          if (source === 'system' && !existTool.source) {
-            return { ...existTool, source };
+        const { toolId, source } = (() => {
+          if (typeof toolRef === 'string') {
+            const v2Ref = parseV2RefKey(toolRef);
+            if (v2Ref) {
+              const legacyLookup = toLegacyToolLookup(v2Ref);
+              return legacyLookup
+                ? { toolId: legacyLookup.appId, source: legacyLookup.source }
+                : { toolId: '', source: undefined };
+            }
+            return { toolId: toolRef, source: undefined };
           }
-          return existTool;
+          return { toolId: toolRef.id, source: toolRef.source };
+        })();
+        if (!toolId) return;
+
+        const verified = await resolveVerifiedToolPreview({
+          toolId,
+          source,
+          existsTools
+        });
+        if (verified.status === 'missing') return;
+        if (verified.status === 'existing') {
+          // 复用旧配置时补齐显式来源，保持与运行时引用一致。
+          if (source === 'system' && !verified.tool.source) {
+            return { ...verified.tool, source };
+          }
+          return verified.tool;
         }
 
-        // 新工具，需要与已配置的 tool 进行 input 合并
-        const tool = await getNewToolPreviewNode({
-          appId: toolId,
-          source
-        });
+        const tool = verified.tool;
         // 验证工具配置
         const toolValid = validateToolConfiguration({
           toolTemplate: tool,
           isAppTool: true,
-          canUploadFile: !!(
-            fileSelectConfig?.canSelectFile ||
-            fileSelectConfig?.canSelectImg ||
-            fileSelectConfig?.canSelectVideo ||
-            fileSelectConfig?.canSelectAudio ||
-            fileSelectConfig?.canSelectCustomFileExtension
-          )
+          canUploadFile: hasEnabledFileSelect(fileSelectConfig)
         });
         if (!toolValid) {
           return;
         }
 
-        const generatedTool = generatedSelectedTools.find(
-          (item) => getToolIdentityKey(item.pluginId, item.source) === identityKey
-        );
-        const inheritedTool = inheritToolInputConfig({ tool, sourceTool: generatedTool });
+        const inheritedTool = inheritToolInputConfig({ tool });
+        const previewToolId = getPromptRefToolId(tool);
+        const resolvedToolId =
+          toolId.includes('/') &&
+          (previewToolId.startsWith('mcp-') || previewToolId.startsWith('http-'))
+            ? previewToolId
+            : toolId;
 
         return {
           ...inheritedTool,
-          id: toolId,
+          id: resolvedToolId,
           source
         };
       })

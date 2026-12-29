@@ -1,9 +1,12 @@
 import { queryExtension } from '../../ai/functions/queryExtension';
-import { addHours } from 'date-fns';
 import { type ChatItemMiniType } from '@fastgpt/global/core/chat/type';
 import { isHttpUrl } from '@fastgpt/global/common/string/url';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import { getLogger, LogCategories } from '../../../common/logger';
+import {
+  recordDatasetSearchQueryCount,
+  trackDatasetQueryExtensionStage
+} from '../../../common/opsPerf/datasetSearch';
 import type { OpenaiAccountType } from '@fastgpt/global/support/user/team/type';
 import { getImageBase64 } from '../../../common/file/image/utils';
 import { getMultipleDataToBase64 } from '../../../common/system/constants';
@@ -17,7 +20,7 @@ import type {
   EmbeddingModelDataType,
   LLMModelDataType
 } from '@fastgpt/global/core/ai/model/schema';
-import { getDatasetSynonymRuntimeConfig, isDatasetSynonymEnabled } from '../synonym/entity';
+import { getDatasetSynonymRuntimeConfig, isDatasetSynonymEnabled } from '../synonym/service';
 import {
   buildSynonymMatcher,
   normalizeSynonymTerm,
@@ -221,7 +224,7 @@ export const normalizeDatasetIndexImageToModelInput = async ({
     return createS3DownloadAccessUrl({
       objectKey: imageUrl,
       bucketName: S3Buckets.private,
-      expiredTime: addHours(new Date(), 2)
+      ttlMs: 2 * 60 * 60 * 1000
     });
   }
 
@@ -247,7 +250,8 @@ export const datasetSearchQueryExtension = async ({
   teamId,
   extensionBg = '',
   histories = [],
-  datasetIds = []
+  datasetIds = [],
+  stopSignal
 }: {
   query: string;
   llmModel?: LLMModelDataType;
@@ -257,6 +261,7 @@ export const datasetSearchQueryExtension = async ({
   extensionBg?: string;
   histories?: ChatItemMiniType[];
   datasetIds?: string[];
+  stopSignal?: AbortSignal;
 }) => {
   /**
    * query extension 结果可能与原 query 只有标点或空格差异。
@@ -282,29 +287,39 @@ export const datasetSearchQueryExtension = async ({
   let reRankQuery = query;
 
   // Use LLM to generate extension queries
-  const aiExtensionResult = await (async () => {
-    if (!llmModel || !embeddingModel) return;
+  const aiExtensionResult =
+    llmModel && embeddingModel && !stopSignal?.aborted
+      ? await trackDatasetQueryExtensionStage(
+          () =>
+            queryExtension({
+              chatBg: extensionBg,
+              query,
+              histories,
+              llmModel,
+              embeddingModel,
+              userKey,
+              teamId,
+              signal: stopSignal
+            }),
+          (error) => {
+            if (stopSignal?.aborted) return;
+            logger.error('Failed to generate extension queries', { error });
+          }
+        )
+      : undefined;
 
-    try {
-      const result = await queryExtension({
-        chatBg: extensionBg,
-        query,
-        histories,
-        llmModel,
-        embeddingModel,
-        userKey,
-        teamId
-      });
-      if (result.extensionQueries?.length === 0) return;
-      return result;
-    } catch (error) {
-      logger.error('Failed to generate extension queries', { error });
-    }
-  })();
+  if (stopSignal?.aborted) {
+    return {
+      searchQueries: queries,
+      reRankQuery,
+      aiExtensionResult
+    };
+  }
 
-  if (aiExtensionResult) {
+  if (aiExtensionResult && aiExtensionResult.extensionQueries.length > 0) {
     queries = filterSameQuery(queries.concat(aiExtensionResult.extensionQueries));
     reRankQuery = queries.join('\n');
+    recordDatasetSearchQueryCount(queries.length);
   }
 
   queries = await standardizeDatasetSearchQueries({ teamId, datasetIds, queries });

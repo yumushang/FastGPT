@@ -1,60 +1,29 @@
-import { getSystemInstanceConfig } from '@fastgpt/service/common/system/systemInstanceConfig/runtime';
-// 同义词重建入队已接管实例配置（94ae033d7）：isDatasetSynonymEnabled 读快照叶子 ?? serviceEnv。
-// 本文件通过改写 serviceEnv.DATASET_SYNONYM_ENABLED 驱动，预置"域存在、叶子缺省"种子快照走兜底分支。
-(global as any).systemInstanceConfig = {
-  site: {},
-  auth: {},
-  security: {},
-  feature: {},
-  commercial: {},
-  resource: {},
-  performance: {
-    workflow: {},
-    parse: {},
-    dataset: {},
-    chat: {},
-    streamResume: {},
-    tracking: {},
-    task: {},
-    channel: {}
-  },
-  storage: {},
-  vector: {},
-  providers: {
-    documentParse: { customPdf: {}, sangfor: {} },
-    dataSource: {},
-    externalProviderWorkflowVariables: []
-  },
-  subservice: {
-    plugin: {},
-    codeSandbox: {},
-    aiProxy: {},
-    mcp: {},
-    agentSandbox: { provider: '', common: {}, sealosdevbox: {}, opensandbox: {}, proxy: {} }
-  }
-};
-
 import handler from '@/pages/api/core/dataset/training/rebuildEmbedding';
 import type { EmbeddingModelDataType } from '@fastgpt/global/core/ai/model/schema';
+import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import {
-  DatasetCollectionTypeEnum,
-  TrainingModeEnum
-} from '@fastgpt/global/core/dataset/constants';
-import { DatasetDataIndexStatusEnum } from '@fastgpt/global/core/dataset/data/constants';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
-import { MongoDatasetData } from '@fastgpt/service/core/dataset/data/schema';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { MongoDatasetTraining } from '@fastgpt/service/core/dataset/training/schema';
+  DatasetDataIndexStageEnum,
+  DatasetDataIndexStatusEnum
+} from '@fastgpt/global/core/dataset/data/constants';
+import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
+import {
+  findDatasetDataDocById,
+  findDatasetDataDocs,
+  insertDatasetDataDoc
+} from '@test/utils/datasetDataFixture';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
 import { serviceEnv } from '@fastgpt/service/env';
 import { getRootUser } from '@test/datas/users';
+import { countLegacyDatasetTrainingDocs } from '@test/utils/legacyDatasetTrainingFixture';
 import { addModelTestModel, getModelTestDefaults } from '@test/modelCache';
 import { Call } from '@test/utils/request';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.unmock('@fastgpt/service/core/ai/model/catalog/service');
-
-import { enqueueNextDatasetRebuildTask } from '@/service/core/dataset/queues/rebuild';
-import { enqueueNextDatasetSynonymRebuildTask } from '@/service/core/dataset/queues/rebuildSynonym';
-import { MongoDatasetSynonym } from '@fastgpt/service/core/dataset/synonym/schema';
+vi.mock('@fastgpt/dal/redis/bullmq/services/datasetTraining', () => ({
+  datasetTrainingMQService: { enqueueBatch: vi.fn().mockResolvedValue([]) }
+}));
 
 let testRoot: Awaited<ReturnType<typeof getRootUser>>;
 let currentModel: EmbeddingModelDataType;
@@ -62,19 +31,26 @@ let nextModel: EmbeddingModelDataType;
 
 const createContext = async () => {
   const root = testRoot;
-  const dataset = await MongoDataset.create({
-    name: 'rebuild index status',
-    teamId: root.teamId,
-    tmbId: root.tmbId,
-    vectorModelId: currentModel.modelId,
-    agentModelId: getModelTestDefaults().llm!.modelId
+  const dataset = await injectRepo(DatasetRepoToken).create({
+    data: {
+      name: 'rebuild index status',
+      teamId: String(root.teamId),
+      tmbId: String(root.tmbId),
+      vectorModelId: currentModel.modelId,
+      agentModelId: getModelTestDefaults().llm!.modelId
+    }
   });
-  const collection = await MongoDatasetCollection.create({
-    name: 'collection',
-    type: DatasetCollectionTypeEnum.file,
-    teamId: root.teamId,
-    tmbId: root.tmbId,
-    datasetId: dataset._id
+  const [collection] = await injectRepo(DatasetCollectionRepoToken).createMany({
+    items: [
+      {
+        name: 'collection',
+        nameSortKey: buildDatasetCollectionNameSortKey('collection'),
+        type: DatasetCollectionTypeEnum.file,
+        teamId: String(root.teamId),
+        tmbId: String(root.tmbId),
+        datasetId: String(dataset._id)
+      }
+    ]
   });
 
   return { root, dataset, collection };
@@ -88,12 +64,12 @@ const createData = async ({
   synonymVersion
 }: {
   root: Awaited<ReturnType<typeof getRootUser>>;
-  dataset: { _id: unknown };
-  collection: { _id: unknown };
+  dataset: { _id: string };
+  collection: { _id: string };
   indexStatus?: DatasetDataIndexStatusEnum;
   synonymVersion?: number;
 }) =>
-  MongoDatasetData.create({
+  insertDatasetDataDoc({
     teamId: root.teamId,
     tmbId: root.tmbId,
     datasetId: dataset._id,
@@ -108,7 +84,6 @@ describe('rebuild paths skip pending index data', () => {
   beforeEach(async () => {
     testRoot = await getRootUser();
     Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: false });
-    getSystemInstanceConfig().performance.dataset.vectorMaxProcess = 1;
     const defaultEmbedding = getModelTestDefaults().embedding!;
     currentModel = {
       ...defaultEmbedding,
@@ -152,15 +127,18 @@ describe('rebuild paths skip pending index data', () => {
     expect(res.error).toBeUndefined();
     expect(res.code).toBe(200);
 
-    // 重建种子任务只覆盖已索引数据与历史数据，且每条数据只有一条任务。
-    const tasks = await MongoDatasetTraining.find({ datasetId: dataset._id }).lean();
-    expect(tasks.map((task) => String(task.dataId)).sort()).toEqual(
+    // 文档队列只标记已索引数据与历史数据，未训练分块保留原阶段。
+    const pending = await findDatasetDataDocs({
+      datasetId: dataset._id,
+      indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending
+    });
+    expect(pending.map(({ _id }) => String(_id)).sort()).toEqual(
       [String(indexed._id), String(legacy._id)].sort()
     );
-    expect(tasks.every((task) => task.mode === TrainingModeEnum.rebuildIndex)).toBe(true);
+    expect(await countLegacyDatasetTrainingDocs({ datasetId: dataset._id })).toBe(0);
 
     // 待索引数据不被选中，也没有重建标记残留。
-    expect(await MongoDatasetData.findById(indexingPending._id).lean()).toMatchObject({
+    expect(await findDatasetDataDocById(indexingPending._id)).toMatchObject({
       indexStatus: DatasetDataIndexStatusEnum.indexing
     });
   });
@@ -178,117 +156,14 @@ describe('rebuild paths skip pending index data', () => {
       body: { datasetId: String(dataset._id), vectorModelId: nextModel.modelId }
     });
     expect(res.code).toBe(200);
-    expect(await MongoDatasetData.findById(data._id).lean()).toMatchObject({
-      indexStatus: DatasetDataIndexStatusEnum.rebuildIndexRunning
+    expect(await findDatasetDataDocById(data._id)).toMatchObject({
+      indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending
     });
-    expect(await MongoDatasetTraining.findOne({ dataId: data._id }).lean()).toMatchObject({
-      mode: TrainingModeEnum.rebuildIndex
-    });
-  });
-
-  it('keeps index rebuild mode when synonym support is enabled', async () => {
-    Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: true });
-    const { root, dataset, collection } = await createContext();
-    const data = await createData({
-      root,
-      dataset,
-      collection,
-      indexStatus: DatasetDataIndexStatusEnum.rebuildIndexPending,
-      synonymVersion: 1
-    });
-    await expect(
-      enqueueNextDatasetRebuildTask({
-        teamId: String(root.teamId),
-        tmbId: String(root.tmbId),
-        datasetId: String(dataset._id),
-        billId: 'bill-id'
-      })
-    ).resolves.toBe(true);
-    expect(await MongoDatasetData.findById(data._id).lean()).toMatchObject({
-      indexStatus: DatasetDataIndexStatusEnum.rebuildIndexRunning
-    });
-    expect(await MongoDatasetTraining.findOne({ dataId: data._id }).lean()).toMatchObject({
-      mode: TrainingModeEnum.rebuildIndex
-    });
-  });
-
-  /** CP-09：同义词重建不选中 indexing 数据，不产生第二条任务。 */
-  it('does not select pending index data for synonym rebuild', async () => {
-    Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: true });
-    const { root, dataset, collection } = await createContext();
-    await MongoDatasetSynonym.create({
-      teamId: root.teamId,
-      datasetId: dataset._id,
-      version: 2,
-      enabled: true
-    });
-    const indexingPending = await createData({
-      root,
-      dataset,
-      collection,
-      indexStatus: DatasetDataIndexStatusEnum.indexing,
-      synonymVersion: 1
-    });
-    const indexed = await createData({
-      root,
-      dataset,
-      collection,
-      indexStatus: DatasetDataIndexStatusEnum.rebuildSynonymPending,
-      synonymVersion: 1
-    });
-
-    const enqueued = await enqueueNextDatasetSynonymRebuildTask({
-      teamId: String(root.teamId),
-      tmbId: String(root.tmbId),
-      datasetId: String(dataset._id),
-      billId: 'bill-id'
-    });
-
-    expect(enqueued).toBe(true);
-    const tasks = await MongoDatasetTraining.find({ datasetId: dataset._id }).lean();
-    expect(tasks).toHaveLength(1);
-    expect(String(tasks[0].dataId)).toBe(String(indexed._id));
-    expect(tasks[0].mode).toBe(TrainingModeEnum.rebuildSynonym);
-
-    // 待索引数据保持原状，标记未被推进。
-    expect(await MongoDatasetData.findById(indexingPending._id).lean()).toMatchObject({
-      synonymVersion: 1,
-      indexStatus: DatasetDataIndexStatusEnum.indexing
-    });
-  });
-
-  /** CP-09：只有待索引数据时同义词重建正常收敛，不产生任务也不残留中间状态。 */
-  it('converges without residue when every row is pending index', async () => {
-    Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: true });
-    const { root, dataset, collection } = await createContext();
-    await MongoDatasetSynonym.create({
-      teamId: root.teamId,
-      datasetId: dataset._id,
-      version: 2,
-      enabled: true
-    });
-    await createData({
-      root,
-      dataset,
-      collection,
-      indexStatus: DatasetDataIndexStatusEnum.indexing,
-      synonymVersion: 1
-    });
-
-    const enqueued = await enqueueNextDatasetSynonymRebuildTask({
-      teamId: String(root.teamId),
-      tmbId: String(root.tmbId),
-      datasetId: String(dataset._id),
-      billId: 'bill-id'
-    });
-
-    expect(enqueued).toBe(false);
-    expect(await MongoDatasetTraining.countDocuments({ datasetId: dataset._id })).toBe(0);
     expect(
-      await MongoDatasetData.countDocuments({
-        datasetId: dataset._id,
-        synonymRebuildingVersion: { $exists: true }
-      })
-    ).toBe(0);
+      await injectRepo(DatasetCollectionRepoToken).findById({ id: collection._id })
+    ).toMatchObject({
+      training: { status: 'active', usageId: expect.any(String) }
+    });
+    expect(await countLegacyDatasetTrainingDocs({ datasetId: dataset._id })).toBe(0);
   });
 });

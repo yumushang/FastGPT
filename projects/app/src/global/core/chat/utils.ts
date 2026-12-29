@@ -1,13 +1,22 @@
 import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import type {
   ChatHistoryItemResType,
-  ChatItemMiniType,
+  HistoricalChatItemWithResponsesType,
   ToolCiteLinksType,
   ErrorTextItemType
 } from '@fastgpt/global/core/chat/type';
 import type { SearchDataResponseQuoteListItemType } from '@fastgpt/global/core/dataset/type';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
-import { findFailedResponseNode, getFlatAppResponses } from '@fastgpt/global/core/chat/utils';
+import {
+  filterNodeResponseTreeData,
+  filterPublicNodeResponseData,
+  findFailedResponseNode,
+  getFlatAppResponses
+} from '@fastgpt/global/core/chat/utils';
+import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import { extractMediaCiteIdsFromText } from '@fastgpt/global/core/dataset/mediaCitation';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
+import { isPlainRecord } from '@fastgpt/global/common/system/utils';
 import { sandboxToolMap } from '@fastgpt/global/core/ai/sandbox/tools';
 import { getErrText } from '@fastgpt/global/common/error/utils';
 
@@ -29,17 +38,21 @@ const isSandboxToolId = (toolId?: string) =>
 const isSandboxChatTool = (tool?: { functionName?: string } | null) =>
   isSandboxToolId(tool?.functionName);
 
-const hasSandboxToolInChatValue = (historyItem: ChatItemMiniType) => {
+const hasSandboxToolInChatValue = (historyItem: HistoricalChatItemWithResponsesType) => {
   if (historyItem.obj !== ChatRoleEnum.AI) return false;
 
   return historyItem.value.some((item) => {
+    if (item.displayOnly) return false;
     if (isSandboxChatTool(item.tool)) return true;
 
     return item.tools?.some(isSandboxChatTool) === true;
   });
 };
 
-const withUseAgentSandbox = (historyItem: ChatItemMiniType, useAgentSandbox: boolean) => {
+const withUseAgentSandbox = <T extends HistoricalChatItemWithResponsesType>(
+  historyItem: T,
+  useAgentSandbox: boolean
+): T => {
   if (!useAgentSandbox || historyItem.useAgentSandbox === true) return historyItem;
 
   return {
@@ -69,36 +82,81 @@ export const getChatItemErrorText = (
   };
 };
 
-/**
- * 聊天列表预览只需要从 nodeResponse rows 中提取标签和错误摘要。
- *
- * 不包含 `historyPreview` 和 `error`：前者只用于详情弹窗，后者可能是大对象；列表错误展示优先
- * 使用轻量的 `errorText`，chat item 自身还有 `errorMsg` 兜底。
- */
-export const chatItemResponsePreviewProjection = {
-  chatItemDataId: 1,
-  'data.id': 1,
-  'data.parentId': 1,
-  'data.moduleType': 1,
-  'data.moduleName': 1,
-  'data.quoteList.id': 1,
-  'data.quoteList.collectionId': 1,
-  'data.quoteList.datasetId': 1,
-  'data.quoteList.sourceId': 1,
-  'data.quoteList.sourceName': 1,
-  'data.quoteList.chunkIndex': 1,
-  'data.quoteList.score': 1,
-  'data.toolId': 1,
-  'data.toolRes.citeLinks': 1,
-  'data.errorText': 1,
-  'data.errorCaptured': 1,
-  'data.isToolCall': 1
-} as const;
+const PUBLIC_CHAT_ITEM_ERROR_TEXT = i18nT('common:core.chat.error.Chat error');
 
-export function transformPreviewHistories(
-  histories: ChatItemMiniType[],
+/**
+ * 分享/公开历史边界的错误摘要提取。
+ *
+ * 先基于完整父子关系判定整轮是否真实失败（避免先裁剪非公开父节点后将已捕获循环内的子节点误判为孤儿），
+ * 再校验失败节点是否属于公开节点白名单并脱敏为通用错误文案；非公开内部节点返回 `undefined`。
+ */
+export const getPublicChatItemErrorText = (
+  responseData: ChatHistoryItemResType[] = []
+): ErrorTextItemType | undefined => {
+  const failedNode = findFailedResponseNode(responseData);
+  if (!failedNode) return undefined;
+
+  const isPublicNode = filterNodeResponseTreeData({ nodeResponses: [failedNode] }).length > 0;
+  if (!isPublicNode) return undefined;
+
+  return {
+    moduleName: failedNode.moduleName,
+    errorText: PUBLIC_CHAT_ITEM_ERROR_TEXT
+  };
+};
+
+/**
+ * 匿名分享历史记录的公开裁剪边界（纯函数，供列表接口与完成态恢复共用）。
+ *
+ * 先按完整响应关系提取并脱敏公开错误摘要，再执行 `filterPublicNodeResponseData` 裁剪节点详情，
+ * 返回新记录对象而不修改入参。
+ */
+export const sanitizeOutLinkChatHistoryItem = <T extends HistoricalChatItemWithResponsesType>(
+  item: T,
+  showCite: boolean
+): T => {
+  if (item.obj !== ChatRoleEnum.AI) return item;
+
+  const publicErrorText = getPublicChatItemErrorText(item.responseData);
+  const sanitizedValue = Array.isArray(item.value)
+    ? item.value.map((valueItem) => {
+        if (
+          !valueItem ||
+          (valueItem.contextCheckpointTail === undefined &&
+            valueItem.contextPrunedToolCalls === undefined)
+        ) {
+          return valueItem;
+        }
+        const {
+          contextCheckpointTail: _contextCheckpointTail,
+          contextPrunedToolCalls: _contextPrunedToolCalls,
+          ...publicValueItem
+        } = valueItem;
+        return publicValueItem;
+      })
+    : item.value;
+  return {
+    ...item,
+    value: sanitizedValue,
+    errorText:
+      publicErrorText ??
+      (item.errorText
+        ? {
+            moduleName: item.errorText.moduleName,
+            errorText: PUBLIC_CHAT_ITEM_ERROR_TEXT
+          }
+        : undefined),
+    responseData: filterPublicNodeResponseData({
+      nodeRespones: item.responseData,
+      responseDetail: showCite
+    })
+  };
+};
+
+export function transformPreviewHistories<T extends HistoricalChatItemWithResponsesType>(
+  histories: T[],
   responseDetail: boolean
-): ChatItemMiniType[] {
+): T[] {
   return histories.map((item) => {
     return {
       ...addStatisticalDataToHistoryItem(item),
@@ -108,47 +166,141 @@ export function transformPreviewHistories(
   });
 }
 
+const extractAiResponseTextFromValue = (value?: readonly unknown[]): string => {
+  if (!Array.isArray(value)) return '';
+
+  return value
+    .map((item) => {
+      if (!isPlainRecord(item)) return '';
+      const text = item.text;
+      if (!isPlainRecord(text)) return '';
+      return typeof text.content === 'string' ? text.content : '';
+    })
+    .join('');
+};
+
 const extractCitationIdsFromText = (text: string): string[] => {
   if (!text) return [];
 
-  // Match [24-bit hexadecimal ID](CITE|QUOTE) format. Markdown rendering supports both.
-  const citeRegex = /\[([a-f0-9]{24})\]\((?:CITE|QUOTE)\)/gi;
-  const matches = text.match(citeRegex);
+  const ids = new Set<string>();
 
-  if (!matches) return [];
+  // 1. Match [24-bit hexadecimal ID](CITE|QUOTE) format. Markdown rendering supports both.
+  const citeRegex = /\[([0-9a-fA-F]{24})\]\((?:CITE|QUOTE)\)/gi;
+  for (const match of text.matchAll(citeRegex)) {
+    const id = match[1];
+    if (id) {
+      ids.add(normalizeEntityId(id));
+    }
+  }
 
-  // Extract ID part (24-bit hexadecimal in brackets)
-  const ids = matches
-    .map((match) => {
-      const idMatch = match.match(/\[([a-f0-9]{24})\]/);
-      return idMatch ? idMatch[1] : null;
-    })
-    .filter((id): id is string => id !== null);
+  // 2. Match <video data-cite-ids="..."> / <audio data-cite-ids="..."> tags via shared parser so embedded media quotes remain in totalQuoteList and quote auth scope.
+  for (const id of extractMediaCiteIdsFromText(text)) {
+    ids.add(id);
+  }
 
-  // Deduplicate
-  return Array.from(new Set(ids));
+  return Array.from(ids);
 };
 
-export function addStatisticalDataToHistoryItem(historyItem: ChatItemMiniType) {
+/** 判断 AI 消息正文中是否包含合法的 `[24位hex](CITE|QUOTE)` 或 `<video>/<audio>` 媒体引文标记。 */
+export const hasCitationMarkersInValue = (value?: readonly unknown[]): boolean =>
+  extractCitationIdsFromText(extractAiResponseTextFromValue(value)).length > 0;
+
+const filterCitedQuotesFromFlatResponses = ({
+  value,
+  flatResData,
+  existingQuoteList = []
+}: {
+  value?: readonly unknown[];
+  flatResData: ChatHistoryItemResType[];
+  existingQuoteList?: SearchDataResponseQuoteListItemType[];
+}): SearchDataResponseQuoteListItemType[] => {
+  const quoteDedupe = new Set<string>();
+  const filteredQuoteList: SearchDataResponseQuoteListItemType[] = [];
+
+  existingQuoteList.forEach((quote) => {
+    if (!quote) return;
+    if (quote.id) {
+      const normalizedId = normalizeEntityId(quote.id);
+      if (quoteDedupe.has(normalizedId)) return;
+      quoteDedupe.add(normalizedId);
+    }
+    filteredQuoteList.push(quote);
+  });
+
+  if (flatResData.length === 0) {
+    return filteredQuoteList;
+  }
+
+  const responseText = extractAiResponseTextFromValue(value);
+  const citedIds = new Set(extractCitationIdsFromText(responseText));
+  if (citedIds.size === 0) {
+    return filteredQuoteList;
+  }
+
+  for (const item of flatResData) {
+    if (item.moduleType !== FlowNodeTypeEnum.datasetSearchNode || !Array.isArray(item.quoteList)) {
+      continue;
+    }
+
+    for (const quote of item.quoteList) {
+      if (!quote || !quote.id) continue;
+      const normalizedId = normalizeEntityId(quote.id);
+      if (!citedIds.has(normalizedId) || quoteDedupe.has(normalizedId)) continue;
+
+      quoteDedupe.add(normalizedId);
+      filteredQuoteList.push(quote);
+    }
+  }
+
+  return filteredQuoteList;
+};
+
+/**
+ * 依据服务端保存的 AI 回答正文（CITE/QUOTE 及 `<video>`/`<audio>` 媒体引用标签）与节点响应树共同推导对用户可见的引用分片列表。
+ *
+ * 展示侧（`addStatisticalDataToHistoryItem`）与权限侧（`getCitedQuoteKeysInChatItem`）共用同一规则：
+ * 仅从 `getFlatAppResponses` 展开后的 `datasetSearchNode.quoteList` 中筛出正文实际引用的分片，
+ * 刻意忽略 `retrievalResults` 与未被引用的搜索结果，并保留原分片的 `collectionId` 绑定关系。
+ */
+export const getCitedQuotesFromResponses = ({
+  value,
+  responseData
+}: {
+  value?: readonly unknown[];
+  responseData?: ChatHistoryItemResType[];
+}): SearchDataResponseQuoteListItemType[] => {
+  if (!responseData?.length) return [];
+
+  return filterCitedQuotesFromFlatResponses({
+    value,
+    flatResData: getFlatAppResponses(responseData)
+  });
+};
+
+export function addStatisticalDataToHistoryItem<T extends HistoricalChatItemWithResponsesType>(
+  historyItem: T
+): T {
   if (historyItem.obj !== ChatRoleEnum.AI) return historyItem;
   const useAgentSandbox =
     historyItem.useAgentSandbox === true || hasSandboxToolInChatValue(historyItem);
   const hasResolvedTags =
     historyItem.totalQuoteList !== undefined || historyItem.toolCiteLinks !== undefined;
-  if (hasResolvedTags || !historyItem.responseData)
+  // 预览记录（已清除 responseData）可直接复用预计算标签；
+  // 交互续跑或恢复写入新 responseData 后需保留已有引用/外链，仅增量合并新响应并提取最新 errorText。
+  if ((hasResolvedTags && !historyItem.responseData?.length) || !historyItem.responseData)
     return withUseAgentSandbox(historyItem, useAgentSandbox);
 
-  // Flat children
-  const flatResData = getFlatAppResponses(historyItem.responseData || []);
+  const existingQuoteList = historyItem.totalQuoteList ?? [];
+  const existingToolCiteLinks = historyItem.toolCiteLinks ?? [];
+  const initialLinkDedupe = new Set(
+    existingToolCiteLinks.map(({ name = '', url = '' }) => `${name}::${url}`)
+  );
 
-  // get llm module account and history preview length and total quote list and external link list and error text
-  const {
-    useAgentSandbox: resolvedUseAgentSandbox,
-    llmModuleAccount,
-    historyPreviewLength,
-    totalQuoteList,
-    toolCiteLinks
-  } = flatResData.reduce(
+  // Flat children
+  const flatResData = getFlatAppResponses(historyItem.responseData);
+
+  // get llm module account and history preview length and external link list and error text
+  const { llmModuleAccount, historyPreviewLength, toolCiteLinks } = flatResData.reduce(
     (acc, item) => {
       // LLM
       if (isLLMNode(item)) {
@@ -156,11 +308,6 @@ export function addStatisticalDataToHistoryItem(historyItem: ChatItemMiniType) {
         if (acc.historyPreviewLength === undefined) {
           acc.historyPreviewLength = item.historyPreview?.length;
         }
-      }
-
-      // Dataset search result
-      if (item.moduleType === FlowNodeTypeEnum.datasetSearchNode && item.quoteList) {
-        acc.totalQuoteList.push(...item.quoteList.filter(Boolean));
       }
 
       // Tool call
@@ -176,38 +323,31 @@ export function addStatisticalDataToHistoryItem(historyItem: ChatItemMiniType) {
               }
             }
           });
-        } else if (isSandboxToolId(item.toolId)) {
-          acc.useAgentSandbox = true;
         }
       }
 
       return acc;
     },
     {
-      useAgentSandbox,
-      totalQuoteList: [] as SearchDataResponseQuoteListItemType[],
-      toolCiteLinks: [] as ToolCiteLinksType[],
-      linkDedupe: new Set<string>(),
+      toolCiteLinks: [...existingToolCiteLinks] as ToolCiteLinksType[],
+      linkDedupe: initialLinkDedupe,
       llmModuleAccount: 0,
       historyPreviewLength: undefined as number | undefined
     }
   );
-  const errorText = getChatItemErrorText(historyItem.responseData);
+  const errorText = getChatItemErrorText(historyItem.responseData) ?? historyItem.errorText;
 
-  // Filter quote list to only include citations actually referenced in the response text
-  const responseText = historyItem.value.map((v) => v.text?.content || '').join('');
-  const citedIds = new Set(extractCitationIdsFromText(responseText));
-  const quoteDedupe = new Set<string>();
-  const filteredQuoteList = totalQuoteList.filter((quote) => {
-    if (!quote.id || !citedIds.has(quote.id) || quoteDedupe.has(quote.id)) return false;
-
-    quoteDedupe.add(quote.id);
-    return true;
+  // Filter new quote list to only include citations actually referenced in the response text,
+  // while preserving previously resolved quotes (e.g. from pre-pause history previews).
+  const filteredQuoteList = filterCitedQuotesFromFlatResponses({
+    value: historyItem.value,
+    flatResData,
+    existingQuoteList
   });
 
   return {
     ...historyItem,
-    useAgentSandbox: resolvedUseAgentSandbox,
+    useAgentSandbox,
     totalQuoteList: filteredQuoteList,
     ...(toolCiteLinks.length ? { toolCiteLinks } : {}),
     ...(errorText ? { errorText } : {}),

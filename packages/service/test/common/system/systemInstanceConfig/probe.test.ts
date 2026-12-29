@@ -1,15 +1,42 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import http from 'http';
 import type { AddressInfo } from 'net';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
+import type { S3TtlRepository } from '@fastgpt/dal/db/repos/s3Ttl/repo.type';
 import { probeUrlConnection } from '../../../../common/system/systemInstanceConfig/probe';
 import { S3Buckets } from '../../../../common/s3/config/constants';
 import { serviceEnv } from '../../../../env';
-import { MongoS3TTL } from '../../../../common/s3/models/ttl';
+import { connectionMongo } from '../../../../common/mongo';
+
+const { s3TtlRepoOverrides } = vi.hoisted(
+  (): {
+    s3TtlRepoOverrides: Partial<Pick<S3TtlRepository, 'create'>>;
+  } => ({ s3TtlRepoOverrides: {} })
+);
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'S3TtlRepository',
+    overrides: s3TtlRepoOverrides
+  });
+});
+
+const countProbeTtls = () =>
+  connectionMongo.connection
+    .db!.collection('s3_ttls')
+    .countDocuments({ minioKey: /^system\/probe\// });
 
 describe('probeUrlConnection', () => {
   let server: http.Server;
   let baseUrl: string;
   let sandboxCalls = 0;
+  let openSandboxCalls = 0;
   let sseCloses = 0;
   const probeObjects = new Map<string, string>();
 
@@ -25,10 +52,63 @@ describe('probeUrlConnection', () => {
         }
         res.writeHead(req.url === '/error/health' ? 503 : 200);
         res.end(req.url === '/proxy/health' ? 'OK' : 'unrelated service');
+      } else if (
+        req.url?.startsWith('/v1/sandboxes') ||
+        req.url?.startsWith('/invalid/v1/sandboxes')
+      ) {
+        openSandboxCalls++;
+        if (req.headers['open-sandbox-api-key'] !== 'opensandbox-secret') {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'INVALID_API_KEY', message: 'secret leak check' }));
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify(
+              req.url.startsWith('/v1/sandboxes')
+                ? { items: [], pagination: { page: 1, pageSize: 1 } }
+                : { ok: true }
+            )
+          );
+        }
+      } else if (req.url === '/v1/volumes' || req.url === '/invalid/v1/volumes') {
+        if (req.headers.authorization !== 'Bearer vm-secret') {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized vm secret' }));
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(req.url === '/v1/volumes' ? { items: [] } : { ok: true }));
+        }
       } else if (req.url?.startsWith('/cdn/')) {
         const key = req.url.split('/').slice(3).join('/');
-        res.writeHead(probeObjects.has(key) ? 200 : 404, { 'Content-Type': 'text/plain' });
-        res.end(probeObjects.get(key) ?? 'not found');
+        const objectKey = `${S3Buckets.public}/${key}`;
+        res.writeHead(probeObjects.has(objectKey) ? 200 : 404, { 'Content-Type': 'text/plain' });
+        res.end(probeObjects.get(objectKey) ?? 'not found');
+      } else if (
+        req.url?.startsWith(`/${S3Buckets.public}/`) ||
+        req.url?.startsWith(`/${S3Buckets.private}/`) ||
+        req.url?.startsWith(`/public-only/${S3Buckets.public}/`) ||
+        req.url?.startsWith(`/public-only/${S3Buckets.private}/`)
+      ) {
+        const parsed = new URL(req.url, 'http://127.0.0.1');
+        const publicOnly = parsed.pathname.startsWith('/public-only/');
+        const pathWithoutPrefix = publicOnly
+          ? parsed.pathname.slice('/public-only'.length)
+          : parsed.pathname;
+        const bucket = pathWithoutPrefix.startsWith(`/${S3Buckets.private}/`)
+          ? S3Buckets.private
+          : S3Buckets.public;
+        const key = pathWithoutPrefix.slice(`/${bucket}/`.length);
+        const objectKey = `${bucket}/${key}`;
+        const signed = parsed.searchParams.has('X-Amz-Signature');
+        const allowed = !(publicOnly && bucket === S3Buckets.private);
+        res.writeHead(allowed && signed && probeObjects.has(objectKey) ? 200 : 403, {
+          'Content-Type': 'text/plain'
+        });
+        res.end(
+          allowed && signed && probeObjects.has(objectKey)
+            ? probeObjects.get(objectKey)
+            : 'forbidden'
+        );
       } else if (req.url?.endsWith('/api/system/file/health')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -167,19 +247,111 @@ describe('probeUrlConnection', () => {
     }
   });
 
+  it('verifies storage external endpoint across public and private buckets and cleans up temporary probes', async () => {
+    const previous = global.s3BucketMap;
+    const vendor = serviceEnv.STORAGE_VENDOR;
+    const forcePathStyle = serviceEnv.STORAGE_S3_FORCE_PATH_STYLE;
+    Object.assign(serviceEnv, { STORAGE_VENDOR: 'minio', STORAGE_S3_FORCE_PATH_STYLE: true });
+    const uploadedBuckets: string[] = [];
+    const removedBuckets: string[] = [];
+    const createMockBucket = (bucketName: string) => ({
+      bucketName,
+      client: {
+        uploadObject: async ({ key, body }: { key: string; body: Buffer }) => {
+          uploadedBuckets.push(bucketName);
+          probeObjects.set(`${bucketName}/${key}`, body.toString());
+        },
+        deleteObject: vi.fn(async ({ key }: { key: string }) => {
+          removedBuckets.push(bucketName);
+          probeObjects.delete(`${bucketName}/${key}`);
+        })
+      }
+    });
+    const publicBucket = createMockBucket(S3Buckets.public);
+    const privateBucket = createMockBucket(S3Buckets.private);
+    global.s3BucketMap = {
+      [S3Buckets.public]: publicBucket,
+      [S3Buckets.private]: privateBucket
+    } as any;
+    try {
+      await expect(
+        probeUrlConnection({
+          service: 'storageExternalEndpoint',
+          url: baseUrl,
+          timeoutMs: 2000
+        })
+      ).resolves.toMatchObject({ connected: true, status: 200 });
+      expect(uploadedBuckets).toEqual([S3Buckets.public, S3Buckets.private]);
+
+      // 仅路由公开桶、私有桶不可读时必须返回失败，避免私有文件 302 重定向误判为可用。
+      await expect(
+        probeUrlConnection({
+          service: 'storageExternalEndpoint',
+          url: `${baseUrl}/public-only`,
+          timeoutMs: 2000
+        })
+      ).resolves.toMatchObject({ connected: false, status: 403, errorCode: 'response' });
+
+      await expect(
+        probeUrlConnection({
+          service: 'storageExternalEndpoint',
+          url: `${baseUrl}/wrong-prefix`,
+          timeoutMs: 2000
+        })
+      ).resolves.toMatchObject({ connected: false, status: 404, errorCode: 'response' });
+
+      global.s3BucketMap = { [S3Buckets.public]: publicBucket } as any;
+      const uploadsBeforeMissingPrivate = uploadedBuckets.length;
+      await expect(
+        probeUrlConnection({
+          service: 'storageExternalEndpoint',
+          url: baseUrl,
+          timeoutMs: 2000
+        })
+      ).resolves.toMatchObject({ connected: false, errorCode: 'response' });
+      expect(uploadedBuckets.length).toBe(uploadsBeforeMissingPrivate);
+
+      global.s3BucketMap = {
+        [S3Buckets.public]: publicBucket,
+        [S3Buckets.private]: privateBucket
+      } as any;
+      Object.assign(serviceEnv, { STORAGE_VENDOR: 'oss' });
+      await expect(
+        probeUrlConnection({
+          service: 'storageExternalEndpoint',
+          url: baseUrl,
+          timeoutMs: 2000
+        })
+      ).resolves.toMatchObject({ connected: false, errorCode: 'response' });
+      await vi.waitFor(async () => {
+        expect(publicBucket.client.deleteObject).toHaveBeenCalledTimes(3);
+        expect(privateBucket.client.deleteObject).toHaveBeenCalledTimes(2);
+        expect(removedBuckets.filter((b) => b === S3Buckets.private)).toHaveLength(2);
+        expect(probeObjects.size).toBe(0);
+        expect(await countProbeTtls()).toBe(0);
+      });
+    } finally {
+      global.s3BucketMap = previous;
+      Object.assign(serviceEnv, {
+        STORAGE_VENDOR: vendor,
+        STORAGE_S3_FORCE_PATH_STYLE: forcePathStyle
+      });
+    }
+  });
+
   it('verifies CDN object content and cleans temporary probes after success or failure', async () => {
     const previous = global.s3BucketMap;
     const vendor = serviceEnv.STORAGE_VENDOR;
     Object.assign(serviceEnv, { STORAGE_VENDOR: 'minio' });
     const remove = vi.fn(async ({ key }: { key: string }) => {
-      probeObjects.delete(key);
+      probeObjects.delete(`${S3Buckets.public}/${key}`);
     });
     global.s3BucketMap = {
       [S3Buckets.public]: {
         bucketName: S3Buckets.public,
         client: {
           uploadObject: async ({ key, body }: { key: string; body: Buffer }) => {
-            probeObjects.set(key, body.toString());
+            probeObjects.set(`${S3Buckets.public}/${key}`, body.toString());
           },
           deleteObject: remove
         },
@@ -206,7 +378,7 @@ describe('probeUrlConnection', () => {
       await vi.waitFor(async () => {
         expect(remove).toHaveBeenCalledTimes(2);
         expect(probeObjects.size).toBe(0);
-        expect(await MongoS3TTL.countDocuments({ minioKey: /^system\/probe\// })).toBe(0);
+        expect(await countProbeTtls()).toBe(0);
       });
     } finally {
       global.s3BucketMap = previous;
@@ -222,11 +394,12 @@ describe('probeUrlConnection', () => {
     const pendingTtl = new Promise<void>((resolve) => {
       releaseTtl = resolve;
     });
-    const originalCreate = MongoS3TTL.create.bind(MongoS3TTL);
-    const create = vi.spyOn(MongoS3TTL, 'create').mockImplementationOnce((async (doc: any) => {
+    const originalCreate = injectRepo(S3TtlRepoToken).create;
+    const create = vi.fn<S3TtlRepository['create']>().mockImplementationOnce(async (params) => {
       await pendingTtl;
-      return originalCreate(doc);
-    }) as typeof MongoS3TTL.create);
+      return originalCreate(params);
+    });
+    s3TtlRepoOverrides.create = create;
     const upload = vi.fn();
     const remove = vi.fn();
     global.s3BucketMap = {
@@ -245,13 +418,13 @@ describe('probeUrlConnection', () => {
 
       releaseTtl();
       await vi.waitFor(async () => {
-        expect(await MongoS3TTL.countDocuments({ minioKey: /^system\/probe\// })).toBe(1);
+        expect(await countProbeTtls()).toBe(1);
       });
       expect(upload).not.toHaveBeenCalled();
       expect(remove).not.toHaveBeenCalled();
     } finally {
       releaseTtl();
-      create.mockRestore();
+      s3TtlRepoOverrides.create = undefined;
       global.s3BucketMap = previous;
       Object.assign(serviceEnv, { STORAGE_VENDOR: vendor });
     }
@@ -267,13 +440,16 @@ describe('probeUrlConnection', () => {
     });
     const upload = vi.fn(async ({ key, body }: { key: string; body: Buffer }) => {
       await pendingUpload;
-      probeObjects.set(key, body.toString());
+      probeObjects.set(`${S3Buckets.public}/${key}`, body.toString());
     });
     const remove = vi.fn(async ({ key }: { key: string }) => {
-      expect(await MongoS3TTL.countDocuments({ bucketName: S3Buckets.public, minioKey: key })).toBe(
-        1
-      );
-      probeObjects.delete(key);
+      expect(
+        await injectRepo(S3TtlRepoToken).findPendingKeys({
+          bucketName: S3Buckets.public,
+          keys: [key]
+        })
+      ).toHaveLength(1);
+      probeObjects.delete(`${S3Buckets.public}/${key}`);
     });
     const generatePublicGetUrl = vi.fn();
     global.s3BucketMap = {
@@ -290,13 +466,13 @@ describe('probeUrlConnection', () => {
       ).resolves.toMatchObject({ connected: false, errorCode: 'timeout' });
       expect(upload).toHaveBeenCalledOnce();
       expect(remove).not.toHaveBeenCalled();
-      expect(await MongoS3TTL.countDocuments({ minioKey: /^system\/probe\// })).toBe(1);
+      expect(await countProbeTtls()).toBe(1);
 
       releaseUpload();
       await vi.waitFor(async () => {
         expect(remove).toHaveBeenCalledOnce();
         expect(probeObjects.size).toBe(0);
-        expect(await MongoS3TTL.countDocuments({ minioKey: /^system\/probe\// })).toBe(0);
+        expect(await countProbeTtls()).toBe(0);
       });
       expect(generatePublicGetUrl).not.toHaveBeenCalled();
     } finally {
@@ -343,9 +519,83 @@ describe('probeUrlConnection', () => {
     expect(sandboxCalls).toBe(count);
   });
 
+  it('validates OpenSandbox authentication and response payload without leaking credentials', async () => {
+    for (const url of [baseUrl, `${baseUrl}/v1`, `${baseUrl}/v1/`]) {
+      await expect(
+        probeUrlConnection({
+          service: 'opensandbox',
+          url,
+          token: 'opensandbox-secret',
+          timeoutMs: 2000
+        })
+      ).resolves.toMatchObject({ connected: true, status: 200 });
+    }
+    for (const [url, token, expectedStatus] of [
+      [baseUrl, 'wrong-secret', 401],
+      [`${baseUrl}/invalid`, 'opensandbox-secret', 200]
+    ] as const) {
+      const result = await probeUrlConnection({
+        service: 'opensandbox',
+        url,
+        token,
+        timeoutMs: 2000
+      });
+      expect(result).toMatchObject({
+        connected: false,
+        status: expectedStatus,
+        errorCode: 'response'
+      });
+      expect(JSON.stringify(result)).not.toContain(token);
+      expect(JSON.stringify(result)).not.toContain('secret leak check');
+    }
+    const count = openSandboxCalls;
+    expect(
+      (
+        await probeUrlConnection({
+          service: 'opensandbox',
+          url: baseUrl,
+          token: '',
+          timeoutMs: 2000
+        })
+      ).connected
+    ).toBe(false);
+    expect(openSandboxCalls).toBe(count);
+  });
+
+  it('validates Volume Manager authentication and /v1/volumes payload without leaking token', async () => {
+    await expect(
+      probeUrlConnection({
+        service: 'volumeManager',
+        url: baseUrl,
+        token: 'vm-secret',
+        timeoutMs: 2000
+      })
+    ).resolves.toMatchObject({ connected: true, status: 200 });
+
+    for (const [url, token, expectedStatus] of [
+      [baseUrl, 'wrong-vm-secret', 401],
+      [`${baseUrl}/invalid`, 'vm-secret', 200]
+    ] as const) {
+      const result = await probeUrlConnection({
+        service: 'volumeManager',
+        url,
+        token,
+        timeoutMs: 2000
+      });
+      expect(result).toMatchObject({
+        connected: false,
+        status: expectedStatus,
+        errorCode: 'response'
+      });
+      expect(JSON.stringify(result)).not.toContain(token);
+      expect(JSON.stringify(result)).not.toContain('Unauthorized vm secret');
+    }
+  });
+
   it('rejects unsafe service URLs before making a request, while retaining generic query probes', async () => {
     const count = sandboxCalls;
-    for (const service of ['codeSandbox', 'mcpSse'] as const) {
+    const osCount = openSandboxCalls;
+    for (const service of ['codeSandbox', 'opensandbox', 'mcpSse'] as const) {
       for (const url of [
         `${baseUrl}?x=1`,
         `${baseUrl}#fragment`,
@@ -362,6 +612,7 @@ describe('probeUrlConnection', () => {
       }
     }
     expect(sandboxCalls).toBe(count);
+    expect(openSandboxCalls).toBe(osCount);
     await expect(
       probeUrlConnection({ url: `${baseUrl}/api/status?x=1`, timeoutMs: 2000 })
     ).resolves.toMatchObject({ connected: true });

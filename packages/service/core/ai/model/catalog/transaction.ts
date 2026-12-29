@@ -1,6 +1,25 @@
-import type { ClientSession } from '../../../../common/mongo';
-import { mongoSessionRun } from '../../../../common/mongo/sessionRun';
-import { incrementModelCatalogRevision, type ModelCatalogScope } from './entity';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AIModelRepoToken } from '@fastgpt/dal/db/repos/aiModel/repo';
+import { AIModelCatalogRepoToken } from '@fastgpt/dal/db/repos/aiModelCatalog/repo';
+import { ModelStatusProbeRecordRepoToken } from '@fastgpt/dal/db/repos/modelStatusProbeRecord/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import type { ModelCatalogScope } from './entity';
+import { refreshModelCatalogVersion } from './version';
+
+/** 在调用方提供的事务中递增目录修订号，并在事务提交后刷新对应作用域的 Redis 缓存版本。 */
+export const incrementModelCatalogRevision = async ({
+  scope,
+  tx
+}: {
+  scope: ModelCatalogScope;
+  tx: DbSession;
+}) => {
+  const revision = await injectRepo(AIModelCatalogRepoToken).incrementRevision({ scope, tx });
+  tx.afterCommit(() => refreshModelCatalogVersion(scope));
+  return revision;
+};
 
 /**
  * 模型写入和目录修订号原子提交；同一目录的写入通过版本记录串行化。
@@ -8,12 +27,22 @@ import { incrementModelCatalogRevision, type ModelCatalogScope } from './entity'
  */
 export const runModelTransaction = <T>(
   context: ModelCatalogScope,
-  write: (session: ClientSession) => Promise<T>
+  write: (tx: DbSession, revision: number) => Promise<T>
 ) =>
-  mongoSessionRun(
-    async (session) => {
-      await incrementModelCatalogRevision(context, session);
-      return write(session);
+  runInTransaction(
+    async (tx) => {
+      const revision = await incrementModelCatalogRevision({ scope: context, tx });
+      return write(tx, revision);
     },
-    { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } }
+    {
+      repos: [
+        AIModelCatalogRepoToken,
+        AIModelRepoToken,
+        // 删除/导入级联清理与模型写入同事务原子提交：权限与探测记录仓储一并在场，混合模式统一路由主方言
+        ResourcePermissionRepoToken,
+        ModelStatusProbeRecordRepoToken
+      ],
+      readConsistency: 'snapshot',
+      writeDurability: 'majority'
+    }
   );

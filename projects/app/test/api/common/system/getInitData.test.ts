@@ -5,13 +5,20 @@ import { Call } from '@test/utils/request';
 import { authCert } from '@fastgpt/service/support/permission/auth/common';
 import * as providerMetadata from '@fastgpt/service/core/ai/model/provider/controller';
 import { FastGPTFeConfigsSchema } from '@fastgpt/global/common/system/types';
-import type { GetSystemInitDataResponse } from '@fastgpt/global/openapi/common/system/api';
+import {
+  GetSystemInitDataResponseSchema,
+  type GetSystemInitDataResponse
+} from '@fastgpt/global/openapi/common/system/api';
 import { AuthUserTypeEnum } from '@fastgpt/global/support/permission/constant';
 import { ApiRequestInputParseError } from '@fastgpt/service/common/zod/requestParseError';
-import { ZodError } from 'zod';
 import { serviceEnv } from '@fastgpt/service/env';
 import { postHealth } from '@fastgpt/service/thirdProvider/fastgptPro/api';
+import { isDatasetMediaParseInlineMode } from '@fastgpt/service/core/dataset/mediaParse';
 import { appEnv } from '@/env';
+
+const mocks = vi.hoisted(() => ({
+  postHealth: vi.fn()
+}));
 
 vi.mock('@fastgpt/service/common/system/systemInstanceConfig/service', () => ({
   systemInstanceConfig: {
@@ -22,12 +29,22 @@ vi.mock('@fastgpt/service/common/system/systemInstanceConfig/service', () => ({
 
 vi.mock('@fastgpt/service/thirdProvider/fastgptPro/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@fastgpt/service/thirdProvider/fastgptPro/api')>()),
-  postHealth: vi.fn()
+  postHealth: mocks.postHealth
 }));
 
 const originalShowRunDetail = serviceEnv.AUXILIARY_GENERATION_SHOW_RUN_DETAIL;
 const originalProUrl = serviceEnv.PRO_URL;
 const originalShowGit = appEnv.SHOW_GIT;
+
+const setShowRunDetail = (value: typeof serviceEnv.AUXILIARY_GENERATION_SHOW_RUN_DETAIL) => {
+  Reflect.set(serviceEnv, 'AUXILIARY_GENERATION_SHOW_RUN_DETAIL', value);
+};
+const setProUrl = (value: typeof serviceEnv.PRO_URL) => {
+  Reflect.set(serviceEnv, 'PRO_URL', value);
+};
+const setShowGit = (value: typeof appEnv.SHOW_GIT) => {
+  Reflect.set(appEnv, 'SHOW_GIT', value);
+};
 
 // 公开字段和值只维护一份；精确响应断言同时验证保留值和顶层、嵌套字段过滤。
 const publicConfig = {
@@ -37,7 +54,6 @@ const publicConfig = {
   scripts: [{ src: 'https://analytics.example.com/script.js' }],
   isPlus: true,
   login_method: ['email', 'phone'],
-  register_method: ['email', 'phone', 'sync'],
   find_password_method: ['email'],
   loginGuideDocUrl: 'https://docs.example.com/login',
   docUrl: 'https://docs.example.com/',
@@ -86,7 +102,8 @@ const expectedAuthenticatedConfig = () => ({
   teamMode: 'sync',
   chineseRedirectUrl: appEnv.CHINESE_IP_REDIRECT_URL,
   show_git: true,
-  showAuxiliaryGenerationRunDetail: false
+  showAuxiliaryGenerationRunDetail: false,
+  datasetMediaInlineBase64: isDatasetMediaParseInlineMode()
 });
 
 const channel = {
@@ -102,9 +119,9 @@ describe('getInitData anonymous configuration filtering', () => {
     originalSsoHandler = global.getSsoConfiguredHandler;
     global.getSsoConfiguredHandler = () => true;
     vi.clearAllMocks();
-    serviceEnv.AUXILIARY_GENERATION_SHOW_RUN_DETAIL = false;
-    serviceEnv.PRO_URL = undefined;
-    appEnv.SHOW_GIT = false;
+    setShowRunDetail(false);
+    setProUrl(undefined);
+    setShowGit(false);
     global.systemInitBufferId = 'config-1';
     global.systemVersion = '4.17.3';
     getSystemInstanceConfig().proEnv.ssoUrl = 'https://sso.internal.example.com';
@@ -140,9 +157,9 @@ describe('getInitData anonymous configuration filtering', () => {
 
   afterEach(() => {
     global.getSsoConfiguredHandler = originalSsoHandler;
-    serviceEnv.AUXILIARY_GENERATION_SHOW_RUN_DETAIL = originalShowRunDetail;
-    serviceEnv.PRO_URL = originalProUrl;
-    appEnv.SHOW_GIT = originalShowGit;
+    setShowRunDetail(originalShowRunDetail);
+    setProUrl(originalProUrl);
+    setShowGit(originalShowGit);
     vi.restoreAllMocks();
   });
 
@@ -159,7 +176,7 @@ describe('getInitData anonymous configuration filtering', () => {
 
     expect(code).toBe(200);
     expect(data).toEqual({
-      bufferId: 'unAuth_v11_sso_1_config-1',
+      bufferId: 'unAuth_v13_sso_1_config-1',
       feConfigs: publicConfig
     });
     expect(global.feConfigs).toEqual(originalConfig);
@@ -168,7 +185,7 @@ describe('getInitData anonymous configuration filtering', () => {
   it.each([false, true])(
     'returns environment detail switch %s only to members regardless of stored config',
     async (enabled) => {
-      serviceEnv.AUXILIARY_GENERATION_SHOW_RUN_DETAIL = enabled;
+      setShowRunDetail(enabled);
       global.feConfigs.showAuxiliaryGenerationRunDetail = !enabled;
       const originalConfig = structuredClone(global.feConfigs);
       for (const bufferId of [undefined, 'config-1']) {
@@ -182,11 +199,33 @@ describe('getInitData anonymous configuration filtering', () => {
     }
   );
 
+  it('exposes datasetMediaInlineBase64 only to authenticated Pro members and hides it from anonymous or non-Pro requests', async () => {
+    const expectedInlineMode = isDatasetMediaParseInlineMode();
+    for (const bufferId of [undefined, 'config-1']) {
+      const { code, data } = await Call(handler, { auth, headers: {}, query: { bufferId } });
+      expect(code).toBe(200);
+      expect(data.feConfigs.datasetMediaInlineBase64).toBe(expectedInlineMode);
+    }
+
+    const anonymous = await Call(handler, { headers: {} });
+    expect(anonymous.code).toBe(200);
+    expect(anonymous.data.feConfigs).not.toHaveProperty('datasetMediaInlineBase64');
+
+    global.feConfigs = {
+      ...global.feConfigs,
+      isPlus: false,
+      datasetMediaInlineBase64: true
+    } as typeof global.feConfigs;
+    const communityAuth = await Call(handler, { auth, headers: {} });
+    expect(communityAuth.code).toBe(200);
+    expect(communityAuth.data.feConfigs).not.toHaveProperty('datasetMediaInlineBase64');
+  });
+
   it('returns complete configuration when an authenticated member has an anonymous cache', async () => {
     const { code, data } = await Call(handler, {
       auth,
       headers: {},
-      query: { bufferId: 'unAuth_v11_sso_1_config-1' }
+      query: { bufferId: 'unAuth_v13_sso_1_config-1' }
     });
 
     expect(code).toBe(200);
@@ -209,7 +248,7 @@ describe('getInitData anonymous configuration filtering', () => {
   });
 
   it('uses fresh Pro capabilities on authenticated requests, including cache hits', async () => {
-    serviceEnv.PRO_URL = 'http://127.0.0.1:3001';
+    setProUrl('http://127.0.0.1:3001');
     const capabilities = {
       show_workorder: false,
       show_enterprise_auth: true,
@@ -251,11 +290,11 @@ describe('getInitData anonymous configuration filtering', () => {
   });
 
   it('does not request Pro for anonymous sessions or a community deployment', async () => {
-    serviceEnv.PRO_URL = 'http://127.0.0.1:3001';
+    setProUrl('http://127.0.0.1:3001');
     await Call(handler, { headers: {} });
     expect(postHealth).not.toHaveBeenCalled();
 
-    serviceEnv.PRO_URL = undefined;
+    setProUrl(undefined);
     global.feConfigs.show_git = true;
     const response = await Call(handler, { auth, headers: {} });
     expect(response.data.feConfigs.show_git).toBe(true);
@@ -265,8 +304,8 @@ describe('getInitData anonymous configuration filtering', () => {
   it.each([false, true])(
     'uses App SHOW_GIT=%s without an active license or reachable Pro',
     async (enabled) => {
-      serviceEnv.PRO_URL = 'https://pro.example.com';
-      appEnv.SHOW_GIT = enabled;
+      setProUrl('https://pro.example.com');
+      setShowGit(enabled);
       global.feConfigs.isPlus = false;
       global.feConfigs.show_git = !enabled;
       vi.mocked(postHealth).mockRejectedValue(new Error('unavailable'));
@@ -301,7 +340,7 @@ describe('getInitData anonymous configuration filtering', () => {
     },
     { name: 'missing authentication', response: { data: 'success' } }
   ])('disables all Pro display capabilities on $name', async ({ failure, response }) => {
-    serviceEnv.PRO_URL = 'http://127.0.0.1:3001';
+    setProUrl('http://127.0.0.1:3001');
     Object.assign(global.feConfigs, {
       show_git: true,
       show_workorder: true,
@@ -309,7 +348,7 @@ describe('getInitData anonymous configuration filtering', () => {
       showWecomConfig: true
     });
     if (failure) vi.mocked(postHealth).mockRejectedValueOnce(failure);
-    else vi.mocked(postHealth).mockResolvedValueOnce(response as never);
+    else mocks.postHealth.mockResolvedValueOnce(response);
 
     const result = await Call(handler, { auth, headers: {} });
     expect(result.code).toBe(200);
@@ -331,21 +370,24 @@ describe('getInitData anonymous configuration filtering', () => {
     'unAuth_v8_config-1',
     'unAuth_v9_config-old',
     'unAuth_v10_sso_1_config-1',
+    'unAuth_v11_sso_1_config-1',
+    'unAuth_v12_sso_1_config-1',
+    'unAuth_v12_sso_1_unknown_config-1',
     'unAuth_v4_share_config-1'
   ])('refreshes stale or authenticated cache %s with filtered data', async (bufferId) => {
     const { data } = await Call(handler, { headers: {}, query: { bufferId } });
 
-    expect(data.bufferId).toBe('unAuth_v11_sso_1_config-1');
+    expect(data.bufferId).toBe('unAuth_v13_sso_1_config-1');
     expect(data.feConfigs).toEqual(publicConfig);
   });
 
   it('retains the anonymous cache-hit response only for the current policy version', async () => {
     const { data } = await Call(handler, {
       headers: {},
-      query: { bufferId: 'unAuth_v11_sso_1_config-1' }
+      query: { bufferId: 'unAuth_v13_sso_1_config-1' }
     });
 
-    expect(data).toEqual({ bufferId: 'unAuth_v11_sso_1_config-1' });
+    expect(data).toEqual({ bufferId: 'unAuth_v13_sso_1_config-1' });
   });
 
   it.each([
@@ -361,10 +403,10 @@ describe('getInitData anonymous configuration filtering', () => {
     async (referer) => {
       const { data } = await Call(handler, {
         headers: { referer },
-        query: { bufferId: 'unAuth_v11_sso_1_config-1', includeSubPlans: 'true' }
+        query: { bufferId: 'unAuth_v13_sso_1_config-1', includeSubPlans: 'true' }
       });
       expect(data).toEqual({
-        bufferId: 'unAuth_v11_sso_1_config-1',
+        bufferId: 'unAuth_v13_sso_1_config-1',
         subPlans: serviceEnv.PRO_URL ? getSystemInstanceConfig().commercial.subPlans : undefined
       });
     }
@@ -416,7 +458,7 @@ describe('getInitData anonymous configuration filtering', () => {
       headers: { referer: 'https://app.example.com/login' }
     });
 
-    expect(data.bufferId).toBe('unAuth_v11_sso_1_config-1');
+    expect(data.bufferId).toBe('unAuth_v13_sso_1_config-1');
     expect(data.feConfigs).not.toHaveProperty('payConfig');
   });
 
@@ -466,7 +508,7 @@ describe('getInitData anonymous configuration filtering', () => {
     async (includeSubPlans) => {
       const { data } = await Call(handler, { headers: {}, query: { includeSubPlans } });
       expect(data).toEqual({
-        bufferId: 'unAuth_v11_sso_1_config-1',
+        bufferId: 'unAuth_v13_sso_1_config-1',
         feConfigs: publicConfig,
         subPlans: serviceEnv.PRO_URL ? getSystemInstanceConfig().commercial.subPlans : undefined
       });
@@ -504,7 +546,11 @@ describe('getInitData anonymous configuration filtering', () => {
   );
 
   it('reports unavailable SSO even when stored display and password-policy switches are enabled', async () => {
-    global.feConfigs.sso = { enabled: true, autoLogin: true, disablePasswordForSsoUsers: true };
+    global.feConfigs.sso = {
+      enabled: true,
+      autoLogin: true,
+      disablePasswordForSsoUsers: true
+    } as typeof global.feConfigs.sso;
     global.getSsoConfiguredHandler = () => false;
     const { data } = await Call(handler, { headers: {} });
     expect(data.feConfigs.sso).toEqual({
@@ -606,16 +652,51 @@ describe('getInitData anonymous configuration filtering', () => {
     }
   );
 
-  it('reports invalid response data as an internal schema error', async () => {
-    global.feConfigs.limit.uploadFileMaxSize = Number.NaN;
-    const invalidResponse = await Call(handler, { auth, headers: {} });
+  it.each(['title', 'limit'] as const)(
+    'omits an invalid public %s projection without blocking the repair UI or changing stored values',
+    async (field) => {
+      if (field === 'title') Reflect.set(global.feConfigs, 'systemTitle', 123);
+      else global.feConfigs.limit.uploadFileMaxSize = Number.NaN;
+      const original = structuredClone(global.feConfigs);
+      const result = await Call(handler, { auth, headers: {} });
 
-    expect(invalidResponse.code).toBe(500);
-    expect(invalidResponse.error).toBeInstanceOf(ZodError);
+      expect(result.code).toBe(200);
+      expect(result.data.feConfigs).not.toHaveProperty(field === 'title' ? 'systemTitle' : 'limit');
+      expect(result.data.feConfigs.systemDescription).toBe(publicConfig.systemDescription);
+      expect(JSON.stringify(result.data)).not.toContain('private');
+      expect(global.feConfigs).toEqual(original);
+    }
+  );
+
+  it('omits invalid public plans without changing the stored configuration', async () => {
+    const config = getSystemInstanceConfig();
+    const previous = config.commercial.subPlans;
+    setProUrl('http://127.0.0.1:3001');
+    const invalid = { extraDatasetSize: { price: Number.NaN } };
+    config.commercial.subPlans = invalid;
+    try {
+      const response = await Call(handler, { auth, headers: {} });
+      expect(response.code).toBe(200);
+      expect(response.data).not.toHaveProperty('subPlans');
+      expect(config.commercial.subPlans).toBe(invalid);
+    } finally {
+      config.commercial.subPlans = previous;
+    }
+  });
+
+  it('still reports response invariants outside configuration as internal errors', async () => {
+    const previous = global.systemVersion;
+    Reflect.set(global, 'systemVersion', 123);
+    try {
+      const response = await Call(handler, { auth, headers: {} });
+      expect(response.code).toBe(500);
+    } finally {
+      global.systemVersion = previous;
+    }
   });
 
   it('snapshots feConfigs, subPlans and bufferId atomically when config rotates during async auth', async () => {
-    serviceEnv.PRO_URL = 'https://pro.example.com';
+    setProUrl('https://pro.example.com');
     global.systemInitBufferId = 'config-v1';
     global.feConfigs = { ...global.feConfigs, systemTitle: 'Old Title' };
     getSystemInstanceConfig().commercial.subPlans = { extraDatasetSize: { price: 4 } };
@@ -633,7 +714,7 @@ describe('getInitData anonymous configuration filtering', () => {
       query: { includeSubPlans: true }
     });
     expect(first.code).toBe(200);
-    expect(first.data.bufferId).toBe('unAuth_v11_sso_1_config-v2');
+    expect(first.data.bufferId).toBe('unAuth_v13_sso_1_config-v2');
     expect(first.data.feConfigs?.systemTitle).toBe('New Title');
     expect(first.data.subPlans).toEqual({ extraDatasetSize: { price: 9 } });
   });
@@ -641,14 +722,69 @@ describe('getInitData anonymous configuration filtering', () => {
   it('downgrades legacy sync teamMode to single when Pro reports SSO is not configured', async () => {
     global.feConfigs = {
       ...global.feConfigs,
-      teamMode: 'sync',
-      register_method: ['email', 'sync']
+      teamMode: 'sync'
     };
     global.getSsoConfiguredHandler = () => false;
 
     const { code, data } = await Call(handler, { auth, headers: {} });
     expect(code).toBe(200);
     expect(data.feConfigs?.teamMode).toBe('single');
-    expect(data.feConfigs?.register_method).toEqual(['email']);
+    expect(data.feConfigs).not.toHaveProperty('register_method');
   });
+
+  it.each([
+    { teamMode: 'sync' as const, ssoConfigured: true },
+    { teamMode: 'sync' as const, ssoConfigured: false },
+    { teamMode: 'multi' as const, ssoConfigured: true },
+    { teamMode: 'single' as const, ssoConfigured: true }
+  ])(
+    'omits deprecated register_method for anonymous and authenticated getInitData even when legacy snapshot still contains it (teamMode=$teamMode, ssoConfigured=$ssoConfigured)',
+    async ({ teamMode, ssoConfigured }) => {
+      global.feConfigs = {
+        ...global.feConfigs,
+        teamMode,
+        // 即使历史快照残留旧注册渠道，响应也不再输出已弃用的 register_method。
+        register_method: ['email', 'phone']
+      };
+      global.getSsoConfiguredHandler = () => ssoConfigured;
+
+      const anonymous = await Call(handler, { headers: {} });
+      expect(anonymous.code).toBe(200);
+      expect(anonymous.data.feConfigs).not.toHaveProperty('register_method');
+      expect(anonymous.data.feConfigs?.login_method).toEqual(publicConfig.login_method);
+
+      const authenticated = await Call(handler, { auth, headers: {} });
+      expect(authenticated.code).toBe(200);
+      expect(authenticated.data.feConfigs).not.toHaveProperty('register_method');
+    }
+  );
+
+  it('keeps GetSystemInitDataResponseSchema backward-compatible with legacy payloads carrying deprecated register_method', () => {
+    const parsed = GetSystemInitDataResponseSchema.safeParse({
+      bufferId: 'legacy-buffer',
+      feConfigs: {
+        ...publicConfig,
+        register_method: ['email', 'phone', 'sync']
+      }
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.feConfigs?.register_method).toEqual(['email', 'phone', 'sync']);
+    }
+  });
+
+  it.each([true, false])(
+    'hides allowMemberEditName=%s from anonymous getInitData and exposes it to authenticated sessions',
+    async (allowMemberEditName) => {
+      global.feConfigs = { ...global.feConfigs, allowMemberEditName };
+
+      const anonymous = await Call(handler, { headers: {} });
+      expect(anonymous.code).toBe(200);
+      expect(anonymous.data.feConfigs).not.toHaveProperty('allowMemberEditName');
+
+      const authenticated = await Call(handler, { auth, headers: {} });
+      expect(authenticated.code).toBe(200);
+      expect(authenticated.data.feConfigs?.allowMemberEditName).toBe(allowMemberEditName);
+    }
+  );
 });

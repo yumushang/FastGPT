@@ -54,6 +54,7 @@ const userSelectInteractiveRequestExample = {
   stream: true,
   detail: true,
   chatId: '22222231',
+  interruptId: 'interrupt-select-1',
   messages: [{ role: 'user', content: 'Confirm' }]
 };
 
@@ -61,6 +62,7 @@ const userInputInteractiveRequestExample = {
   stream: true,
   detail: true,
   chatId: '22231',
+  interruptId: 'interrupt-input-1',
   messages: [
     {
       role: 'user',
@@ -96,7 +98,7 @@ export const ChatCompletionPath: OpenAPIPath = {
 
 **注意事项**
 
-- 接入方后端可传入 \`customUid\` 标记自己的使用者，值会传递给工作流的 \`userId\`；它不改变 API Key 的鉴权成员，且与 \`authProxy\` 互斥。最长 1024 字符，空字符串使用默认成员身份。（FastGPT 4.18.0 及以上版本支持）
+- 仅应用 Key 可传入 \`customUid\` 标记自己的使用者，值会传递给工作流的 \`userId\`；它不改变 API Key 的鉴权成员，且与 \`authProxy\` 互斥。最长 1024 字符，空字符串使用默认成员身份。（FastGPT 4.18.0 及以上版本支持）
 - 传入的 \`model\`、\`temperature\` 等参数字段均无效，这些字段由编排决定，不会根据 API 参数改变。
 - 不会返回实际消耗 \`Token\` 值。如果需要，可以设置 \`detail=true\`，并手动计算 \`responseData\` 里的 \`tokens\` 值。
 
@@ -119,9 +121,9 @@ export const ChatCompletionPath: OpenAPIPath = {
 - \`stream=true\`：可从 \`event=interactive\` 数据中获取交互节点的配置。
 - \`stream=false\`：可从 \`choices[].message.content\` 中获取包含 \`interactive\` 字段的元素。
 
-非流式响应中的 \`interactive\` 只包含 \`type\` 和 \`params\`，会向下提取 children / loop / tool 包装中最深层的交互，并过滤 \`entryNodeIds\` / \`memoryEdges\` / \`nodeOutputs\` 等内部运行态字段。SSE 可能保留子流程包装，可沿 \`params.childrenResponse\` 读取内层交互；event 示例省略内部运行态字段，并分别展示不同载荷分支。
+无论交互发生在顶层工作流、嵌套子流程、循环还是工具调用内部，服务端都会将断点运行态保存在独立的 chat_checkpoints 集合，并向客户端统一返回扁平交互卡片（不含嵌套包装和内部运行态字段）：SSE \`event=interactive\` 与非流式 \`choices[].message.content[].interactive\` 均返回包含 \`type\`、\`params\`、\`interruptId\`、\`status\`（及可选 \`nodeName\`）的扁平卡片。
 
-接收到交互节点信息后，可以根据数据进行 UI 渲染并引导用户输入/选择，然后再次调用本接口继续工作流：
+接收到交互节点信息后，可以根据数据进行 UI 渲染并引导用户输入/选择，然后再次调用本接口继续工作流（可通过可选字段 \`interruptId\` 精确指定目标交互）：
 
 - 用户选择：直接将选择结果作为 user message 的 content 传入。
 - 表单输入：将输入内容以对象形式序列化为字符串，作为 user message 的 content 传入；务必确保 \`chatId\` 一致。
@@ -143,13 +145,14 @@ export const ChatCompletionPath: OpenAPIPath = {
               },
               interactiveUserSelect: {
                 summary: '交互节点-用户选择 继续运行',
-                description: '直接传递选择结果作为 user message 的 content',
+                description:
+                  '直接传递选择结果作为 user message 的 content；可选透传 interruptId 以精确校验目标交互断点',
                 value: userSelectInteractiveRequestExample
               },
               interactiveUserInput: {
                 summary: '交互节点-表单输入 继续运行',
                 description:
-                  '将表单输入内容以对象形式序列化成字符串，作为 user message 的 content。对象 key 对应表单 key',
+                  '将表单输入内容以对象形式序列化成字符串，作为 user message 的 content（对象 key 对应表单 key）；可选透传 interruptId 以精确校验目标交互断点',
                 value: userInputInteractiveRequestExample
               }
             }
@@ -179,6 +182,11 @@ export const ChatCompletionPath: OpenAPIPath = {
   '/v2/chat/completions': {
     post: {
       tags: [DevApiTagsMap.chatController, SystemOpenApiTagMap.chatController],
+      'x-fastgpt-sdk': {
+        resource: 'chat',
+        method: 'completionsV2',
+        streamMethod: 'completionsV2Stream'
+      },
       summary: '发起会话 v2',
       description: `v2 对话接口兼容 GPT 的接口规范。
 
@@ -191,7 +199,7 @@ export const ChatCompletionPath: OpenAPIPath = {
 
 **注意事项**
 
-- 接入方后端可传入 \`customUid\` 标记自己的使用者，值会传递给工作流的 \`userId\`；它不改变 API Key 的鉴权成员，且与 \`authProxy\` 互斥。最长 1024 字符，空字符串使用默认成员身份。（FastGPT 4.18.0 及以上版本支持）
+- 仅应用 Key 可传入 \`customUid\` 标记自己的使用者，值会传递给工作流的 \`userId\`；它不改变 API Key 的鉴权成员，且与 \`authProxy\` 互斥。最长 1024 字符，空字符串使用默认成员身份。（FastGPT 4.18.0 及以上版本支持）
 - 如需通过 \`authProxy\` 代理团队成员身份，需要团队所有者在创建或编辑该 key 时开启 \`authProxy\`；代理身份仍需要具备目标应用和会话权限。（仅适用于 FastGPT >= v4.15.0）
 - 传入的 \`model\`，\`temperature\` 等参数字段均无效，这些字段由编排决定，不会根据 API 参数改变。
 - 不会返回实际消耗 \`Token\` 值，如果需要，可以设置 \`detail=true\`，并手动计算 \`responseData\` 里的 \`tokens\` 值。
@@ -217,9 +225,9 @@ Share 调用沿用相同的逐条事件协议，但会先按分享配置过滤�
 - \`stream=true\`：可从 \`event=interactive\` 数据中获取交互节点的配置。
 - \`stream=false\`：可从 \`choices[].message.content\` 中获取包含 \`interactive\` 字段的元素。
 
-非流式响应中的 \`interactive\` 只包含 \`type\` 和 \`params\`，会向下提取 children / loop / tool 包装中最深层的交互，并过滤 \`entryNodeIds\` / \`memoryEdges\` / \`nodeOutputs\` 等内部运行态字段。SSE 可能保留子流程包装，可沿 \`params.childrenResponse\` 读取内层交互；event 示例省略内部运行态字段，并分别展示不同载荷分支。
+无论交互发生在顶层工作流、嵌套子流程、循环还是工具调用内部，服务端都会将断点运行态保存在独立的 chat_checkpoints 集合，并向客户端统一返回扁平交互卡片（不含嵌套包装和内部运行态字段）：SSE \`event=interactive\` 与非流式 \`choices[].message.content[].interactive\` 均返回包含 \`type\`、\`params\`、\`interruptId\`、\`status\`（及可选 \`nodeName\`）的扁平卡片。
 
-接收到交互节点信息后，可以根据数据进行 UI 渲染并引导用户输入/选择，然后再次调用本接口继续工作流：
+接收到交互节点信息后，可以根据数据进行 UI 渲染并引导用户输入/选择，然后再次调用本接口继续工作流（可通过可选字段 \`interruptId\` 精确指定目标交互）：
 
 - 用户选择：直接将选择结果作为 user message 的 content 传入。
 - 表单输入：将输入内容以对象形式序列化为字符串，作为 user message 的 content 传入；务必确保 \`chatId\` 一致。
@@ -241,13 +249,14 @@ Share 调用沿用相同的逐条事件协议，但会先按分享配置过滤�
               },
               interactiveUserSelect: {
                 summary: '交互节点-用户选择 继续运行',
-                description: '直接传递选择结果作为 user message 的 content',
+                description:
+                  '直接传递选择结果作为 user message 的 content；可选透传 interruptId 以精确校验目标交互断点',
                 value: userSelectInteractiveRequestExample
               },
               interactiveUserInput: {
                 summary: '交互节点-表单输入 继续运行',
                 description:
-                  '将表单输入内容以对象形式序列化成字符串，作为 user message 的 content。对象 key 对应表单 key',
+                  '将表单输入内容以对象形式序列化成字符串，作为 user message 的 content（对象 key 对应表单 key）；可选透传 interruptId 以精确校验目标交互断点',
                 value: userInputInteractiveRequestExample
               }
             }

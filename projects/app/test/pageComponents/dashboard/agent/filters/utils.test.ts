@@ -6,6 +6,7 @@ import {
   buildAppListRequest,
   defaultAppListFilters,
   getResourceListDisplayTime,
+  getResourceRefreshOptions,
   hasAppListActiveFilter,
   hasResourceListActiveFilter,
   resolveSceneListType,
@@ -13,6 +14,17 @@ import {
 } from '@/pageComponents/dashboard/agent/filters/utils';
 
 describe('app list filter helpers', () => {
+  it('rebuilds the visible range when a rename may change search membership', () => {
+    expect(
+      getResourceRefreshOptions({
+        resourceId: 'a',
+        silent: true,
+        searchKey: 'old',
+        sort: AppListSortEnum.createTimeDesc
+      })
+    ).toEqual({ silent: true, keepPages: true });
+  });
+
   it('matches the displayed card time to the selected sort field', () => {
     const createTime = new Date('2026-01-01T00:00:00.000Z');
     const updateTime = new Date('2026-02-01T00:00:00.000Z');
@@ -156,9 +168,19 @@ describe('app list filter helpers', () => {
     expect(resolveSceneListType(AppTypeEnum.workflowTool, 'agent')).toBe('all');
   });
 
-  it('fills store defaults and rejects invalid persisted types', () => {
+  it('fills store defaults and degrades invalid persisted filter values while preserving sibling fields', () => {
     expect(AppListFilterSchema.parse({})).toEqual(defaultAppListFilters);
-    expect(AppListFilterSchema.safeParse({ type: 'not-an-app-type' }).success).toBe(false);
+    expect(
+      AppListFilterSchema.parse({
+        type: 'not-an-app-type',
+        sort: 'legacySort',
+        creator: { mode: 'legacyMode', tmbIds: ['tmb-1'] }
+      })
+    ).toEqual({
+      type: 'all',
+      sort: 'updateTimeDesc',
+      creator: { mode: 'all', tmbIds: ['tmb-1'] }
+    });
     expect(
       AppListFiltersStoreSchema.parse({
         agent: { type: AppTypeEnum.workflow }

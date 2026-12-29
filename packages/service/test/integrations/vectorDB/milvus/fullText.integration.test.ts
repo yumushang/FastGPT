@@ -6,11 +6,9 @@ vi.unmock('@fastgpt/service/common/vectorDB/milvus');
 vi.unmock('@fastgpt/service/common/vectorDB/constants');
 
 import { MilvusCtrl } from '@fastgpt/service/common/vectorDB/milvus';
-import {
-  assertFullTextCapability,
-  getMilvusFullTextStore
-} from '@fastgpt/service/common/vectorDB/milvus/fullText';
-import { MongoDatasetData } from '@fastgpt/service/core/dataset/data/schema';
+import { assertFullTextCapability } from '@fastgpt/service/common/vectorDB/milvus/fullText';
+import { searchVectorFullTextDocs } from '@fastgpt/service/core/dataset/fullText/store';
+import { insertDatasetDataDoc } from '@test/utils/datasetDataFixture';
 import { TEST_VECTORS } from '../testData';
 
 // 全文后端跟随实际向量库:provider=milvus 时恒为 BM25(modeldata_v2 单表),无独立引擎开关
@@ -19,7 +17,6 @@ const isEnabled = Boolean(process.env.MILVUS_ADDRESS);
 
 describe.skipIf(!isEnabled)('Milvus FullText Integration', () => {
   const ctrl = new MilvusCtrl();
-  const store = getMilvusFullTextStore();
 
   const FULLTEXT_TERM = 'integration';
 
@@ -39,7 +36,7 @@ describe.skipIf(!isEnabled)('Milvus FullText Integration', () => {
       texts: [text]
     });
 
-    const doc = await MongoDatasetData.create({
+    const doc = await insertDatasetDataDoc({
       teamId,
       tmbId,
       datasetId,
@@ -69,7 +66,7 @@ describe.skipIf(!isEnabled)('Milvus FullText Integration', () => {
     const ctx = await insertFullTextRow();
     await waitVisible();
 
-    const results = await store.search({
+    const results = await searchVectorFullTextDocs({
       teamId: ctx.teamId,
       datasetIds: [ctx.datasetId],
       query: FULLTEXT_TERM,
@@ -92,7 +89,7 @@ describe.skipIf(!isEnabled)('Milvus FullText Integration', () => {
     const rowB = await insertFullTextRow({ teamId, datasetId });
     await waitVisible();
 
-    const results = await store.search({
+    const results = await searchVectorFullTextDocs({
       teamId,
       datasetIds: [datasetId],
       query: FULLTEXT_TERM,
@@ -111,7 +108,7 @@ describe.skipIf(!isEnabled)('Milvus FullText Integration', () => {
     const ctx = await insertFullTextRow();
     await waitVisible();
 
-    const results = await store.search({
+    const results = await searchVectorFullTextDocs({
       teamId: ctx.teamId,
       datasetIds: [ctx.datasetId],
       query: 'zzz_nonexistent_term_qqq',

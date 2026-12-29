@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useMemo } from 'react';
 import { createAppTypeMap } from '@/pageComponents/app/constants';
 import ImportAppConfigEditor from '@/pageComponents/app/ImportAppConfigEditor';
 import {
@@ -7,6 +7,7 @@ import {
   parseDashboardImportConfig,
   resolveImportAppType
 } from '@/pageComponents/dashboard/agent/utils/appTemplateParse';
+import { sanitizeImportedWorkflowSecrets } from '@/pageComponents/app/tool/ToolSecret/sanitizeImportedSecrets';
 import { getUploadAvatarPresignedUrl } from '@/web/common/file/api';
 import { getModelList } from '@/web/core/ai/model/modelData';
 import { postCreateApp } from '@/web/core/app/api';
@@ -26,7 +27,6 @@ import MyModal from '@fastgpt/web/components/v2/common/MyModal';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { useTranslation } from 'next-i18next';
 import { useRouter } from 'next/router';
-import { useCallback, useMemo } from 'react';
 import { useForm, useWatch } from 'react-hook-form';
 import { useContextSelector } from 'use-context-selector';
 import { AppListContext } from './context';
@@ -156,6 +156,9 @@ const JsonImportModal = ({ scene, onClose }: JsonImportModalProps) => {
         models: await getModelList(),
         modelCatalogLoaded: true
       });
+      const sanitizedNodes = await sanitizeImportedWorkflowSecrets({
+        nodes: workflow.nodes
+      });
 
       return postCreateApp({
         parentId,
@@ -163,9 +166,10 @@ const JsonImportModal = ({ scene, onClose }: JsonImportModalProps) => {
         name: (name || '').trim() || t('app:unnamed_app'),
         intro: (intro || '').trim(),
         type: appType,
-        nodes: workflow.nodes,
+        nodes: sanitizedNodes,
         edges: workflow.edges || [],
         chatConfig: workflow.chatConfig,
+        referenceSnapshots: workflow.referenceSnapshots,
         utmParams: getUtmParams()
       });
     },
@@ -217,7 +221,7 @@ const JsonImportModal = ({ scene, onClose }: JsonImportModalProps) => {
 
           <Box>
             <Box mb={2} fontSize={'sm'} color={'myGray.900'} fontWeight={'500'}>
-              {t('app:avatar_and_name')}
+              {t('common:avatar_and_name')}
             </Box>
             <Flex alignItems={'center'}>
               <MyTooltip label={t('common:set_avatar')}>

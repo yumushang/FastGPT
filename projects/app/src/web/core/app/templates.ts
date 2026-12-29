@@ -13,6 +13,10 @@ import {
   type FlowNodeOutputItemType
 } from '@fastgpt/global/core/workflow/type/io';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import { AiChatQuoteSettings } from '@fastgpt/global/core/workflow/template/system/aiChat';
+import { PluginInputModule } from '@fastgpt/global/core/workflow/template/system/pluginInput';
+import { PluginOutputModule } from '@fastgpt/global/core/workflow/template/system/pluginOutput';
+import { WorkflowStart } from '@fastgpt/global/core/workflow/template/system/workflowStart';
 
 // TODO: 需要做一个类型强制约束
 export const getEmptyAppsTemplate = (t: any) => {
@@ -28,7 +32,7 @@ export const getEmptyAppsTemplate = (t: any) => {
       nodes: [
         {
           nodeId: '448745',
-          name: t(i18nT('common:core.module.template.work_start')),
+          name: t(WorkflowStart.name),
           intro: '',
           avatar: 'core/workflow/template/workflowStart',
           flowNodeType: FlowNodeTypeEnum.workflowStart,
@@ -106,18 +110,7 @@ export const getEmptyAppsTemplate = (t: any) => {
               value: true,
               valueType: WorkflowIOValueTypeEnum.boolean
             },
-            {
-              key: 'quoteTemplate',
-              renderTypeList: [FlowNodeInputTypeEnum.hidden],
-              label: '',
-              valueType: WorkflowIOValueTypeEnum.string
-            },
-            {
-              key: 'quotePrompt',
-              renderTypeList: [FlowNodeInputTypeEnum.hidden],
-              label: '',
-              valueType: WorkflowIOValueTypeEnum.string
-            },
+            { ...AiChatQuoteSettings, value: AiChatQuoteSettings.defaultValue },
             {
               key: 'systemPrompt',
               renderTypeList: [FlowNodeInputTypeEnum.textarea, FlowNodeInputTypeEnum.reference],
@@ -216,7 +209,7 @@ export const getEmptyAppsTemplate = (t: any) => {
       nodes: [
         {
           nodeId: '448745',
-          name: t(i18nT('common:core.module.template.work_start')),
+          name: t(WorkflowStart.name),
           intro: '',
           avatar: 'core/workflow/template/workflowStart',
           flowNodeType: FlowNodeTypeEnum.workflowStart,
@@ -272,7 +265,8 @@ export const getEmptyAppsTemplate = (t: any) => {
       nodes: [
         {
           nodeId: 'pluginInput',
-          name: t(i18nT('workflow:template.plugin_start')),
+          name: t(PluginInputModule.name),
+          intro: t(PluginInputModule.intro),
           avatar: 'core/workflow/template/workflowStart',
           flowNodeType: FlowNodeTypeEnum.pluginInput,
           showStatus: false,
@@ -286,7 +280,8 @@ export const getEmptyAppsTemplate = (t: any) => {
         },
         {
           nodeId: 'pluginOutput',
-          name: t(i18nT('common:core.module.template.self_output')),
+          name: t(PluginOutputModule.name),
+          intro: t(PluginOutputModule.intro),
           avatar: '/imgs/workflow/output.png',
           flowNodeType: FlowNodeTypeEnum.pluginOutput,
           showStatus: false,
@@ -402,7 +397,7 @@ export const parsePluginFromCurlString = (
     nodes: [
       {
         nodeId: 'pluginInput',
-        name: i18nT('workflow:template.plugin_start'),
+        name: PluginInputModule.name,
         intro: i18nT('workflow:intro_plugin_input'),
         avatar: 'core/workflow/template/workflowStart',
         flowNodeType: FlowNodeTypeEnum.pluginInput,
@@ -417,7 +412,7 @@ export const parsePluginFromCurlString = (
       },
       {
         nodeId: 'pluginOutput',
-        name: i18nT('common:core.module.template.self_output'),
+        name: PluginOutputModule.name,
         intro: i18nT('workflow:intro_custom_plugin_output'),
         avatar: 'core/workflow/template/pluginOutput',
         flowNodeType: FlowNodeTypeEnum.pluginOutput,

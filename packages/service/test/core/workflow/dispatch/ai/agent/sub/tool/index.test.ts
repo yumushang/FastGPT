@@ -1,10 +1,17 @@
+import {
+  createTestWorkflowDispatch,
+  createTestWorkflowFileContext,
+  runWithTestWorkflowContext as runWithContext
+} from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { dispatchTool } from '@fastgpt/service/core/workflow/dispatch/ai/agent/sub/tool';
+import { dispatchTool as dispatchToolWithoutContext } from '@fastgpt/service/core/workflow/dispatch/ai/agent/sub/tool';
+import { getSystemToolRunTimeNodeFromSystemToolset } from '@fastgpt/service/core/workflow/utils';
+const dispatchTool = createTestWorkflowDispatch(dispatchToolWithoutContext);
 import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import { SystemToolSecretInputTypeEnum } from '@fastgpt/global/core/app/tool/systemTool/constants';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
+import { PluginPermissionEnum } from '@fastgpt/global/sdk/fastgpt-plugin';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
-import { runWithContext } from '@fastgpt/service/core/workflow/utils/context';
 import { UserConfigError } from '@fastgpt/global/common/error/utils';
 import { pushTrack } from '@fastgpt/service/common/middle/tracks/utils';
 
@@ -17,6 +24,8 @@ const {
   mcpToolCallMock,
   runToolStreamMock,
   getSystemToolRuntimeMock,
+  getSystemToolDetailMock,
+  resolveSystemToolInputConfigMock,
   mockLogger
 } = vi.hoisted(() => ({
   authAppByTmbIdMock: vi.fn(),
@@ -27,6 +36,8 @@ const {
   mcpToolCallMock: vi.fn(),
   runToolStreamMock: vi.fn(),
   getSystemToolRuntimeMock: vi.fn(),
+  getSystemToolDetailMock: vi.fn(),
+  resolveSystemToolInputConfigMock: vi.fn(),
   mockLogger: {
     debug: vi.fn(),
     info: vi.fn(),
@@ -82,10 +93,21 @@ vi.mock('@fastgpt/service/thirdProvider/fastgptPlugin', () => ({
 vi.mock('@fastgpt/service/core/app/tool/systemTool/systemTool.repo', () => ({
   SystemToolRepo: {
     getInstance: vi.fn(() => ({
-      getSystemToolRuntime: getSystemToolRuntimeMock
+      getSystemToolRuntime: getSystemToolRuntimeMock,
+      getSystemToolDetail: getSystemToolDetailMock
     }))
   }
 }));
+
+vi.mock('@fastgpt/service/core/plugin/secret/service', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@fastgpt/service/core/plugin/secret/service')>();
+  resolveSystemToolInputConfigMock.mockImplementation(actual.resolveSystemToolInputConfig);
+  return {
+    ...actual,
+    resolveSystemToolInputConfig: resolveSystemToolInputConfigMock
+  };
+});
 
 const createDispatchToolProps = (
   toolConfig: Record<string, any>,
@@ -114,12 +136,16 @@ const createDispatchToolProps = (
     },
     chatId: 'chat',
     uid: 'uid',
-    variableState: {
+    variableContext: {
       get: vi.fn()
     }
   }) as any;
 
 describe('dispatchTool runtime toolset auth', () => {
+  beforeEach(() => {
+    getSystemToolDetailMock.mockResolvedValue({ outputSchema: undefined });
+  });
+
   it.each([false, true])('preserves Agent MCP results and detects isError=%s', async (isError) => {
     const tool = { name: 'search', description: 'Search' };
     const nodes = [
@@ -139,6 +165,139 @@ describe('dispatchTool runtime toolset auth', () => {
     expect(result.nodeResponse?.errorText).toBe(isError ? 'MCP call failed' : undefined);
     expect(result.nodeResponse?.toolRes).toEqual(toolResult);
     expect(JSON.parse(result.response)).toEqual(toolResult);
+  });
+
+  it('passes the complete child ID to the plugin when invoking a tool expanded from a system toolset', async () => {
+    const parentId = 'systemTool-search';
+    const childId = 'catalog/search';
+    const toolId = `${parentId}/${childId}`;
+    getSystemToolDetailMock.mockResolvedValueOnce({
+      children: [{ id: childId, name: 'Catalog Search' }]
+    });
+    getSystemToolRuntimeMock.mockResolvedValueOnce({
+      id: toolId,
+      version: '1.0.0',
+      currentCost: 0,
+      systemKeyCost: 0
+    });
+    runToolStreamMock.mockResolvedValueOnce({ output: { ok: true } });
+    const [child] = await getSystemToolRunTimeNodeFromSystemToolset({
+      toolSetNode: {
+        nodeId: 'search',
+        inputs: [],
+        toolConfig: {
+          systemToolSet: {
+            toolId: parentId,
+            toolList: [{ toolId: childId, name: 'Catalog Search', description: '' }]
+          }
+        }
+      }
+    });
+
+    expect(child.toolConfig?.systemTool?.toolId).toBe(toolId);
+    const result = await dispatchTool(createDispatchToolProps(child.toolConfig!));
+    expect(result.errorMessage).toBeUndefined();
+    expect(getSystemToolDetailMock).toHaveBeenCalledWith(
+      expect.objectContaining({ pluginId: toolId })
+    );
+    expect(runToolStreamMock).toHaveBeenCalledWith(
+      expect.objectContaining({ pluginId: 'search', childId })
+    );
+  });
+
+  it('projects plugin values and orders each value before its images', async () => {
+    const marked = { type: 'object', 'x-fastgpt-output-kind': 'model-content' };
+    getSystemToolDetailMock.mockResolvedValueOnce({
+      outputSchema: { properties: { summary: marked, charts: marked } }
+    });
+    getSystemToolRuntimeMock.mockResolvedValueOnce({
+      id: 'search',
+      version: '2.0.0',
+      currentCost: 0,
+      systemKeyCost: 0
+    });
+    const image = {
+      type: 'image_url' as const,
+      image_url: { url: 'https://files.example.com/chart.png' }
+    };
+    runToolStreamMock.mockResolvedValueOnce({
+      output: {
+        jobId: 'task-123',
+        summary: { value: 'ready', images: [image] },
+        charts: { value: [42], images: [] }
+      }
+    });
+    const props = createDispatchToolProps({ systemTool: { toolId: 'systemTool-search' } });
+    props.tool.version = '2.0.0';
+    const result = await dispatchTool(props);
+    expect(getSystemToolDetailMock).toHaveBeenCalledWith(
+      expect.objectContaining({ pluginId: 'systemTool-search', version: '2.0.0' })
+    );
+    expect(JSON.parse(result.response)).toEqual({
+      jobId: 'task-123',
+      summary: '"ready"',
+      charts: '[42]'
+    });
+    expect(result.content).toEqual([
+      { type: 'text', text: '{"jobId":"task-123"}' },
+      { type: 'text', text: '"ready"' },
+      image,
+      { type: 'text', text: '[42]' }
+    ]);
+  });
+
+  it('does not infer legacy content when plugin output schema is unavailable', async () => {
+    runToolStreamMock.mockResolvedValueOnce({
+      output: {
+        content: [
+          { type: 'text', text: 'legacy' },
+          { type: 'image_url', image_url: { url: '[image omitted]' } }
+        ]
+      }
+    });
+
+    const result = await dispatchTool(
+      createDispatchToolProps({ systemTool: { toolId: 'systemTool-search' } })
+    );
+
+    expect(result.content).toBeUndefined();
+    expect(mockLogger.warn).not.toHaveBeenCalledWith(
+      'Plugin output schema unavailable; skip model content extraction',
+      { toolId: 'systemTool-search' }
+    );
+    expect(JSON.parse(result.response).content).toEqual([
+      { type: 'text', text: 'legacy' },
+      { type: 'image_url', image_url: { url: '[image omitted]' } }
+    ]);
+  });
+
+  it('converts MCP image blocks into image parts and masks the base64 text', async () => {
+    const tool = { name: 'search', description: 'Search' };
+    const nodes = [
+      { toolConfig: { mcpToolSet: { url: 'https://mcp.example.com', toolList: [tool] } } }
+    ];
+    authAppByTmbIdMock.mockResolvedValueOnce({ app: { _id: 'victim-toolset', modules: nodes } });
+    getAppVersionByIdMock.mockResolvedValueOnce({ nodes });
+    getMCPChildrenMock.mockResolvedValueOnce([tool]);
+    const toolResult = {
+      content: [
+        { type: 'text', text: 'chart ready' },
+        { type: 'image', data: 'AAAA', mimeType: 'image/png' }
+      ]
+    };
+    mcpToolCallMock.mockResolvedValueOnce(toolResult);
+
+    const result = await dispatchTool(
+      createDispatchToolProps({ mcpTool: { toolId: 'mcp-victim-toolset/search' } })
+    );
+
+    expect(result.content).toEqual([
+      { type: 'text', text: result.response },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }
+    ]);
+    // 文本里不再带一份 base64；原始结果仍保留在节点响应里供详情展示。
+    expect(result.response).not.toContain('AAAA');
+    expect(result.nodeResponse?.toolRes).toEqual(toolResult);
   });
 
   it.each(['mcp', 'http'] as const)(
@@ -231,6 +390,8 @@ describe('dispatchTool runtime toolset auth', () => {
 
       await runWithContext(
         {
+          checkIsStopping: () => false,
+          fileContext: await createTestWorkflowFileContext(),
           mcpClientMemory: {},
           resourceContext: {
             isRoot: false,
@@ -441,11 +602,21 @@ describe('dispatchTool runtime toolset auth', () => {
       systemKeyCost: 0,
       secretsVal: {}
     });
+    getSystemToolDetailMock.mockResolvedValue({ inputSchema: undefined });
     runToolStreamMock.mockResolvedValue({ output: { ok: true } });
   });
 
   it('signs the system-tool invoke token as the runtime caller, not the app owner', async () => {
+    getSystemToolRuntimeMock.mockResolvedValueOnce({
+      id: 'search',
+      version: '1.0.0',
+      currentCost: 0,
+      systemKeyCost: 0,
+      secretsVal: {},
+      permissions: [PluginPermissionEnum['model:invoke']]
+    });
     const props = createDispatchToolProps({ systemTool: { toolId: 'systemTool-search' } });
+    props.usageId = 'usage-agent-tool-1';
     props.runningAppInfo = {
       ...props.runningAppInfo,
       sourceType: ChatSourceTypeEnum.app,
@@ -469,7 +640,10 @@ describe('dispatchTool runtime toolset auth', () => {
       teamId: 'caller-team',
       tmbId: 'caller-tmb',
       uId: 'uid',
-      appId: 'app-id'
+      appId: 'app-id',
+      permissions: ['model:invoke'],
+      usageId: 'usage-agent-tool-1',
+      toolId: 'systemTool-search'
     });
     expect(pushTrack.runSystemTool).toHaveBeenCalledWith({
       teamId: 'caller-team',
@@ -483,18 +657,26 @@ describe('dispatchTool runtime toolset auth', () => {
 
   it.each([
     {
-      keyType: SystemToolSecretInputTypeEnum.system,
+      systemInputConfig: { type: SystemToolSecretInputTypeEnum.system, value: {} },
       expectedPoints: 5,
       title: 'system key'
     },
     {
-      keyType: SystemToolSecretInputTypeEnum.manual,
+      systemInputConfig: { type: SystemToolSecretInputTypeEnum.manual, value: {} },
       expectedPoints: 2,
       title: 'manual key'
+    },
+    {
+      systemInputConfig: {
+        type: SystemToolSecretInputTypeEnum.manual,
+        value: {}
+      },
+      expectedPoints: 2,
+      title: 'explicitly unconfigured key (no system key billing)'
     }
   ])(
     'charges call cost and key-dependent cost for $title in Agent execution',
-    async ({ keyType, expectedPoints }) => {
+    async ({ systemInputConfig, expectedPoints }) => {
       getSystemToolRuntimeMock.mockResolvedValueOnce({
         id: 'search',
         version: '1.0.0',
@@ -512,10 +694,7 @@ describe('dispatchTool runtime toolset auth', () => {
           },
           {
             keyword: 'fastgpt',
-            system_input_config: {
-              type: keyType,
-              value: {}
-            }
+            system_input_config: systemInputConfig
           }
         )
       );
@@ -723,5 +902,309 @@ describe('dispatchTool runtime toolset auth', () => {
     const [, payload] = token.split('.');
     const tokenPayload = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     expect(tokenPayload.usageId).toBe('usage-dispatch-1');
+  });
+
+  it('strips null and non-string empty strings from optional Agent system tool inputs while preserving raw nodeResponse', async () => {
+    getSystemToolDetailMock.mockResolvedValueOnce({
+      inputSchema: {
+        type: 'object',
+        properties: {
+          keyword: { type: 'string' },
+          limit: { type: 'number' },
+          offset: { type: 'number' },
+          note: { type: 'string' },
+          nullableMeta: { type: ['object', 'null'] }
+        },
+        required: ['keyword']
+      }
+    });
+
+    const rawParams = {
+      keyword: 'fastgpt',
+      limit: null,
+      offset: '',
+      note: '',
+      nullableMeta: null
+    };
+    const result = await dispatchTool(
+      createDispatchToolProps({ systemTool: { toolId: 'systemTool-search' } }, rawParams)
+    );
+
+    expect(result.errorMessage).toBeUndefined();
+    expect(runToolStreamMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        input: {
+          keyword: 'fastgpt',
+          note: '',
+          nullableMeta: null
+        }
+      })
+    );
+    expect(result.nodeResponse?.toolInput).toEqual(rawParams);
+  });
+
+  it('narrows authorizedModelIds per Agent tool so each tool only inherits its own bound model', async () => {
+    const { createTestWorkflowFileContext, runWithTestWorkflowContext } =
+      await import('@fastgpt/service/test/core/workflow/dispatch/context/fixtures');
+    const { createWorkflowResourceContext } =
+      await import('@fastgpt/service/core/workflow/dispatch/context/resource');
+    const { dispatchTool: dispatchToolWithoutContext } =
+      await import('@fastgpt/service/core/workflow/dispatch/ai/agent/sub/tool');
+
+    const modelA = '65f000000000000000000201';
+    const modelB = '65f000000000000000000202';
+    const resourceContext = createWorkflowResourceContext({
+      teamId: 'attacker-team',
+      resources: [
+        { type: 'model', id: modelA },
+        { type: 'model', id: modelB }
+      ]
+    });
+
+    const toolModelSchema = {
+      type: 'object',
+      properties: {
+        model: {
+          type: 'string',
+          format: 'modelId'
+        },
+        defaultOnlyModel: {
+          type: 'string',
+          format: 'modelId',
+          default: modelB
+        }
+      }
+    };
+
+    getSystemToolRuntimeMock
+      .mockResolvedValueOnce({
+        id: 'toolA',
+        version: '1.0.0',
+        currentCost: 0,
+        systemKeyCost: 0,
+        secretsVal: {},
+        permissions: [PluginPermissionEnum['model:invoke']]
+      })
+      .mockResolvedValueOnce({
+        id: 'toolB',
+        version: '1.0.0',
+        currentCost: 0,
+        systemKeyCost: 0,
+        secretsVal: {},
+        permissions: [PluginPermissionEnum['model:invoke']]
+      });
+    getSystemToolDetailMock
+      .mockResolvedValueOnce({ inputSchema: toolModelSchema })
+      .mockResolvedValueOnce({ inputSchema: toolModelSchema });
+
+    const propsA = createDispatchToolProps({ systemTool: { toolId: 'systemTool-toolA' } });
+    propsA.params = { model: modelA };
+    propsA.fixedInputBindings = { model: modelA };
+    propsA.runningAppInfo = {
+      ...propsA.runningAppInfo,
+      sourceType: 'app',
+      sourceId: 'app-agent-isolated'
+    };
+
+    const propsB = createDispatchToolProps({ systemTool: { toolId: 'systemTool-toolB' } });
+    propsB.params = { model: modelB };
+    propsB.fixedInputBindings = { model: modelB };
+    propsB.runningAppInfo = {
+      ...propsB.runningAppInfo,
+      sourceType: 'app',
+      sourceId: 'app-agent-isolated'
+    };
+
+    const fileContext = await createTestWorkflowFileContext();
+    await runWithTestWorkflowContext(
+      { checkIsStopping: () => false, mcpClientMemory: {}, fileContext, resourceContext },
+      async () => {
+        await dispatchToolWithoutContext(propsA);
+        await dispatchToolWithoutContext(propsB);
+      }
+    );
+
+    const tokenA = runToolStreamMock.mock.calls[0][0].systemVar.invokeToken as string;
+    const tokenB = runToolStreamMock.mock.calls[1][0].systemVar.invokeToken as string;
+    const payloadA = JSON.parse(Buffer.from(tokenA.split('.')[1], 'base64url').toString('utf8'));
+    const payloadB = JSON.parse(Buffer.from(tokenB.split('.')[1], 'base64url').toString('utf8'));
+
+    expect(payloadA.authorizedModelIds).toEqual([modelA]);
+    expect(payloadB.authorizedModelIds).toEqual([modelB]);
+  });
+
+  it('resolves team tool secret under runningAppInfo.teamId when caller team differs', async () => {
+    getSystemToolRuntimeMock.mockResolvedValueOnce({
+      id: 'toolA',
+      version: '1.0.0',
+      currentCost: 0,
+      systemKeyCost: 5,
+      secretsVal: { apiKey: 'system-key' }
+    });
+    getSystemToolDetailMock.mockResolvedValueOnce({
+      secretSchema: {
+        type: 'object',
+        properties: { apiKey: { type: 'string', 'x-secret': true } },
+        required: ['apiKey']
+      }
+    });
+    resolveSystemToolInputConfigMock.mockResolvedValueOnce({
+      inputConfigParams: { apiKey: 'app-team-secret' },
+      useSystemKey: false
+    });
+    runToolStreamMock.mockResolvedValueOnce({ output: { result: 'ok' } });
+
+    const props = createDispatchToolProps(
+      { systemTool: { toolId: 'systemTool-toolA' } },
+      {
+        keyword: 'fastgpt',
+        system_input_config: {
+          type: SystemToolSecretInputTypeEnum.team,
+          secretId: '68ad85a7463006c963799a10'
+        }
+      }
+    );
+    props.runningAppInfo = { ...props.runningAppInfo, teamId: 'app-owner-team' };
+    props.runningUserInfo = { ...props.runningUserInfo, teamId: 'caller-other-team' };
+
+    await dispatchTool(props);
+
+    expect(resolveSystemToolInputConfigMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        teamId: 'app-owner-team',
+        toolId: 'systemTool-toolA',
+        systemInputConfig: {
+          type: SystemToolSecretInputTypeEnum.team,
+          secretId: '68ad85a7463006c963799a10'
+        }
+      })
+    );
+    expect(runToolStreamMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        secrets: { apiKey: 'app-team-secret' }
+      })
+    );
+  });
+
+  it('does not authorize runtime params outside fixedInputBindings in Agent tool dispatch', async () => {
+    const { createTestWorkflowFileContext, runWithTestWorkflowContext } =
+      await import('@fastgpt/service/test/core/workflow/dispatch/context/fixtures');
+    const { createWorkflowResourceContext } =
+      await import('@fastgpt/service/core/workflow/dispatch/context/resource');
+    const { dispatchTool: dispatchToolWithoutContext } =
+      await import('@fastgpt/service/core/workflow/dispatch/ai/agent/sub/tool');
+
+    const datasetOther = '507f1f77bcf86cd799439021';
+    const resourceContext = createWorkflowResourceContext({
+      teamId: 'attacker-team',
+      resources: [{ type: 'dataset', id: datasetOther }]
+    });
+
+    getSystemToolRuntimeMock.mockResolvedValueOnce({
+      id: 'toolKb',
+      version: '1.0.0',
+      currentCost: 0,
+      systemKeyCost: 0,
+      secretsVal: {},
+      permissions: [PluginPermissionEnum['dataset:read']]
+    });
+    getSystemToolDetailMock.mockResolvedValueOnce({
+      inputSchema: {
+        type: 'object',
+        properties: {
+          datasetIds: {
+            type: 'array',
+            items: { type: 'string' },
+            format: 'datasetIds'
+          }
+        }
+      }
+    });
+
+    const props = createDispatchToolProps({ systemTool: { toolId: 'systemTool-toolKb' } });
+    // Runtime params carry an ID from another node, but fixedInputBindings has no datasetIds binding.
+    props.params = { datasetIds: [datasetOther] };
+    props.fixedInputBindings = {};
+    props.runningAppInfo = {
+      ...props.runningAppInfo,
+      sourceType: 'app',
+      sourceId: 'app-agent-no-cross-node-dataset'
+    };
+
+    const fileContext = await createTestWorkflowFileContext();
+    await runWithTestWorkflowContext(
+      { checkIsStopping: () => false, mcpClientMemory: {}, fileContext, resourceContext },
+      async () => {
+        await dispatchToolWithoutContext(props);
+      }
+    );
+
+    const token = runToolStreamMock.mock.calls[0][0].systemVar.invokeToken as string;
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+    expect(payload.authorizedDatasetIds).toBeUndefined();
+  });
+
+  it('blocks foreign debug:tmbId:* system tools while allowing the debug owner', async () => {
+    getSystemToolRuntimeMock.mockClear();
+    runToolStreamMock.mockClear();
+
+    const foreignResult = await dispatchTool(
+      createDispatchToolProps({
+        systemTool: {
+          toolId: 'systemTool-debugWeather',
+          source: 'debug:tmbId:victim-tmb'
+        }
+      })
+    );
+    expect(foreignResult.errorMessage).toBeDefined();
+    expect(getSystemToolRuntimeMock).not.toHaveBeenCalled();
+    expect(runToolStreamMock).not.toHaveBeenCalled();
+
+    getSystemToolRuntimeMock.mockResolvedValueOnce({
+      id: 'debugWeather',
+      version: '1.0.0',
+      currentCost: 0,
+      systemKeyCost: 0,
+      secretsVal: {}
+    });
+    getSystemToolDetailMock.mockResolvedValueOnce({ outputSchema: undefined });
+    runToolStreamMock.mockResolvedValueOnce({ output: { ok: true } });
+
+    const ownerResult = await dispatchTool(
+      createDispatchToolProps({
+        systemTool: {
+          toolId: 'systemTool-debugWeather',
+          source: 'debug:tmbId:caller-tmb'
+        }
+      })
+    );
+    expect(ownerResult.errorMessage).toBeUndefined();
+    expect(getSystemToolRuntimeMock).toHaveBeenCalledWith({
+      pluginId: 'systemTool-debugWeather',
+      source: 'debug:tmbId:caller-tmb',
+      version: undefined
+    });
+    expect(runToolStreamMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('omits empty toolInput from nodeResponse while preserving empty toolRes object', async () => {
+    getSystemToolRuntimeMock.mockResolvedValueOnce({
+      id: 'search',
+      version: '1.0.0',
+      currentCost: 0,
+      systemKeyCost: 0,
+      secretsVal: {}
+    });
+    getSystemToolDetailMock.mockResolvedValueOnce({ outputSchema: undefined });
+    runToolStreamMock.mockResolvedValueOnce({ output: {} });
+
+    const result = await dispatchTool(
+      createDispatchToolProps({ systemTool: { toolId: 'systemTool-search' } }, {})
+    );
+
+    expect(result.errorMessage).toBeUndefined();
+    expect(result.nodeResponse).toBeDefined();
+    expect('toolInput' in (result.nodeResponse ?? {})).toBe(false);
+    expect(result.nodeResponse?.toolRes).toEqual({});
   });
 });

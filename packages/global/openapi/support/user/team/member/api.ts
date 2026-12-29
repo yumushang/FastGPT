@@ -1,11 +1,17 @@
 import z from 'zod';
 import { BoolSchema } from '../../../../../common/zod';
+import { strictEnum } from '../../../../../common/zod/enum';
 import { ObjectIdSchema } from '../../../../../common/type/mongo';
-import { GroupMemberRole } from '../../../../../support/permission/memberGroup/constant';
+import { GroupMemberRoleReadSchema } from '../../../../../support/permission/memberGroup/type';
 import { PermissionSchema } from '../../../../../support/permission/controller';
 import { TeamMemberStatusEnum } from '../../../../../support/user/team/constant';
 import { TeamMemberNameSchema } from '../../../../../support/user/team/memberName';
-import { TeamTmbItemSchema } from '../../../../../support/user/team/type';
+import {
+  TeamMemberRoleReadSchema,
+  TeamMemberStatusReadSchema,
+  TeamMemberStatusWriteSchema,
+  TeamTmbItemSchema
+} from '../../../../../support/user/team/type';
 import { PaginationResponseSchema, createPaginationSchema } from '../../../../api';
 
 const TeamMemberIdSchema = ObjectIdSchema.meta({
@@ -13,22 +19,17 @@ const TeamMemberIdSchema = ObjectIdSchema.meta({
   description: '团队成员 ID'
 });
 
-const TeamMemberStatusSchema = z.enum(TeamMemberStatusEnum).meta({
+const TeamMemberStatusFilterSchema = TeamMemberStatusWriteSchema.meta({
   example: TeamMemberStatusEnum.active,
   description: '团队成员状态'
 });
 
-const DeprecatedTeamMemberWaitingStatusSchema = z.literal('waiting').meta({
-  description: '历史版本的待接受状态，仅用于兼容历史数据，已弃用',
-  deprecated: true
+/** 团队成员列表响应状态读契约：复用 `TeamMemberStatusReadSchema`，保留历史 `waiting`，其余跨版本未知状态降级为 `'unknown'`（绝不误判为活跃）。 */
+export const TeamMemberListStatusReadSchema = TeamMemberStatusReadSchema.meta({
+  example: TeamMemberStatusEnum.active,
+  description: '团队成员状态；waiting 为历史兼容值（已弃用），未知跨版本状态回退为 unknown'
 });
-
-const TeamMemberListStatusSchema = z
-  .union([TeamMemberStatusSchema, DeprecatedTeamMemberWaitingStatusSchema])
-  .meta({
-    example: TeamMemberStatusEnum.active,
-    description: '团队成员状态；waiting 为历史兼容值，已弃用'
-  });
+export type TeamMemberListStatusReadType = z.infer<typeof TeamMemberListStatusReadSchema>;
 
 /* ============================================================================
  * API: 获取团队成员数量
@@ -50,25 +51,53 @@ export type GetTeamMemberCountResponseType = z.infer<typeof GetTeamMemberCountRe
  * API: 删除团队成员
  * Route: DELETE /api/proApi/support/user/team/member/delete
  * Method: DELETE
- * Description: 将指定团队成员移出当前团队。
+ * Description: 将指定团队成员移出当前团队或确认待交接离职成员离开，必须指定成员接收其资源与权限。
  * Tags: ['成员管理', '团队管理', 'Delete']
  * ============================================================================ */
 
+export const DeleteTeamMemberActionEnum = strictEnum(['remove', 'confirmLeave'], {
+  reason: '移出成员或确认离职交接动作直接控制不可逆权限变更，不可静默降级'
+}).meta({
+  description: '界面确认的操作类型：remove 移出团队、confirmLeave 确认待离开成员离职交接'
+});
+export type DeleteTeamMemberActionType = z.infer<typeof DeleteTeamMemberActionEnum>;
+
 export const DeleteTeamMemberQuerySchema = z.object({
-  tmbId: TeamMemberIdSchema
+  tmbId: TeamMemberIdSchema,
+  transferTmbId: TeamMemberIdSchema.meta({
+    description: '接收离职成员资源与权限的活跃团队成员 ID（必填）'
+  }),
+  action: DeleteTeamMemberActionEnum.optional().meta({
+    description:
+      '显式操作类型；确认 pendingLeave 成员离开时必传 confirmLeave，缺省在非同步模式下按 remove 处理，若目标已变为 pendingLeave 则返回 409 提示刷新'
+  })
 });
 export type DeleteTeamMemberQueryType = z.infer<typeof DeleteTeamMemberQuerySchema>;
+
+/* ============================================================================
+ * API: 停用团队成员
+ * Route: POST /api/proApi/support/user/team/member/forbid
+ * Method: POST
+ * Description: 在外部成员同步模式下停用指定活跃团队成员（保留原有资源、权限与凭证）。
+ * Tags: ['成员管理', '团队管理', 'Write']
+ * ============================================================================ */
+
+export const ForbidTeamMemberBodySchema = z.object({
+  tmbId: TeamMemberIdSchema.meta({ description: '需要停用的团队成员 ID' })
+});
+export type ForbidTeamMemberBodyType = z.infer<typeof ForbidTeamMemberBodySchema>;
 
 /* ============================================================================
  * API: 导出团队成员
  * Route: GET /api/proApi/support/user/team/member/export
  * Method: GET
- * Description: 将当前团队成员信息导出为 CSV 文件。
+ * Description: 将当前团队成员信息导出为 XLSX 文件。
  * Tags: ['成员管理', '团队管理', 'Read']
  * ============================================================================ */
 
 export const ExportTeamMembersResponseSchema = z.string().meta({
-  description: '导出的团队成员 CSV 文件内容'
+  description: '导出的团队成员 XLSX 文件',
+  format: 'binary'
 });
 export type ExportTeamMembersResponseType = z.infer<typeof ExportTeamMembersResponseSchema>;
 
@@ -76,15 +105,22 @@ export type ExportTeamMembersResponseType = z.infer<typeof ExportTeamMembersResp
  * API: 离开团队
  * Route: DELETE /api/proApi/support/user/team/member/leave
  * Method: DELETE
- * Description: 当前用户主动离开当前团队，团队所有者不能执行此操作。
+ * Description: 当前用户主动离开当前团队，必须指定成员接收其资源与权限；团队所有者不能执行此操作。
  * Tags: ['成员管理', '团队管理', 'Delete']
  * ============================================================================ */
+
+export const LeaveTeamQuerySchema = z.object({
+  transferTmbId: TeamMemberIdSchema.meta({
+    description: '接收离职成员资源与权限的活跃团队成员 ID（必填）'
+  })
+});
+export type LeaveTeamQueryType = z.infer<typeof LeaveTeamQuerySchema>;
 
 /* ============================================================================
  * API: 获取团队成员列表
  * Route: POST /api/proApi/support/user/team/member/list
  * Method: POST
- * Description: 分页获取当前团队成员，支持状态、关键词、组织、成员组和指定成员 ID 筛选，并可选择返回权限及组织信息。
+ * Description: 分页获取当前团队成员，支持状态、关键词、组织、成员组和指定成员 ID 筛选，默认按状态分组后按成员名首字母/拼音排序（同首字母中文优先于英文，数字和其他字符排在后面），并可选择将当前登录成员置顶及返回权限与组织信息。
  * Tags: ['成员管理', '团队管理', 'Read']
  * ============================================================================ */
 
@@ -110,7 +146,14 @@ export const ListTeamMembersBodySchema = createPaginationSchema({
       example: '68ad85a7463006c963799a08',
       description: '按组织 ID 筛选；空字符串表示根组织'
     }),
-  status: TeamMemberStatusSchema.optional(),
+  status: TeamMemberStatusFilterSchema.optional(),
+  statuses: z
+    .array(TeamMemberStatusFilterSchema)
+    .optional()
+    .meta({
+      example: [TeamMemberStatusEnum.pendingLeave, TeamMemberStatusEnum.leave],
+      description: '按多个成员状态筛选；与 status 同时传入时优先使用 statuses，空数组返回空列表'
+    }),
   tmbIds: z.array(TeamMemberIdSchema).optional().meta({
     description: '按成员 ID 精确筛选；空数组返回空列表，可与组织和成员组筛选求交'
   }),
@@ -136,14 +179,16 @@ export const TeamMemberListItemSchema = z
         '成员名是否已由显式来源设置；为 false 时 memberName 是待确认的回落展示名，不是用户提交值'
     }),
     avatar: z.string().nullish().meta({ description: '团队成员头像' }),
-    role: z.string().optional().meta({ description: '团队成员角色，owner 表示所有者' }),
-    status: TeamMemberListStatusSchema,
+    role: TeamMemberRoleReadSchema.meta({ description: '团队成员角色，owner 表示所有者' }),
+    status: TeamMemberListStatusReadSchema,
     contact: z.string().nullish().meta({ description: '成员联系方式' }),
     createTime: z.coerce.date().meta({ description: '加入团队时间' }),
     updateTime: z.coerce.date().optional().meta({ description: '成员信息更新时间' }),
     permission: PermissionSchema.optional().meta({ description: '成员权限信息' }),
     orgs: z.array(z.string()).optional().meta({ description: '成员所属组织路径列表' }),
-    groupRole: z.enum(GroupMemberRole).optional().meta({ description: '成员在筛选成员组中的角色' })
+    groupRole: GroupMemberRoleReadSchema.meta({
+      description: '成员在筛选成员组中的角色'
+    }).optional()
   })
   .meta({ description: '团队成员信息' });
 
@@ -173,7 +218,7 @@ export type RestoreTeamMemberBodyType = z.infer<typeof RestoreTeamMemberBodySche
 
 export const UpdateTeamMemberInviteBodySchema = z.object({
   tmbId: TeamMemberIdSchema,
-  status: TeamMemberStatusSchema
+  status: TeamMemberStatusFilterSchema
 });
 export type UpdateTeamMemberInviteBodyType = z.infer<typeof UpdateTeamMemberInviteBodySchema>;
 /* ============================================================================

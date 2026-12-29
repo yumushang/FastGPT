@@ -161,9 +161,13 @@ export enum NodeInputKeyEnum {
   aiChatMaxToken = 'maxToken',
   aiChatSettingModal = 'aiSettings',
   aiChatIsResponseText = 'isResponseAnswerText',
+  /** @deprecated 仅兼容旧节点。 */
   aiChatQuoteRole = 'aiChatQuoteRole',
+  /** @deprecated 仅兼容旧节点。 */
   aiChatQuoteTemplate = 'quoteTemplate',
+  /** @deprecated 仅兼容旧节点。 */
   aiChatQuotePrompt = 'quotePrompt',
+  aiChatQuoteSettings = 'aiChatQuoteSettings',
   aiChatDatasetQuote = 'quoteQA',
   aiChatVision = 'aiChatVision',
   aiChatAudio = 'aiChatAudio',
@@ -494,11 +498,7 @@ export const variableMap: Record<VariableInputEnum, VariableConfigType> = {
   }
 };
 
-// Keep backward compatibility
-export const variableMapGroups = variableConfigs;
-
 export const VARIABLE_NODE_ID = 'VARIABLE_NODE_ID';
-export const DYNAMIC_INPUT_REFERENCE_KEY = 'DYNAMIC_INPUT_REFERENCE_KEY';
 
 // http node body content type
 export enum ContentTypes {
@@ -522,6 +522,9 @@ export const contentTypeMap = {
 // http request methods
 export const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'] as const;
 export type HttpMethod = (typeof HTTP_METHODS)[number];
+
+/** 工作流时间选择类输入、变量及交互表单共用的合法时间粒度集合。 */
+export const WorkflowTimeGranularityValues = ['day', 'hour', 'minute', 'second'] as const;
 
 export const ArrayTypeMap: Record<WorkflowIOValueTypeEnum, WorkflowIOValueTypeEnum> = {
   [WorkflowIOValueTypeEnum.string]: WorkflowIOValueTypeEnum.arrayString,

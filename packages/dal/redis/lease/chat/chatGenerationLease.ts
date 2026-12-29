@@ -1,3 +1,4 @@
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { ChatIdSchema } from '@fastgpt/global/core/chat/schema';
 import { z } from 'zod';
 import { asRedisLogicalKey, redisCacheAdapter, type RedisCacheAdapter } from '../../adapter';
@@ -16,6 +17,19 @@ const AcquireResponseSchema = z.tuple([
   z.union([z.literal(0), z.literal(1)]),
   z.string().nullable()
 ]);
+// 仅当当前值仍精确匹配 oldToken 时原位替换并保留剩余 TTL，防止失租后误覆写新持有者的租约。
+const UPDATE_CHAT_GENERATION_LEASE_TOKEN_SCRIPT = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call("SET", KEYS[1], ARGV[2], "KEEPTTL")
+return 1
+`;
+// 仅当当前值仍精确匹配 oldToken 时原位替换并刷新 PX TTL（供 Worker 接管 HTTP 租约时原子续期）。
+const TAKEOVER_CHAT_GENERATION_LEASE_TOKEN_SCRIPT = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+return 1
+`;
+const UpdateTokenResponseSchema = z.union([z.literal(0), z.literal(1)]);
 
 export const ChatGenerationLeaseParamsSchema = z.object({
   sourceType: z.string().min(1),
@@ -32,9 +46,7 @@ export type ChatGenerationLeaseCacheOptions = {
 export const getChatGenerationLeaseKey = (params: ChatGenerationLeaseParams) => {
   const parsed = ChatGenerationLeaseParamsSchema.parse(params);
   // Mongo ObjectId 大小写等价，避免同一资源因请求参数大小写不同而查到另一条 lease。
-  const sourceId = /^[0-9a-f]{24}$/i.test(parsed.sourceId)
-    ? parsed.sourceId.toLowerCase()
-    : parsed.sourceId;
+  const sourceId = normalizeEntityId(parsed.sourceId);
   return asRedisLogicalKey(
     `${CHAT_GENERATION_LEASE_PREFIX}:${parsed.sourceType}:${sourceId}:${parsed.chatId}`
   );
@@ -84,6 +96,57 @@ export class ChatGenerationLeaseCache {
       stopSignal: acquired === 1 ? snapshot : null,
       occupiedValue: acquired === 0 ? snapshot : null
     };
+  }
+
+  /** 原子 Lua CAS 替换租约载荷：未传 `ttlMs` 时沿用 `KEEPTTL`，传入 `ttlMs` 时同步刷新 PX TTL（用于 Worker 接管）。 */
+  async updateToken({
+    params,
+    oldToken,
+    newToken,
+    ttlMs
+  }: {
+    params: ChatGenerationLeaseParams;
+    oldToken: string;
+    newToken: string;
+    ttlMs?: number;
+  }): Promise<boolean> {
+    const operation = 'chatGenerationLease.updateToken';
+    if (typeof oldToken !== 'string' || oldToken.length === 0) {
+      throw new RedisInvalidArgumentError({
+        operation,
+        message: 'oldToken must be a non-empty string'
+      });
+    }
+    if (typeof newToken !== 'string' || newToken.length === 0) {
+      throw new RedisInvalidArgumentError({
+        operation,
+        message: 'newToken must be a non-empty string'
+      });
+    }
+    const result =
+      ttlMs !== undefined
+        ? await this.redis.evalScript({
+            script: TAKEOVER_CHAT_GENERATION_LEASE_TOKEN_SCRIPT,
+            keys: [getChatGenerationLeaseKey(params)],
+            args: [
+              oldToken,
+              newToken,
+              parsePositiveInteger({ value: ttlMs, operation, field: 'ttlMs' })
+            ]
+          })
+        : await this.redis.evalScript({
+            script: UPDATE_CHAT_GENERATION_LEASE_TOKEN_SCRIPT,
+            keys: [getChatGenerationLeaseKey(params)],
+            args: [oldToken, newToken]
+          });
+    const parsed = UpdateTokenResponseSchema.safeParse(result);
+    if (!parsed.success) {
+      throw new RedisInvalidResponseError({
+        operation,
+        message: 'Redis chat generation lease updateToken returned an unsupported response'
+      });
+    }
+    return parsed.data === 1;
   }
 
   async renew({

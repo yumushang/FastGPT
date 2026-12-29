@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
 // 服务子进程复用本地 dev 配置；凭证从 stdin 进入，只接受限定团队下的固定操作。
@@ -9,8 +9,6 @@ let rawInput = '';
 for await (const chunk of process.stdin) rawInput += chunk;
 const input = JSON.parse(rawInput);
 const env = JSON.parse(await readFile(input.environmentFile, 'utf8'));
-if (typeof input.transferResources === 'boolean')
-  env.TRANSFER_RESOURCE_ON_MEMBER_LEAVE = String(input.transferResources);
 Object.assign(process.env, env);
 const appConfig = fileURLToPath(new URL('../../../projects/app/tsconfig.json', import.meta.url));
 let temporaryConfig;
@@ -32,9 +30,6 @@ if (['lifecycle', 'cleanup-owned-sandbox-app'].includes(input.operation)) {
         import.meta.url
       )
     )
-  ];
-  paths['@fastgpt-sdk/sandbox-adapter'] = [
-    fileURLToPath(new URL('../../../sdk/sandbox-adapter/src/index.ts', import.meta.url))
   ];
   temporaryConfig = path.join(
     path.dirname(input.environmentFile),
@@ -58,16 +53,25 @@ const load = (file) =>
     fileURLToPath(new URL('../../../' + file, import.meta.url)),
     fileURLToPath(import.meta.url)
   );
-let mongo, redis;
+let mongo, redis, dbRuntime;
 try {
   mongo = load('packages/service/common/mongo/index.ts');
   await mongo.connectionMongo.connect(env.MONGODB_URI);
-  await mongo.connectionLogMongo.connect(env.MONGODB_LOG_URI ?? env.MONGODB_URI);
+  if (mongo.connectionLogMongo !== mongo.connectionMongo) {
+    await mongo.connectionLogMongo.connect(env.MONGODB_LOG_URI ?? env.MONGODB_URI);
+  }
   const db = mongo.connectionMongo.connection.db;
   const team = await db
     .collection('teams')
     .findOne({ _id: new mongo.Types.ObjectId(input.teamId) });
   assert.ok(team && /^FG-TEST(?:[- ])/.test(team.name ?? ''), '服务操作仅限本轮测试团队');
+  const dalRuntime = load('packages/service/common/db/dalRuntime.ts');
+  dbRuntime = load('packages/dal/db/runtime.ts');
+  dalRuntime.configureDalRuntime({
+    dialect: 'mongo',
+    mainWriteUrl: env.MONGODB_URI,
+    logWriteUrl: env.MONGODB_LOG_URI
+  });
   redis = load('packages/dal/redis/runtime/index.ts');
   await redis.configureRedisRuntime({ redisUrl: env.REDIS_URL });
   let result;
@@ -158,36 +162,35 @@ try {
     });
     assert.equal(remaining, 0);
     // SDK 仅导出 ESM；只读探测不走 CJS 业务 loader，也不执行 ensureRunning/create。
-    const { createSandbox } = await import('../../../sdk/sandbox-adapter/dist/index.js');
-    for (const resource of input.resources) {
-      assert.equal(resource.sourceId, input.appId);
-      assert.ok(['opensandbox', 'sealosdevbox'].includes(resource.provider));
-      const adapter = createSandbox(
-        resource.provider === 'opensandbox'
-          ? {
-              provider: 'opensandbox',
-              connectionConfig: {
-                baseUrl: env.AGENT_SANDBOX_OPENSANDBOX_BASEURL,
-                apiKey: env.AGENT_SANDBOX_OPENSANDBOX_API_KEY,
-                runtime: env.AGENT_SANDBOX_OPENSANDBOX_RUNTIME,
-                useServerProxy: env.AGENT_SANDBOX_OPENSANDBOX_USE_SERVER_PROXY === 'true',
-                sessionId: resource.sandboxId
-              }
-            }
-          : {
-              provider: 'sealosdevbox',
-              connectionConfig: {
-                baseUrl: env.AGENT_SANDBOX_SEALOS_BASEURL,
-                token: env.AGENT_SANDBOX_SEALOS_TOKEN,
-                sandboxId: resource.sandboxId
-              }
-            }
-      );
-      try {
-        assert.equal(await adapter.getInfo(), null, '远端 Sandbox 应已删除');
-      } finally {
-        await adapter.close();
+    const serviceRequire = createRequire(
+      fileURLToPath(new URL('../../../packages/service/package.json', import.meta.url))
+    );
+    const { ConnectionConfig, SandboxManager } = await import(
+      pathToFileURL(serviceRequire.resolve('@alibaba-group/opensandbox')).href
+    );
+    const connectionConfig = new ConnectionConfig({
+      domain: env.AGENT_SANDBOX_OPENSANDBOX_BASEURL,
+      apiKey: env.AGENT_SANDBOX_OPENSANDBOX_API_KEY,
+      useServerProxy: env.AGENT_SANDBOX_OPENSANDBOX_USE_SERVER_PROXY === 'true',
+      requestTimeoutSeconds: 30
+    });
+    const manager = SandboxManager.create({ connectionConfig });
+    try {
+      for (const resource of input.resources) {
+        assert.equal(resource.sourceId, input.appId);
+        assert.equal(resource.provider, 'opensandbox');
+        const page = await manager.listSandboxInfos({
+          metadata: { sessionId: resource.sandboxId },
+          page: 1,
+          pageSize: 100
+        });
+        const alive = page.items.filter(
+          (item) => !['UnExist', 'Terminated'].includes(item.status?.state ?? '')
+        );
+        assert.equal(alive.length, 0, '远端 Sandbox 应已删除');
       }
+    } finally {
+      await manager.close();
     }
     result = { appId: input.appId, remaining, remoteResourcesChecked: input.resources.length };
   } else if (input.operation === 'lifecycle') {
@@ -202,8 +205,12 @@ try {
   );
   process.exitCode = 1;
 } finally {
+  await dbRuntime?.closeDbRuntime().catch(() => {});
+  await redis?.closeRedisRuntime?.().catch(() => {});
   await mongo?.connectionMongo.disconnect();
-  await mongo?.connectionLogMongo.disconnect();
+  if (mongo?.connectionLogMongo && mongo.connectionLogMongo !== mongo.connectionMongo) {
+    await mongo.connectionLogMongo.disconnect();
+  }
   await unregisterEsm?.();
   if (temporaryConfig) await rm(temporaryConfig, { force: true });
   // DAL 客户端由本子进程拥有，不让全局 logger/定时器阻止进程结束。

@@ -7,6 +7,7 @@ import {
   parseSynonymFile,
   parseSynonymFileRows,
   serializeSynonymMappingsToCsv,
+  getSynonymExportRows,
   type DatasetSynonymMatcherMapping
 } from '@fastgpt/service/core/dataset/synonym/utils';
 import { describe, expect, it } from 'vitest';
@@ -263,6 +264,18 @@ describe('serializeSynonymMappingsToCsv', () => {
   });
 });
 
+describe('getSynonymExportRows', () => {
+  it('splits wide mappings into rows without dropping aliases', () => {
+    const terms = Array.from({ length: 16_384 }, (_, index) => `alias${index}`);
+    const [header, first, last] = getSynonymExportRows([
+      { standardizedTerm: 'standard', synonymTerms: terms }
+    ]);
+    expect(header).toHaveLength(16_384);
+    expect(first).toEqual(['standard', ...terms.slice(0, 16_383)]);
+    expect(last).toEqual(['standard', terms[16_383]]);
+  });
+});
+
 describe('parseSynonymFile', () => {
   it('parses and normalizes a valid CSV file', () => {
     expect(
@@ -393,7 +406,12 @@ describe('buildSynonymMatcher', () => {
       })
     ]);
 
-    expect(matcher.transform('')).toEqual({ transformedText: '', usedMappings: [] });
+    // transform 空输入：matchedStandardTerms 为新字段（标准词命中集合），空输入时为空数组
+    expect(matcher.transform('')).toEqual({
+      transformedText: '',
+      usedMappings: [],
+      matchedStandardTerms: []
+    });
     expect(matcher.transform('苹果手机').transformedText).toBe('苹果手机');
   });
 });

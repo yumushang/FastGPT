@@ -17,8 +17,10 @@ import { StandardSubLevelEnum, SubTypeEnum } from '@fastgpt/global/support/walle
 import MySelect from '@fastgpt/web/components/common/MySelect';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import MyDivider from '@fastgpt/web/components/common/MyDivider';
+import { useSystemStore } from '@/web/common/system/useSystemStore';
 
 function transformDate(date: string) {
+  if (!date) return '';
   const initialDate = new Date(date);
   const year = initialDate.getFullYear();
   const month = String(initialDate.getMonth() + 1).padStart(2, '0');
@@ -55,6 +57,7 @@ export default function PlanEditModal(props: {
   subType: `${SubTypeEnum}`;
 }) {
   const { t } = useSafeTranslation();
+  const enableTeamModel = useSystemStore((state) => state.feConfigs.enable_team_model);
   const { isOpen, onOpen, onClose } = useDisclosure();
   const { data, getData, subType } = props;
   const { toast } = useToast();
@@ -84,6 +87,7 @@ export default function PlanEditModal(props: {
       maxDataset: undefined,
       maxDatasetSize: undefined,
       requestsPerMinute: undefined,
+      teamModelRequestsPerMinute: undefined,
       websiteSyncPerDataset: undefined,
       chatHistoryStoreDuration: undefined,
       appRegistrationCount: undefined,
@@ -108,6 +112,9 @@ export default function PlanEditModal(props: {
         throw new Error('剩余积分不能大于总积分');
       }
 
+      const initialTeamModelQpm = formatOptionalNumber(data.teamModelRequestsPerMinute);
+      const nextTeamModelQpm = formatOptionalNumber(formData.teamModelRequestsPerMinute);
+
       await updatePlan({
         id: data.id,
         type: formData.type,
@@ -124,6 +131,12 @@ export default function PlanEditModal(props: {
         maxDataset: formatOptionalNumber(formData.maxDataset),
         maxDatasetSize: formatOptionalNumber(formData.maxDatasetSize),
         requestsPerMinute: formatOptionalNumber(formData.requestsPerMinute),
+        // 仅在团队模型开关开启且该字段归一化前后值确实变化时才提交，避免未编辑或旧列表误清空/覆写库内覆盖值。
+        ...(enableTeamModel && nextTeamModelQpm !== initialTeamModelQpm
+          ? {
+              teamModelRequestsPerMinute: nextTeamModelQpm ?? null
+            }
+          : {}),
         websiteSyncPerDataset: formatOptionalNumber(formData.websiteSyncPerDataset),
         chatHistoryStoreDuration: formatOptionalNumber(formData.chatHistoryStoreDuration),
         appRegistrationCount: formatOptionalNumber(formData.appRegistrationCount),
@@ -165,6 +178,7 @@ export default function PlanEditModal(props: {
             maxDataset: data.maxDataset ?? undefined,
             maxDatasetSize: data.maxDatasetSize ?? undefined,
             requestsPerMinute: data.requestsPerMinute ?? undefined,
+            teamModelRequestsPerMinute: data.teamModelRequestsPerMinute ?? undefined,
             websiteSyncPerDataset: data.websiteSyncPerDataset ?? undefined,
             chatHistoryStoreDuration: data.chatHistoryStoreDuration ?? undefined,
             appRegistrationCount: data.appRegistrationCount ?? undefined,
@@ -373,6 +387,21 @@ export default function PlanEditModal(props: {
                 type="number"
               />
             </FormControl>
+            {enableTeamModel && (
+              <FormControl mt={4}>
+                <FormLabel htmlFor="teamModelRequestsPerMinute" fontWeight={'bold'}>
+                  {t('admin:team_model_requests_per_minute')}
+                </FormLabel>
+                <Input
+                  {...register('teamModelRequestsPerMinute')}
+                  id="teamModelRequestsPerMinute"
+                  variant="outline"
+                  placeholder={t('admin:follow_plan')}
+                  min={0}
+                  type="number"
+                />
+              </FormControl>
+            )}
             <FormControl mt={4}>
               <FormLabel htmlFor="websiteSyncPerDataset" fontWeight={'bold'}>
                 {t('admin:website_sync_count_per_dataset')}

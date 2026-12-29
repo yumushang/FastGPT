@@ -9,7 +9,8 @@ type SecretValueInputProps = {
   onChange?: (value: string) => void;
   multiline?: boolean;
   rows?: number;
-} & Omit<InputProps, 'value' | 'onChange' | 'type' | 'onBlur' | 'onFocus'>;
+  isRequired?: boolean;
+} & Omit<InputProps, 'value' | 'onChange' | 'type' | 'onBlur' | 'onFocus' | 'isRequired'>;
 
 /**
  * 明文首次填写直接更新表单；已保存密钥使用独立的空草稿替换。
@@ -22,8 +23,10 @@ const SecretValueInput = ({
   multiline = false,
   rows = 5,
   isDisabled,
+  isRequired = false,
   h = 9,
   borderLeftRadius,
+  isInvalid,
   ...inputProps
 }: SecretValueInputProps) => {
   const { t } = useSafeTranslation();
@@ -31,6 +34,7 @@ const SecretValueInput = ({
   const [isConfirmed, setIsConfirmed] = useState(false);
   const isEditing = draft !== undefined;
   const showConfigured = isConfigured || (isConfirmed && value !== '');
+  const isConfirmDisabled = isEditing && isRequired && draft.trim() === '';
 
   return (
     <Flex w={'full'} minW={0} alignItems={'center'} gap={1}>
@@ -41,7 +45,8 @@ const SecretValueInput = ({
           borderRadius={'6px'}
           borderLeftRadius={borderLeftRadius}
           border={'0.5px solid'}
-          borderColor={'primary.200'}
+          borderColor={isInvalid ? 'red.500' : 'primary.200'}
+          aria-invalid={isInvalid || undefined}
           bg={'primary.50'}
           h={h}
           px={3}
@@ -57,6 +62,7 @@ const SecretValueInput = ({
       ) : (
         <Input
           {...inputProps}
+          isInvalid={isInvalid}
           as={multiline ? 'textarea' : 'input'}
           {...(multiline ? { rows } : {})}
           flex={1}
@@ -90,8 +96,10 @@ const SecretValueInput = ({
             flexShrink={0}
             variant="ghost"
             color={'primary.600'}
+            isDisabled={isConfirmDisabled}
             onClick={() => {
               if (isEditing) {
+                if (isConfirmDisabled) return;
                 onChange?.(draft);
                 setIsConfirmed(draft !== '');
                 setDraft(undefined);

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { AxiosError } from 'axios';
 import { AIProxyClient } from '../../thirdProvider/aiproxy/client';
+import {
+  AIPROXY_BATCH_STATUS_CONCURRENCY,
+  MAX_AIPROXY_LIST_ALL_PAGES
+} from '../../thirdProvider/aiproxy/type';
 import {
   isAiproxyNotFoundError,
   tolerateNotFound,
@@ -25,6 +30,32 @@ describe('AIProxyClient', () => {
     vi.clearAllMocks();
     mockAxiosWithoutSSRF.mockReset();
     client = new AIProxyClient(() => config);
+  });
+
+  it.each([501, 502])('preserves the Axios error for HTTP %d', async (status) => {
+    const error = Object.assign(
+      new AxiosError('upstream unavailable', AxiosError.ERR_BAD_RESPONSE),
+      {
+        response: { status, data: { success: false, message: 'upstream error' } }
+      }
+    );
+    mockAxiosWithoutSSRF.mockRejectedValue(error);
+
+    await expect(client.system.channels.getModelCatalog(1)).rejects.toBe(error);
+    await expect(client.system.channels.get(1)).rejects.toBe(error);
+  });
+
+  it('preserves catalog IDs that can be saved without changing their identity', async () => {
+    mockAxiosWithoutSSRF
+      .mockResolvedValueOnce({ data: { success: true, data: [{ id: 'vendor/model' }] } })
+      .mockResolvedValueOnce({ data: { success: true, data: [{ id: ' vendor/model ' }] } });
+
+    await expect(client.system.channels.getModelCatalog(1)).resolves.toEqual([
+      { id: 'vendor/model' }
+    ]);
+    await expect(client.system.channels.getModelCatalog(1)).rejects.toMatchObject({
+      issues: [expect.objectContaining({ path: [0, 'id'] })]
+    });
   });
 
   describe('system.channels', () => {
@@ -135,6 +166,93 @@ describe('AIProxyClient', () => {
       mockAxiosWithoutSSRF.mockRejectedValueOnce(err404);
 
       await expect(client.system.channels.get(404)).rejects.toBe(err404);
+    });
+
+    it('caps listAll pagination at MAX_AIPROXY_LIST_ALL_PAGES even when upstream keeps reporting more rows', async () => {
+      let page = 0;
+      mockAxiosWithoutSSRF.mockImplementation(async () => {
+        page += 1;
+        return {
+          data: {
+            success: true,
+            data: {
+              channels: Array.from({ length: 100 }, (_, idx) => ({
+                id: (page - 1) * 100 + idx + 1,
+                name: `ch-${page}-${idx}`,
+                type: 1,
+                models: []
+              })),
+              total: 999999
+            }
+          }
+        };
+      });
+
+      await expect(client.system.channels.listAll()).rejects.toThrow(
+        `AIProxy channel list exceeded maximum page limit (${MAX_AIPROXY_LIST_ALL_PAGES})`
+      );
+      expect(page).toBe(MAX_AIPROXY_LIST_ALL_PAGES);
+    });
+
+    it('bounds batchUpdateStatus concurrency to AIPROXY_BATCH_STATUS_CONCURRENCY', async () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      mockAxiosWithoutSSRF.mockImplementation(async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        inFlight -= 1;
+        return { data: { success: true, data: null } };
+      });
+
+      const ids = Array.from({ length: 12 }, (_, i) => i + 1);
+      const res = await client.system.channels.batchUpdateStatus(ids, 2);
+
+      expect(mockAxiosWithoutSSRF).toHaveBeenCalledTimes(12);
+      expect(maxInFlight).toBeLessThanOrEqual(AIPROXY_BATCH_STATUS_CONCURRENCY);
+      expect(maxInFlight).toBeGreaterThan(1);
+      expect(res).toEqual({ succeededIds: ids, failures: [] });
+    });
+
+    it('waits for all queued status writes to settle after an early failure before returning confirmed successes and failures', async () => {
+      const ids = Array.from({ length: 12 }, (_, i) => i + 1);
+      const firstError = new Error('channel 1 update rejected');
+      const releasePending = Promise.withResolvers<void>();
+      const startedIds: number[] = [];
+
+      mockAxiosWithoutSSRF.mockImplementation(async ({ url }: { url: string }) => {
+        const match = /\/channel\/(\d+)\/status$/.exec(url);
+        const id = Number(match?.[1]);
+        startedIds.push(id);
+        if (id === 1) {
+          throw firstError;
+        }
+        await releasePending.promise;
+        return { data: { success: true, data: null } };
+      });
+
+      let settled = false;
+      const batchPromise = client.system.channels.batchUpdateStatus(ids, 2).then((result) => {
+        settled = true;
+        return result;
+      });
+
+      // 首项立刻失败，但其余并发与排队项仍未完成，调用不得提前返回以免后续请求在返回后继续写入。
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(settled).toBe(false);
+      expect(startedIds.length).toBeLessThan(ids.length);
+
+      releasePending.resolve();
+      const result = await batchPromise;
+      const callsAtReturn = mockAxiosWithoutSSRF.mock.calls.length;
+
+      expect(result).toEqual({
+        succeededIds: ids.slice(1),
+        failures: [{ id: 1, error: firstError }]
+      });
+      expect(callsAtReturn).toBe(12);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(mockAxiosWithoutSSRF).toHaveBeenCalledTimes(callsAtReturn);
     });
   });
 
@@ -322,11 +440,21 @@ describe('AIProxy Error Helpers', () => {
       expect(isAiproxyNotFoundError({ response: { status: 404 } })).toBe(true);
     });
 
-    it('matches 500 status code with record not found message', () => {
+    it('matches 500 status code with record not found message including AxiosError responses', () => {
       expect(
-        isAiproxyNotFoundError({ response: { status: 500, data: { message: 'record not found' } } })
+        isAiproxyNotFoundError({
+          message: 'Request failed with status code 500',
+          response: { status: 500, data: { message: 'group_channel record not found' } }
+        })
       ).toBe(true);
       expect(isAiproxyNotFoundError({ status: 500, message: 'Record Not Found' })).toBe(true);
+      expect(
+        isAiproxyNotFoundError(
+          Object.assign(new AxiosError('Request failed with status code 500'), {
+            response: { status: 500, data: { message: 'group_channel record not found' } }
+          })
+        )
+      ).toBe(true);
     });
 
     it('returns false for unrelated errors and domain enums', () => {
@@ -334,6 +462,19 @@ describe('AIProxy Error Helpers', () => {
       expect(isAiproxyNotFoundError({ response: { status: 500, data: { message: 'boom' } } })).toBe(
         false
       );
+      expect(
+        isAiproxyNotFoundError({
+          message: 'record not found',
+          response: { status: 500, data: { message: 'database unavailable' } }
+        })
+      ).toBe(false);
+      expect(
+        isAiproxyNotFoundError(
+          Object.assign(new AxiosError('Request failed with status code 500'), {
+            response: { status: 500, data: { message: 'internal server error' } }
+          })
+        )
+      ).toBe(false);
       expect(isAiproxyNotFoundError(null)).toBe(false);
       expect(isAiproxyNotFoundError(ModelErrEnum.channelNotExist)).toBe(false);
     });

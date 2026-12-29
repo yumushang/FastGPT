@@ -3,11 +3,11 @@ import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
-import { MongoAIModel } from '@fastgpt/service/core/ai/model/schema';
+import { createAIModel, findAIModelDocById } from '@test/utils/aiModelFixture';
 import { formatDbModelToRuntimeModel } from '@fastgpt/service/core/ai/model/runtime';
 import { createLLMResponse } from '@fastgpt/service/core/ai/llm/request/createLLMResponse';
 import { getAIApi } from '@fastgpt/service/core/ai/config';
-import { MongoLLMRequestRecord } from '@fastgpt/service/core/ai/record/schema';
+import { createLocalAIClient } from '@fastgpt/service/test/utils/localAIClient';
 import * as recordController from '@fastgpt/service/core/ai/record/controller';
 import { runAgentLoop } from '@fastgpt/service/core/ai/llm/agentLoop/provider/fastAgent/loop/base';
 import { formatModelChars2Points } from '@fastgpt/service/support/wallet/usage/utils';
@@ -85,11 +85,7 @@ beforeEach(async () => {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Failed to bind test server');
   const baseUrl = `http://127.0.0.1:${address.port}/v1`;
-  const actual = await vi.importActual<typeof import('@fastgpt/service/core/ai/config')>(
-    '@fastgpt/service/core/ai/config'
-  );
-  const client = actual.getAIApi({ userKey: { key: 'local-test', baseUrl }, timeout: 5000 });
-  localClient = { ...client, requestMeta: { baseUrl, usedUserOpenAIKey: false } };
+  localClient = createLocalAIClient(baseUrl);
   vi.mocked(getAIApi).mockReturnValue(localClient);
 });
 
@@ -106,8 +102,8 @@ describe('million-unit pricing with real HTTP/SSE and MongoDB', () => {
     'persists million-unit prices, parses usage and bills once, stream=%s',
     async (stream) => {
       const { modelId: _modelId, ...document } = createModel();
-      const saved = await MongoAIModel.create(document);
-      const stored = await MongoAIModel.findById(saved._id).lean();
+      const saved = await createAIModel(document);
+      const stored = await findAIModelDocById(saved._id);
       const storedModel = formatDbModelToRuntimeModel(stored!, { fallbackProvider: true });
       if (storedModel.type !== ModelTypeEnum.llm) throw new Error('Expected LLM model');
       const writes = vi.spyOn(recordController, 'saveLLMRequestRecord');
@@ -118,13 +114,15 @@ describe('million-unit pricing with real HTTP/SSE and MongoDB', () => {
       expect(result.usage).toEqual({
         inputTokens: 10000,
         outputTokens: 2000,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
         usedUserOpenAIKey: false
       });
       expect(
         formatModelChars2Points({ model: storedModel, ...result.usage }).totalPoints
       ).toBeCloseTo(28);
       await Promise.all(writes.mock.results.map(({ value }) => value));
-      const record = await MongoLLMRequestRecord.findOne({ requestId: result.requestId }).lean();
+      const record = await recordController.getLLMRequestRecord(result.requestId, teamId);
       expect(record?.response.usage).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
       expect(ModelPricingSchema.parse(stored?.pricing).tiers?.[0]).toMatchObject({
         inputPrice: 2000,

@@ -1,4 +1,8 @@
 'use client';
+import {
+  getStandardPlanLabel,
+  getStandardPlanConfigLevel
+} from '@fastgpt/global/support/wallet/sub/utils';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Box,
@@ -12,7 +16,6 @@ import {
 } from '@chakra-ui/react';
 import { useForm } from 'react-hook-form';
 import { type UserUpdateParams } from '@/types/user';
-import { useToast } from '@fastgpt/web/hooks/useToast';
 import { useUserStore } from '@/web/support/user/useUserStore';
 import type { UserType } from '@fastgpt/global/support/user/type';
 import dynamic from 'next/dynamic';
@@ -23,14 +26,12 @@ import MyIcon from '@fastgpt/web/components/common/Icon';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import { formatStorePrice2Read } from '@fastgpt/global/support/wallet/usage/tools';
 import { getDocPath } from '@/web/common/system/doc';
-import {
-  StandardSubLevelEnum,
-  standardSubLevelMap
-} from '@fastgpt/global/support/wallet/sub/constants';
+import { StandardSubLevelEnum } from '@fastgpt/global/support/wallet/sub/constants';
 import { formatTime2YMD } from '@fastgpt/global/common/string/time';
 import { getExtraPlanCardRoute } from '@/web/support/wallet/sub/constants';
 import StandardPlanContentList from '@/components/support/wallet/StandardPlanContentList';
-import QuestionTip from '@fastgpt/web/components/common/MyTooltip/QuestionTip';
+import PointsUsage from '@/pageComponents/account/info/PointsUsage';
+import { DatasetUsage, OverflowLabel, UsageBar } from '@/components/support/wallet/ResourceAmount';
 import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import { getWebReqUrl } from '@fastgpt/web/common/system/utils';
 import AccountContainer from '@/pageComponents/account/AccountContainer';
@@ -46,6 +47,7 @@ import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import { getIsMemberSyncMode } from '@/web/common/system/utils';
 import { accountPageRootStyles, accountTitleTextStyles } from '@/pageComponents/account/styles';
 import { getAccountCancellationStatus } from '@/web/support/user/account/cancellation/api';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import { AccountCancellationConfirmModal } from '@/pageComponents/account/cancel/AccountCancellationConfirmModal';
 import { usePasswordChangeStore } from '@/web/support/user/account/password/store';
 import { canManagePasswordFromAccountInfo } from '@/pageComponents/account/info/password';
@@ -145,7 +147,6 @@ const MyInfo = ({ onOpenContact }: { onOpenContact: () => void }) => {
   });
   const standardPlan = teamPlanStatus?.standard;
   const { isPc } = useSystem();
-  const { toast } = useToast();
   const canManagePassword = canManagePasswordFromAccountInfo({
     username: userInfo?.username,
     passwordAvailable: userInfo?.passwordAvailable
@@ -186,7 +187,7 @@ const MyInfo = ({ onOpenContact }: { onOpenContact: () => void }) => {
     }
   }, [onOpenUpdateContact, shouldPromptContact]);
 
-  const onClickSave = useCallback(
+  const { run: onClickSave } = useRequest(
     async (data: UserType) => {
       await updateUserInfo({
         avatar: data.avatar ?? undefined,
@@ -196,12 +197,11 @@ const MyInfo = ({ onOpenContact }: { onOpenContact: () => void }) => {
         avatar: data.avatar ?? undefined,
         timezone: data.timezone
       });
-      toast({
-        title: t('account_info:update_success_tip'),
-        status: 'success'
-      });
     },
-    [reset, t, toast, updateUserInfo]
+    {
+      successToast: t('account_info:update_success_tip'),
+      errorToast: t('common:update_failed')
+    }
   );
 
   const afterUploadAvatar = useCallback(
@@ -284,6 +284,9 @@ const MyInfo = ({ onOpenContact }: { onOpenContact: () => void }) => {
   } as const;
 
   const isSyncMember = getIsMemberSyncMode(feConfigs);
+  const canEditMemberName =
+    !isSyncMember &&
+    (feConfigs?.allowMemberEditName !== false || userInfo?.team?.isSetMemberName === false);
   const memberDisplayName = userInfo?.team?.memberName;
   return (
     <Box>
@@ -345,7 +348,7 @@ const MyInfo = ({ onOpenContact }: { onOpenContact: () => void }) => {
           <Flex mt={4} alignItems={'center'} cursor={'pointer'}>
             <Box {...labelStyles}>{t('account_info:avatar')}&nbsp;</Box>
 
-            <MyTooltip label={t('account_info:select_avatar')}>
+            <MyTooltip label={t('common:set_avatar')}>
               <Box
                 w={['22px', '32px']}
                 h={['22px', '32px']}
@@ -370,7 +373,7 @@ const MyInfo = ({ onOpenContact }: { onOpenContact: () => void }) => {
               cursor={'pointer'}
               onClick={handleFileSelectorOpen}
             >
-              <MyTooltip label={t('account_info:choose_avatar')}>
+              <MyTooltip label={t('common:set_avatar')}>
                 <Box
                   w={'40px'}
                   h={'40px'}
@@ -400,7 +403,7 @@ const MyInfo = ({ onOpenContact }: { onOpenContact: () => void }) => {
             <Button
               {...actionButtonStyles}
               variant={'whitePrimary'}
-              isDisabled={isSyncMember}
+              isDisabled={!canEditMemberName}
               onClick={onOpenMemberName}
             >
               {t('account_info:change')}
@@ -451,7 +454,7 @@ const MyInfo = ({ onOpenContact }: { onOpenContact: () => void }) => {
         <UpdatePswModal onClose={onCloseUpdatePsw} onSuccess={onCloseUpdatePsw} />
       )}
       {isOpenUpdateContact && <UpdateContact onClose={onCloseUpdateContact} mode="contact" />}
-      {isOpenMemberName && (
+      {canEditMemberName && isOpenMemberName && (
         <MemberNameModal
           memberName={memberDisplayName || 'Member'}
           onClose={onCloseMemberName}
@@ -488,73 +491,17 @@ const PlanUsage = () => {
     onOpen: onOpenDiscountCouponsModal
   } = useDisclosure();
 
-  const planName = useMemo(() => {
-    if (!teamPlanStatus?.standard?.currentSubLevel) return '';
-    if (isWecomTeam && teamPlanStatus.standard.currentSubLevel === StandardSubLevelEnum.free)
-      return i18nT('common:support.wallet.subscription.standardSubLevel.trial');
-
-    return (
-      subPlans?.standard?.[teamPlanStatus.standard.currentSubLevel]?.name ||
-      standardSubLevelMap[teamPlanStatus.standard.currentSubLevel].label
-    );
-  }, [teamPlanStatus?.standard?.currentSubLevel, isWecomTeam, subPlans]);
+  const standardLevel = teamPlanStatus?.standard?.currentSubLevel;
+  const planName = !standardLevel
+    ? ''
+    : isWecomTeam && standardLevel === StandardSubLevelEnum.free
+      ? i18nT('common:support.wallet.subscription.standardSubLevel.trial')
+      : getStandardPlanLabel(standardLevel, subPlans?.standard);
   const standardPlan = teamPlanStatus?.standard;
 
-  const isFreeTeam = useMemo(() => {
-    if (!teamPlanStatus || !teamPlanStatus?.standard) return false;
-    const hasExtraDatasetSize =
-      teamPlanStatus.datasetMaxSize !== null &&
-      teamPlanStatus.datasetMaxSize > teamPlanStatus.standard.maxDatasetSize;
-    const hasExtraPoints =
-      teamPlanStatus.totalPoints !== null &&
-      teamPlanStatus.standard.totalPoints !== null &&
-      teamPlanStatus.totalPoints > teamPlanStatus.standard.totalPoints;
-    if (
-      teamPlanStatus?.standard?.currentSubLevel === StandardSubLevelEnum.free &&
-      !hasExtraDatasetSize &&
-      !hasExtraPoints
-    ) {
-      return true;
-    }
-    return false;
-  }, [teamPlanStatus]);
-
-  const datasetIndexUsageMap = useMemo(() => {
-    if (!teamPlanStatus) {
-      return {
-        total: t('account_info:unlimited'),
-        rate: 0
-      };
-    }
-
-    const rate = teamPlanStatus.datasetMaxSize
-      ? (teamPlanStatus.usedDatasetIndexSize / teamPlanStatus.datasetMaxSize) * 100
-      : 0;
-
-    return {
-      total: teamPlanStatus.datasetMaxSize ?? t('account_info:unlimited'),
-      rate
-    };
-  }, [t, teamPlanStatus]);
-
-  const aiPointsUsageMap = useMemo(() => {
-    if (!teamPlanStatus) {
-      return {
-        total: t('account_info:unlimited'),
-        rate: 0
-      };
-    }
-
-    const rate =
-      teamPlanStatus.totalPoints && teamPlanStatus.usedPoints !== null
-        ? (teamPlanStatus.usedPoints / teamPlanStatus.totalPoints) * 100
-        : 0;
-
-    return {
-      total: teamPlanStatus.totalPoints ?? t('account_info:unlimited'),
-      rate
-    };
-  }, [t, teamPlanStatus]);
+  const [showBenefits, setShowBenefits] = useState(false);
+  const isFreeTeam =
+    standardLevel === StandardSubLevelEnum.free && !teamPlanStatus?.defaultPointThreshold;
 
   const limitData = useMemo(() => {
     if (!teamPlanStatus) {
@@ -565,21 +512,17 @@ const PlanUsage = () => {
       {
         label: t('account_info:member_amount'),
         value: teamPlanStatus.usedMember,
-        max: teamPlanStatus?.standard?.maxTeamMember ?? t('account_info:unlimited'),
-        rate: (teamPlanStatus.usedMember / (teamPlanStatus?.standard?.maxTeamMember || 1)) * 100
+        max: teamPlanStatus?.standard?.maxTeamMember ?? t('account_info:unlimited')
       },
       {
         label: t('account_info:app_amount'),
         value: teamPlanStatus.usedAppAmount,
-        max: teamPlanStatus?.standard?.maxAppAmount ?? t('account_info:unlimited'),
-        rate: (teamPlanStatus.usedAppAmount / (teamPlanStatus?.standard?.maxAppAmount || 1)) * 100
+        max: teamPlanStatus?.standard?.maxAppAmount ?? t('account_info:unlimited')
       },
       {
         label: t('account_info:dataset_amount'),
         value: teamPlanStatus.usedDatasetSize,
-        max: teamPlanStatus?.standard?.maxDatasetAmount ?? t('account_info:unlimited'),
-        rate:
-          (teamPlanStatus.usedDatasetSize / (teamPlanStatus?.standard?.maxDatasetAmount || 1)) * 100
+        max: teamPlanStatus?.standard?.maxDatasetAmount ?? t('account_info:unlimited')
       }
     ];
 
@@ -587,18 +530,14 @@ const PlanUsage = () => {
       data.push({
         label: t('account_info:app_registration_count'),
         value: teamPlanStatus.usedRegistrationCount || 0,
-        max: teamPlanStatus.standard.appRegistrationCount,
-        rate:
-          ((teamPlanStatus.usedRegistrationCount || 0) /
-            teamPlanStatus.standard.appRegistrationCount) *
-          100
+        max: teamPlanStatus.standard.appRegistrationCount
       });
     }
 
     return data;
   }, [t, teamPlanStatus]);
 
-  return standardPlan ? (
+  return standardPlan && teamPlanStatus ? (
     <Box mt={[6, 0]}>
       <Flex h={['auto', '30px']} flexDirection={['column', 'row']}>
         <Flex as={'h2'} alignItems={'center'} {...accountTitleTextStyles}>
@@ -650,7 +589,7 @@ const PlanUsage = () => {
               {t('account_info:current_package')}
             </Box>
             <Box fontWeight={'bold'} fontSize="lg">
-              {t(planName as any)}
+              {t(planName)}
             </Box>
           </Box>
           <Button
@@ -665,7 +604,7 @@ const PlanUsage = () => {
             {t('account_info:upgrade_package')}
           </Button>
         </Flex>
-        <Box px={[5, 7]} pb={[3, 6]}>
+        <Box px={[5, 7]} pb={2}>
           {isFreeTeam && (
             <Box mt="2" color={'#485264'} fontSize="sm">
               {t('account_info:account_knowledge_base_cleanup_warning')}
@@ -674,19 +613,39 @@ const PlanUsage = () => {
           {(standardPlan.currentSubLevel !== StandardSubLevelEnum.free || isWecomTeam) && (
             <Flex mt="2" color={'#485264'} fontSize="xs">
               <Box>{t('account_info:package_expiry_time')}:</Box>
-              <Box ml={2}>{formatTime2YMD(standardPlan?.expiredTime)}</Box>
+              <Box ml={2}>
+                {standardPlan.expiredTime ? formatTime2YMD(standardPlan.expiredTime) : '-'}
+              </Box>
             </Flex>
           )}
         </Box>
 
-        <Box py={3} borderTopWidth={'1px'} borderTopColor={'borderColor.base'}>
-          <Box py={[0, 3]} px={[5, 7]} overflow={'auto'}>
-            <StandardPlanContentList
-              level={standardPlan?.currentSubLevel}
-              mode={'month'}
-              standplan={standardPlan}
-            />
-          </Box>
+        <Box px={[5, 7]} pb={5}>
+          <Button
+            variant="link"
+            size="sm"
+            color="primary.600"
+            aria-expanded={showBenefits}
+            rightIcon={
+              <MyIcon
+                name="common/rightArrowLight"
+                w={3}
+                transform={showBenefits ? 'rotate(90deg)' : undefined}
+              />
+            }
+            onClick={() => setShowBenefits(!showBenefits)}
+          >
+            {showBenefits ? t('account_info:hide_benefits') : t('account_info:view_benefits')}
+          </Button>
+          {showBenefits && (
+            <Box pt={4} overflow="auto">
+              <StandardPlanContentList
+                level={standardPlan.currentSubLevel}
+                mode="month"
+                standplan={standardPlan}
+              />
+            </Box>
+          )}
         </Box>
       </Box>
       <Box
@@ -695,7 +654,7 @@ const PlanUsage = () => {
         borderWidth={'1px'}
         borderColor={'borderColor.low'}
         borderRadius={'md'}
-        px={[5, 10]}
+        px={[5, 7]}
         pt={4}
         pb={[4, 7]}
       >
@@ -704,13 +663,13 @@ const PlanUsage = () => {
             <Box fontSize={'md'} fontWeight={'bold'} color={'myGray.900'}>
               {t('account_info:resource_usage')}
             </Box>
-            <Box ml={1} display={['none', 'block']} fontSize={'xs'} color={'myGray.500'}>
-              {t('account_info:standard_package_and_extra_resource_package')}
-            </Box>
           </Flex>
           <Link
             href={getWebReqUrl(getExtraPlanCardRoute())}
-            transform={'translateX(15px)'}
+            borderWidth="1px"
+            borderRadius="sm"
+            px={2}
+            py={1}
             display={'flex'}
             alignItems={'center'}
             color={'primary.600'}
@@ -721,50 +680,9 @@ const PlanUsage = () => {
             <MyIcon ml={1} name={'common/rightArrowLight'} w={'12px'} />
           </Link>
         </Flex>
-        <Box width={'100%'} mt={5} fontSize={'sm'}>
-          <Flex alignItems={'center'} mb={2}>
-            <Box fontSize={'16px'} fontWeight={'medium'} color={'myGray.900'} mr={1}>
-              {t('common:support.wallet.subscription.AI points usage')}
-            </Box>
-            <QuestionTip label={t('account_info:ai_points_usage_tip')} />
-            <Box ml={4} fontSize={'14px'} fontWeight={'medium'} color={'myGray.600'}>
-              {teamPlanStatus?.usedPoints === null
-                ? t('account_info:unlimited')
-                : Math.round(teamPlanStatus?.usedPoints ?? 0)}{' '}
-              / {aiPointsUsageMap.total}
-            </Box>
-          </Flex>
-          <Flex h={2} w={'full'} p={0.5} bg={'primary.50'} borderRadius={'md'}>
-            <Box
-              borderRadius={'sm'}
-              transition="width 0.3s"
-              w={`${aiPointsUsageMap.rate}%`}
-              bg={`${aiPointsUsageMap.rate < 50 ? 'primary' : aiPointsUsageMap.rate < 80 ? 'yellow' : 'red'}.500`}
-            />
-          </Flex>
-        </Box>
-
-        <Box mt="6" width={'100%'} fontSize={'sm'}>
-          <Flex gap={4} alignItems={'center'} mb={2}>
-            <Box fontSize={'16px'} fontWeight={'medium'} color={'myGray.900'}>
-              {t('common:support.user.team.Dataset usage')}
-            </Box>
-            <Box fontSize={'14px'} fontWeight={'medium'} color={'myGray.600'}>
-              {Math.round(teamPlanStatus?.usedDatasetIndexSize || 0)} / {datasetIndexUsageMap.total}
-            </Box>
-          </Flex>
-          <Flex h={2} w={'full'} p={0.5} bg={'primary.50'} borderRadius={'md'}>
-            <Box
-              borderRadius={'sm'}
-              transition="width 0.3s"
-              w={`${datasetIndexUsageMap.rate}%`}
-              bg={`${datasetIndexUsageMap.rate < 50 ? 'primary' : datasetIndexUsageMap.rate < 80 ? 'yellow' : 'red'}.500`}
-            />
-          </Flex>
-        </Box>
-
-        <MyDivider />
-
+        <PointsUsage status={teamPlanStatus} />
+        <MyDivider my={5} />
+        <DatasetUsage status={teamPlanStatus} />
         {limitData.map((item) => {
           const isAppRegistration = item.label === t('account_info:app_registration_count');
 
@@ -777,18 +695,16 @@ const PlanUsage = () => {
               width={'100%'}
               fontSize={'sm'}
             >
-              <Flex gap={4} alignItems={'center'} mb={2}>
-                <Box fontSize={'16px'} fontWeight={'medium'} color={'myGray.900'}>
+              <Flex gap={2} wrap="wrap" alignItems={'center'} mb={2}>
+                <Box fontWeight={'medium'} color={'myGray.600'}>
                   {item.label}
                 </Box>
-                <Box fontSize={'14px'} fontWeight={'medium'} color={'myGray.600'}>
-                  {item.value}/{item.max}
-                </Box>
+                {typeof item.max === 'number' && item.value > item.max && <OverflowLabel />}
                 {isAppRegistration && subPlans?.appRegistrationUrl && (
                   <Link
                     href={subPlans?.appRegistrationUrl}
                     target="_blank"
-                    ml={'auto'}
+                    ml={1}
                     display={'flex'}
                     alignItems={'center'}
                     color={'primary.600'}
@@ -799,15 +715,11 @@ const PlanUsage = () => {
                     <MyIcon ml={1} name={'common/rightArrowLight'} w={'12px'} />
                   </Link>
                 )}
+                <Box ms="auto" fontWeight="medium">
+                  {item.value}/{item.max}
+                </Box>
               </Flex>
-              <Flex h={2} w={'full'} p={0.5} bg={'primary.50'} borderRadius={'md'}>
-                <Box
-                  borderRadius={'sm'}
-                  transition="width 0.3s"
-                  w={`${Math.min(item.rate, 100)}%`}
-                  bg={`${item.rate < 50 ? 'green' : item.rate < 80 ? 'yellow' : 'red'}.500`}
-                />
-              </Flex>
+              <UsageBar value={item.value} total={typeof item.max === 'number' ? item.max : null} />
             </Box>
           );
         })}
@@ -853,11 +765,16 @@ const Other = ({ onOpenContact }: { onOpenContact: () => void }) => {
     manual: false,
     refreshDeps: [userInfo?._id]
   });
+  const canStartAccountCancellation =
+    accountCancellationStatus?.status === 'none' &&
+    accountCancellationStatus.canRequestCancellation &&
+    !!accountCancellationStatus.verificationMethod &&
+    accountCancellationStatus.verificationMethod !== UNKNOWN_ENUM_VALUE;
 
   const { runAsync: onFeedback } = useRequest(
     async () => {
       const plan = teamPlanStatus?.standard?.currentSubLevel
-        ? subPlans?.standard?.[teamPlanStatus?.standard?.currentSubLevel]
+        ? subPlans?.standard?.[getStandardPlanConfigLevel(teamPlanStatus.standard.currentSubLevel)]
         : undefined;
 
       const ticketResponseTime =
@@ -933,9 +850,7 @@ const Other = ({ onOpenContact }: { onOpenContact: () => void }) => {
             <Box flex={1}>{t('common:question_feedback')}</Box>
           </Flex>
         )}
-        {(accountCancellationStatus?.status === 'pending' ||
-          (accountCancellationStatus?.status === 'none' &&
-            accountCancellationStatus.canRequestCancellation)) && (
+        {(accountCancellationStatus?.status === 'pending' || canStartAccountCancellation) && (
           <Flex
             {...ButtonStyles}
             onClick={() => {
@@ -958,17 +873,16 @@ const Other = ({ onOpenContact }: { onOpenContact: () => void }) => {
           </Flex>
         )}
       </Grid>
-      {accountCancellationStatus?.status === 'none' &&
-        accountCancellationStatus.canRequestCancellation && (
-          <AccountCancellationConfirmModal
-            isOpen={isCancellationConfirmOpen}
-            onClose={onCloseCancellationConfirm}
-            onConfirm={() => {
-              onCloseCancellationConfirm();
-              void router.push('/account/cancel?confirmed=1');
-            }}
-          />
-        )}
+      {canStartAccountCancellation && (
+        <AccountCancellationConfirmModal
+          isOpen={isCancellationConfirmOpen}
+          onClose={onCloseCancellationConfirm}
+          onConfirm={() => {
+            onCloseCancellationConfirm();
+            void router.push('/account/cancel?confirmed=1');
+          }}
+        />
+      )}
     </Box>
   );
 };

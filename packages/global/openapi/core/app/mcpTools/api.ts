@@ -2,21 +2,29 @@ import z from 'zod';
 import { OpenObjectOpenApiMeta } from '../../../../common/zod/openapi';
 import { ObjectIdSchema } from '../../../../common/type/mongo';
 import { StoreSecretValueTypeApiInputSchema } from '../../../../common/secret/utils';
-import { CreateAppBodySchema } from '../common/api';
+import { CreateAppBodyBaseSchema } from '../common/api';
 import { McpToolConfigSchema } from '../../../../core/app/tool/mcpTool/type';
+import { isValidHttpUrl } from '../../../../common/string/url';
+
+export const McpServerUrlSchema = z
+  .string()
+  .trim()
+  .min(1, 'MCP server URL is required')
+  .refine(isValidHttpUrl, 'MCP server URL must be a valid http or https URL')
+  .meta({
+    example: 'https://example.com/mcp',
+    description: 'MCP 服务地址'
+  });
 
 // Create mcp tool
-export const CreateMcpToolsBodySchema = CreateAppBodySchema.omit({
+export const CreateMcpToolsBodySchema = CreateAppBodyBaseSchema.omit({
   type: true,
   nodes: true,
   edges: true,
   chatConfig: true
 })
   .extend({
-    url: z.string().meta({
-      example: 'https://example.com/mcp',
-      description: 'MCP 服务地址'
-    }),
+    url: McpServerUrlSchema,
     headerSecret: StoreSecretValueTypeApiInputSchema.optional().meta({
       example: { Authorization: { value: 'token' } },
       description: '请求头密钥'
@@ -86,7 +94,7 @@ export const McpChildrenItemSchema = McpToolConfigSchema.extend({
     example: 'mcp-68ad85a7463006c963799a05/search',
     description: '工具 ID'
   }),
-  avatar: z.string().meta({
+  avatar: z.string().optional().meta({
     example: 'https://example.com/avatar.png',
     description: '工具头像'
   })
@@ -102,10 +110,7 @@ export type GetMcpChildrenResponseType = z.infer<typeof GetMcpChildrenResponseSc
 // Get MCP tools from remote server
 export const GetMcpToolsBodySchema = z
   .object({
-    url: z.string().meta({
-      example: 'https://example.com/mcp',
-      description: 'MCP 服务地址'
-    }),
+    url: McpServerUrlSchema,
     headerSecret: StoreSecretValueTypeApiInputSchema.optional().meta({
       example: { Authorization: { value: 'token' } },
       description: '请求头密钥'
@@ -128,10 +133,7 @@ export type GetMcpToolsResponseType = z.infer<typeof GetMcpToolsResponseSchema>;
 // Run MCP tool
 export const RunMcpToolBodySchema = z
   .object({
-    url: z.string().meta({
-      example: 'https://example.com/mcp',
-      description: 'MCP 服务地址'
-    }),
+    url: McpServerUrlSchema,
     toolName: z.string().meta({
       example: 'search',
       description: '工具名称'

@@ -13,6 +13,10 @@ import {
   GetModelCatalogResponseSchema,
   GetModelTemplatesQuerySchema,
   GetModelTemplatesResponseSchema,
+  PreviewImportFromChannelQuerySchema,
+  PreviewImportFromChannelResponseSchema,
+  ImportFromChannelBodySchema,
+  ImportFromChannelResponseSchema,
   GetSystemModelConfigJsonResponseSchema,
   GetSystemModelsResponseSchema,
   ModelReferenceSchema,
@@ -35,24 +39,129 @@ import {
 import { GetModelSummariesBodySchema, GetModelSummariesResponseSchema } from './summary';
 import { ChannelPath } from './channel';
 import {
-  ReplaceInvalidModelReferencesBodySchema,
-  ReplaceInvalidModelReferencesResponseSchema
-} from './invalidReferences';
+  GetModelIssuesQuerySchema,
+  GetModelIssuesResponseSchema,
+  ModelImpactExistsResponseSchema,
+  ModelImpactQuerySchema,
+  ModelImpactResourcesQuerySchema,
+  ModelImpactResourcesResponseSchema,
+  ModelImpactSummaryResponseSchema,
+  ModelReferenceSourcesResponseSchema,
+  ReplaceModelReferencesBodySchema,
+  ReplaceModelReferencesResponseSchema,
+  ReplacePersonalModelReferencesBodySchema,
+  ReplacePersonalModelReferencesResponseSchema
+} from './references';
 
 export const AIModelPath: OpenAPIPath = {
   ...ChannelPath,
-  '/core/ai/model/invalidReferences/replace': {
+  '/core/ai/model/references/issues': {
+    get: {
+      summary: '查询成员可修改的模型问题资源',
+      description: '按权限返回模型问题和汇总。可按需补充当前页的发布版本名与知识库数据量。',
+      tags: [DevApiTagsMap.model],
+      requestParams: { query: GetModelIssuesQuerySchema },
+      responses: {
+        200: {
+          description: '应用或知识库的问题资源分页与模型汇总',
+          content: { 'application/json': { schema: GetModelIssuesResponseSchema } }
+        }
+      }
+    }
+  },
+  '/core/ai/model/references/replace/personal': {
     post: {
-      summary: '替换团队内失效模型引用',
-      description: '仅团队 owner 可调用；同步扫描知识库、应用和全部历史版本。STT 目标仅预留。',
+      summary: '批量替换成员可修改的模型引用',
       tags: [DevApiTagsMap.model],
       requestBody: {
-        content: { 'application/json': { schema: ReplaceInvalidModelReferencesBodySchema } }
+        content: { 'application/json': { schema: ReplacePersonalModelReferencesBodySchema } }
       },
       responses: {
         200: {
-          description: '同步替换结果；逐条失败记录在统计和失败样例中',
-          content: { 'application/json': { schema: ReplaceInvalidModelReferencesResponseSchema } }
+          description: '批量替换结果及失败的资源',
+          content: { 'application/json': { schema: ReplacePersonalModelReferencesResponseSchema } }
+        }
+      }
+    }
+  },
+  '/core/ai/model/references/sources': {
+    get: {
+      summary: '获取团队模型引用替换的候选源模型',
+      description:
+        '仅团队 owner 或 root 可调用，返回当前团队的候选源模型（含停用和软删除模型）与提供商元数据。',
+      tags: [DevApiTagsMap.model],
+      responses: {
+        200: {
+          description: '候选源模型列表及提供商信息',
+          content: { 'application/json': { schema: ModelReferenceSourcesResponseSchema } }
+        }
+      }
+    }
+  },
+  '/core/ai/model/references/impact/summary': {
+    get: {
+      summary: '按模型查询引用影响汇总',
+      tags: [DevApiTagsMap.model],
+      requestParams: { query: ModelImpactQuerySchema },
+      responses: {
+        200: {
+          description: '指定模型中仍被已发布应用或知识库引用的模型的影响数量',
+          content: { 'application/json': { schema: ModelImpactSummaryResponseSchema } }
+        }
+      }
+    }
+  },
+  '/core/ai/model/references/impact/resources': {
+    get: {
+      summary: '分页查询指定模型影响的资源',
+      description: '仅团队 owner 或 root 可查询本团队当前发布应用或知识库的模型引用。',
+      tags: [DevApiTagsMap.model],
+      // 分页参数有两种结构，按 form 对象展开为查询参数。
+      parameters: [
+        ModelImpactResourcesQuerySchema.meta({
+          param: {
+            name: 'query',
+            in: 'query',
+            required: true,
+            style: 'form',
+            explode: true
+          }
+        })
+      ],
+      responses: {
+        200: {
+          description: '引用指定模型的资源分页',
+          content: { 'application/json': { schema: ModelImpactResourcesResponseSchema } }
+        }
+      }
+    }
+  },
+  '/core/ai/model/references/impact/exists': {
+    get: {
+      summary: '按模型检查是否存在引用影响',
+      tags: [DevApiTagsMap.model],
+      requestParams: { query: ModelImpactQuerySchema },
+      responses: {
+        200: {
+          description: '当前团队是否存在至少一个引用了指定模型的已发布应用或知识库',
+          content: { 'application/json': { schema: ModelImpactExistsResponseSchema } }
+        }
+      }
+    }
+  },
+  '/core/ai/model/references/replace': {
+    post: {
+      summary: '替换团队内的模型引用',
+      description:
+        '仅团队 owner 或 root 可调用，按已知模型 ID 替换知识库和应用当前发布版本中的引用。',
+      tags: [DevApiTagsMap.model],
+      requestBody: {
+        content: { 'application/json': { schema: ReplaceModelReferencesBodySchema } }
+      },
+      responses: {
+        200: {
+          description: '批量替换是否完成及失败摘要',
+          content: { 'application/json': { schema: ReplaceModelReferencesResponseSchema } }
         }
       }
     }
@@ -99,6 +208,36 @@ export const AIModelPath: OpenAPIPath = {
       }
     }
   },
+  '/core/ai/model/previewImportFromChannel': {
+    get: {
+      summary: '预览从渠道导入模型',
+      description:
+        '读取渠道上游模型目录并与模板匹配。system 仅 root 可用，team 需安装模型权限且仅访问当前成员的渠道',
+      tags: [DevApiTagsMap.model],
+      requestParams: { query: PreviewImportFromChannelQuerySchema },
+      responses: {
+        200: {
+          description: '按 AIProxy 原始目录顺序返回模型匹配预览',
+          content: { 'application/json': { schema: PreviewImportFromChannelResponseSchema } }
+        }
+      }
+    }
+  },
+  '/core/ai/model/importFromChannel': {
+    post: {
+      summary: '从渠道创建模型',
+      description:
+        '逐条创建模型并关联到目标渠道。system 仅 root 可用，team 需安装模型权限且仅写入当前成员的模型和渠道',
+      tags: [DevApiTagsMap.model],
+      requestBody: { content: { 'application/json': { schema: ImportFromChannelBodySchema } } },
+      responses: {
+        200: {
+          description: '与请求操作顺序一致的逐条结果',
+          content: { 'application/json': { schema: ImportFromChannelResponseSchema } }
+        }
+      }
+    }
+  },
   '/core/ai/model/createFromTemplates': {
     post: {
       summary: '从模板批量创建模型',
@@ -130,6 +269,8 @@ export const AIModelPath: OpenAPIPath = {
   '/core/ai/model/test': {
     get: {
       summary: '测试模型配置',
+      description:
+        '校验模型配置权限后发起连通性测试；传入可选 channelId 时先校验渠道归属当前作用域，省略时沿用模型原有连接配置',
       tags: [DevApiTagsMap.model],
       requestParams: { query: TestModelQuerySchema },
       responses: {
@@ -138,7 +279,7 @@ export const AIModelPath: OpenAPIPath = {
     },
     post: {
       summary: '测试新增或编辑中的模型草稿',
-      description: '使用当前表单草稿和指定渠道发起测试，不持久化模型',
+      description: '使用当前表单草稿和指定渠道发起测试，不持久化模型；先校验渠道归属当前作用域',
       tags: [DevApiTagsMap.model],
       requestBody: {
         content: { 'application/json': { schema: TestDraftModelBodySchema } }
@@ -229,6 +370,10 @@ export const AIModelPath: OpenAPIPath = {
       summary: '批量获取模型展示详情',
       description: '返回模型名称、图标、类型及当前身份或应用基线内的可用状态，不返回执行配置',
       tags: [DevApiTagsMap.model, SystemOpenApiTagMap.model],
+      'x-fastgpt-sdk': {
+        resource: 'models',
+        method: 'summary'
+      },
       requestBody: { content: { 'application/json': { schema: GetModelSummariesBodySchema } } },
       responses: {
         200: {
@@ -243,6 +388,10 @@ export const AIModelPath: OpenAPIPath = {
       summary: '获取公开系统模型',
       description: '返回价格页展示所需的最小化 active 系统模型与价格信息，无需鉴权',
       tags: [DevApiTagsMap.model, SystemOpenApiTagMap.model],
+      'x-fastgpt-sdk': {
+        resource: 'models',
+        method: 'list'
+      },
       responses: {
         200: {
           description: '成功返回公开系统模型列表',
@@ -271,6 +420,10 @@ export const AIModelPath: OpenAPIPath = {
       description:
         '通过登录态或外链身份一次返回对应成员完整可用模型、Provider 和有效默认模型 ID；支持内容版本协商。orderBy=custom 时按自己的团队模型、共享给我的团队模型、系统模型依次展示，各组按自定义 rank 排列；省略时保留运行时顺序，默认模型不受展示排序影响。成员展示页可通过 includeSourceMember=true 补充创建人资料，此时始终返回完整目录；外链忽略该参数',
       tags: [DevApiTagsMap.model, SystemOpenApiTagMap.model],
+      'x-fastgpt-sdk': {
+        resource: 'models',
+        method: 'catalog'
+      },
       requestParams: { query: GetModelCatalogQuerySchema },
       responses: {
         200: {

@@ -1,80 +1,73 @@
 'use client';
+import PaginationFooter from '@fastgpt/web/components/common/Pagination/Footer';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
-import React, { useRef, useState } from 'react';
-import {
-  Button,
-  Table,
-  Thead,
-  Tbody,
-  Tr,
-  Th,
-  Td,
-  Flex,
-  Box,
-  InputGroup,
-  Input,
-  InputLeftElement
-} from '@chakra-ui/react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Button, Table, Thead, Tbody, Tr, Th, Td, Flex, Box } from '@chakra-ui/react';
 import dayjs from 'dayjs';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import MyModal from '@fastgpt/web/components/v2/common/MyModal';
 import Tag from '@fastgpt/web/components/common/Tag';
 import SingleSelectFilter from '@fastgpt/web/components/common/TagFilter/SingleSelectFilter';
+import AdminCompositeSearch, { useAdminCompositeSearch } from '@/components/admin/CompositeSearch';
+import type { AdminSearchOption } from '@/components/admin/CompositeSearch/utils';
 import { usePagination } from '@fastgpt/web/hooks/usePagination';
 import { getUsers } from '@/web/admin/user/api';
 import UserEditModal from './components/UserEditModal';
-import type {
-  AdminUserStatusFilterType,
-  UserItemType
-} from '@fastgpt/global/openapi/admin/user/api';
+import type { UserItemType } from '@fastgpt/global/openapi/admin/user/api';
+import type { AdminUserStatusFilterType } from '@fastgpt/global/support/user/type';
 import { UserStatusEnum } from '@fastgpt/global/support/user/constant';
-import { isAccountCancellationAnonymizedUsername } from '@fastgpt/global/support/user/account/cancellation/utils';
 import UserAddModal from './components/UserAddModal';
 import BoxPageRoot from '@/components/admin/BoxContainer/PageRoot';
 import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
 import { accountTitleTextStyles } from '@/pageComponents/account/styles';
-
-const userStatusColorMap = {
-  [UserStatusEnum.active]: 'green',
-  [UserStatusEnum.inactive]: 'yellow',
-  [UserStatusEnum.forbidden]: 'red',
-  cancelled: 'gray'
-} as const;
+import { ADMIN_USER_STATUS_FILTER_OPTIONS, resolveAdminUserStatusTag } from './utils';
 
 const UserTable = () => {
   const { t } = useSafeTranslation();
-  // const [username, setUsername] = useState<string>();
+  const userSearchOptions = useMemo<readonly AdminSearchOption<'username' | 'userId'>[]>(
+    () => [
+      {
+        value: 'username',
+        label: t('admin:composite_search.field_username'),
+        placeholder: t('admin:composite_search.placeholder_username')
+      },
+      {
+        value: 'userId',
+        label: t('admin:composite_search.field_user_id'),
+        placeholder: t('admin:composite_search.placeholder_user_id'),
+        exactObjectId: true
+      }
+    ],
+    [t]
+  );
   const [userDetail, setUserDetail] = useState<UserItemType>();
-  const [search, setSearch] = useState<string>();
   const [status, setStatus] = useState<AdminUserStatusFilterType | undefined>(
     UserStatusEnum.active
   );
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const { searchField, inputValue, isInvalid, searchParams, onFieldChange, onInputChange } =
+    useAdminCompositeSearch({ options: userSearchOptions });
 
   const statusOptions = [
     { label: t('common:All'), value: undefined },
-    { label: t('admin:user_status_active'), value: UserStatusEnum.active },
-    { label: t('admin:user_status_inactive'), value: UserStatusEnum.inactive },
-    { label: t('admin:user_status_forbidden'), value: UserStatusEnum.forbidden },
-    { label: t('admin:user_status_cancelled'), value: 'cancelled' as const }
+    ...ADMIN_USER_STATUS_FILTER_OPTIONS.map((option) => ({
+      label: t(option.labelKey),
+      value: option.value
+    }))
   ];
 
   const {
     data: users,
     isLoading,
-    Pagination,
-    total,
-    pageSize,
+    paginationProps,
     getData
   } = usePagination(getUsers, {
-    defaultPageSize: 20,
     pageSizeCacheKey: 'users-users-list',
     params: {
-      username: search,
+      ...searchParams,
       // 接口保留多选契约；单选“全部”时省略条件，其余转换为单元素数组。
       statuses: status ? [status] : undefined
     },
-    refreshDeps: [search, status],
     scrollContainerRef
   });
 
@@ -93,18 +86,14 @@ const UserTable = () => {
           {t('admin:user_info')}
         </Box>
         <Box flexGrow={1} />
-        <InputGroup w={['100%', '250px']} h={'36px'}>
-          <InputLeftElement h={'full'}>
-            <MyIcon name="common/searchLight" w={4} color={'myGray.400'} />
-          </InputLeftElement>
-          <Input
-            placeholder={t('admin:search_by_username')}
-            onChange={(e) => {
-              setSearch(e.target.value);
-            }}
-            h={'36px'}
-          ></Input>
-        </InputGroup>
+        <AdminCompositeSearch
+          options={userSearchOptions}
+          field={searchField}
+          value={inputValue}
+          isInvalid={isInvalid}
+          onFieldChange={onFieldChange}
+          onValueChange={onInputChange}
+        />
         <SingleSelectFilter
           title={t('common:Status')}
           value={status}
@@ -126,13 +115,7 @@ const UserTable = () => {
         maxH={'none'}
         px={[4, 6]}
         py={6}
-        footer={
-          total > pageSize ? (
-            <Flex mt={3} justifyContent={'center'}>
-              <Pagination />
-            </Flex>
-          ) : undefined
-        }
+        footer={<PaginationFooter paginationProps={paginationProps} />}
       >
         <Table>
           <Thead>
@@ -145,10 +128,11 @@ const UserTable = () => {
           </Thead>
           <Tbody fontSize={'sm'}>
             {users.map((item) => {
-              // 注销展示按用户名推断，保留真实 status 供筛选和编辑操作使用。
-              const displayStatus = isAccountCancellationAnonymizedUsername(item.username)
-                ? 'cancelled'
-                : item.status;
+              // 注销展示按用户名推断，保留真实 status 供筛选和编辑操作使用；未知状态中性回退。
+              const statusTag = resolveAdminUserStatusTag({
+                username: item.username,
+                status: item.status
+              });
 
               return (
                 <Tr key={item.username}>
@@ -157,10 +141,7 @@ const UserTable = () => {
                     {item.createTime ? dayjs(item.createTime).format('YYYY/MM/DD HH:mm:ss') : '-'}
                   </Td>
                   <Td>
-                    <Tag colorSchema={userStatusColorMap[displayStatus]}>
-                      {statusOptions.find((option) => option.value === displayStatus)?.label ??
-                        item.status}
-                    </Tag>
+                    <Tag colorSchema={statusTag.colorSchema}>{t(statusTag.labelKey)}</Tag>
                   </Td>
                   <Td>
                     <Button
@@ -209,6 +190,10 @@ export default UserTable;
 
 function UserDetailModal({ user, onClose }: { user: UserItemType; onClose: () => void }) {
   const { t } = useSafeTranslation();
+  const statusTag = resolveAdminUserStatusTag({
+    username: user.username,
+    status: user.status
+  });
   return (
     <MyModal isOpen={true} onClose={onClose} title={'用户详情'} maxW={['90vw', '700px']}>
       <Flex alignItems={'center'} pb={4}>
@@ -225,7 +210,7 @@ function UserDetailModal({ user, onClose }: { user: UserItemType; onClose: () =>
       </Flex>
       <Flex alignItems={'center'} pb={4}>
         <Box flex={'0 0 120px'}>{t('admin:status_2')}</Box>
-        <Box>{user.status}</Box>
+        <Tag colorSchema={statusTag.colorSchema}>{t(statusTag.labelKey)}</Tag>
       </Flex>
       <Flex alignItems={'center'} pb={4}>
         <Box flex={'0 0 120px'}>账号来源:</Box>

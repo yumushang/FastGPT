@@ -1,6 +1,7 @@
 import z from 'zod';
+import { fallbackEnum } from '../../../../../common/zod/enum';
 import { PluginStatusSchema, PluginTextSchema } from '../../../../plugin/type';
-import { LanguageSchema } from '../../../../../common/i18n/type';
+import { I18nStringSchema } from '../../../../../common/i18n/type';
 import { UserTagsSchema } from '../../../../../support/user/type';
 import { PluginPermissionEnumSchema } from '../../../../../sdk/fastgpt-plugin';
 import { SystemToolSystemSecretStatusEnum } from '../constants';
@@ -15,6 +16,14 @@ const OptionalJSONSchemaOutputTypeSchema = z.preprocess(
   (value) => (value === null ? undefined : value),
   JSONSchemaOutputTypeSchema.optional()
 );
+
+/** 系统密钥配置状态读契约：历史缺省（`undefined`）回退为 `none`，显式未知状态降级为 `'unknown'`。 */
+export const SystemToolSystemSecretStatusReadSchema = fallbackEnum(
+  SystemToolSystemSecretStatusEnum
+).default(SystemToolSystemSecretStatusEnum.none);
+export type SystemToolSystemSecretStatusRead = z.infer<
+  typeof SystemToolSystemSecretStatusReadSchema
+>;
 
 // 系统工具最基础最通用的类型
 export const SystemToolBaseSchema = z.object({
@@ -44,7 +53,7 @@ export const SystemToolListItemSchema = z.object({
   status: PluginStatusSchema.meta({ description: '工具的状态' }),
   source: z.string().meta({ description: '工具的来源, system 或 teamId' }),
   isToolSet: z.boolean().meta({ description: '是否为工具集' }),
-  avatar: z.string().meta({ description: '工具的图标' }),
+  avatar: z.string().optional().meta({ description: '工具的图标' }),
   name: PluginTextSchema.meta({ description: '工具的名称' }),
   intro: PluginTextSchema.meta({ description: '工具的简介' }),
   author: z.string().meta({ description: '工具的作者' }),
@@ -52,8 +61,8 @@ export const SystemToolListItemSchema = z.object({
 
   userGuide: z.string().nullish().meta({ description: '工具的使用指南(markdown 纯文本)' }),
   readmeUrl: z.string().optional().meta({ description: '工具的 README 地址' }),
-  readmeUrls: z
-    .partialRecord(LanguageSchema, z.string())
+  // 使用部分对象而非带 catch 的 record key，避免未知语言键被重映射并覆写 en 链接。
+  readmeUrls: I18nStringSchema.partial()
     .optional()
     .meta({ description: '按语言区分的插件 README 地址' }),
   courseUrl: z.string().optional().meta({ description: '工具的教程地址' }),
@@ -65,10 +74,9 @@ export const SystemToolListItemSchema = z.object({
   hasTokenFee: z.boolean().meta({ description: '是否有系统密钥费用' }),
 
   hasSystemSecret: z.boolean().meta({ description: '是否有系统密钥' }),
-  systemSecretStatus: z
-    .enum(SystemToolSystemSecretStatusEnum)
-    .default(SystemToolSystemSecretStatusEnum.none)
-    .meta({ description: '系统密钥配置状态' }),
+  systemSecretStatus: SystemToolSystemSecretStatusReadSchema.meta({
+    description: '系统密钥配置状态'
+  }),
 
   // 用户筛选
   hideTags: z.array(UserTagsSchema).optional(),

@@ -1,7 +1,7 @@
 import { authCert } from '@fastgpt/service/support/permission/auth/common';
 import { NextAPI } from '@/service/middleware/entry';
-import { getAppTemplatesAndLoadThem } from '@fastgpt/service/core/app/templates/register';
-import { ToolTypeList, type AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import { getAppTemplateData } from '@fastgpt/service/core/app/templates/service';
+import { isKnownAppType, isToolAppType } from '@fastgpt/global/core/app/type';
 import { type ApiRequestProps } from '@fastgpt/next/type';
 import { getUserDetail } from '@fastgpt/service/support/user/controller';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
@@ -43,14 +43,18 @@ async function handler(
       return [];
     }
   })();
-  const templateMarketItems = await getAppTemplatesAndLoadThem();
+  const templateMarketItems = await getAppTemplateData().get();
 
   let filteredItems = templateMarketItems.filter((item) => {
     if (!item.isActive) return false;
-    if (type === 'all' && !(ToolTypeList.includes(item.type as AppTypeEnum) && randomNumber > 0))
+    if (type === 'all') {
+      // 随机推荐面板在全部类型下仅抽样当前版本可创建的非工具应用模板，过滤须前置以保持 total 口径一致。
+      if (randomNumber > 0 && (!isKnownAppType(item.type) || isToolAppType(item.type))) {
+        return false;
+      }
       return true;
-    if (item.type === type) return true;
-    return false;
+    }
+    return item.type === type;
   });
 
   // Filter based on hideTags and promoteTags

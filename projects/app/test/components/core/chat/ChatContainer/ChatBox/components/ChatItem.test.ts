@@ -1,14 +1,26 @@
-import React from 'react';
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { parseWorkflowBuilderPreviewArguments } from '@fastgpt/global/core/workflow/builder/utils';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { JSDOM } from 'jsdom';
 import { ChakraProvider } from '@chakra-ui/react';
+import { useContextSelector } from 'use-context-selector';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import { ChatRoleEnum, ChatStatusEnum } from '@fastgpt/global/core/chat/constants';
+import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import type { ChatSiteItemType } from '@/components/core/chat/ChatContainer/ChatBox/type';
+import ChatItemContextProvider, {
+  ChatItemContext,
+  type QuoteDataType
+} from '@/web/core/chat/context/chatItemContext';
 import type AIChatBubble from '@/components/core/chat/ChatContainer/ChatBox/components/AIChatBubble';
 import ChatItem from '@/components/core/chat/ChatContainer/ChatBox/components/ChatItem';
 import type { WorkflowBuilderPreviewInteractive } from '@fastgpt/global/core/workflow/builder/type';
+
+const aiBubbleState = vi.hoisted(() => ({
+  latestProps: undefined as React.ComponentProps<typeof AIChatBubble> | undefined
+}));
 
 vi.mock('next-i18next', () => ({
   useTranslation: () => ({
@@ -16,7 +28,8 @@ vi.mock('next-i18next', () => ({
       ({
         'workflow:workflow_builder_preview_confirm': '确认并开始搭建',
         'workflow:workflow_builder_preview_revise': '修改方案',
-        'workflow:workflow_builder_preview_cancel': '取消本次搭建'
+        'workflow:workflow_builder_preview_cancel': '取消本次搭建',
+        'common:api_error.network_error': '网络连接异常'
       })[key] ?? key
   })
 }));
@@ -26,10 +39,12 @@ vi.mock('@fastgpt/web/components/common/Icon', () => ({
 }));
 // 只隔离 AI 叶子展示和操作区，保留 ChatItem 分组和用户气泡的真实渲染。
 vi.mock('@/components/core/chat/ChatContainer/ChatBox/components/AIChatBubble', () => ({
-  default: ({ chatValue, children }: React.ComponentProps<typeof AIChatBubble>) =>
-    React.createElement(
+  default: (props: React.ComponentProps<typeof AIChatBubble>) => {
+    aiBubbleState.latestProps = props;
+    const { chatValue, hasError, children } = props;
+    return React.createElement(
       'section',
-      { 'data-ai-message': '' },
+      { 'data-ai-message': '', 'data-has-error': String(hasError) },
       chatValue
         .map((value) => {
           if (value.interactive?.type === 'workflowBuilderPreview') {
@@ -43,7 +58,8 @@ vi.mock('@/components/core/chat/ChatContainer/ChatBox/components/AIChatBubble', 
         })
         .join(''),
       children
-    )
+    );
+  }
 }));
 
 const answeredAsk: Extract<ChatSiteItemType, { obj: ChatRoleEnum.AI }> = {
@@ -55,7 +71,8 @@ const answeredAsk: Extract<ChatSiteItemType, { obj: ChatRoleEnum.AI }> = {
     {
       interactive: {
         type: 'agentAsk',
-
+        interruptId: 'int-ask-1',
+        status: 'submitted',
         params: {
           toolCallId: 'ask-1',
           arguments: JSON.stringify({
@@ -63,10 +80,7 @@ const answeredAsk: Extract<ChatSiteItemType, { obj: ChatRoleEnum.AI }> = {
             blockerType: 'user_choice',
             questions: [{ question: 'Question', options: [] }]
           })
-        },
-        entryNodeIds: [],
-        memoryEdges: [],
-        nodeOutputs: []
+        }
       }
     }
   ]
@@ -159,6 +173,16 @@ describe('ChatItem interactive replies', () => {
     expect(cards[0].querySelector('[data-ai-message]')).not.toBeNull();
     expect(dom.window.document.querySelector('.chakra-card')).toBeNull();
     dom.window.close();
+
+    const networkErrDom = renderChatItem({
+      ...answeredAsk,
+      errorMsg: i18nT('common:api_error.network_error')
+    });
+    expect(networkErrDom.window.document.body.textContent).toContain('网络连接异常');
+    expect(networkErrDom.window.document.body.textContent).not.toContain(
+      'common:api_error.network_error'
+    );
+    networkErrDom.window.close();
   });
 
   it('uses the same readonly question/answer layout for custom and skipped Ask answers', () => {
@@ -233,7 +257,11 @@ describe('ChatItem interactive replies', () => {
           ...answeredAsk,
           value: [
             {
-              interactive: { ...preview, entryNodeIds: [], memoryEdges: [], nodeOutputs: [] }
+              interactive: {
+                ...preview,
+                interruptId: 'int-preview-1',
+                status: 'submitted'
+              }
             }
           ]
         },
@@ -287,4 +315,173 @@ describe('ChatItem interactive replies', () => {
       dom.window.close();
     }
   );
+
+  it('passes unified hasError to AIChatBubble for responseData-derived errors and suppresses error card for caught nodes', () => {
+    const derivedErrorDom = renderChatItem({
+      id: 'ai-derived-err',
+      dataId: 'ai-derived-err',
+      obj: ChatRoleEnum.AI,
+      status: ChatStatusEnum.finish,
+      value: [],
+      responseData: [
+        {
+          id: 'agent-1',
+          nodeId: 'agent-node',
+          moduleName: 'Agent',
+          moduleType: FlowNodeTypeEnum.agent,
+          errorText: 'Sandbox error: runtime failed'
+        }
+      ]
+    });
+    expect(
+      derivedErrorDom.window.document
+        .querySelector('[data-ai-message]')
+        ?.getAttribute('data-has-error')
+    ).toBe('true');
+    expect(derivedErrorDom.window.document.body.textContent).toContain(
+      'Sandbox error: runtime failed'
+    );
+    derivedErrorDom.window.close();
+
+    const caughtErrorDom = renderChatItem({
+      id: 'ai-caught-err',
+      dataId: 'ai-caught-err',
+      obj: ChatRoleEnum.AI,
+      status: ChatStatusEnum.finish,
+      value: [],
+      responseData: [
+        {
+          id: 'agent-2',
+          nodeId: 'agent-node',
+          moduleName: 'Agent',
+          moduleType: FlowNodeTypeEnum.agent,
+          errorText: 'Sandbox error: handled by branch',
+          errorCaptured: true
+        }
+      ]
+    });
+    expect(
+      caughtErrorDom.window.document
+        .querySelector('[data-ai-message]')
+        ?.getAttribute('data-has-error')
+    ).toBe('false');
+    caughtErrorDom.window.close();
+  });
+
+  it('normalizes citation IDs when building allowedCitationIds and opening single-quote modal with uppercase IDs', async () => {
+    const lowerQuoteId = '6b23712932c96383a778abc6';
+    const upperQuoteId = lowerQuoteId.toUpperCase();
+    const collectionId = '6b23712832c96383a778abbc';
+    const datasetId = '6b237128e09dd5cc72890a4f';
+
+    const quote = {
+      id: upperQuoteId,
+      collectionId,
+      datasetId,
+      sourceName: '客服手册',
+      sourceId: 'manual.pdf',
+      chunkIndex: 0,
+      score: []
+    };
+    const chat: ChatSiteItemType = {
+      id: 'ai-cite-case',
+      dataId: 'ai-cite-case',
+      obj: ChatRoleEnum.AI,
+      status: ChatStatusEnum.finish,
+      value: [{ text: { content: `参见 [${upperQuoteId}](CITE)` } }],
+      totalQuoteList: [quote]
+    };
+
+    let latestCiteModalData: QuoteDataType | undefined;
+    const CiteStateProbe = () => {
+      latestCiteModalData = useContextSelector(ChatItemContext, (v) => v.datasetCiteData);
+      return null;
+    };
+
+    const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://fastgpt.example' });
+    vi.stubGlobal('window', dom.window);
+    vi.stubGlobal('document', dom.window.document);
+    vi.stubGlobal('navigator', dom.window.navigator);
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      dom.window.setTimeout(() => cb(Date.now()), 0)
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => dom.window.clearTimeout(id));
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+
+    const container = dom.window.document.createElement('div');
+    dom.window.document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const renderWithFullText = async (isShowFullText: boolean) => {
+      latestCiteModalData = undefined;
+      const providerProps: Parameters<typeof ChatItemContextProvider>[0] = {
+        showRouteToDatasetDetail: false,
+        canDownloadSource: false,
+        isShowCite: true,
+        isShowFullText,
+        showRunningStatus: false,
+        showSkillReferences: false,
+        showWholeResponse: false,
+        children: React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(ChatItem, { chat, isLastChild: true }),
+          React.createElement(CiteStateProbe)
+        )
+      };
+      await act(async () => {
+        root.render(
+          React.createElement(
+            ChakraProvider,
+            null,
+            React.createElement(ChatItemContextProvider, providerProps)
+          )
+        );
+      });
+    };
+
+    try {
+      await renderWithFullText(true);
+      expect(Array.from(aiBubbleState.latestProps?.allowedCitationIds ?? [])).toEqual([
+        lowerQuoteId
+      ]);
+
+      await act(async () => {
+        aiBubbleState.latestProps?.onOpenCiteModal({
+          quoteId: upperQuoteId,
+          singleQuote: true
+        });
+      });
+      expect(latestCiteModalData).toEqual({
+        rawSearch: [quote],
+        singleQuote: true,
+        metadata: expect.objectContaining({
+          collectionId,
+          collectionIdList: [collectionId],
+          quoteId: lowerQuoteId
+        })
+      });
+
+      // 关闭全文模式下单条点击仍应匹配成功，但不回传 collectionId / quoteId 全文阅读入口。
+      await renderWithFullText(false);
+      await act(async () => {
+        aiBubbleState.latestProps?.onOpenCiteModal({
+          quoteId: upperQuoteId,
+          singleQuote: true
+        });
+      });
+      expect(latestCiteModalData).toEqual({
+        rawSearch: [quote],
+        singleQuote: true,
+        metadata: expect.objectContaining({
+          collectionIdList: [collectionId]
+        })
+      });
+      expect(latestCiteModalData?.metadata).not.toHaveProperty('collectionId');
+      expect(latestCiteModalData?.metadata).not.toHaveProperty('quoteId');
+    } finally {
+      await act(async () => root.unmount());
+      dom.window.close();
+    }
+  });
 });

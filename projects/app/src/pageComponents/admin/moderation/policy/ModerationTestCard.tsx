@@ -2,11 +2,15 @@ import React, { useMemo, useState } from 'react';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import { Box, Button, Flex, HStack, Text, Textarea } from '@chakra-ui/react';
 import MyIcon from '@fastgpt/web/components/common/Icon';
+import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
-import { postAdminCheckModeration } from '@/web/core/plugin/admin/moderation/api';
-import type { RawModerationCheckResponseType } from '@fastgpt/global/openapi/core/plugin/admin/moderation/api';
+import {
+  postAdminCheckModeration,
+  type AdminModerationCheckResultType
+} from '@/web/core/plugin/admin/moderation/api';
 import type { AdminModerationPluginItemType } from '@fastgpt/global/core/plugin/moderation/type';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import { formatModerationLabel } from '@fastgpt/global/core/plugin/moderation/constants';
 import {
   extractContentSnippet,
@@ -22,7 +26,7 @@ const ModerationTestCard: React.FC<ModerationTestCardProps> = ({ activePlugin })
   const { toast } = useToast();
   const [content, setContent] = useState('');
   const [testedContent, setTestedContent] = useState('');
-  const [testResult, setTestResult] = useState<RawModerationCheckResponseType | null>(null);
+  const [testResult, setTestResult] = useState<AdminModerationCheckResultType | null>(null);
   const [isDetailCardClosed, setIsDetailCardClosed] = useState(false);
 
   const { runAsync: handleRunTest, loading: runningTest } = useRequest(
@@ -107,7 +111,9 @@ const ModerationTestCard: React.FC<ModerationTestCardProps> = ({ activePlugin })
     };
   }, [testResult, testedContent, t]);
 
-  const renderVerdictTag = (verdict?: string) => {
+  const renderVerdictTag = (verdict?: AdminModerationCheckResultType['verdict']) => {
+    if (!verdict) return null;
+
     const tagConfig = (() => {
       switch (verdict) {
         case 'pass':
@@ -134,12 +140,15 @@ const ModerationTestCard: React.FC<ModerationTestCardProps> = ({ activePlugin })
             color: 'myGray.700',
             label: t('admin:moderation.verdict_error')
           };
+        case UNKNOWN_ENUM_VALUE:
         default:
-          return null;
+          return {
+            bg: 'myGray.100',
+            color: 'myGray.700',
+            label: t('common:UnKnow')
+          };
       }
     })();
-
-    if (!tagConfig) return null;
 
     return (
       <Flex
@@ -161,7 +170,7 @@ const ModerationTestCard: React.FC<ModerationTestCardProps> = ({ activePlugin })
   return (
     <Box>
       <Flex flexDirection={'column'}>
-        <Text fontSize={'md'} fontWeight={'medium'} color={'myGray.900'} mb={2}>
+        <Text fontSize={'sm'} fontWeight={'medium'} color={'myGray.900'} mb={2}>
           {t('admin:moderation.test_input_label')}
         </Text>
 
@@ -223,18 +232,20 @@ const ModerationTestCard: React.FC<ModerationTestCardProps> = ({ activePlugin })
             mt={2}
           >
             {/* 右上角关闭按钮 */}
-            <Box
-              position={'absolute'}
-              top={'6px'}
-              right={'6px'}
-              cursor={'pointer'}
-              color={'myGray.500'}
-              _hover={{ color: 'myGray.800' }}
-              onClick={() => setIsDetailCardClosed(true)}
-              title={t('admin:moderation.close_detail')}
-            >
-              <MyIcon name="common/closeLight" w={'16px'} />
-            </Box>
+            <MyTooltip label={t('admin:moderation.close_detail')}>
+              <Box
+                position={'absolute'}
+                top={'6px'}
+                right={'6px'}
+                cursor={'pointer'}
+                color={'myGray.500'}
+                _hover={{ color: 'myGray.800' }}
+                onClick={() => setIsDetailCardClosed(true)}
+                aria-label={t('admin:moderation.close_detail')}
+              >
+                <MyIcon name="common/closeLight" w={'16px'} />
+              </Box>
+            </MyTooltip>
 
             <Flex flexDirection={'column'} gap={2} pr={6}>
               {/* 命中标签 */}

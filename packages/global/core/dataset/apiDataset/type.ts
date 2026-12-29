@@ -1,17 +1,38 @@
 import z from 'zod';
+import { BoolSchema } from '../../../common/zod';
+import { requiredFallbackEnum, strictEnum } from '../../../common/zod/enum';
 import { ensureHttpProtocol } from '../../../common/string/url';
+import {
+  ManageRoleVal,
+  OwnerRoleVal,
+  ReadRoleVal,
+  WriteRoleVal
+} from '../../../support/permission/constant';
+
+const ApiFileItemTypeWriteSchema = strictEnum(['file', 'folder'] as const, {
+  reason: 'API 文件节点类型写与导入入参决定目录递归与文件创建，非法值须拒绝'
+});
+
+/** API 知识库远端目录/文件列表节点类型读契约：未知节点类型降级为 unknown。 */
+export const ApiFileItemTypeReadSchema = requiredFallbackEnum(['file', 'folder'] as const);
 
 export const APIFileItemSchema = z.object({
   id: z.string(),
   rawId: z.string(),
   parentId: z.string().nullish(),
   name: z.string(),
-  type: z.enum(['file', 'folder']),
+  type: ApiFileItemTypeWriteSchema,
   updateTime: z.coerce.date(),
   createTime: z.coerce.date(),
   hasChild: z.boolean().optional()
 });
 export type APIFileItemType = z.infer<typeof APIFileItemSchema>;
+
+/** 远端 API 知识库浏览列表读契约：未知类型降级为 unknown，由消费侧阻断选中与导入。 */
+export const APIFileItemReadSchema = APIFileItemSchema.extend({
+  type: ApiFileItemTypeReadSchema
+});
+export type APIFileItemReadType = z.infer<typeof APIFileItemReadSchema>;
 
 // Api dataset config
 // baseUrl 在 schema 内统一归一化：缺失协议时补 https://，避免 axios 抛 ERR_INVALID_URL。
@@ -57,14 +78,70 @@ export const DingtalkServerSchema = z
 export type DingtalkServerType = z.infer<typeof DingtalkServerSchema>;
 export type DingtalkServer = DingtalkServerType;
 
-export const ApiDatasetServerSchema = z
+/** 外部权限项允许的 role，与 ACL 行取值对齐；掩码（7/6/…）和其他数字一律非法。 */
+export const ApiDatasetPermissionRoleSchema = z.union([
+  z.literal(ReadRoleVal),
+  z.literal(WriteRoleVal),
+  z.literal(ManageRoleVal),
+  z.literal(OwnerRoleVal)
+]);
+
+/**
+ * 外部文件权限项：主体四选一。`username` 只在 dataset 所属团队内解析成 tmbId，
+ * 不落库、不打日志；其余三类是 FastGPT 自身的稳定 ID。
+ */
+export const ApiDatasetPermissionItemSchema = z
   .object({
-    apiServer: APIFileServerSchema.optional(),
-    feishuServer: FeishuServerSchema.optional(),
-    yuqueServer: YuqueServerSchema.optional(),
-    dingtalkServer: DingtalkServerSchema.optional()
+    username: z.string().optional(),
+    tmbId: z.string().optional(),
+    groupId: z.string().optional(),
+    orgId: z.string().optional(),
+    /** role 位：4=只读 2=读写 1=管理 4294967295=owner；无管理主体时同步流程会补本地 owner 兜底行 */
+    permission: ApiDatasetPermissionRoleSchema
   })
-  .meta({ description: '第三方知识库配置' });
+  .superRefine((value, ctx) => {
+    const subjects = [value.username, value.tmbId, value.groupId, value.orgId].filter(
+      (item) => item !== undefined && item !== ''
+    );
+    if (subjects.length !== 1) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'permissions item must contain exactly one of username/tmbId/groupId/orgId'
+      });
+    }
+  })
+  .meta({ description: '外部文件权限项' });
+export type ApiDatasetPermissionItemType = z.infer<typeof ApiDatasetPermissionItemSchema>;
+
+/**
+ * 局部 patch 的宽松契约：跨字段不变量依赖库中已保存的配置，`dataset/update` 合并后再校验。
+ * 完整配置（创建 / 读取 / apiDataset 写接口）使用下面的 `ApiDatasetServerSchema`。
+ */
+export const ApiDatasetServerPatchSchema = z.object({
+  apiServer: APIFileServerSchema.optional(),
+  feishuServer: FeishuServerSchema.optional(),
+  yuqueServer: YuqueServerSchema.optional(),
+  dingtalkServer: DingtalkServerSchema.optional(),
+
+  // 省略即 false。用 optional 而不是 default：schema 同时用于详情响应解析，
+  // default 会把字段补进来，破坏「存量记录原样返回」和既有精确断言。
+  permissionSync: BoolSchema.optional().meta({
+    description:
+      '外部文件权限同步。仅 custom apiServer 支持；开启即由外部列表全量接管 collection ACL',
+    example: true
+  })
+});
+
+export const ApiDatasetServerSchema = ApiDatasetServerPatchSchema.superRefine((value, ctx) => {
+  // 其他 provider 的文件权限协议未实现，开启同步会让快照永远无法写入
+  if (value.permissionSync === true && !value.apiServer) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['permissionSync'],
+      message: 'permissionSync is only supported with apiServer'
+    });
+  }
+}).meta({ description: '第三方知识库配置' });
 export type ApiDatasetServerType = z.infer<typeof ApiDatasetServerSchema>;
 
 // Api dataset api
@@ -81,7 +158,10 @@ export const APIFileReadResponseSchema = z.object({
 export type APIFileReadResponseType = z.infer<typeof APIFileReadResponseSchema>;
 export type APIFileReadResponse = APIFileReadResponseType;
 
-export type ApiDatasetDetailResponse = APIFileItemType;
+/** 文件详情：`permissions` 仅在自定义 API 返回时存在，缺失即表示外部未提供权限 */
+export type ApiDatasetDetailResponse = APIFileItemType & {
+  permissions?: ApiDatasetPermissionItemType[];
+};
 
 export type ApiDatasetErrorCode =
   | 'NOT_FOUND'

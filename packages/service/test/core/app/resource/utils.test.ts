@@ -1,12 +1,19 @@
+import { Types } from '@fastgpt/service/common/mongo';
 import { describe, expect, it } from 'vitest';
 import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
-import { formatModels } from '@fastgpt/global/common/workflow/model';
+import { formatModels } from '@fastgpt/global/common/workflow/model/format';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import {
   FlowNodeInputTypeEnum,
   FlowNodeTypeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
 import type { StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node';
+import { AIModelDataSchema } from '@fastgpt/global/core/ai/model/schema';
+import { createModelHandle } from '@fastgpt/service/core/ai/model/catalog/handle';
+import {
+  inspectAppResourcesWithToolModels,
+  resolveAppResourcesByPermission
+} from '@fastgpt/service/core/app/resource/service';
 import {
   extractAppResources,
   mergeAppResources,
@@ -23,16 +30,19 @@ const createInput = (
     renderTypeList?: FlowNodeInputTypeEnum[];
     selectedType?: FlowNodeInputTypeEnum;
   } = {}
-) => ({
-  key,
-  label: key,
-  value,
-  ...(options.defaultValue !== undefined ? { defaultValue: options.defaultValue } : {}),
-  renderTypeList:
-    options.renderTypeList ??
-    (reference ? [FlowNodeInputTypeEnum.reference] : [FlowNodeInputTypeEnum.input]),
-  ...(options.selectedType ? { selectedType: options.selectedType } : {})
-});
+): StoreNodeItemType['inputs'][number] => {
+  const partial: Partial<StoreNodeItemType['inputs'][number]> = {
+    key,
+    label: key,
+    value,
+    ...(options.defaultValue !== undefined ? { defaultValue: options.defaultValue } : {}),
+    renderTypeList:
+      options.renderTypeList ??
+      (reference ? [FlowNodeInputTypeEnum.reference] : [FlowNodeInputTypeEnum.input]),
+    ...(options.selectedType ? { selectedType: options.selectedType } : {})
+  };
+  return partial as StoreNodeItemType['inputs'][number];
+};
 
 const createNode = ({
   flowNodeType = FlowNodeTypeEnum.workflowStart,
@@ -41,16 +51,18 @@ const createNode = ({
 }: {
   flowNodeType?: FlowNodeTypeEnum;
   pluginId?: string;
-  inputs?: ReturnType<typeof createInput>[];
-}) =>
-  ({
+  inputs?: StoreNodeItemType['inputs'];
+}): StoreNodeItemType => {
+  const partial: Partial<StoreNodeItemType> = {
     nodeId: `${flowNodeType}-node`,
     name: 'node',
     flowNodeType,
     pluginId,
     inputs,
     outputs: []
-  }) as unknown as StoreNodeItemType;
+  };
+  return partial as StoreNodeItemType;
+};
 
 describe('extractAppResources', () => {
   it.each([NodeInputKeyEnum.aiModel, NodeInputKeyEnum.aiModelId])(
@@ -306,7 +318,7 @@ describe('extractAppResources', () => {
     ]);
   });
 
-  it('maps legacy model fields via system catalog when canonical modelId is absent and ignores unknown legacy names', () => {
+  it('ignores legacy model-name-only fields when canonical modelId is absent', () => {
     const resources = extractAppResources({
       nodes: [
         createNode({
@@ -329,9 +341,7 @@ describe('extractAppResources', () => {
       } as any
     });
 
-    expect(resources.filter((resource) => resource.type === 'model')).toEqual([
-      { type: 'model', id: '68ad85a7463006c963799a68' }
-    ]);
+    expect(resources.filter((resource) => resource.type === 'model')).toEqual([]);
   });
 
   it('records selected workflow apps as tool resources', () => {
@@ -376,6 +386,35 @@ describe('extractAppResources', () => {
 
     expect(resources).toEqual([{ type: 'dataset', id: 'dataset-1' }]);
   });
+
+  it('extracts explicit workflow selectDataset bindings without falling back to schema defaultValue', () => {
+    const resources = extractAppResources({
+      nodes: [
+        createNode({
+          flowNodeType: FlowNodeTypeEnum.tool,
+          inputs: [
+            createInput('explicitDatasets', [{ datasetId: 'dataset-explicit' }], false, {
+              renderTypeList: [
+                FlowNodeInputTypeEnum.selectDataset,
+                FlowNodeInputTypeEnum.reference
+              ],
+              selectedType: FlowNodeInputTypeEnum.selectDataset
+            }),
+            createInput('defaultOnlyDatasets', undefined, false, {
+              renderTypeList: [
+                FlowNodeInputTypeEnum.selectDataset,
+                FlowNodeInputTypeEnum.reference
+              ],
+              selectedType: FlowNodeInputTypeEnum.selectDataset,
+              defaultValue: ['dataset-static-default']
+            })
+          ]
+        })
+      ]
+    });
+
+    expect(resources).toEqual([{ type: 'dataset', id: 'dataset-explicit' }]);
+  });
 });
 
 describe('mergeAppResources', () => {
@@ -393,6 +432,41 @@ describe('mergeAppResources', () => {
       { type: 'model', id: 'same-model' },
       { type: 'tool', id: 'empty-names' },
       { type: 'tool', id: 'toolset' }
+    ]);
+
+    const toolHexId = '6b277e6c0c4d0f7bff04abcd';
+    expect(
+      mergeAppResources([
+        { type: 'tool', id: toolHexId, data: { toolNames: ['a'] } },
+        { type: 'tool', id: toolHexId.toUpperCase(), data: { toolNames: ['b'] } }
+      ])
+    ).toEqual([{ type: 'tool', id: toolHexId, data: { toolNames: ['a', 'b'] } }]);
+    expect(
+      mergeAppResources([
+        { type: 'tool', id: toolHexId, data: { toolNames: ['a'] } },
+        { type: 'tool', id: toolHexId.toUpperCase() }
+      ])
+    ).toEqual([{ type: 'tool', id: toolHexId }]);
+
+    // 单条 uppercase tool 与不同顺序的 24-hex 非 tool 资源都应稳定输出规范小写 ID
+    const datasetHexId = '6b277e6c0c4d0f7bff04def0';
+    expect(
+      mergeAppResources([{ type: 'tool', id: toolHexId.toUpperCase(), data: { toolNames: ['a'] } }])
+    ).toEqual([{ type: 'tool', id: toolHexId, data: { toolNames: ['a'] } }]);
+    expect(
+      mergeAppResources([
+        { type: 'dataset', id: datasetHexId.toUpperCase() },
+        { type: 'dataset', id: datasetHexId }
+      ])
+    ).toEqual([{ type: 'dataset', id: datasetHexId }]);
+    expect(
+      mergeAppResources([
+        { type: 'dataset', id: datasetHexId },
+        { type: 'dataset', id: datasetHexId.toUpperCase() }
+      ])
+    ).toEqual([{ type: 'dataset', id: datasetHexId }]);
+    expect(mergeAppResources([{ type: 'model', id: 'GPT-4o' }])).toEqual([
+      { type: 'model', id: 'GPT-4o' }
     ]);
   });
 });
@@ -444,6 +518,81 @@ describe('resolveStoredAppResources', () => {
       })
     ).toEqual([{ type: 'model', id: 'model-1' }]);
   });
+
+  it('normalizes uppercase 24-hex IDs in stored snapshots across all resource types', () => {
+    const datasetHexId = '6b277e6c0c4d0f7bff04aa01';
+    const toolHexId = '6b277e6c0c4d0f7bff04aa02';
+    const modelHexId = '6b277e6c0c4d0f7bff04aa03';
+    expect(
+      resolveStoredAppResources({
+        resources: [
+          { type: 'dataset', id: datasetHexId.toUpperCase() },
+          { type: 'tool', id: toolHexId.toUpperCase(), data: { toolNames: ['search'] } },
+          { type: 'model', id: modelHexId.toUpperCase() }
+        ]
+      })
+    ).toEqual([
+      { type: 'dataset', id: datasetHexId },
+      { type: 'model', id: modelHexId },
+      { type: 'tool', id: toolHexId, data: { toolNames: ['search'] } }
+    ]);
+  });
+
+  it('extracts BSON ObjectId model references and ignores whitespace-only model IDs', () => {
+    const canonicalId = new Types.ObjectId('65f000000000000000000111');
+    const selectorId = new Types.ObjectId('65f000000000000000000333');
+    expect(
+      extractAppResources({
+        nodes: [
+          {
+            nodeId: 'chat-whitespace',
+            name: 'Chat',
+            flowNodeType: FlowNodeTypeEnum.chatNode,
+            outputs: [],
+            inputs: [
+              {
+                key: NodeInputKeyEnum.aiModelId,
+                label: 'Model',
+                renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+                value: '   '
+              }
+            ]
+          },
+          {
+            nodeId: 'chat-bson-id',
+            name: 'Chat BSON',
+            flowNodeType: FlowNodeTypeEnum.chatNode,
+            outputs: [],
+            inputs: [
+              {
+                key: NodeInputKeyEnum.aiModelId,
+                label: 'Model',
+                renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+                value: canonicalId
+              }
+            ]
+          },
+          {
+            nodeId: 'custom-bson-selector',
+            name: 'Custom BSON',
+            flowNodeType: FlowNodeTypeEnum.pluginInput,
+            outputs: [],
+            inputs: [
+              {
+                key: 'customModel',
+                label: 'Custom',
+                renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+                value: selectorId
+              }
+            ]
+          }
+        ]
+      })
+    ).toEqual([
+      { type: 'model', id: canonicalId.toHexString() },
+      { type: 'model', id: selectorId.toHexString() }
+    ]);
+  });
 });
 
 describe('splitExtractedAppResources', () => {
@@ -470,5 +619,75 @@ describe('splitExtractedAppResources', () => {
       { type: 'skill', id: 'new-skill' },
       { type: 'model', id: 'gpt' }
     ]);
+  });
+
+  it('preserves verified baseline model bindings during degraded debug draft save when baseline model IDs are uppercase', async () => {
+    const teamId = new Types.ObjectId().toString();
+    const tmbId = new Types.ObjectId().toString();
+    const modelId = '507f1f77bcf86cd799439022';
+    const handle = createModelHandle({
+      models: [
+        AIModelDataSchema.parse({
+          scope: 'system',
+          modelId,
+          model: 'system-summary-llm',
+          name: 'System Summary LLM',
+          provider: 'OpenAI',
+          type: ModelTypeEnum.llm,
+          isActive: true,
+          config: { maxContext: 4096, maxResponse: 1024, quoteMaxToken: 1024 }
+        })
+      ],
+      configuredDefaultModelIds: {},
+      revision: 1,
+      version: 'degraded-model-baseline-case'
+    });
+
+    const debugModelNodes = [
+      createNode({
+        flowNodeType: FlowNodeTypeEnum.agent,
+        inputs: [
+          createInput(
+            NodeInputKeyEnum.selectedTools,
+            [
+              {
+                id: 'systemTool-kbSearch',
+                name: 'KB Search',
+                source: 'debug:tmbId:tmb-owner',
+                config: {
+                  summaryModel: modelId
+                }
+              }
+            ],
+            false,
+            { renderTypeList: [FlowNodeInputTypeEnum.selectTool] }
+          )
+        ]
+      })
+    ];
+
+    const foreignExtraction = await inspectAppResourcesWithToolModels({
+      nodes: debugModelNodes,
+      teamId,
+      tmbId: 'tmb-attacker',
+      modelHandle: handle
+    });
+    expect(foreignExtraction.unresolvedToolCandidates).toHaveLength(1);
+
+    const preserved = await resolveAppResourcesByPermission({
+      appId: 'app-degraded-model-baseline',
+      extracted: foreignExtraction.resources,
+      unresolvedToolCandidates: foreignExtraction.unresolvedToolCandidates,
+      tmbId,
+      teamId,
+      modelHandle: handle,
+      blockOnUnauthorized: false,
+      draftVersion: {
+        appId: 'app-degraded-model-baseline',
+        nodes: debugModelNodes,
+        resources: [{ type: 'model', id: modelId.toUpperCase() }]
+      }
+    });
+    expect(preserved).toEqual([{ type: 'model', id: modelId }]);
   });
 });

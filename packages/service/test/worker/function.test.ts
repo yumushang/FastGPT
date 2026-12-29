@@ -1,6 +1,10 @@
 import { createDefaultInstanceConfig } from '@test/utils/instanceConfigSnapshot';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { WorkerNameEnum } from '@fastgpt/service/worker/utils';
+import { assert, describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  type getWorkerController,
+  getWorkerResourceLimits,
+  WorkerNameEnum
+} from '@fastgpt/service/worker/utils';
 import { countPromptTokensInWorker } from '@fastgpt/service/worker/countGptMessagesTokens/count';
 import { availableParallelism } from 'node:os';
 
@@ -11,7 +15,9 @@ const { mockRun, mockGetWorkerController, mockUploadImage2S3Bucket, mockEnv } = 
   const mockRun = vi.fn();
   return {
     mockRun,
-    mockGetWorkerController: vi.fn(() => ({ run: mockRun })),
+    mockGetWorkerController: vi.fn((_options: Parameters<typeof getWorkerController>[0]) => ({
+      run: mockRun
+    })),
     mockUploadImage2S3Bucket: vi.fn(),
     mockEnv: {
       PARSE_FILE_TIMEOUT_SECONDS: 300
@@ -178,6 +184,8 @@ describe('worker/function', () => {
       expect(poolCfg.maxReservedThreads).toBe(availableParallelism());
       expect(poolCfg.taskTimeoutMs).toBe(5 * 60 * 1000);
       expect(poolCfg.maxTasksPerWorker).toBe(100);
+      expect(poolCfg.resourceLimits).toBeUndefined();
+      assert.isDefined(poolCfg.resourcePolicy);
       expect(poolCfg.resourcePolicy.queueTimeoutMs).toBe(30 * 60 * 1000);
       expect(poolCfg.idleWorkerTimeoutMs).toBe(60 * 1000);
       expect(poolCfg.minIdleWorkers).toBe(1);
@@ -190,8 +198,9 @@ describe('worker/function', () => {
       expect(runArg.bufferSize).toBe(original.length);
       expect(runArg.buffer).toBe(sourceArrayBuffer);
       expect(runArg.sharedBuffer).toBeUndefined();
-      expect(poolCfg.resourcePolicy.getTaskResourceBytes(runArg)).toBe(32 * 1024 * 1024 + 17);
+      expect(poolCfg.resourcePolicy.getTaskResourceBytes(runArg)).toBe(32 * 1024 * 1024 + 55);
       const resourceSnapshot = poolCfg.resourcePolicy.getResourceSnapshot();
+      assert.isDefined(resourceSnapshot.memoryDetails);
       expect(resourceSnapshot.availableResourceBytes).toBe(
         resourceSnapshot.memoryDetails.currentlySchedulableMemoryBytes
       );
@@ -426,12 +435,14 @@ describe('worker/function', () => {
   describe('readRawContentFromSource', () => {
     it('可信 S3 按 HEAD size 一次性预留物化与解析峰值的较大值', async () => {
       mockRun.mockResolvedValueOnce({ rawText: 'ok' });
+      const requestSignal = new AbortController().signal;
       const materialize = vi.fn(async () => ({
         buffer: Buffer.from('0123456789'),
         metadata: { filename: 'a.txt', extension: 'txt', encoding: 'utf-8' }
       }));
 
       await readRawContentFromSource({
+        signal: requestSignal,
         source: {
           kind: 's3',
           sizeBytes: 10,
@@ -445,11 +456,12 @@ describe('worker/function', () => {
         extension: 'txt',
         bufferSize: 10,
         sourceKind: 's3',
-        initialResourceBytes: 32 * 1024 * 1024 + 20
+        initialResourceBytes: 32 * 1024 * 1024 + 50
       });
       expect(runArg.buffer).toBeUndefined();
       expect(runArg.sharedBuffer).toBeUndefined();
       expect(transferList).toBeUndefined();
+      expect(handlers.signal).toBeUndefined();
       expect(materialize).not.toHaveBeenCalled();
 
       const updateResourceBytes = vi.fn();
@@ -461,6 +473,104 @@ describe('worker/function', () => {
         metadata: { extension: 'txt', encoding: 'utf-8' }
       });
       expect(Buffer.from(loaded.buffer).toString()).toBe('0123456789');
+    });
+
+    it('无声明格式时按未知与 TXT 较高值预留，预算、硬限制和回收与 .txt 一致', async () => {
+      const fileSizeBytes = 100 * 1024 * 1024;
+      const constrainedMemoryBytes = 760 * 1024 * 1024;
+      const constrainedMemorySpy = vi
+        .spyOn(process, 'constrainedMemory')
+        .mockReturnValue(constrainedMemoryBytes);
+      const availableMemorySpy = vi
+        .spyOn(process, 'availableMemory')
+        .mockReturnValue(constrainedMemoryBytes);
+
+      try {
+        const inspect = async (metadata: { filename: string; contentType?: string }) => {
+          mockRun.mockResolvedValueOnce({ rawText: 'ok' });
+          await readRawContentFromSource({
+            source: {
+              kind: 's3',
+              sizeBytes: fileSizeBytes,
+              metadata,
+              materialize: vi.fn()
+            }
+          });
+
+          const runArg = mockRun.mock.calls[mockRun.mock.calls.length - 1][0];
+          const poolCfg =
+            mockGetWorkerController.mock.calls[mockGetWorkerController.mock.calls.length - 1][0];
+          assert.isDefined(poolCfg.resourcePolicy);
+          assert.isDefined(poolCfg.shouldRecycleWorkerAfterTask);
+          const resourceBytes = poolCfg.resourcePolicy.getTaskResourceBytes(runArg);
+          const snapshot = poolCfg.resourcePolicy.getResourceSnapshot();
+          return {
+            initialResourceBytes: runArg.initialResourceBytes,
+            resourceBytes,
+            exceedsHardLimit: resourceBytes > snapshot.maximumTaskResourceBytes,
+            recyclesWorker: poolCfg.shouldRecycleWorkerAfterTask({
+              taskType: 'txt',
+              resourceBytes
+            })
+          };
+        };
+
+        const expectedResourceBytes = 32 * 1024 * 1024 + fileSizeBytes * 5;
+        const declared = await inspect({ filename: 'notes.txt', contentType: 'text/plain' });
+        const octetStream = await inspect({
+          filename: 'notes',
+          contentType: 'application/octet-stream'
+        });
+        const noExtension = await inspect({ filename: 'notes' });
+
+        expect(declared).toEqual({
+          initialResourceBytes: expectedResourceBytes,
+          resourceBytes: expectedResourceBytes,
+          exceedsHardLimit: true,
+          recyclesWorker: true
+        });
+        expect(octetStream).toEqual(declared);
+        expect(noExtension).toEqual(declared);
+      } finally {
+        constrainedMemorySpy.mockRestore();
+        availableMemorySpy.mockRestore();
+      }
+    });
+
+    it('passes backup XLSX cancellation to the worker queue', async () => {
+      mockRun.mockResolvedValueOnce({ rawText: '' });
+      const signal = new AbortController().signal;
+      const materialize = vi.fn();
+      await readRawContentFromSource({
+        signal,
+        sparseXlsxRows: true,
+        source: {
+          kind: 'localFile',
+          sizeBytes: 10,
+          metadata: { extension: 'xlsx' },
+          materialize
+        }
+      });
+      expect(mockRun.mock.calls[0][2].signal).toBe(signal);
+      expect(materialize).not.toHaveBeenCalled();
+    });
+
+    it('forwards getFormatText: false into the readFile worker payload', async () => {
+      mockRun.mockResolvedValueOnce({ rawText: 'q,a\n1,2' });
+      await readRawContentFromSource({
+        getFormatText: false,
+        source: {
+          kind: 's3',
+          sizeBytes: 8,
+          metadata: { filename: 'large.csv', extension: 'csv' },
+          materialize: vi.fn()
+        }
+      });
+
+      expect(mockRun.mock.calls[0][0]).toMatchObject({
+        extension: 'csv',
+        getFormatText: false
+      });
     });
 
     it('未知 External 只按最大 base 启动，下载和最终格式只单调更新软预留', async () => {
@@ -519,6 +629,72 @@ describe('worker/function', () => {
         handlers.loadFile({ updateResourceBytes: vi.fn() }, new AbortController().signal)
       ).rejects.toBe(sourceError);
     });
+
+    it('将调用方停止信号透传给 source.materialize 并在已中止时直接拒绝', async () => {
+      const preAborted = new AbortController();
+      preAborted.abort(new Error('stopped before start'));
+      await expect(
+        readRawContentFromSource({
+          source: {
+            kind: 'externalHttp',
+            maxSizeBytes: 100,
+            metadata: { filename: 'a.txt' },
+            materialize: vi.fn()
+          },
+          signal: preAborted.signal
+        })
+      ).rejects.toThrow('stopped before start');
+      expect(mockRun).not.toHaveBeenCalled();
+
+      mockRun.mockResolvedValueOnce({ rawText: 'ok' });
+      const callerController = new AbortController();
+      let capturedSignal: AbortSignal | undefined;
+      await readRawContentFromSource({
+        source: {
+          kind: 'externalHttp',
+          maxSizeBytes: 100,
+          metadata: { filename: 'a.txt' },
+          materialize: vi.fn(async ({ signal }) => {
+            capturedSignal = signal;
+            return {
+              buffer: Buffer.from('ok'),
+              metadata: { filename: 'a.txt', extension: 'txt', encoding: 'utf-8' }
+            };
+          })
+        },
+        signal: callerController.signal
+      });
+
+      const handlers = mockRun.mock.calls[0][2];
+      await handlers.loadFile({ updateResourceBytes: vi.fn() }, new AbortController().signal);
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal?.aborted).toBe(false);
+      callerController.abort();
+      expect(capturedSignal?.aborted).toBe(true);
+    });
+
+    it('在 worker 解析阶段收到停止信号时立即拒绝并脱钩，不阻塞调用方', async () => {
+      const pendingWorker = Promise.withResolvers<{ rawText: string }>();
+      mockRun.mockReturnValueOnce(pendingWorker.promise);
+      const callerController = new AbortController();
+
+      const promise = readRawContentFromSource({
+        source: {
+          kind: 's3',
+          sizeBytes: 10,
+          metadata: { filename: 'slow.pdf', extension: 'pdf' },
+          materialize: vi.fn()
+        },
+        signal: callerController.signal
+      });
+
+      callerController.abort(new Error('stopped during worker parse'));
+      await expect(promise).rejects.toThrow('stopped during worker parse');
+
+      // 迟到的 worker 失败不会导致未处理拒绝。
+      pendingWorker.reject(new Error('late worker failure'));
+      await Promise.resolve();
+    });
   });
 
   describe('htmlToMarkdown', () => {
@@ -536,7 +712,12 @@ describe('worker/function', () => {
 
       const poolCfg = mockGetWorkerController.mock.calls[0][0];
       expect(poolCfg.name).toBe(WorkerNameEnum.htmlStr2Md);
-      expect(poolCfg.maxReservedThreads).toBe(Math.min(availableParallelism(), 5));
+      expect(poolCfg.maxReservedThreads).toBe(Math.min(availableParallelism(), 8));
+      assert(typeof poolCfg.resourceLimits === 'function');
+      assert.isDefined(poolCfg.resourcePolicy);
+      expect(poolCfg.resourceLimits()).toEqual(
+        getWorkerResourceLimits({ maxOldGenerationSizeMbCap: 1024 })
+      );
       expect(poolCfg.taskTimeoutMs).toBe(5 * 60 * 1000);
       expect(poolCfg.maxTasksPerWorker).toBe(100);
       expect(poolCfg.resourcePolicy.queueTimeoutMs).toBe(30 * 60 * 1000);
@@ -545,7 +726,19 @@ describe('worker/function', () => {
       expect(poolCfg.idleWorkerTimeoutMs).toBe(60 * 1000);
       expect(poolCfg.minIdleWorkers).toBe(1);
 
-      expect(mockRun).toHaveBeenCalledWith({ html: '<h1>Title</h1>' });
+      expect(mockRun).toHaveBeenCalledWith({ html: '<h1>Title</h1>' }, undefined, undefined);
+    });
+
+    it('仅向当前 HTML 任务传递调用方的取消信号和时限', async () => {
+      mockRun.mockResolvedValueOnce({ rawText: 'page' });
+      const options = {
+        signal: new AbortController().signal,
+        queueTimeoutMs: 30_000,
+        taskTimeoutMs: 200_000
+      };
+      await htmlToMarkdown('page', options);
+      expect(mockRun).toHaveBeenCalledWith({ html: 'page' }, undefined, options);
+      expect(mockGetWorkerController.mock.calls[0][0].taskTimeoutMs).toBe(300_000);
     });
 
     it('随 HTML 解析阈值更新 worker 环境版本，保留零值', async () => {
@@ -576,7 +769,7 @@ describe('worker/function', () => {
       const result = await htmlToMarkdown(null);
 
       expect(result).toBe('');
-      expect(mockRun).toHaveBeenCalledWith({ html: '' });
+      expect(mockRun).toHaveBeenCalledWith({ html: '' }, undefined, undefined);
     });
   });
 });

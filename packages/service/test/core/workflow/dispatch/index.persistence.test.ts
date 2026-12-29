@@ -1,52 +1,103 @@
+import {
+  createTestWorkflowDispatch,
+  runWithTestWorkflowContext,
+  createTestWorkflowFileContext
+} from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
 import type { RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import {
   FlowNodeInputTypeEnum,
   FlowNodeOutputTypeEnum,
-  FlowNodeTypeEnum
+  FlowNodeTypeEnum,
+  LoopRunModeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
 import {
   NodeInputKeyEnum,
   NodeOutputKeyEnum,
   WorkflowIOValueTypeEnum
 } from '@fastgpt/global/core/workflow/constants';
-import { LoopRunModeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import {
   DispatchNodeResponseKeyEnum,
   SseResponseEventEnum
 } from '@fastgpt/global/core/workflow/runtime/constants';
-import { runWorkflow } from '@fastgpt/service/core/workflow/dispatch';
+import { runWorkflow as runWorkflowWithoutContext } from '@fastgpt/service/core/workflow/dispatch';
+
+const runWorkflow = createTestWorkflowDispatch(runWorkflowWithoutContext, { newWorkflow: true });
 import { callbackMap } from '@fastgpt/service/core/workflow/dispatch/constants';
-import { WorkflowVariableState } from '@fastgpt/service/core/workflow/dispatch/utils/variables';
+import { WorkflowVariableState } from '@fastgpt/service/core/workflow/dispatch/context/variables';
 import {
   composeNodeResponseDetail,
   createWorkflowNodeResponseWriter,
   getChatItemResponseData
 } from '@fastgpt/service/core/chat/nodeResponseStorage';
-import { MongoChatItemResponse } from '@fastgpt/service/core/chat/chatItemResponseSchema';
+import {
+  findChatItemResponseDocs,
+  findOneChatItemResponseDoc
+} from '@test/utils/chatItemResponseFixture';
 import { getHandleId } from '@fastgpt/global/common/workflow/reference';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import type { ChatHistoryItemResType } from '@fastgpt/global/core/chat/type';
 import type { WorkflowResponseType } from '@fastgpt/global/core/workflow/runtime/sse';
-import { WorkflowNodeResponseSink } from '@fastgpt/service/core/workflow/dispatch/nodeResponseSink';
+import { createWorkflowEntryNodeResponseSink } from '@fastgpt/service/core/workflow/dispatch/context/nodeResponse';
+import { getWorkflowContext } from '@fastgpt/service/core/workflow/dispatch/context';
 
 const createTestNodeResponseSink = ({
   writer,
-  apiVersion = 'v2',
-  workflowStreamResponse
+  apiVersion = 'v2'
 }: {
   writer: Awaited<ReturnType<typeof createWorkflowNodeResponseWriter>>;
   apiVersion?: 'v1' | 'v2';
-  workflowStreamResponse?: WorkflowResponseType;
 }) =>
-  new WorkflowNodeResponseSink({
+  createWorkflowEntryNodeResponseSink({
     writer,
     apiVersion,
     responseAllData: true,
-    responseDetail: true,
-    workflowStreamResponse
+    responseDetail: true
   });
+
+/** 真实变量 Context 共用空配置；各场景仍显式提供自身的运行身份。 */
+const createTestVariableContext = ({
+  runningAppInfo,
+  chatId,
+  responseChatItemId
+}: Pick<
+  Parameters<typeof WorkflowVariableState.create>[0],
+  'runningAppInfo' | 'chatId' | 'responseChatItemId'
+>) =>
+  WorkflowVariableState.create({
+    timezone: 'Asia/Shanghai',
+    runningAppInfo,
+    uid: 'test-user',
+    chatId,
+    responseChatItemId,
+    histories: [],
+    variablesConfig: [],
+    inputVariables: {},
+    externalVariables: {}
+  });
+
+/** 仅收集结构完整的节点详情；原始字符串事件不属于节点详情。 */
+const collectNodeResponses =
+  (responses: ChatHistoryItemResType[]): WorkflowResponseType =>
+  (event) => {
+    if (event.event !== SseResponseEventEnum.flowNodeResponse || typeof event.data === 'string') {
+      return;
+    }
+    const isNodeResponse = (value: unknown): value is ChatHistoryItemResType =>
+      typeof value === 'object' &&
+      value !== null &&
+      'id' in value &&
+      typeof value.id === 'string' &&
+      'nodeId' in value &&
+      typeof value.nodeId === 'string' &&
+      'moduleName' in value &&
+      typeof value.moduleName === 'string' &&
+      'moduleType' in value &&
+      typeof value.moduleType === 'string';
+    if (!isNodeResponse(event.data)) throw new Error('Invalid node response event');
+    responses.push(event.data);
+  };
 
 const makeInput = ({
   key,
@@ -215,36 +266,35 @@ describe('runWorkflow node response persistence', () => {
     options: { publishChildResponse?: boolean; includeInlineChild?: boolean } = {}
   ) => {
     const originalTextEditorDispatch = callbackMap[FlowNodeTypeEnum.textEditor];
-    callbackMap[FlowNodeTypeEnum.textEditor] = vi.fn(
-      async ({ nodeResponseSink, nodeResponseParentId }) => {
-        const childResponse = {
-          id: 'module-child-response',
-          nodeId: 'module-child-node',
-          moduleName: 'Module Child',
-          moduleType: FlowNodeTypeEnum.agent,
-          runningTime: 1,
-          totalPoints: 2
-        } as ChatHistoryItemResType;
+    callbackMap[FlowNodeTypeEnum.textEditor] = vi.fn(async ({ nodeResponseParentId }) => {
+      const { nodeResponseSink } = getWorkflowContext();
+      const childResponse = {
+        id: 'module-child-response',
+        nodeId: 'module-child-node',
+        moduleName: 'Module Child',
+        moduleType: FlowNodeTypeEnum.agent,
+        runningTime: 1,
+        totalPoints: 2
+      } as ChatHistoryItemResType;
 
-        if (options.publishChildResponse) {
-          await nodeResponseSink?.publish([
-            { response: childResponse, parentId: nodeResponseParentId }
-          ]);
-        }
-
-        return {
-          data: {
-            [NodeOutputKeyEnum.text]: 'parent output'
-          },
-          [DispatchNodeResponseKeyEnum.nodeResponse]: {
-            ...parentNodeResponse,
-            ...(options.includeInlineChild || !options.publishChildResponse
-              ? { childrenResponses: [childResponse] }
-              : {})
-          }
-        };
+      if (options.publishChildResponse) {
+        await nodeResponseSink?.publish([
+          { response: childResponse, parentId: nodeResponseParentId }
+        ]);
       }
-    );
+
+      return {
+        data: {
+          [NodeOutputKeyEnum.text]: 'parent output'
+        },
+        [DispatchNodeResponseKeyEnum.nodeResponse]: {
+          ...parentNodeResponse,
+          ...(options.includeInlineChild || !options.publishChildResponse
+            ? { childrenResponses: [childResponse] }
+            : {})
+        }
+      };
+    });
 
     return () => {
       callbackMap[FlowNodeTypeEnum.textEditor] = originalTextEditorDispatch;
@@ -267,6 +317,14 @@ describe('runWorkflow node response persistence', () => {
     workflowStreamResponse?: WorkflowResponseType;
   }) => {
     const appId = '67e0d5535c02d1d5cdede721';
+    const runningAppInfo = {
+      id: appId,
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: appId,
+      name: 'Workflow Module Child App',
+      teamId: '654a4107c32f3bf5f998452f',
+      tmbId: '65ab7007462ada7dbb899948'
+    };
     const runtimeNodes: RuntimeNodeItemType[] = [
       makeNode('parent_text_editor', FlowNodeTypeEnum.textEditor, {
         isEntry: true,
@@ -294,12 +352,7 @@ describe('runWorkflow node response persistence', () => {
       mode: 'chat',
       chatId,
       responseChatItemId,
-      runningAppInfo: {
-        id: appId,
-        name: 'Workflow Module Child App',
-        teamId: '654a4107c32f3bf5f998452f',
-        tmbId: '65ab7007462ada7dbb899948'
-      },
+      runningAppInfo,
       runningUserInfo: {
         teamId: '654a4107c32f3bf5f998452f',
         tmbId: '65ab7007462ada7dbb899948',
@@ -316,21 +369,10 @@ describe('runWorkflow node response persistence', () => {
       chatConfig: {},
       runtimeNodes,
       runtimeEdges: [],
-      variableState: await WorkflowVariableState.create({
-        timezone: 'Asia/Shanghai',
-        runningAppInfo: {
-          id: appId,
-          name: 'Workflow Module Child App',
-          teamId: '654a4107c32f3bf5f998452f',
-          tmbId: '65ab7007462ada7dbb899948'
-        },
-        uid: 'test-user',
+      variableContext: await createTestVariableContext({
+        runningAppInfo,
         chatId,
-        responseChatItemId,
-        histories: [],
-        variablesConfig: [],
-        inputVariables: {},
-        externalVariables: {}
+        responseChatItemId
       }),
       externalProvider: {},
       workflowDispatchDeep: 0,
@@ -340,11 +382,9 @@ describe('runWorkflow node response persistence', () => {
       responseDetail: true,
       nodeResponseSink: createTestNodeResponseSink({
         writer: nodeResponseWriter,
-        apiVersion,
-        workflowStreamResponse
+        apiVersion
       }),
-      workflowStreamResponse,
-      checkIsStopping: () => false
+      workflowStreamResponse
     } as any);
 
     await nodeResponseWriter.close();
@@ -377,7 +417,7 @@ describe('runWorkflow node response persistence', () => {
         nodeId: 'parent_text_editor',
         childResponseCount: 1
       });
-      expect(detail[0].childTotalPoints).toBeUndefined();
+      expect(Reflect.get(detail[0], 'childTotalPoints')).toBeUndefined();
       expect(detail[0].childrenResponses).toEqual([
         expect.objectContaining({
           id: 'module-child-response',
@@ -402,14 +442,7 @@ describe('runWorkflow node response persistence', () => {
         chatId: 'workflow-module-child-stream-chat',
         responseChatItemId: 'workflow-module-child-stream-ai-item',
         retainInMemory: true,
-        workflowStreamResponse: (event) => {
-          if (
-            event.event === SseResponseEventEnum.flowNodeResponse &&
-            typeof event.data !== 'string'
-          ) {
-            streamedNodeResponses.push(event.data);
-          }
-        }
+        workflowStreamResponse: collectNodeResponses(streamedNodeResponses)
       });
 
       expect(streamedNodeResponses).toEqual([
@@ -443,14 +476,7 @@ describe('runWorkflow node response persistence', () => {
         chatId: 'workflow-module-child-duplicate-chat',
         responseChatItemId: 'workflow-module-child-duplicate-ai-item',
         retainInMemory: true,
-        workflowStreamResponse: (event) => {
-          if (
-            event.event === SseResponseEventEnum.flowNodeResponse &&
-            typeof event.data !== 'string'
-          ) {
-            streamedNodeResponses.push(event.data);
-          }
-        }
+        workflowStreamResponse: collectNodeResponses(streamedNodeResponses)
       });
 
       const flatResponses = nodeResponseWriter.getFlatNodeResponses();
@@ -497,14 +523,7 @@ describe('runWorkflow node response persistence', () => {
         apiVersion: 'v2',
         chatId: 'workflow-module-child-inline-chat',
         responseChatItemId: 'workflow-module-child-inline-ai-item',
-        workflowStreamResponse: (event) => {
-          if (
-            event.event === SseResponseEventEnum.flowNodeResponse &&
-            typeof event.data !== 'string'
-          ) {
-            streamedNodeResponses.push(event.data);
-          }
-        }
+        workflowStreamResponse: collectNodeResponses(streamedNodeResponses)
       });
 
       expect(streamedNodeResponses).toEqual([
@@ -558,14 +577,7 @@ describe('runWorkflow node response persistence', () => {
         apiVersion: 'v2',
         chatId: 'workflow-module-child-error-chat',
         responseChatItemId: 'workflow-module-child-error-ai-item',
-        workflowStreamResponse: (event) => {
-          if (
-            event.event === SseResponseEventEnum.flowNodeResponse &&
-            typeof event.data !== 'string'
-          ) {
-            streamedNodeResponses.push(event.data);
-          }
-        }
+        workflowStreamResponse: collectNodeResponses(streamedNodeResponses)
       });
 
       expect(streamedNodeResponses).toEqual([
@@ -669,6 +681,8 @@ describe('runWorkflow node response persistence', () => {
       ];
       const runningAppInfo = {
         id: appId,
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: appId,
         name: 'Workflow Debug App',
         teamId: '654a4107c32f3bf5f998452f',
         tmbId: '65ab7007462ada7dbb899948'
@@ -705,24 +719,14 @@ describe('runWorkflow node response persistence', () => {
         chatConfig: {},
         runtimeNodes,
         runtimeEdges: [],
-        variableState: await WorkflowVariableState.create({
-          timezone: 'Asia/Shanghai',
-          runningAppInfo,
-          uid: 'test-user',
-          chatId,
-          histories: [],
-          variablesConfig: [],
-          inputVariables: {},
-          externalVariables: {}
-        }),
+        variableContext: await createTestVariableContext({ runningAppInfo, chatId }),
         externalProvider: {},
         workflowDispatchDeep: 0,
         maxRunTimes: 20,
         stream: false,
         responseAllData: true,
         responseDetail: true,
-        nodeResponseSink: createTestNodeResponseSink({ writer: nodeResponseWriter }),
-        checkIsStopping: () => false
+        nodeResponseSink: createTestNodeResponseSink({ writer: nodeResponseWriter })
       } as any);
       await nodeResponseWriter.close();
 
@@ -741,10 +745,10 @@ describe('runWorkflow node response persistence', () => {
         nodeId: 'module-child-node'
       });
 
-      const rows = await MongoChatItemResponse.find({
+      const rows = await findChatItemResponseDocs({
         appId,
         chatId
-      }).lean();
+      });
       expect(rows).toHaveLength(0);
     } finally {
       restoreTextEditorDispatch();
@@ -777,6 +781,8 @@ describe('runWorkflow node response persistence', () => {
       const responseChatItemId = 'workflow-caught-error-ai-item';
       const runningAppInfo = {
         id: appId,
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: appId,
         name: 'Workflow Caught Error App',
         teamId: '654a4107c32f3bf5f998452f',
         tmbId: '65ab7007462ada7dbb899948'
@@ -794,7 +800,7 @@ describe('runWorkflow node response persistence', () => {
       const runtimeEdges: RuntimeEdgeItemType[] = [
         {
           ...makeEdge('error_node', 'fallback_node'),
-          sourceHandle: getHandleId('error_node', 'source_catch', 'right')
+          sourceHandle: getHandleId({ nodeId: 'error_node', type: 'source_catch', key: 'right' })
         }
       ];
       const nodeResponseWriter = await createWorkflowNodeResponseWriter({
@@ -827,16 +833,10 @@ describe('runWorkflow node response persistence', () => {
         chatConfig: {},
         runtimeNodes,
         runtimeEdges,
-        variableState: await WorkflowVariableState.create({
-          timezone: 'Asia/Shanghai',
+        variableContext: await createTestVariableContext({
           runningAppInfo,
-          uid: 'test-user',
           chatId,
-          responseChatItemId,
-          histories: [],
-          variablesConfig: [],
-          inputVariables: {},
-          externalVariables: {}
+          responseChatItemId
         }),
         externalProvider: {},
         workflowDispatchDeep: 0,
@@ -845,8 +845,7 @@ describe('runWorkflow node response persistence', () => {
         isToolCall: true,
         responseAllData: true,
         responseDetail: true,
-        nodeResponseSink: createTestNodeResponseSink({ writer: nodeResponseWriter }),
-        checkIsStopping: () => false
+        nodeResponseSink: createTestNodeResponseSink({ writer: nodeResponseWriter })
       } as any);
       await nodeResponseWriter.close();
 
@@ -885,6 +884,8 @@ describe('runWorkflow node response persistence', () => {
     const responseChatItemId = 'workflow-interactive-node-response-ai-item';
     const runningAppInfo = {
       id: appId,
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: appId,
       name: 'Workflow Interactive App',
       teamId: '654a4107c32f3bf5f998452f',
       tmbId: '65ab7007462ada7dbb899948'
@@ -941,16 +942,10 @@ describe('runWorkflow node response persistence', () => {
       chatConfig: {},
       runtimeNodes,
       runtimeEdges: [],
-      variableState: await WorkflowVariableState.create({
-        timezone: 'Asia/Shanghai',
+      variableContext: await createTestVariableContext({
         runningAppInfo,
-        uid: 'test-user',
         chatId,
-        responseChatItemId,
-        histories: [],
-        variablesConfig: [],
-        inputVariables: {},
-        externalVariables: {}
+        responseChatItemId
       }),
       externalProvider: {},
       workflowDispatchDeep: 0,
@@ -958,8 +953,7 @@ describe('runWorkflow node response persistence', () => {
       stream: false,
       responseAllData: true,
       responseDetail: true,
-      nodeResponseSink: createTestNodeResponseSink({ writer: nodeResponseWriter }),
-      checkIsStopping: () => false
+      nodeResponseSink: createTestNodeResponseSink({ writer: nodeResponseWriter })
     } as any);
     await nodeResponseWriter.close();
 
@@ -967,38 +961,45 @@ describe('runWorkflow node response persistence', () => {
     expect(interactive).toEqual(
       expect.objectContaining({
         type: 'userSelect',
-        entryNodeIds: ['select_node'],
-        nodeResponseId: expect.any(String)
+        interruptId: expect.any(String),
+        status: 'pending'
       })
     );
-    const rows = await MongoChatItemResponse.find({
+    expect(result.workflowSuspendResult?.pendingInterrupts).toEqual([
+      expect.objectContaining({
+        sourceNodeId: 'select_node',
+        scopePath: 'root/select_node'
+      })
+    ]);
+    const rows = await findChatItemResponseDocs({
       appId,
       chatId,
       chatItemDataId: responseChatItemId
-    }).lean();
+    });
     expect(rows).toHaveLength(0);
   });
 
-  it('keeps nested interactive nodeResponseIds scoped to their own layer', async () => {
+  it('bubbles nested child interrupts flatly to root without wrapping', async () => {
     const originalToolCallDispatch = callbackMap[FlowNodeTypeEnum.toolCall];
-    const childNodeResponseId = 'child_select_response';
+    const childInterrupt = {
+      interruptId: 'int_child_select',
+      scopePath: 'root/tool_call_node/call_search/select_node',
+      rootEntryNodeId: 'tool_call_node',
+      sourceNodeId: 'select_node',
+      priority: 1 as const,
+      parentToolCallId: 'call_search',
+      prompt: {
+        type: 'userSelect' as const,
+        params: {
+          description: 'Choose one',
+          userSelectOptions: []
+        }
+      }
+    };
     callbackMap[FlowNodeTypeEnum.toolCall] = vi.fn(async () => ({
       [DispatchNodeResponseKeyEnum.interactive]: {
-        type: 'toolChildrenInteractive',
-        params: {
-          childrenResponse: {
-            type: 'userSelect',
-            nodeResponseId: childNodeResponseId,
-            entryNodeIds: ['select_node'],
-            memoryEdges: [],
-            nodeOutputs: [],
-            params: {
-              description: 'Choose one',
-              userSelectOptions: []
-            }
-          },
-          toolCallId: 'call_search'
-        }
+        type: 'suspended' as const,
+        pendingInterrupts: [childInterrupt]
       },
       [DispatchNodeResponseKeyEnum.nodeResponse]: {
         totalPoints: 0
@@ -1011,6 +1012,8 @@ describe('runWorkflow node response persistence', () => {
       const responseChatItemId = 'workflow-nested-interactive-node-response-ai-item';
       const runningAppInfo = {
         id: appId,
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: appId,
         name: 'Workflow Nested Interactive App',
         teamId: '654a4107c32f3bf5f998452f',
         tmbId: '65ab7007462ada7dbb899948'
@@ -1050,16 +1053,10 @@ describe('runWorkflow node response persistence', () => {
         chatConfig: {},
         runtimeNodes,
         runtimeEdges: [],
-        variableState: await WorkflowVariableState.create({
-          timezone: 'Asia/Shanghai',
+        variableContext: await createTestVariableContext({
           runningAppInfo,
-          uid: 'test-user',
           chatId,
-          responseChatItemId,
-          histories: [],
-          variablesConfig: [],
-          inputVariables: {},
-          externalVariables: {}
+          responseChatItemId
         }),
         externalProvider: {},
         workflowDispatchDeep: 0,
@@ -1067,25 +1064,24 @@ describe('runWorkflow node response persistence', () => {
         stream: false,
         responseAllData: true,
         responseDetail: true,
-        nodeResponseSink: createTestNodeResponseSink({ writer: nodeResponseWriter }),
-        checkIsStopping: () => false
+        nodeResponseSink: createTestNodeResponseSink({ writer: nodeResponseWriter })
       } as any);
       await nodeResponseWriter.close();
 
       const interactive = result.workflowInteractiveResponse;
       expect(interactive).toEqual(
         expect.objectContaining({
-          type: 'toolChildrenInteractive',
-          entryNodeIds: ['tool_call_node'],
-          nodeResponseId: expect.any(String),
-          params: expect.objectContaining({
-            childrenResponse: expect.objectContaining({
-              nodeResponseId: childNodeResponseId
-            })
-          })
+          type: 'userSelect',
+          interruptId: 'int_child_select',
+          status: 'pending'
         })
       );
-      expect(interactive?.nodeResponseId).not.toBe(childNodeResponseId);
+      expect(result.workflowSuspendResult?.pendingInterrupts).toEqual([
+        {
+          ...childInterrupt,
+          nodeName: 'tool_call_node'
+        }
+      ]);
     } finally {
       callbackMap[FlowNodeTypeEnum.toolCall] = originalToolCallDispatch;
     }
@@ -1103,52 +1099,55 @@ describe('runWorkflow node response persistence', () => {
       chatItemDataId: responseChatItemId
     });
     const responseEvents: ChatHistoryItemResType[] = [];
-    const nodeResponseSink = new WorkflowNodeResponseSink({
+    const nodeResponseSink = createWorkflowEntryNodeResponseSink({
       writer: nodeResponseWriter,
       apiVersion: 'v2',
       responseAllData: false,
-      responseDetail: false,
-      workflowStreamResponse: (event) => {
-        if (
-          event.event === SseResponseEventEnum.flowNodeResponse &&
-          typeof event.data !== 'string'
-        ) {
-          responseEvents.push(event.data);
-        }
-      }
+      responseDetail: false
     });
-
-    await nodeResponseSink.publish([
+    await runWithTestWorkflowContext(
       {
-        response: {
-          id: 'share-dataset-response',
-          parentId: 'share-agent-response',
-          nodeId: 'share-dataset-node',
-          moduleName: 'Dataset Search',
-          moduleType: FlowNodeTypeEnum.datasetSearchNode,
-          runningTime: 1,
-          quoteList: [
-            {
-              id: 'share-quote',
-              datasetId: 'share-dataset',
-              collectionId: 'share-collection',
-              sourceId: 'share-source',
-              sourceName: 'private-source-name',
-              q: 'private question',
-              a: 'private answer'
-            }
-          ],
-          toolInput: { secret: true }
-        } as ChatHistoryItemResType
-      }
-    ]);
+        fileContext: await createTestWorkflowFileContext(),
+        mcpClientMemory: {},
+        checkIsStopping: () => false,
+        workflowStreamResponse: collectNodeResponses(responseEvents)
+      },
+      () =>
+        nodeResponseSink.publish([
+          {
+            response: {
+              id: 'share-dataset-response',
+              parentId: 'share-agent-response',
+              nodeId: 'share-dataset-node',
+              moduleName: 'Dataset Search',
+              moduleType: FlowNodeTypeEnum.datasetSearchNode,
+              runningTime: 1,
+              quoteList: [
+                {
+                  id: 'share-quote',
+                  datasetId: 'share-dataset',
+                  collectionId: 'share-collection',
+                  sourceId: 'share-source',
+                  sourceName: 'private-source-name',
+                  q: 'private question',
+                  a: 'private answer',
+                  updateTime: new Date('2026-01-01T00:00:00Z'),
+                  chunkIndex: 0,
+                  score: []
+                }
+              ],
+              toolInput: { secret: true }
+            } as ChatHistoryItemResType
+          }
+        ])
+    );
     await nodeResponseSink.close();
 
-    const row = await MongoChatItemResponse.findOne({
+    const row = await findOneChatItemResponseDoc({
       appId,
       chatId,
       chatItemDataId: responseChatItemId
-    }).lean();
+    });
     expect(row?.data).toMatchObject({
       id: 'share-dataset-response',
       parentId: 'share-agent-response',
@@ -1163,8 +1162,8 @@ describe('runWorkflow node response persistence', () => {
       ],
       toolInput: { secret: true }
     });
-    expect(row?.data.quoteList?.[0]).not.toHaveProperty('q');
-    expect(row?.data.quoteList?.[0]).not.toHaveProperty('a');
+    expect(row?.data?.quoteList?.[0]).not.toHaveProperty('q');
+    expect(row?.data?.quoteList?.[0]).not.toHaveProperty('a');
     expect(responseEvents).toEqual([
       {
         id: 'share-dataset-response',
@@ -1181,12 +1180,23 @@ describe('runWorkflow node response persistence', () => {
     const loopItems = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta'];
     const { runtimeNodes, runtimeEdges } = createLoopRunWorkflow(loopItems);
     const responseEvents: unknown[] = [];
-    const nodeResponseWriter = await createWorkflowNodeResponseWriter({
-      teamId: '654a4107c32f3bf5f998452f',
+    const chatId = 'workflow-persistence-chat';
+    const responseChatItemId = 'workflow-persistence-ai-item';
+    const appId = '67e0d5535c02d1d5cdede71f';
+    const runningAppInfo = {
+      id: appId,
       sourceType: ChatSourceTypeEnum.app,
-      sourceId: '67e0d5535c02d1d5cdede71f',
-      chatId: 'workflow-persistence-chat',
-      chatItemDataId: 'workflow-persistence-ai-item'
+      sourceId: appId,
+      name: 'Workflow Persistence App',
+      teamId: '654a4107c32f3bf5f998452f',
+      tmbId: '65ab7007462ada7dbb899948'
+    };
+    const nodeResponseWriter = await createWorkflowNodeResponseWriter({
+      teamId: runningAppInfo.teamId,
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: runningAppInfo.id,
+      chatId,
+      chatItemDataId: responseChatItemId
     });
     const workflowStreamResponse: WorkflowResponseType = (event) => {
       if (event.data && event.event) {
@@ -1197,17 +1207,12 @@ describe('runWorkflow node response persistence', () => {
     const result = await runWorkflow({
       apiVersion: 'v2',
       mode: 'chat',
-      chatId: 'workflow-persistence-chat',
-      responseChatItemId: 'workflow-persistence-ai-item',
-      runningAppInfo: {
-        id: '67e0d5535c02d1d5cdede71f',
-        name: 'Workflow Persistence App',
-        teamId: '654a4107c32f3bf5f998452f',
-        tmbId: '65ab7007462ada7dbb899948'
-      },
+      chatId,
+      responseChatItemId,
+      runningAppInfo,
       runningUserInfo: {
-        teamId: '654a4107c32f3bf5f998452f',
-        tmbId: '65ab7007462ada7dbb899948',
+        teamId: runningAppInfo.teamId,
+        tmbId: runningAppInfo.tmbId,
         teamName: 'team',
         memberName: 'member',
         contact: '',
@@ -1221,21 +1226,10 @@ describe('runWorkflow node response persistence', () => {
       chatConfig: {},
       runtimeNodes,
       runtimeEdges,
-      variableState: await WorkflowVariableState.create({
-        timezone: 'Asia/Shanghai',
-        runningAppInfo: {
-          id: '67e0d5535c02d1d5cdede71f',
-          name: 'Workflow Persistence App',
-          teamId: '654a4107c32f3bf5f998452f',
-          tmbId: '65ab7007462ada7dbb899948'
-        },
-        uid: 'test-user',
-        chatId: 'workflow-persistence-chat',
-        responseChatItemId: 'workflow-persistence-ai-item',
-        histories: [],
-        variablesConfig: [],
-        inputVariables: {},
-        externalVariables: {}
+      variableContext: await createTestVariableContext({
+        runningAppInfo,
+        chatId,
+        responseChatItemId
       }),
       externalProvider: {},
       workflowDispatchDeep: 0,
@@ -1243,11 +1237,8 @@ describe('runWorkflow node response persistence', () => {
       stream: true,
       responseAllData: true,
       responseDetail: true,
-      nodeResponseSink: createTestNodeResponseSink({
-        writer: nodeResponseWriter,
-        workflowStreamResponse
-      }),
-      checkIsStopping: () => false,
+      nodeResponseSink: createTestNodeResponseSink({ writer: nodeResponseWriter }),
+
       workflowStreamResponse
     } as any);
     await nodeResponseWriter.close();
@@ -1261,16 +1252,18 @@ describe('runWorkflow node response persistence', () => {
       llmOutputTokens: expect.any(Number)
     });
 
-    const rows = await MongoChatItemResponse.find({
-      appId: '67e0d5535c02d1d5cdede71f',
-      chatId: 'workflow-persistence-chat',
-      chatItemDataId: 'workflow-persistence-ai-item'
-    })
-      .sort({ _id: 1 })
-      .lean();
+    const rows = await findChatItemResponseDocs(
+      {
+        appId: runningAppInfo.id,
+        chatId,
+        chatItemDataId: responseChatItemId
+      },
+      { sort: { _id: 1 } }
+    );
     expect(rows).toHaveLength(1 + loopItems.length * 4);
     const moduleTypeCounts = rows.reduce<Record<string, number>>((acc, row) => {
-      acc[row.data.moduleType] = (acc[row.data.moduleType] || 0) + 1;
+      const moduleType = row.data!.moduleType;
+      acc[moduleType] = (acc[moduleType] || 0) + 1;
       return acc;
     }, {});
     expect(moduleTypeCounts).toMatchObject({
@@ -1280,25 +1273,26 @@ describe('runWorkflow node response persistence', () => {
       [FlowNodeTypeEnum.nestedEnd]: loopItems.length
     });
 
-    const rootRow = rows.find((row) => !row.data.parentId)!;
-    expect(rootRow.data.parentId).toBeUndefined();
-    expect(rootRow.data.childrenResponses).toBeUndefined();
-    expect(rootRow.data.childResponseCount).toBe(loopItems.length * 4);
-    expect(rootRow.data.childTotalPoints).toBeUndefined();
+    const rootRow = rows.find((row) => !row.data?.parentId)!;
+    const rootData = rootRow.data!;
+    expect(rootData.parentId).toBeUndefined();
+    expect(rootData.childrenResponses).toBeUndefined();
+    expect(rootData.childResponseCount).toBe(loopItems.length * 4);
+    expect(Reflect.get(rootData, 'childTotalPoints')).toBeUndefined();
 
     rows
       .filter(
-        (row) => row.data.moduleType === FlowNodeTypeEnum.loopRun && row.data.id !== rootRow.data.id
+        (row) => row.data?.moduleType === FlowNodeTypeEnum.loopRun && row.data.id !== rootData.id
       )
       .forEach((row) => {
-        expect(row.data.childTotalPoints).toBeUndefined();
+        expect(Reflect.get(row.data!, 'childTotalPoints')).toBeUndefined();
       });
 
     const detail = await getChatItemResponseData({
       sourceType: ChatSourceTypeEnum.app,
-      sourceId: '67e0d5535c02d1d5cdede71f',
-      chatId: 'workflow-persistence-chat',
-      chatItemDataId: 'workflow-persistence-ai-item'
+      sourceId: runningAppInfo.id,
+      chatId,
+      chatItemDataId: responseChatItemId
     });
 
     expect(detail).toHaveLength(1);
@@ -1307,13 +1301,13 @@ describe('runWorkflow node response persistence', () => {
       loopRunIterations: loopItems.length,
       childResponseCount: loopItems.length * 4
     });
-    expect(detail[0].childTotalPoints).toBeUndefined();
+    expect(Reflect.get(detail[0], 'childTotalPoints')).toBeUndefined();
     expect(detail[0].childrenResponses).toHaveLength(loopItems.length);
     expect(detail[0].childrenResponses?.map((item) => item.moduleType)).toEqual(
       Array(loopItems.length).fill(FlowNodeTypeEnum.loopRun)
     );
     detail[0].childrenResponses?.forEach((iterationResponse, index) => {
-      const iterationChildren = iterationResponse.childrenResponses || [];
+      const iterationChildren: ChatHistoryItemResType[] = iterationResponse.childrenResponses ?? [];
       expect(iterationResponse.childResponseCount).toBe(3);
       expect(iterationChildren.map((item) => item.moduleType)).toEqual([
         FlowNodeTypeEnum.loopRunStart,
@@ -1336,7 +1330,7 @@ describe('runWorkflow node response persistence', () => {
     );
     expect(streamedIterationWrappers).toHaveLength(loopItems.length);
     expect(streamedIterationWrappers.map((item) => item.parentId)).toEqual(
-      Array(loopItems.length).fill(rootRow.data.id)
+      Array(loopItems.length).fill(rootData.id)
     );
     expect(
       streamedNodeResponses.filter((item) => item.moduleType === FlowNodeTypeEnum.loopRunStart)

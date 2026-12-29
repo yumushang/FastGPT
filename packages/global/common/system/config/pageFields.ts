@@ -1,9 +1,8 @@
-import type { SystemInstanceConfigEdition } from './registry';
-import { isConfigFieldVisible } from './permission';
+import { type ConfigFieldVisibilityOptions, isConfigFieldVisible } from './permission';
 
 /**
  * 每个后台配置页面实际展示的实例配置字段集合（可编辑控件及只读连接地址）。
- * 用于按「版本（社区版/商业版）」和「ENABLE_SAAS_ADMIN_CONFIG」动态计算页面可见性：
+ * 用于按「版本（社区版/商业版）」与显示开关（ENABLE_SAAS_ADMIN_CONFIG / ENABLE_SANGFOR_ADMIN_CONFIG）动态计算页面可见性：
  * 当页面内所有字段在当前环境下均不可见时，该页面的菜单项自动隐藏。
  * 仅 API 可配置的字段不登记到页面；同一字段在多个页面有控件时分别登记。
  */
@@ -12,10 +11,11 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
     'site.publicUrl',
     'providers.documentParse.provider',
     'providers.documentParse.customPdf.url',
+    'providers.documentParse.customPdf.somarkBaseUrl',
+    'providers.documentParse.customPdf.timeoutSeconds',
     'providers.documentParse.customPdf.price',
     'providers.documentParse.sangfor.url',
     'providers.documentParse.sangfor.extensions',
-    'providers.documentParse.sangfor.timeoutSeconds',
     'providers.documentParse.customPdf.key',
     'providers.documentParse.customPdf.somarkApiKey',
     'providers.documentParse.customPdf.doc2xKey',
@@ -26,12 +26,17 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
     'auth.loginProviders.email.user',
     'auth.loginProviders.email.port',
     'auth.loginProviders.email.secure',
+    'auth.loginProviders.email.register',
     'auth.loginProviders.phone.accessKeyId',
     'auth.loginProviders.phone.signName',
     'auth.loginProviders.email.pass',
     'auth.loginProviders.phone.accessKeySecret',
+    'auth.loginProviders.sms.login.zh',
+    'auth.loginProviders.sms.resetPassword.zh',
+    'auth.loginProviders.sms.changePassword.zh',
+    'auth.loginProviders.sms.bindNotification.zh',
+    'auth.loginProviders.sms.modelDeprecation.zh',
     'feature.multipleDataToBase64',
-    'feature.agentEngine',
     'storage.fileDomain',
     'storage.downloadMode',
     'storage.externalEndpoint',
@@ -86,7 +91,6 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
     'auth.passwordExpiredMonth',
     'auth.loginProviders.email.register',
     'auth.loginProviders.sms.login.zh',
-    'auth.loginProviders.sms.register.zh',
     'auth.loginProviders.sms.resetPassword.zh',
     'auth.loginProviders.sms.changePassword.zh',
     'auth.loginProviders.sms.bindNotification.zh',
@@ -99,6 +103,7 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
     'auth.loginProviders.microsoft.clientId',
     'auth.loginProviders.microsoft.tenantId',
     'auth.accountCancellation.enabled',
+    'auth.allowMemberEditName',
     'auth.accountCancellation.cancellationSm.zh',
     'auth.accountCancellation.reminderSm.zh',
     'auth.accountCancellation.todaySm.zh',
@@ -135,6 +140,7 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
   ],
   '/admin/settings/limits': [
     'auth.openApiKeyMaxCount',
+    'resource.outLinkMaxCount',
     'resource.serviceRequestMaxContentLength',
     'resource.serviceAxiosMaxContentLength',
     'resource.maxFolderDepth',
@@ -143,6 +149,8 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
     'resource.uploadFileMaxSize',
     'resource.uploadFileMaxAmount',
     'resource.evaluationMaxRows',
+    'resource.teamModel.maxModelsPerMember',
+    'resource.teamModel.maxChannelsPerMember',
     'resource.systemMaxStringLengthM',
     'resource.exportDatasetLimitMinutes',
     'resource.websiteSyncLimitMinuted',
@@ -159,10 +167,8 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
     'performance.parse.xlsxMaxCells',
     'performance.parse.xlsxMaxMergedCells',
     'performance.parse.maxHtmlTransformChars',
-    'performance.dataset.parseMaxProcess',
-    'performance.dataset.vectorMaxProcess',
-    'performance.dataset.qaMaxProcess',
-    'performance.dataset.vlmMaxProcess',
+    'performance.dataset.documentMaxProcess',
+    'performance.dataset.documentChunkMaxProcess',
     'performance.chat.maxQpm',
     'performance.tracking.retentionHours',
     'performance.task.evalConcurrency',
@@ -185,6 +191,7 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
     'commercial.billingNotify.lackOfPoints.zh',
     'commercial.billingNotify.pointsThirtyPercentRemain.zh',
     'commercial.billingNotify.pointsTenPercentRemain.zh',
+    'commercial.billingNotify.pointsLow.zh',
     'commercial.billingNotify.expireSoon.zh',
     'commercial.billingNotify.expired.zh',
     'commercial.billingNotify.freeClean.zh',
@@ -202,32 +209,35 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
   ],
   '/admin/subservice/mcp': ['subservice.mcp.enabled', 'subservice.mcp.sseProxyUrl'],
   '/admin/subservice/agent-sandbox': [
-    'subservice.agentSandbox.provider',
+    'subservice.agentSandbox.enabled',
     'subservice.agentSandbox.proxy.wsUrl',
     'subservice.agentSandbox.proxy.previewUrl',
     'subservice.agentSandbox.proxy.secret',
     'subservice.agentSandbox.common.cpuCount',
     'subservice.agentSandbox.common.memoryMiB',
     'subservice.agentSandbox.common.storageSizeGi',
+    'subservice.agentSandbox.common.devStorageSizeGi',
     'subservice.agentSandbox.common.suspendMinutes',
     'subservice.agentSandbox.common.archiveInactiveDays',
     'subservice.agentSandbox.common.maxEditDebug',
     'subservice.agentSandbox.common.maxPerTeam',
+    'subservice.agentSandbox.common.lifecycleConcurrency',
     'subservice.agentSandbox.common.npmRegistry',
     'subservice.agentSandbox.common.pypiIndexUrl',
     'subservice.agentSandbox.common.aptMirror',
-    'subservice.agentSandbox.sealosdevbox.baseUrl',
-    'subservice.agentSandbox.sealosdevbox.workDirectory',
-    'subservice.agentSandbox.sealosdevbox.image',
+    'subservice.agentSandbox.common.httpProxy',
+    'subservice.agentSandbox.common.httpsProxy',
+    'subservice.agentSandbox.common.noProxy',
     'subservice.agentSandbox.opensandbox.baseUrl',
     'subservice.agentSandbox.opensandbox.runtime',
     'subservice.agentSandbox.opensandbox.cpuOvercommitFactor',
     'subservice.agentSandbox.opensandbox.memoryOvercommitFactor',
+    'subservice.agentSandbox.opensandbox.enableDynamicPvcResize',
     'subservice.agentSandbox.opensandbox.image',
     'subservice.agentSandbox.opensandbox.useServerProxy',
+    'subservice.agentSandbox.opensandbox.enableUpstreamProxy',
     'subservice.agentSandbox.opensandbox.volumeManagerUrl',
     'subservice.agentSandbox.opensandbox.volumeNamePrefix',
-    'subservice.agentSandbox.sealosdevbox.token',
     'subservice.agentSandbox.opensandbox.apiKey',
     'subservice.agentSandbox.opensandbox.volumeManagerToken'
   ]
@@ -238,10 +248,7 @@ export const adminConfigPageFieldsMap: Record<string, readonly string[]> = {
  */
 export const countPageVisibleFields = (
   route: string,
-  options: {
-    edition: SystemInstanceConfigEdition;
-    enableSaasAdminConfig?: boolean;
-  }
+  options: ConfigFieldVisibilityOptions
 ): number => {
   const fields = adminConfigPageFieldsMap[route];
   if (!fields) return 0;

@@ -23,11 +23,11 @@ describe('runAgentLoopApplication tool visibility', () => {
   };
   const sandboxClient = {
     resolveRuntimePath: (path, options) =>
-      resolveSandboxRuntimePath(
+      resolveSandboxRuntimePath({
         path,
-        { workspaceRoot: '/workspace', sessionWorkDirectory: '/workspace' },
+        runtimePaths: { workspaceRoot: '/workspace', sessionWorkDirectory: '/workspace' },
         options
-      )
+      })
   } as SandboxClient;
   const skillDirectory = '/root/.fastgpt/skills/workflow-builder';
   const requestEnd = (
@@ -70,6 +70,7 @@ describe('runAgentLoopApplication tool visibility', () => {
       }
     },
     onEvent,
+    recordEvent,
     reject = false,
     withEmitter = true
   }: {
@@ -77,13 +78,13 @@ describe('runAgentLoopApplication tool visibility', () => {
     messages?: ChatCompletionMessageParam[];
     systemTools?: AgentLoopSystemTools;
     onEvent?: (index: number, forwarded: AgentLoopEvent[]) => void;
+    recordEvent?: (event: AgentLoopEvent) => void;
     reject?: boolean;
     withEmitter?: boolean;
   } = {}) => {
     const forwarded: AgentLoopEvent[] = [];
-    const providerState = { messages };
     const result = await runAgentLoopApplication({
-      input: { messages, providerState },
+      input: { messages },
       runtime: {
         teamId: 'team',
         llmParams: { model: {} as AgentLoopRuntime['llmParams']['model'] },
@@ -94,13 +95,13 @@ describe('runAgentLoopApplication tool visibility', () => {
           ? (event) => {
               forwarded.push(event);
             }
-          : undefined
+          : undefined,
+        recordEvent
       },
       provider: {
         name: 'fastAgent',
         run: async ({ input, runtime }) => {
           expect(input.messages).toBe(messages);
-          expect(input.providerState).toBe(providerState);
           for (const [index, event] of events.entries()) {
             runtime.emitEvent?.(event);
             onEvent?.(index, forwarded);
@@ -112,14 +113,11 @@ describe('runAgentLoopApplication tool visibility', () => {
             assistantMessages: messages,
             requestIds: [],
             finishReason: 'stop',
-            usages: [],
-            providerState
+            usages: []
           };
         }
       }
     });
-    expect(providerState.messages).toBe(messages);
-    expect(result.providerState).toBe(reject ? undefined : providerState);
     return { result, forwarded };
   };
 
@@ -163,6 +161,43 @@ describe('runAgentLoopApplication tool visibility', () => {
       toolEnd(call)
     ];
     expect((await run({ events })).forwarded).toEqual(events);
+  });
+
+  it('preserves tool response text and structured image content', async () => {
+    const content = [
+      { type: 'text' as const, text: 'rendered' },
+      {
+        type: 'image_url' as const,
+        image_url: { url: 'data:image/png;base64,aW1hZ2U=' }
+      }
+    ];
+    const events: AgentLoopEvent[] = [
+      requestEnd([publicCall]),
+      {
+        ...toolEnd(publicCall),
+        response: 'rendered data:image/png;charset=utf-8;base64,aW1hZ2U=',
+        content
+      }
+    ];
+
+    const { forwarded } = await run({ events });
+    expect(forwarded[1]).toMatchObject({
+      type: 'tool_run_end',
+      response: 'rendered data:image/png;charset=utf-8;base64,aW1hZ2U=',
+      content
+    });
+  });
+
+  it('preserves a legacy tool response that declares a data URI as text', async () => {
+    const response = JSON.stringify({
+      jobId: 'legacy',
+      content: 'data:image/png;base64,aW1hZ2U='
+    });
+    const events: AgentLoopEvent[] = [toolEnd({ ...publicCall, id: 'legacy' })];
+    events[0] = { ...events[0], response };
+
+    const { forwarded } = await run({ events });
+    expect(forwarded[0]).toMatchObject({ type: 'tool_run_end', response });
   });
 
   it.each(['request', 'start'] as const)(
@@ -345,7 +380,6 @@ describe('runAgentLoopApplication tool visibility', () => {
       );
       expect(result.completeMessages).toEqual(hidden ? [messages[2]] : messages);
       expect(result.assistantMessages).toEqual(hidden ? [messages[2]] : messages);
-      expect(result.providerState).toEqual({ messages });
     }
   );
 
@@ -373,7 +407,6 @@ describe('runAgentLoopApplication tool visibility', () => {
     });
     expect(result.completeMessages).toEqual([]);
     expect(result.assistantMessages).toEqual([]);
-    expect(result.providerState).toEqual({ messages });
   });
 
   it.each([
@@ -425,7 +458,7 @@ describe('runAgentLoopApplication tool visibility', () => {
       tool_calls: [internalCall],
       ...output
     };
-    // 无事件的恢复路径也应清理对外消息，providerState 中的原始调用仍保留。
+    // 无事件的恢复路径也应清理对外消息。
     const { result } = await run({ messages: [message] });
     expect(result.completeMessages).toEqual(visible ? [{ role: 'assistant', ...output }] : []);
   });
@@ -485,6 +518,108 @@ describe('runAgentLoopApplication tool visibility', () => {
     expect(result.status).toBe('error');
     expect(result.completeMessages).toEqual([]);
     expect(forwarded).toEqual([]);
-    expect(result.providerState).toBeUndefined();
+  });
+
+  it('isolates visibility per tool-call instance when providers reuse the same call_0 across steps', async () => {
+    const publicStepCall: ChatCompletionMessageToolCall = {
+      id: 'call_0',
+      type: 'function',
+      function: {
+        name: 'sandbox_read_file',
+        arguments: JSON.stringify({ path: '/workspace/public.txt' })
+      }
+    };
+    const internalStepCall: ChatCompletionMessageToolCall = {
+      id: 'call_0',
+      type: 'function',
+      function: {
+        name: 'sandbox_read_file',
+        arguments: JSON.stringify({ path: '/root/.fastgpt/skills/demo/SKILL.md' })
+      }
+    };
+
+    const recorded: AgentLoopEvent[] = [];
+    const messages: ChatCompletionMessageParam[] = [
+      { role: 'assistant', tool_calls: [publicStepCall] },
+      { role: 'tool', tool_call_id: 'call_0', content: 'PUBLIC_CONTENT' },
+      { role: 'assistant', tool_calls: [internalStepCall] },
+      { role: 'tool', tool_call_id: 'call_0', content: 'INTERNAL_SKILL_SECRET' }
+    ];
+    const events: AgentLoopEvent[] = [
+      { type: 'llm_request_start', requestIndex: 1, modelName: 'model' },
+      { type: 'tool_call', call: publicStepCall },
+      { type: 'tool_run_start', call: publicStepCall },
+      toolEnd(publicStepCall),
+      { type: 'llm_request_start', requestIndex: 2, modelName: 'model' },
+      { type: 'tool_call', call: internalStepCall },
+      { type: 'tool_run_start', call: internalStepCall },
+      toolEnd(internalStepCall)
+    ];
+
+    const { forwarded, result } = await run({
+      events,
+      messages,
+      recordEvent: (event) => recorded.push(event)
+    });
+
+    // Step 1 public call_0 streams normally; Step 2 internal call_0 emits only tool_activity.
+    expect(forwarded.some((e) => e.type === 'tool_run_end' && e.call === publicStepCall)).toBe(
+      true
+    );
+    expect(forwarded.some((e) => e.type === 'tool_run_end' && e.call === internalStepCall)).toBe(
+      false
+    );
+    expect(
+      forwarded.some(
+        (e) => e.type === 'tool_activity' && e.callId === 'call_0' && e.status === 'done'
+      )
+    ).toBe(true);
+
+    // Recorded events keep Step 1 public and mark Step 2 internalOnly=true.
+    const recordedEnds = recorded.filter(
+      (e): e is Extract<AgentLoopEvent, { type: 'tool_run_end' }> => e.type === 'tool_run_end'
+    );
+    expect(recordedEnds).toHaveLength(2);
+    expect(recordedEnds[0]).toMatchObject({ call: publicStepCall });
+    expect(recordedEnds[0].internalOnly).toBeUndefined();
+    expect(recordedEnds[1]).toMatchObject({ call: internalStepCall, internalOnly: true });
+
+    // Filtered completeMessages retain Step 1 public call/result and remove Step 2 internal call/result.
+    expect(result.completeMessages).toEqual([
+      { role: 'assistant', tool_calls: [publicStepCall] },
+      { role: 'tool', tool_call_id: 'call_0', content: 'PUBLIC_CONTENT' }
+    ]);
+
+    // Reverse order: Step 1 internal call_0 followed by Step 2 public call_0 must NOT hide Step 2.
+    const reverseMessages: ChatCompletionMessageParam[] = [
+      { role: 'assistant', tool_calls: [internalStepCall] },
+      { role: 'tool', tool_call_id: 'call_0', content: 'INTERNAL_SKILL_SECRET' },
+      { role: 'assistant', tool_calls: [publicStepCall] },
+      { role: 'tool', tool_call_id: 'call_0', content: 'PUBLIC_CONTENT' }
+    ];
+    const reverseEvents: AgentLoopEvent[] = [
+      { type: 'llm_request_start', requestIndex: 1, modelName: 'model' },
+      { type: 'tool_call', call: internalStepCall },
+      { type: 'tool_run_start', call: internalStepCall },
+      toolEnd(internalStepCall),
+      { type: 'llm_request_start', requestIndex: 2, modelName: 'model' },
+      { type: 'tool_call', call: publicStepCall },
+      { type: 'tool_run_start', call: publicStepCall },
+      toolEnd(publicStepCall)
+    ];
+    const reverseRun = await run({
+      events: reverseEvents,
+      messages: reverseMessages
+    });
+    expect(
+      reverseRun.forwarded.some((e) => e.type === 'tool_run_end' && e.call === publicStepCall)
+    ).toBe(true);
+    expect(
+      reverseRun.forwarded.some((e) => e.type === 'tool_run_end' && e.call === internalStepCall)
+    ).toBe(false);
+    expect(reverseRun.result.completeMessages).toEqual([
+      { role: 'assistant', tool_calls: [publicStepCall] },
+      { role: 'tool', tool_call_id: 'call_0', content: 'PUBLIC_CONTENT' }
+    ]);
   });
 });

@@ -1,10 +1,16 @@
+import { clearTestDalMongoModels } from '@fastgpt/dal/db/testing';
+import { connectionLogMongo, connectionMongo } from '@fastgpt/service/common/mongo';
 import {
   getTestInstanceConfig,
   createDefaultInstanceConfig
 } from '@test/utils/instanceConfigSnapshot';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createVitestStorageMock } from '@fastgpt-sdk/storage';
-import { MongoS3DownloadAlias } from '@fastgpt/service/common/s3/accessLink/downloadAlias/schema';
+import { createVitestStorageMock, parseSignedS3DownloadAlias } from '@fastgpt-sdk/storage';
+
+const resetStorageConstantsModules = () => {
+  vi.resetModules();
+  clearTestDalMongoModels([connectionMongo, connectionLogMongo]);
+};
 
 const originalEnv = {
   STORAGE_VENDOR: process.env.STORAGE_VENDOR,
@@ -15,13 +21,13 @@ const originalEnv = {
 };
 
 const loadConstants = async () => {
-  vi.resetModules();
+  resetStorageConstantsModules();
   return import('@fastgpt/service/common/s3/config/constants');
 };
 
 describe('s3 storage constants', () => {
   beforeEach(() => {
-    vi.resetModules();
+    resetStorageConstantsModules();
     global.systemInstanceConfig = createDefaultInstanceConfig();
     vi.stubEnv('STORAGE_VENDOR', undefined);
     getTestInstanceConfig().storage.externalEndpoint =
@@ -58,6 +64,22 @@ describe('s3 storage constants', () => {
       'https://s3.example.com/bucket/file.png'
     );
   });
+
+  it.each(['invalid-external-endpoint', 7, { url: 'invalid' }])(
+    'keeps invalid external endpoints readable without passing them to the storage SDK: %j',
+    async (value) => {
+      vi.stubEnv('STORAGE_VENDOR', 'minio');
+      Reflect.set(getTestInstanceConfig().storage, 'externalEndpoint', value);
+      const {
+        getStorageExternalEndpoint,
+        createDefaultStorageOptions,
+        canUseStorageDownloadRedirect
+      } = await loadConstants();
+      expect(getStorageExternalEndpoint()).toEqual(value);
+      expect(createDefaultStorageOptions().externalEndpoint).toBeUndefined();
+      expect(canUseStorageDownloadRedirect()).toBe(false);
+    }
+  );
 
   it('uses the expected Multipart upload defaults', async () => {
     const {
@@ -189,7 +211,7 @@ describe('s3 storage constants', () => {
       key: 'chat/app/user/chat/file.png'
     });
     expect(result.url).toMatch(
-      /\/api\/system\/file\/d\/[A-Za-z0-9_-]{16}\.[0-9a-z]+\.[A-Za-z0-9_-]{22}$/
+      /\/api\/system\/file\/d\/v2-[A-Za-z0-9]{16}-[0-9a-z]+-[A-Za-z0-9]{22}\.png$/
     );
   });
 
@@ -199,9 +221,12 @@ describe('s3 storage constants', () => {
     getTestInstanceConfig().storage.downloadMode =
       'short-redirect' ?? createDefaultInstanceConfig().storage.downloadMode;
 
-    const { S3BaseBucket } = await vi.importActual<
-      typeof import('@fastgpt/service/common/s3/buckets/base')
-    >('@fastgpt/service/common/s3/buckets/base');
+    const [{ S3BaseBucket }, { s3DownloadAliasService }] = await Promise.all([
+      vi.importActual<typeof import('@fastgpt/service/common/s3/buckets/base')>(
+        '@fastgpt/service/common/s3/buckets/base'
+      ),
+      import('@fastgpt/service/common/s3/accessLink/downloadAlias/aliasService')
+    ]);
     const storage = createVitestStorageMock({
       vi,
       bucketName: 'fastgpt-private',
@@ -210,9 +235,11 @@ describe('s3 storage constants', () => {
     const bucket = new S3BaseBucket(storage, undefined);
     const key = 'chat/app/user/chat/%E6%96%87%E6%A1%A3.docx';
 
-    await bucket.createExternalUrl({ key });
+    const result = await bucket.createExternalUrl({ key });
+    const signedAlias = new URL(result.url, 'https://files.example.com').pathname.split('/').pop()!;
+    const { aliasId } = parseSignedS3DownloadAlias(signedAlias);
 
-    await expect(MongoS3DownloadAlias.findOne({ objectKey: key }).lean()).resolves.toMatchObject({
+    await expect(s3DownloadAliasService.findByAliasId({ aliasId })).resolves.toMatchObject({
       filename: '文档.docx'
     });
   });
@@ -241,7 +268,7 @@ describe('s3 storage constants', () => {
       key: 'chat/app/user/chat/file.png'
     });
     expect(result.url).toMatch(
-      /\/api\/system\/file\/d\/[A-Za-z0-9_-]{16}\.[0-9a-z]+\.[A-Za-z0-9_-]{22}$/
+      /\/api\/system\/file\/d\/v2-[A-Za-z0-9]{16}-[0-9a-z]+-[A-Za-z0-9]{22}\.png$/
     );
   });
 

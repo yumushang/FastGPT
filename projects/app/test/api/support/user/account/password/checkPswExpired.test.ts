@@ -2,9 +2,16 @@ import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { resolveSystemInstanceConfig } from '@fastgpt/global/common/system/config/schema';
 
-import { MongoUser } from '@fastgpt/service/support/user/schema';
-import { MongoTeam } from '@fastgpt/service/support/user/team/teamSchema';
-import { MongoTeamMember } from '@fastgpt/service/support/user/team/teamMemberSchema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
+import {
+  TeamMemberRoleEnum,
+  TeamMemberStatusEnum
+} from '@fastgpt/global/support/user/team/constant';
+import { UserAccountRepoToken } from '@fastgpt/dal/db/repos/userAccount/repo';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
 import { UserStatusEnum } from '@fastgpt/global/support/user/constant';
 import { initTeamFreePlan } from '@fastgpt/service/support/wallet/sub/utils';
 import { Call } from '@test/utils/request';
@@ -22,22 +29,28 @@ describe('checkPswExpired API', () => {
 
   beforeEach(async () => {
     global.systemInstanceConfig = resolveSystemInstanceConfig({});
-    testUser = await MongoUser.create({
-      username: 'testuser',
-      password: 'testpassword',
-      status: UserStatusEnum.active,
-      passwordUpdateTime: new Date()
+    testUser = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'testuser',
+        password: 'testpassword',
+        status: UserStatusEnum.active,
+        passwordUpdateTime: new Date()
+      }
     });
-    testTeam = await MongoTeam.create({
-      name: 'Test Team',
-      ownerId: testUser._id
+    testTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        name: 'Test Team',
+        ownerId: testUser._id
+      }
     });
     await initTeamFreePlan({ teamId: String(testTeam._id) });
-    testTmb = await MongoTeamMember.create({
-      teamId: testTeam._id,
-      userId: testUser._id,
-      status: 'active',
-      role: 'owner'
+    testTmb = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(testTeam._id),
+        userId: String(testUser._id),
+        status: TeamMemberStatusEnum.active,
+        role: TeamMemberRoleEnum.owner
+      }
     });
     vi.clearAllMocks();
   });
@@ -87,8 +100,11 @@ describe('checkPswExpired API', () => {
     const checkPswExpiredApi = await loadCheckPswExpiredApi();
 
     // Update password time to now
-    await MongoUser.findByIdAndUpdate(testUser._id, {
-      passwordUpdateTime: new Date()
+    await injectRepo(UserRepoToken).updateProfileById({
+      id: testUser._id,
+      data: {
+        passwordUpdateTime: new Date()
+      }
     });
 
     const res = await Call(checkPswExpiredApi.default, {
@@ -112,8 +128,11 @@ describe('checkPswExpired API', () => {
     // Set password update time to 2 months ago
     const twoMonthsAgo = new Date();
     twoMonthsAgo.setMonth(twoMonthsAgo.getMonth() - 2);
-    await MongoUser.findByIdAndUpdate(testUser._id, {
-      passwordUpdateTime: twoMonthsAgo
+    await injectRepo(UserRepoToken).updateProfileById({
+      id: testUser._id,
+      data: {
+        passwordUpdateTime: twoMonthsAgo
+      }
     });
 
     const res = await Call(checkPswExpiredApi.default, {
@@ -135,9 +154,12 @@ describe('checkPswExpired API', () => {
     const checkPswExpiredApi = await loadCheckPswExpiredApi();
 
     // Remove passwordUpdateTime
-    await MongoUser.findByIdAndUpdate(testUser._id, {
-      $unset: { passwordUpdateTime: '' }
-    });
+    await connectionMongo.connection.collection('users').updateOne(
+      { _id: new Types.ObjectId(testUser._id) },
+      {
+        $unset: { passwordUpdateTime: '' }
+      }
+    );
 
     const res = await Call(checkPswExpiredApi.default, {
       auth: {
@@ -160,9 +182,12 @@ describe('checkPswExpired API', () => {
       global.systemInstanceConfig!.auth.passwordExpiredMonth = 1;
       getTestInstanceConfig().auth.sso.disablePasswordForSsoUsers = true;
       global.getSsoConfiguredHandler = () => true;
-      await MongoUser.findByIdAndUpdate(testUser._id, {
-        username: 'tenant-user',
-        passwordUpdateTime: new Date(0)
+      await injectRepo(UserRepoToken).updateProfileById({
+        id: testUser._id,
+        data: {
+          username: 'tenant-user',
+          passwordUpdateTime: new Date(0)
+        }
       });
       const checkPswExpiredApi = await loadCheckPswExpiredApi();
       const auth = {
@@ -172,6 +197,20 @@ describe('checkPswExpired API', () => {
         isRoot: false,
         sessionId: 'session123'
       } as any;
+
+      // 无外部绑定的连字符用户名仍按普通本地账号检查密码过期
+      const unbound = await Call(checkPswExpiredApi.default, { auth });
+      expect(unbound.code).toBe(200);
+      expect(unbound.data).toBe(true);
+
+      await injectRepo(UserAccountRepoToken).bind({
+        data: {
+          userId: String(testUser._id),
+          type: 'sso',
+          externalId: 'tenant-user',
+          rawUsername: 'tenant-user'
+        }
+      });
 
       const restricted = await Call(checkPswExpiredApi.default, { auth });
       expect(restricted.code).toBe(200);
@@ -191,9 +230,12 @@ describe('checkPswExpired API', () => {
     global.systemInstanceConfig!.auth.passwordExpiredMonth = 1;
     const checkPswExpiredApi = await loadCheckPswExpiredApi();
 
-    await MongoUser.findByIdAndUpdate(testUser._id, {
-      $unset: { passwordUpdateTime: '' }
-    });
+    await connectionMongo.connection.collection('users').updateOne(
+      { _id: new Types.ObjectId(testUser._id) },
+      {
+        $unset: { passwordUpdateTime: '' }
+      }
+    );
 
     const res = await Call(checkPswExpiredApi.default, {
       auth: {
@@ -238,7 +280,9 @@ describe('checkPswExpired API', () => {
       password === undefined
         ? { $set: { passwordUpdateTime: new Date(0) }, $unset: { password: 1 } }
         : { $set: { password, passwordUpdateTime: new Date(0) } };
-    await MongoUser.collection.updateOne({ _id: testUser._id }, update as any);
+    await connectionMongo.connection
+      .collection('users')
+      .updateOne({ _id: new Types.ObjectId(testUser._id) }, update as Record<string, unknown>);
 
     const res = await Call(checkPswExpiredApi.default, {
       auth: {

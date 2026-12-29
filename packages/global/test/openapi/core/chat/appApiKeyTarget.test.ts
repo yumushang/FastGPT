@@ -114,6 +114,7 @@ const cases: [string, z.ZodType, Record<string, unknown>][] = [
   ['/core/dataset/collection/export', ExportCollectionBodySchema, { ...quote, collectionId: id }],
   ['/core/dataset/data/getQuoteData', GetQuoteDataBodySchema, { ...quote, id }],
   ['/core/app/logs/list', log.GetAppChatLogsBodySchema, dates],
+  ['/core/app/logs/search', log.SearchAppChatLogsBodySchema, dates],
   [
     '/core/app/logs/exportLogs',
     log.ExportChatLogsBodySchema,
@@ -147,6 +148,21 @@ describe('application API key targets across dialogue APIs', () => {
     }
   );
 
+  it('marks the public application log list API as deprecated', () => {
+    expect(openAPIDocument.paths?.['/core/app/logs/list']?.post?.deprecated).toBe(true);
+  });
+
+  it('documents the application log search cursor contract', () => {
+    const operation = openAPIDocument.paths?.['/core/app/logs/search']?.post;
+    expect(operation).toMatchObject({
+      summary: '搜索应用日志列表',
+      description: '按游标搜索应用的对话日志列表，每页固定 50 条且不查询总数'
+    });
+    const cursor = JSON.stringify(operation?.requestBody);
+    expect(cursor).toContain('上一页响应中的 nextCursor');
+    expect(cursor).toContain('68ad85a7463006c963799a05');
+  });
+
   it('publishes the no-appId union branch in every dialogue operation', () => {
     /** 检查最终生成的文档，避免 union/intersection 合并后重新暴露服务端固定字段。 */
     const checkAppKeyBranch = (value: unknown, path: string) => {
@@ -177,6 +193,9 @@ describe('application API key targets across dialogue APIs', () => {
     /** 检查最终文档的整棵输入 Schema，覆盖分页交集和 Query 对象包装中的来源分支。 */
     const checkBranches = (value: unknown, location: keyof typeof checked, path: string) => {
       if (!value || typeof value !== 'object') return;
+      if ('title' in value && value.title === '自定义使用者') {
+        expect(value, path).toMatchObject({ description: expect.stringContaining('仅应用 Key') });
+      }
       if (
         'title' in value &&
         ['Skill 调试会话', '外链会话', '直接访问资源'].includes(String(value.title))
@@ -220,6 +239,9 @@ describe('application API key targets across dialogue APIs', () => {
   });
 
   it('retains invalid-target guards and keeps draft/editor uploads explicit', () => {
+    const draft = openAPIDocument.paths?.['/core/chat/file/presignDraftChatFilePostUrl']?.post;
+    expect(JSON.stringify(draft?.requestBody)).toContain('"authProxy":');
+    expect(JSON.stringify(draft?.requestBody)).not.toContain('"customUid":');
     for (const input of [
       { appId: 'invalid' },
       { skillId: 'invalid' },

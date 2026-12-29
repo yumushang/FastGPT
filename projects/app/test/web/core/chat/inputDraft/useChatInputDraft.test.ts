@@ -7,12 +7,14 @@ import type { ChatBoxInputFormType } from '@/components/core/chat/ChatContainer/
 import { useChatInputDraft } from '@/web/core/chat/inputDraft/useChatInputDraft';
 import {
   CHAT_INPUT_DRAFT_EXPIRE_MS,
+  CHAT_INPUT_DRAFT_STORAGE_KEY,
   clearChatInputDrafts,
   readChatInputDraft,
   removeChatInputDraft,
   saveChatInputDraft,
   type ChatInputDraftIdentity
 } from '@/web/core/chat/inputDraft/storage';
+import { ChatFileTypeEnum } from '@fastgpt/global/core/chat/constants';
 
 const identity = { tmbId: 'member', appId: 'app', chatId: 'A' };
 const attachment = {
@@ -141,7 +143,22 @@ describe('useChatInputDraft', () => {
     expect(chatForm.getValues('input')).toBe('');
     await act(async () => result.resetInputVal({ text: 'no DOM', files: [uploadedFile] }));
     expect(chatForm.getValues('input')).toBe('no DOM');
+    expect(chatForm.getValues('files')[0].uploadId).toBe(uploadedFile.uploadId);
     expect(readChatInputDraft(identity)?.files).toEqual([attachment]);
+    await act(async () =>
+      result.resetInputVal({
+        text: 'legacy files',
+        files: [
+          { ...attachment, id: attachment.url, icon: 'icon', status: 1 },
+          { ...attachment, id: attachment.url, uploadId: '', icon: 'icon', status: 1 }
+        ]
+      })
+    );
+    const resetFiles = chatForm.getValues('files');
+    expect(resetFiles).toHaveLength(2);
+    expect(resetFiles[0].uploadId).toBeTruthy();
+    expect(resetFiles[1].uploadId).toBeTruthy();
+    expect(resetFiles[0].uploadId).not.toBe(resetFiles[1].uploadId);
     await act(async () => chatForm.reset({}));
     expect(readChatInputDraft(identity)).toBeUndefined();
     await act(async () => result.resetInputVal({ text: 'clear by typing' }));
@@ -350,5 +367,44 @@ describe('useChatInputDraft', () => {
     await act(async () => result.restoreSubmittedInput(submission));
     expect(chatForm.getValues('input')).toBe('');
     expect(readChatInputDraft(identity)).toBeUndefined();
+  });
+
+  it('degrades cross-version unknown draft file types to unknown instead of dropping the attachment', () => {
+    window.sessionStorage.setItem(
+      CHAT_INPUT_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            identity,
+            revision: 'rev-future',
+            text: 'keep text and attachment',
+            files: [
+              {
+                key: 'chat/future.xyz',
+                url: 'https://uploaded/future.xyz',
+                name: 'future.xyz',
+                type: 'future_attachment'
+              },
+              {
+                broken: true
+              }
+            ],
+            updatedAt: Date.now()
+          }
+        ]
+      })
+    );
+
+    const restored = readChatInputDraft(identity);
+    expect(restored?.text).toBe('keep text and attachment');
+    expect(restored?.files).toEqual([
+      {
+        key: 'chat/future.xyz',
+        url: 'https://uploaded/future.xyz',
+        name: 'future.xyz',
+        type: ChatFileTypeEnum.unknown
+      }
+    ]);
   });
 });

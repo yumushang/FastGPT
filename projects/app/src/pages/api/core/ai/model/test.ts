@@ -11,7 +11,9 @@ import {
   type TestModelQuery
 } from '@fastgpt/global/openapi/core/ai/model/api';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
+import { MemberRateLimitPolicy } from '@fastgpt/service/common/rateLimit/interface/member';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
+import { resolveChannelForOperation } from '@fastgpt/service/core/ai/model/channel/resolve';
 import { testModelConnection } from '@fastgpt/service/core/ai/model/test';
 
 const logger = getLogger(LogCategories.MODULE.AI.MODEL);
@@ -19,7 +21,9 @@ const logger = getLogger(LogCategories.MODULE.AI.MODEL);
 /**
  * 测试新增或编辑中的模型草稿（从 Request Body 解析当前未落库的表单配置）
  */
-async function handleDraftTest(req: ApiRequestProps<TestDraftModelBody>): Promise<void> {
+async function handleDraftTest(
+  req: ApiRequestProps<TestDraftModelBody, TestModelQuery>
+): Promise<void> {
   const {
     modelData: draftModelData,
     channelId,
@@ -29,7 +33,14 @@ async function handleDraftTest(req: ApiRequestProps<TestDraftModelBody>): Promis
     bodySchema: TestDraftModelBodySchema
   }).body;
 
-  const actor = await authModelScope({ req, channelType });
+  const actor = await authModelScope({
+    req,
+    channelType,
+    rateLimitPolicy: MemberRateLimitPolicy.ModelTest,
+    requirePlanSupport: true
+  });
+  // 草稿测试契约要求显式指定渠道；在 FastGPT 侧校验归属，避免旧版 AI Proxy 忽略分组隔离头导致跨作用域路由。
+  await resolveChannelForOperation({ id: channelId, channelType, tmbId: actor.tmbId });
   const draftModel = {
     ...draftModelData,
     modelId: 'draft-model-test',
@@ -48,7 +59,7 @@ async function handleDraftTest(req: ApiRequestProps<TestDraftModelBody>): Promis
  * 测试已持久化的模型实例（从 Query Params 检索模型与校验权限）
  */
 async function handleInstalledTest(
-  req: ApiRequestProps<Record<string, never>, TestModelQuery>
+  req: ApiRequestProps<TestDraftModelBody, TestModelQuery>
 ): Promise<void> {
   const { modelId, channelId, channelType } = parseApiInput({
     req,
@@ -56,14 +67,25 @@ async function handleInstalledTest(
   }).query;
 
   const {
-    actor: { teamId },
+    actor: { teamId, tmbId },
     models: [installedModel]
-  } = await authModelConfig({ req, modelIds: [modelId], channelType });
+  } = await authModelConfig({
+    req,
+    modelIds: [modelId],
+    channelType,
+    rateLimitPolicy: MemberRateLimitPolicy.ModelTest,
+    requirePlanSupport: true
+  });
+
+  if (channelId !== undefined) {
+    await resolveChannelForOperation({ id: channelId, channelType, tmbId });
+  }
 
   // 显式渠道只覆盖本次测试的连接配置，不能修改全局运行时模型缓存
-  const modelData = channelId
-    ? { ...installedModel, requestUrl: undefined, requestAuth: undefined }
-    : installedModel;
+  const modelData =
+    channelId !== undefined
+      ? { ...installedModel, requestUrl: undefined, requestAuth: undefined }
+      : installedModel;
 
   logger.debug('Test installed model', { model: modelData.model, type: modelData.type, channelId });
   return testModelConnection({ model: modelData, teamId, channelId });
@@ -72,11 +94,9 @@ async function handleInstalledTest(
 /** 统一分发模型连通性测试：POST 对应草稿预览测试，GET 对应已安装模型测试。 */
 async function handler(req: ApiRequestProps<TestDraftModelBody, TestModelQuery>): Promise<void> {
   if (req.method === 'POST') {
-    return handleDraftTest(req as ApiRequestProps<TestDraftModelBody>);
+    return handleDraftTest(req);
   }
-  return handleInstalledTest(
-    req as unknown as ApiRequestProps<Record<string, never>, TestModelQuery>
-  );
+  return handleInstalledTest(req);
 }
 
 export default NextAPI(handler);

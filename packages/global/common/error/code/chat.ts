@@ -1,29 +1,43 @@
-import { type ErrType } from '../errorCode';
+import { type ErrorHttpStatus, type ErrType } from '../errorCode';
 import { i18nT } from '../../i18n/utils';
 import { MODERATION_BLOCKED_ERROR_MESSAGE } from '../../../core/plugin/moderation/constants';
 /* dataset: 504000 */
 export enum ChatErrEnum {
   unAuthChat = 'unAuthChat',
   chatIsGenerating = 'chatIsGenerating',
-  chatEntryModerationBlocked = 'chatEntryModerationBlocked'
+  chatEntryModerationBlocked = 'chatEntryModerationBlocked',
+  chatInterruptExpired = 'chatInterruptExpired',
+  chatInterruptVersionChanged = 'chatInterruptVersionChanged'
 }
 const errList: Array<{
   statusText: ChatErrEnum;
   message: string;
-  httpStatus?: number;
+  httpStatus: ErrorHttpStatus;
 }> = [
   {
     statusText: ChatErrEnum.unAuthChat,
-    message: i18nT('common:code_error.chat_error.un_auth')
+    message: i18nT('common:code_error.chat_error.un_auth'),
+    httpStatus: 403
   },
   {
     statusText: ChatErrEnum.chatIsGenerating,
-    message: i18nT('common:code_error.chat_error.chat_generating')
+    message: i18nT('common:code_error.chat_error.chat_generating'),
+    httpStatus: 409
   },
   {
     statusText: ChatErrEnum.chatEntryModerationBlocked,
     message: MODERATION_BLOCKED_ERROR_MESSAGE,
     httpStatus: 400
+  },
+  {
+    statusText: ChatErrEnum.chatInterruptExpired,
+    message: i18nT('chat:interactive.error.expired'),
+    httpStatus: 409
+  },
+  {
+    statusText: ChatErrEnum.chatInterruptVersionChanged,
+    message: i18nT('chat:interactive.error.version_changed'),
+    httpStatus: 409
   }
 ];
 export default errList.reduce((acc, cur, index) => {
@@ -34,7 +48,7 @@ export default errList.reduce((acc, cur, index) => {
       statusText: cur.statusText,
       message: cur.message,
       data: null,
-      ...(cur.httpStatus !== undefined ? { httpStatus: cur.httpStatus } : {})
+      httpStatus: cur.httpStatus
     }
   };
 }, {} as ErrType<`${ChatErrEnum}`>);

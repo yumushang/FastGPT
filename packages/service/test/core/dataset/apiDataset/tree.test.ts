@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { RootCollectionId } from '@fastgpt/global/core/dataset/collection/constants';
 import {
   buildApiFileRecords,
   buildApiFileTree,
@@ -29,8 +28,14 @@ const mockFourLevelTree = (listFiles: ReturnType<typeof vi.fn>) => {
 
 describe('buildApiFileTree', () => {
   const listFiles = vi.fn();
-  // 遍历仅使用 listFiles；其余 provider 方法不参与本测试。
-  const request = { listFiles } as unknown as Parameters<typeof buildApiFileTree>[0]['request'];
+  // 遍历仅使用 listFiles；其余 provider 方法以最小桩满足接口契约。
+  const request: Parameters<typeof buildApiFileTree>[0]['request'] = {
+    listFiles,
+    getFileContent: vi.fn(),
+    getFilePreviewUrl: vi.fn(),
+    getFileDetail: vi.fn(),
+    getFileRawId: (id) => id
+  };
 
   beforeEach(() => {
     listFiles.mockReset();
@@ -56,21 +61,48 @@ describe('buildApiFileTree', () => {
     ]);
   });
 
-  it.each(['base-path', undefined])('显式 listId=%s 决定哨兵枚举位置', async (listId) => {
+  it.each(['base-path', undefined])('显式 listId=%s 决定目录枚举位置', async (listId) => {
     listFiles.mockResolvedValue([]);
     const nodes = await buildApiFileTree({
       request,
-      seeds: [{ ...file(RootCollectionId, 'folder', true), listId }]
+      seeds: [{ ...file('custom-root', 'folder', true), listId }]
     });
     expect(listFiles).toHaveBeenCalledExactlyOnceWith({ parentId: listId });
     expect(nodes).toEqual([
       expect.objectContaining({
-        serverId: RootCollectionId,
+        serverId: 'custom-root',
         type: 'folder',
-        name: `name-${RootCollectionId}`,
+        name: 'name-custom-root',
         depth: 0,
         serverParentId: null
       })
+    ]);
+  });
+
+  it('syncChildren=false 且 expandChildren=false 的占位祖先种子不展开子级，但显式子种子会挂到其下', async () => {
+    listFiles.mockImplementation(async ({ parentId }: { parentId: string }) => {
+      if (parentId === 'child') return [file('leaf', 'file')];
+      return [];
+    });
+    const nodes = await buildApiFileTree({
+      request,
+      seeds: [
+        { ...file('ancestor', 'folder', true), syncChildren: false, expandChildren: false },
+        { ...file('child', 'folder', true), serverParentId: 'ancestor' }
+      ]
+    });
+    expect(listFiles).toHaveBeenCalledExactlyOnceWith({ parentId: 'child' });
+    expect(
+      nodes.map(({ serverId, serverParentId, depth, syncChildren }) => [
+        serverId,
+        serverParentId,
+        depth,
+        syncChildren
+      ])
+    ).toEqual([
+      ['ancestor', null, 0, false],
+      ['child', 'ancestor', 1, undefined],
+      ['leaf', 'child', 2, undefined]
     ]);
   });
 
@@ -170,6 +202,81 @@ describe('buildApiFileTree', () => {
       ['b', 'a', 1]
     ]);
     expect(listFiles).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips unknown-type seeds and unknown recursive children without fetching their children while keeping file nodes with hasChild', async () => {
+    const unknownSeed: ApiFileTreeSeed = JSON.parse(
+      JSON.stringify({
+        id: 'future-root',
+        name: 'Future Root',
+        type: 'future',
+        hasChild: true
+      })
+    );
+    const unknownChild: ApiFileTreeSeed = JSON.parse(
+      JSON.stringify({
+        id: 'future-child',
+        name: 'Future Child',
+        type: 'future',
+        hasChild: true
+      })
+    );
+
+    listFiles.mockImplementation(async ({ parentId }: { parentId: string }) => {
+      if (parentId === 'future-root') return [file('leaked-root-child', 'file')];
+      if (parentId === 'future-child') return [file('leaked-nested-child', 'file')];
+      if (parentId === 'doc-with-child') return [unknownChild, file('doc-sub-file', 'file')];
+      return [];
+    });
+
+    // 默认策略（供 Pro 全量/定时同步删除对账使用）：根级与嵌套未知节点均直接抛错中止，防止不完整快照触发误删。
+    await expect(
+      buildApiFileTree({
+        request,
+        seeds: [unknownSeed, file('doc-with-child', 'file', true)]
+      })
+    ).rejects.toThrow('Unsupported API file item type');
+    await expect(
+      buildApiFileTree({
+        request,
+        seeds: [file('doc-with-child', 'file', true)]
+      })
+    ).rejects.toThrow('Unsupported API file item type');
+
+    listFiles.mockClear();
+    // 显式 onUnknownNode: 'skip'（供新增导入使用）：跳过未知节点不拉取子级，保留合法的带子项 file。
+    const nodes = await buildApiFileTree({
+      request,
+      seeds: [unknownSeed, file('doc-with-child', 'file', true)],
+      onUnknownNode: 'skip'
+    });
+    const records = buildApiFileRecords(nodes);
+
+    // 未知节点不得触发子级拉取，且不得生成自身或 #dir 派生目录及子文件记录
+    expect(listFiles).toHaveBeenCalledExactlyOnceWith({ parentId: 'doc-with-child' });
+    expect(nodes.map((node) => [node.serverId, node.type, node.dirId])).toEqual([
+      ['doc-with-child', 'file', 'doc-with-child#dir'],
+      ['doc-sub-file', 'file', 'doc-sub-file#dir']
+    ]);
+    expect(records.map((record) => [record.apiFileId, record.type, record.parentDirId])).toEqual([
+      ['doc-with-child#dir', 'folder', null],
+      ['doc-with-child', 'file', 'doc-with-child#dir'],
+      ['doc-sub-file', 'file', 'doc-with-child#dir']
+    ]);
+    const invalidRecordNode: ApiFileTreeNode = JSON.parse(
+      JSON.stringify({
+        serverId: 'future-node',
+        serverParentId: null,
+        dirId: 'future-node',
+        type: 'future',
+        name: 'Future',
+        depth: 0,
+        hasChild: true
+      })
+    );
+    expect(() => buildApiFileRecords([invalidRecordNode])).toThrow(
+      'Unsupported API file item type'
+    );
   });
 
   it('T1-8: listFiles reject 时异常上抛', async () => {

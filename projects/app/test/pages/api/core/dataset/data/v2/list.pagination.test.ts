@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ApiRequestProps } from '@fastgpt/next/type';
-import type { GetDatasetDataListResponse } from '@fastgpt/global/openapi/core/dataset/data/api';
-import { MongoDatasetData } from '@fastgpt/service/core/dataset/data/schema';
+import { createNextHttpContext } from '@test/utils/httpFixture';
+import { GetDatasetDataListResponseSchema } from '@fastgpt/global/openapi/core/dataset/data/api';
+import { Types } from '@fastgpt/service/common/mongo';
+import { insertDatasetDataDoc, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
 
 const ids = vi.hoisted(() => ({
   teamId: '68ad85a7463006c963799a01',
@@ -23,20 +24,25 @@ vi.mock('@fastgpt/service/support/permission/dataset/auth', () => ({
 import handler from '@/pages/api/core/dataset/data/v2/list';
 
 /** 调用真实路由和 Mongo 查询；只固定已授权身份，不替代分页或数据库行为。 */
-const listData = async (pagination: {
-  pageSize?: number;
-  pageNum?: number;
-  offset?: number;
-  searchText?: string;
-}) =>
-  (await handler({
+const listData = async (
+  pagination: {
+    pageSize?: number;
+    pageNum?: number;
+    offset?: number;
+    searchText?: string;
+  },
+  query: Record<string, string> = {}
+) => {
+  const { req, res } = createNextHttpContext({
     body: { collectionId: ids.collectionId, ...pagination },
-    query: {}
-  } as ApiRequestProps)) as GetDatasetDataListResponse;
+    query
+  });
+  return GetDatasetDataListResponseSchema.parse(await handler(req, res));
+};
 
 describe('dataset data list pagination', () => {
   beforeEach(async () => {
-    await MongoDatasetData.create([
+    await insertDatasetDataDocs([
       ...Array.from({ length: 65 }, (_, index) => ({
         ...ids,
         q: `record ${index + 1}`,
@@ -99,6 +105,27 @@ describe('dataset data list pagination', () => {
       'record 19'
     ]);
   });
+  it('caps page size before locating each page and keeps the explicit offset unchanged', async () => {
+    const pages = await Promise.all(
+      [1, 2, 3].map((pageNum) => listData({ pageNum, pageSize: 50 }))
+    );
+    expect(pages.map(({ list }) => list.length)).toEqual([30, 30, 5]);
+    expect(pages.flatMap(({ list }) => list.map(({ q }) => q))).toEqual(
+      Array.from({ length: 65 }, (_, i) => `record ${i + 1}`)
+    );
+    const explicit = await listData({ pageNum: 2, pageSize: 50, offset: 50 });
+    expect(explicit.list[0].q).toBe('record 51');
+  });
+
+  it('caps query pagination but never mixes a partial body with query fields', async () => {
+    const query = { pageNum: '2', pageSize: '50' };
+    const fromQuery = await listData({}, query);
+    expect(fromQuery.list[0].q).toBe('record 31');
+    const fromBody = await listData({ pageSize: 5 }, query);
+    expect(fromBody.list).toHaveLength(5);
+    expect(fromBody.list[0].q).toBe('record 1');
+  });
+
   it('keeps the existing page size below the cap', async () => {
     const result = await listData({ pageSize: 15, pageNum: 2 });
     expect(result.total).toBe(65);
@@ -113,5 +140,25 @@ describe('dataset data list pagination', () => {
     expect(result.list).toHaveLength(30);
     expect(result.list[0].q).toBe('record 31');
     expect(result.list.at(-1)?.q).toBe('record 60');
+  });
+
+  it('falls back to the ObjectId timestamp for data created before createTime existed', async () => {
+    const legacyId = new Types.ObjectId();
+    await insertDatasetDataDoc({
+      _id: legacyId,
+      teamId: new Types.ObjectId(ids.teamId),
+      tmbId: new Types.ObjectId(ids.tmbId),
+      datasetId: new Types.ObjectId(ids.datasetId),
+      collectionId: new Types.ObjectId(ids.collectionId),
+      q: 'legacy record without createTime',
+      a: '',
+      chunkIndex: 999,
+      createTime: null
+    });
+
+    const result = await listData({ searchText: 'legacy record without createTime' });
+
+    expect(result.total).toBe(1);
+    expect(result.list[0].createTime.getTime()).toBe(legacyId.getTimestamp().getTime());
   });
 });

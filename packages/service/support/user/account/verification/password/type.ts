@@ -1,17 +1,17 @@
-import type { HydratedDocument } from 'mongoose';
-import type { UserModelSchema } from '@fastgpt/global/support/user/type';
+import type { UserLoginDTO } from '@fastgpt/dal/db/repos/user/repo.type';
 import type {
   PasswordVerificationPurpose,
   VerificationTtlPreset,
   VerificationType
 } from '@fastgpt/global/support/user/account/verification/type';
-import type { ClientSession } from '../../../../../common/mongo';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import type {
   VerificationConsumeContext,
+  VerificationConsumeOptions,
   VerificationConsumeParams
 } from '../../../../tmpData/verification';
 
-export type PasswordVerificationUser = HydratedDocument<UserModelSchema>;
+export type PasswordVerificationUser = UserLoginDTO;
 
 export type { PasswordVerificationPurpose } from '@fastgpt/global/support/user/account/verification/type';
 
@@ -35,12 +35,12 @@ export type VerifyPasswordCredentialsParams = {
 
 export type PasswordVerificationPreLookupHandler = (params: {
   username: string;
-  session: ClientSession;
+  tx: DbSession;
 }) => unknown | Promise<unknown>;
 
 export type PasswordVerificationHandler<T> = (params: {
   user: PasswordVerificationUser;
-  session: ClientSession;
+  tx: DbSession;
 }) => Promise<T>;
 
 export type PasswordVerificationDependencies = {
@@ -62,10 +62,11 @@ export type PasswordVerificationDependencies = {
   findUserByCredentials: (params: {
     username: string;
     password: string;
-    session?: ClientSession;
+    tx?: DbSession;
   }) => Promise<PasswordVerificationUser | null>;
   consumeInTransaction: <T extends VerificationType, R>(
     params: VerificationConsumeParams<T>,
-    handler: (context: VerificationConsumeContext<T>) => Promise<R>
+    handler: (context: VerificationConsumeContext<T>) => Promise<R>,
+    options?: VerificationConsumeOptions
   ) => Promise<R>;
 };

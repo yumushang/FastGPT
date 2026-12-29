@@ -9,25 +9,39 @@ import {
   PerResourceTypeEnum,
   ReadPermissionVal
 } from '@fastgpt/global/support/permission/constant';
-import { Types } from '@fastgpt/service/common/mongo';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { ApiRequestInputParseError } from '@fastgpt/service/common/zod/requestParseError';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import type { CreateDatasetWriteInput } from '@fastgpt/dal/db/repos/dataset/repo.type';
+import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
+import {
+  deleteOneResourcePermissionDoc,
+  insertResourcePermissionDoc,
+  insertResourcePermissionDocs
+} from '@test/utils/resourcePermissionFixture';
 import * as resourceLookup from '@fastgpt/service/core/app/resourceLookup';
 import { getFakeUsers, getUser } from '@test/datas/users';
 import { Call } from '@test/utils/request';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setDisableApiDatasetSuperAdmin } from '@test/utils/serviceEnv';
+
+const createDataset = (data: CreateDatasetWriteInput) =>
+  injectRepo(DatasetRepoToken).create({ data });
+
+const createDatasets = (items: readonly CreateDatasetWriteInput[]) =>
+  Promise.all(items.map((data) => createDataset(data)));
 
 describe('POST /api/core/dataset/listV2 - datasetIds', () => {
   it.each(['pagination', 'ids'] as const)(
     'only queries reference counts when requested in %s mode',
     async (mode) => {
       const user = await getUser(`dataset-count-${getNanoid(6)}`);
-      const dataset = await MongoDataset.create({
+      const dataset = await createDataset({
         name: 'Selectable dataset',
-        teamId: user.teamId,
-        tmbId: user.tmbId
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId)
       });
       const countSpy = vi.spyOn(resourceLookup, 'countTeamAppsByPublishedResourceGroups');
       try {
@@ -65,38 +79,43 @@ describe('POST /api/core/dataset/listV2 - datasetIds', () => {
 
   it('跨目录返回全部指定资源，并排除已删除资源', async () => {
     const user = await getUser(`dataset-ids-${getNanoid(6)}`);
-    const parentId = new Types.ObjectId();
-    const datasets = await MongoDataset.create(
+    const parentId = createEntityId();
+    const datasets = await createDatasets(
       Array.from({ length: 51 }, (_, index) => ({
         name: `Selected ${index}`,
         type: index === 0 ? DatasetTypeEnum.folder : DatasetTypeEnum.dataset,
-        teamId: user.teamId,
-        tmbId: user.tmbId,
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId),
         parentId: index % 2 ? parentId : null
       }))
     );
-    await MongoDatasetCollection.create({
-      name: 'Selected file',
-      type: DatasetCollectionTypeEnum.file,
-      teamId: user.teamId,
-      tmbId: user.tmbId,
-      datasetId: datasets[1]._id
+    await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          name: 'Selected file',
+          nameSortKey: buildDatasetCollectionNameSortKey('Selected file'),
+          type: DatasetCollectionTypeEnum.file,
+          teamId: String(user.teamId),
+          tmbId: String(user.tmbId),
+          datasetId: datasets[1]._id
+        }
+      ]
     });
-    const [deleted] = await MongoDataset.create([
+    const [deleted] = await createDatasets([
       {
         name: 'Deleted',
-        teamId: user.teamId,
-        tmbId: user.tmbId,
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId),
         deleteTime: new Date()
       },
-      { name: 'Not requested', teamId: user.teamId, tmbId: user.tmbId }
+      { name: 'Not requested', teamId: String(user.teamId), tmbId: String(user.tmbId) }
     ]);
     const ids = datasets.map((dataset) => String(dataset._id));
     const response = await Call<unknown, Record<string, never>, GetDatasetListV2Response>(handler, {
       auth: user,
       body: {
-        datasetIds: [...ids, ids[0], String(deleted._id), String(new Types.ObjectId())],
-        parentId: String(new Types.ObjectId()),
+        datasetIds: [...ids, ids[0], String(deleted._id), createEntityId()],
+        parentId: createEntityId(),
         pageNum: 3,
         pageSize: 1,
         offset: 1000,
@@ -129,14 +148,14 @@ describe('POST /api/core/dataset/listV2 - datasetIds', () => {
     const { owner, members } = await getFakeUsers(1);
     const member = members[0];
     const outsider = await getUser(`dataset-ids-other-team-${getNanoid(6)}`);
-    const [readable, notRequested, forbidden, foreign] = await MongoDataset.create(
+    const [readable, notRequested, forbidden, foreign] = await createDatasets(
       ['Readable', 'Not requested', 'Forbidden', 'Other team'].map((name, index) => ({
         name,
-        teamId: index === 3 ? outsider.teamId : owner.teamId,
-        tmbId: index === 3 ? outsider.tmbId : owner.tmbId
+        teamId: String(index === 3 ? outsider.teamId : owner.teamId),
+        tmbId: String(index === 3 ? outsider.tmbId : owner.tmbId)
       }))
     );
-    await MongoResourcePermission.create(
+    await insertResourcePermissionDocs(
       [readable, notRequested, foreign].map((dataset) => ({
         resourceType: PerResourceTypeEnum.dataset,
         teamId: dataset.teamId,
@@ -161,7 +180,7 @@ describe('POST /api/core/dataset/listV2 - datasetIds', () => {
     ]);
     expect(response.data.list[0].permission).toMatchObject({ hasReadPer: true, isOwner: false });
 
-    await MongoResourcePermission.deleteOne({
+    await deleteOneResourcePermissionDoc({
       resourceType: PerResourceTypeEnum.dataset,
       resourceId: readable._id,
       tmbId: member.tmbId
@@ -177,15 +196,15 @@ describe('POST /api/core/dataset/listV2 - datasetIds', () => {
 
   it('保留类型、搜索和创建者筛选', async () => {
     const { owner, members } = await getFakeUsers(1);
-    const datasets = await MongoDataset.create(
+    const datasets = await createDatasets(
       [
         { name: 'Match target' },
         { name: 'Match wrong type', type: DatasetTypeEnum.websiteDataset },
-        { name: 'Match wrong creator', tmbId: members[0].tmbId },
+        { name: 'Match wrong creator', tmbId: String(members[0].tmbId) },
         { name: 'Other name' }
       ].map((dataset) => ({
-        teamId: owner.teamId,
-        tmbId: owner.tmbId,
+        teamId: String(owner.teamId),
+        tmbId: String(owner.tmbId),
         type: DatasetTypeEnum.dataset,
         ...dataset
       }))
@@ -210,12 +229,12 @@ describe('POST /api/core/dataset/listV2 - datasetIds', () => {
 
   it('不传 datasetIds 时保留目录范围和普通分页', async () => {
     const user = await getUser(`dataset-ids-empty-${getNanoid(6)}`);
-    const datasets = await MongoDataset.create(
+    const datasets = await createDatasets(
       [0, 1, 2].map((index) => ({
         name: `Dataset ${index}`,
-        teamId: user.teamId,
-        tmbId: user.tmbId,
-        parentId: index === 2 ? new Types.ObjectId() : null,
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId),
+        parentId: index === 2 ? createEntityId() : null,
         updateTime: new Date(2026, 0, index + 1)
       }))
     );
@@ -252,12 +271,12 @@ describe('POST /api/core/dataset/listV2 - datasetIds', () => {
     const teamId = String(owner.teamId);
 
     // 造一条超过 MAX_FOLDER_DEPTH(4) 的历史嵌套：f0 -> f1 -> f2 -> f3 -> f4（5 层）。
-    const chainIds = Array.from({ length: 5 }, () => new Types.ObjectId());
-    await MongoDataset.insertMany(
+    const chainIds = Array.from({ length: 5 }, () => createEntityId());
+    await createDatasets(
       chainIds.map((_id, index) => ({
         _id,
-        teamId: owner.teamId,
-        tmbId: owner.tmbId,
+        teamId: String(owner.teamId),
+        tmbId: String(owner.tmbId),
         name: `deep-folder-${index}`,
         type: DatasetTypeEnum.folder,
         parentId: chainIds[index - 1] ?? null,
@@ -267,15 +286,15 @@ describe('POST /api/core/dataset/listV2 - datasetIds', () => {
     );
     // 中间层不授可读权限，只在最深层放一个可读知识库。
     // 此时根视图必须能给出通往它的首层文件夹入口（navigate 模式）。
-    const deepDataset = await MongoDataset.create({
+    const deepDataset = await createDataset({
       name: 'deep-readable-dataset',
-      teamId: owner.teamId,
-      tmbId: owner.tmbId,
+      teamId: String(owner.teamId),
+      tmbId: String(owner.tmbId),
       type: DatasetTypeEnum.dataset,
       parentId: String(chainIds[chainIds.length - 1]),
       inheritPermission: false
     });
-    await MongoResourcePermission.create({
+    await insertResourcePermissionDoc({
       resourceType: PerResourceTypeEnum.dataset,
       teamId,
       resourceId: String(deepDataset._id),
@@ -293,5 +312,105 @@ describe('POST /api/core/dataset/listV2 - datasetIds', () => {
     // 修复前路径解析被 MAX_FOLDER_DEPTH(4) 截断，f4 被丢弃，
     // 导致根视图缺少进入该分支的入口。
     expect(response.data.list.map((item) => String(item._id))).toContain(String(chainIds[0]));
+  });
+});
+
+describe('POST /api/core/dataset/listV2 - team owner under DISABLE_APIDATASET_SUPER_ADMIN', () => {
+  afterEach(() => {
+    setDisableApiDatasetSuperAdmin(false);
+  });
+
+  it('只按 ACL 暴露 API 文件库：无 ACL 时隐藏，授权后可见且不是 owner', async () => {
+    setDisableApiDatasetSuperAdmin(true);
+    const { owner, members } = await getFakeUsers(1);
+    const member = members[0];
+    const [apiDataset, ordinaryDataset] = await createDatasets([
+      {
+        name: 'api-dataset',
+        teamId: String(owner.teamId),
+        tmbId: String(member.tmbId),
+        apiDatasetServer: { apiServer: { baseUrl: 'https://example.com' } }
+      },
+      { name: 'ordinary-dataset', teamId: String(owner.teamId), tmbId: String(member.tmbId) }
+    ]);
+    await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          name: 'api-file',
+          nameSortKey: buildDatasetCollectionNameSortKey('api-file'),
+          type: DatasetCollectionTypeEnum.file,
+          teamId: String(owner.teamId),
+          tmbId: String(member.tmbId),
+          datasetId: apiDataset._id
+        }
+      ]
+    });
+    const list = (body: GetDatasetListV2Body) =>
+      Call<GetDatasetListV2Body, Record<string, never>, GetDatasetListV2Response>(handler, {
+        auth: owner,
+        body
+      });
+
+    // 根视图与 ID 查询都不能靠团队 owner 身份拿到 API 文件库。
+    const hidden = await list({ parentId: null, withFileCount: true });
+    expect(hidden.code).toBe(200);
+    expect(hidden.data.list.map((item) => String(item._id))).toEqual([String(ordinaryDataset._id)]);
+    expect(hidden.data.list[0].permission.isOwner).toBe(true);
+    const hiddenByIds = await list({
+      datasetIds: [String(apiDataset._id), String(ordinaryDataset._id)]
+    });
+    expect(hiddenByIds.code).toBe(200);
+    expect(hiddenByIds.data.list.map((item) => String(item._id))).toEqual([
+      String(ordinaryDataset._id)
+    ]);
+
+    await insertResourcePermissionDoc({
+      resourceType: PerResourceTypeEnum.dataset,
+      teamId: owner.teamId,
+      resourceId: apiDataset._id,
+      tmbId: owner.tmbId,
+      permission: ReadPermissionVal
+    });
+
+    const visible = await list({ parentId: null, withFileCount: true });
+    expect(visible.code).toBe(200);
+    expect(visible.data.list.map((item) => String(item._id)).sort()).toEqual(
+      [String(apiDataset._id), String(ordinaryDataset._id)].sort()
+    );
+    expect(
+      visible.data.list.find((item) => String(item._id) === String(apiDataset._id))
+    ).toMatchObject({ fileCount: 1, permission: { hasReadPer: true, isOwner: false } });
+  });
+
+  it('API 文件库的 dataset 所有者即使没有 ACL 行也保留可见性和 owner 身份', async () => {
+    setDisableApiDatasetSuperAdmin(true);
+    const { owner, members } = await getFakeUsers(1);
+    const member = members[0];
+    const [ownedByTeamOwner] = await createDatasets([
+      {
+        name: 'owned-by-team-owner',
+        teamId: String(owner.teamId),
+        tmbId: String(owner.tmbId),
+        apiDatasetServer: { apiServer: { baseUrl: 'https://example.com' } }
+      },
+      {
+        name: 'owned-by-member',
+        teamId: String(owner.teamId),
+        tmbId: String(member.tmbId),
+        apiDatasetServer: { apiServer: { baseUrl: 'https://example.com' } }
+      }
+    ]);
+
+    const response = await Call<
+      GetDatasetListV2Body,
+      Record<string, never>,
+      GetDatasetListV2Response
+    >(handler, { auth: owner, body: { parentId: null } });
+
+    expect(response.code).toBe(200);
+    expect(response.data.list.map((item) => String(item._id))).toEqual([
+      String(ownedByTeamOwner._id)
+    ]);
+    expect(response.data.list[0].permission).toMatchObject({ hasReadPer: true, isOwner: true });
   });
 });

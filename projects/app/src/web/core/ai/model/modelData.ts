@@ -11,6 +11,8 @@ export type ModelReadOptions = { outLinkAuthData?: OutLinkChatAuthProps };
 export type ModelFilter<T extends ModelTypeEnum = ModelTypeEnum> = ModelReadOptions & {
   modelType?: T;
   vision?: boolean;
+  audio?: boolean;
+  video?: boolean;
   excludeHidden?: boolean;
 };
 export type ModelOfType<T extends ModelTypeEnum> = Extract<MyModelItemType, { type: T }>;
@@ -84,6 +86,8 @@ export const matchesModelFilter = <T extends ModelTypeEnum>(
   model.isActive !== false &&
   (!options.modelType || model.type === options.modelType) &&
   (!options.vision || ('vision' in model.config && !!model.config.vision)) &&
+  (!options.audio || ('audio' in model.config && !!model.config.audio)) &&
+  (!options.video || ('video' in model.config && !!model.config.video)) &&
   (!options.excludeHidden || !('hidden' in model.config && model.config.hidden));
 
 /** 获取真正用于选择的候选列表；保留服务端 catalog 排序，不在业务页面预先下发。 */
@@ -96,30 +100,76 @@ export const getModelList = async <T extends ModelTypeEnum = ModelTypeEnum>(
   );
 };
 
-/** 精确读取当前模型能力；空值不请求，非空失效 ID 不回退默认，也不按旧名称替换。 */
-export const getModelDetail = async <T extends ModelTypeEnum = ModelTypeEnum>(
-  options: ModelFilter<T> & { modelId?: string | null; model?: string | null }
+export type ModelDetailQuery<T extends ModelTypeEnum = ModelTypeEnum> = ModelFilter<T> & {
+  modelId?: string | null;
+  model?: string | null;
+};
+
+type ModelCatalogState = NonNullable<ReturnType<typeof peekModelCatalog>>;
+
+/**
+ * 只有静态模型引用才需要查目录：空值不查，工作流动态引用在运行时求值也不能当成静态 ID。
+ * 返回 undefined 表示本次查询没有可解析的模型身份。
+ */
+const getStaticModelQuery = (options: ModelDetailQuery) => {
+  if (typeof options.modelId === 'string' && !isEmptyModelValue(options.modelId)) {
+    return { modelId: options.modelId };
+  }
+  if (
+    isEmptyModelValue(options.modelId) &&
+    typeof options.model === 'string' &&
+    !isEmptyModelValue(options.model)
+  ) {
+    return { model: options.model };
+  }
+  return undefined;
+};
+
+/** 目录内精确定位模型；失效 ID 不回退默认，也不按旧名称替换。 */
+const resolveModelDetail = <T extends ModelTypeEnum = ModelTypeEnum>(
+  catalog: ModelCatalogState,
+  options: ModelDetailQuery<T>
 ) => {
-  if (isEmptyModelValue(options.modelId) && isEmptyModelValue(options.model)) return;
-  // 工作流动态引用在运行时求值，不能当成静态 ID 发起目录查询。
-  if (!isEmptyModelValue(options.modelId) && typeof options.modelId !== 'string') return;
-  if (isEmptyModelValue(options.modelId) && typeof options.model !== 'string') return;
-  const catalog = await ensureModelCatalog(options);
-  const model = !isEmptyModelValue(options.modelId)
-    ? catalog.modelMap[options.modelId!]
-    : catalog.modelList.find((item) => isSystemModel(item) && item.model === options.model);
+  const query = getStaticModelQuery(options);
+  if (!query) return undefined;
+  const model = query.modelId
+    ? catalog.modelMap[query.modelId]
+    : catalog.modelList.find((item) => isSystemModel(item) && item.model === query.model);
   return model && matchesModelFilter(model, options) ? model : undefined;
 };
 
-/** 业务默认优先，再使用 catalog 有效系统默认，最后补能力过滤后的首个系统模型；不负责写入任何业务状态。 */
-export const getModelDefault = async <T extends ModelTypeEnum>(
-  options: ModelFilter<T> & {
-    modelType: T;
-    businessDefaultModelId?: string;
-    defaultKey?: keyof ModelDefaultIds;
-  }
+/** 精确读取当前模型能力；空值不请求，非空失效 ID 不回退默认，也不按旧名称替换。 */
+export const getModelDetail = async <T extends ModelTypeEnum = ModelTypeEnum>(
+  options: ModelDetailQuery<T>
 ) => {
+  // 没有静态模型身份时不发起目录请求，保持旧调用方的行为。
+  if (!getStaticModelQuery(options)) return;
   const catalog = await ensureModelCatalog(options);
+  return resolveModelDetail(catalog, options);
+};
+
+/**
+ * 同步读取模型详情：只使用已就绪的目录，绝不发起请求。
+ * 目录未就绪或身份不匹配时返回 undefined，供同步校验路径跳过本轮判定。
+ */
+export const peekModelDetail = <T extends ModelTypeEnum = ModelTypeEnum>(
+  options: ModelDetailQuery<T>
+) => {
+  const catalog = peekModelCatalog(options);
+  return catalog ? resolveModelDetail(catalog, options) : undefined;
+};
+
+type ModelDefaultQuery<T extends ModelTypeEnum> = ModelFilter<T> & {
+  modelType: T;
+  businessDefaultModelId?: string;
+  defaultKey?: keyof ModelDefaultIds;
+};
+
+/** 业务默认优先，再查目录中的有效系统默认和首个满足能力条件的系统模型。 */
+export const resolveModelDefault = <T extends ModelTypeEnum>(
+  catalog: ModelCatalogState,
+  options: ModelDefaultQuery<T>
+) => {
   const defaultKey = options.defaultKey ?? options.modelType;
   const businessModel = options.businessDefaultModelId
     ? catalog.modelMap[options.businessDefaultModelId]
@@ -140,3 +190,15 @@ export const getModelDefault = async <T extends ModelTypeEnum>(
     (model): model is ModelOfType<T> => isSystemModel(model) && matchesModelFilter(model, options)
   );
 };
+
+/** 从已验证目录读取实际可用的默认模型。 */
+export const getModelDefault = async <T extends ModelTypeEnum>(options: ModelDefaultQuery<T>) =>
+  resolveModelDefault(await ensureModelCatalog(options), options);
+
+/** 同步读取已校验目录中的自动重排可用状态；目录未就绪或身份不匹配时返回 undefined。 */
+export const peekAutoRerankStatus = (options: ModelReadOptions = {}) =>
+  peekModelCatalog(options)?.autoRerankStatus;
+
+/** 读取当前身份在无应用发布快照时对系统全局默认重排模型的可用状态（与服务端自动重排口径一致）。 */
+export const getAutoRerankStatus = async (options: ModelReadOptions = {}) =>
+  (await ensureModelCatalog(options)).autoRerankStatus;

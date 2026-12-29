@@ -1,6 +1,5 @@
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
-import { Button, Checkbox, Flex, Grid, HStack } from '@chakra-ui/react';
-import { Box } from '@chakra-ui/react';
+import { Button, Checkbox, Flex, Grid, HStack, Box } from '@chakra-ui/react';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import MyModal from '@fastgpt/web/components/v2/common/MyModal';
 import React, { useState } from 'react';
@@ -35,7 +34,8 @@ const QuickTemplateModal = ({
 
     templates.forEach((template) => {
       if (template.isQuickTemplate) {
-        initialState[template.type].push(template.templateId);
+        // 保留当前界面未展示类型（含未知类型）的快捷模板配置，避免崩溃或在保存时误清空。
+        (initialState[template.type] ??= []).push(template.templateId);
       }
     });
 

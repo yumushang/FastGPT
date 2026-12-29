@@ -28,20 +28,21 @@ Keep API keys on a trusted server. Identity proxy is optional and requires endpo
 
 ## Credential Types and Authentication
 
-Each endpoint declares the credentials it accepts. Check the authentication method for each endpoint in `/apidoc/systemopenapi` or `/apidoc/devapi` before integrating.
+Each endpoint declares the credentials it accepts. Check the authentication method for each endpoint in the [System OpenAPI Reference Overview](/en/openapi/api-reference) or your deployment's `/apidoc/systemopenapi` or `/apidoc/devapi` before integrating.
 
-| Credential                 | Transport Location                       | Permission Scope                                                                                     | Recommended Scenario                                                       |
-| -------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| **Personal API key**       | `Authorization: Bearer <apiKey>`         | Accesses permitted team resources as the issuing member on endpoints that accept personal API keys   | Backend integrations, automated jobs, model calls                          |
-| **App API key** (v4.18.0+) | `Authorization: Bearer <apiKey>`         | Bound to one app for its chat and chat management endpoints; authorization comes from the key itself | Integrating a specific app and identifying business users with `customUid` |
-| **User Session Token**     | Cookie `fastgpt_token` or `token` header | Current member permissions, subject to endpoint authorization and session checks                     | Web UI communication, same-origin management APIs                          |
-| **Root Key**               | Header `rootkey: <ROOT_KEY>`             | Administrative operations on endpoints that explicitly enable root authentication                    | Cross-team maintenance, model status probing, migrations                   |
+| Credential                 | Transport Location                                                                                                                                                        | Permission Scope                                                                                     | Recommended Scenario                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| **Personal API key**       | `Authorization: Bearer <apiKey>`                                                                                                                                          | Accesses permitted team resources as the issuing member on endpoints that accept personal API keys   | Backend integrations, automated jobs, model calls                          |
+| **App API key** (v4.18.0+) | `Authorization: Bearer <apiKey>`                                                                                                                                          | Bound to one app for its chat and chat management endpoints; authorization comes from the key itself | Integrating a specific app and identifying business users with `customUid` |
+| **User Session Token**     | Session cookies (`fastgpt_access_token` / `fastgpt_refresh_token`) or headers (`token` / `x-fastgpt-refresh-token`; cookies take precedence without cross-channel mixing) | Current member permissions, subject to endpoint authorization and session checks                     | Web UI, CLI, and same-origin management APIs                               |
+| **Root Key**               | Header `rootkey: <ROOT_KEY>`                                                                                                                                              | Administrative operations on endpoints that explicitly enable root authentication                    | Cross-team maintenance, model status probing, migrations                   |
 
 ## Core Integration Workflows
 
 1. [API Quick Start](/en/openapi/intro): Choose a personal API key or an app API key, execute the first end-to-end request, and connect via the official OpenAI SDK.
-2. [Identity Proxy](/en/openapi/identity-proxy): Execute on behalf of end users using `authProxy` to enforce member-level permissions and audit logging.
-3. [Knowledge Base Integration](/en/openapi/dataset): Create collections via API, push content to training queues asynchronously, and run search tests.
+2. [Official TypeScript SDK](/en/openapi/sdk/typescript), [Official Python SDK](/en/openapi/sdk/python), [Official Go SDK](/en/openapi/sdk/go), & [Official Java SDK](/en/openapi/sdk/java): Use the strongly typed official SDKs for sync/async chat, SSE streaming, interactive Workflow resumption, Dataset management, and auto-pagination.
+3. [Identity Proxy](/en/openapi/identity-proxy): Execute on behalf of end users using `authProxy` to enforce member-level permissions and audit logging.
+4. [Knowledge Base Integration](/en/openapi/dataset): Create collections via API, push content to training queues asynchronously, and run search tests.
 
 <span id="extension-development" />
 
@@ -49,15 +50,17 @@ Each endpoint declares the credentials it accepts. Check the authentication meth
 
 - [Plugin development](/en/plugin/intro): Explore plugin types and development paths, start with [your first tool](/en/plugin/quick-start), and continue to [debugging and publishing](/en/plugin/debugging-and-publishing).
 - [System Tool Development](/en/plugin/system-tool-development): Build single tools (`defineTool`) and tool suites (`defineToolSet`) with `@fastgpt-plugin/cli`.
+- [Content moderation guide](/en/plugin/moderation): Configure global moderation policies, runtime checkpoints, and build custom `defineModeration` Plugins.
 - [Model Presets](/en/plugin/model-presets): Register new model providers and map AIProxy channels.
 - [Package and SDK Reference](/en/plugin/package-reference): Inspect plugin directory conventions, package archive formats, and SDK type definitions.
 - [Skill Development Tutorial](/en/guide/build/skill/development): Author custom Skills in the sandbox and bind them to an Agent.
 
 ## Machine-Readable OpenAPI Contracts
 
-Each FastGPT deployment generates OpenAPI 3.1 specification files locally:
+Read the static reference and OpenAPI 3.1 contract on the official documentation site, or open the interactive Scalar console on any FastGPT deployment:
 
-- **System OpenAPI (API Key Operations)**: Access `/apidoc/systemopenapi` (UI) or `/api/apidoc/systemopenapi.json` (JSON).
-- **Dev API (Full Developer Operations)**: Access `/apidoc/devapi` (UI) or `/api/apidoc/devapi.json` (JSON).
+- **Official System OpenAPI Reference & Spec**: Browse the [System OpenAPI Reference Overview](/en/openapi/api-reference), or fetch the CORS-enabled [OpenAPI 3.1 JSON Spec](https://doc.fastgpt.io/openapi.json) (`/openapi.json`) and [OpenAPI LLM Corpus](https://doc.fastgpt.io/llms-openapi.txt) (`/llms-openapi.txt`).
+- **Instance System OpenAPI (Interactive Try-It-Out)**: Access `/apidoc/systemopenapi` (UI) or `/api/apidoc/systemopenapi.json` (JSON) on your FastGPT deployment.
+- **Instance Dev API (Full Internal Developer Operations)**: Access `/apidoc/devapi` (UI) or `/api/apidoc/devapi.json` (JSON) on your FastGPT deployment.
 
 When maintaining older integrations, refer to [Historical API Parameters and Migration](/en/openapi/legacy).

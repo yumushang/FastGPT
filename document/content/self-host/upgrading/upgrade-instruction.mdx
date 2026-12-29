@@ -1,6 +1,6 @@
 ---
 title: 版本&升级说明
-description: "阅读 FastGPT 自部署版本升级标准操作指南，掌握镜像版本号规则、启动迁移、后台迁移与跨版本升级流程。"
+description: '阅读 FastGPT 自部署版本升级标准操作指南，掌握镜像版本号规则、启动迁移、后台迁移与跨版本升级流程。'
 ---
 
 ## 版本说明
@@ -21,7 +21,7 @@ FastGPT 升级通常包括两个步骤：
 1. 修改镜像名
 2. 执行升级初始化脚本
 
-如果使用 FastGPT 自带的 MongoDB 5.x 并希望迁移到 8.x，请参考 [MongoDB 5.x 迁移到 8.x（导出/恢复）](/zh-CN/self-host/upgrading/mongodb-8)。
+如果使用 FastGPT 自带的 MongoDB 5.x 并希望迁移到 8.x，请参考 [MongoDB 5.x 迁移到 8.x（导出/恢复）](/self-host/upgrading/mongodb-8)。
 
 ## 镜像名
 
@@ -34,20 +34,24 @@ FastGPT 升级通常包括两个步骤：
 - Agent Sandbox Volume Manager 镜像: ghcr.io/labring/fastgpt-agent-volume-manager
 - Agent Sandbox 镜像: ghcr.io/labring/fastgpt-agent-sandbox
 - Agent Sandbox Proxy 镜像: ghcr.io/labring/fastgpt-agent-sandbox-proxy
-- 商业版镜像: ghcr.io/c121914yu/fastgpt-pro
+- 商业版镜像: ghcr.io/labring/fastgpt-pro
 
-**阿里云**
+**国内镜像源**
 
-- FastGPT 主镜像: registry.cn-hangzhou.aliyuncs.com/fastgpt/fastgpt
-- Plugin 镜像: registry.cn-hangzhou.aliyuncs.com/fastgpt/fastgpt-plugin
-- 代码沙箱镜像: registry.cn-hangzhou.aliyuncs.com/fastgpt/fastgpt-code-sandbox
+- FastGPT 主镜像: ghcr.dockerproxy.net/labring/fastgpt
+- Plugin 镜像: ghcr.dockerproxy.net/labring/fastgpt-plugin
+- 代码沙箱镜像: ghcr.dockerproxy.net/labring/fastgpt-code-sandbox
 - AI Proxy 镜像: registry.cn-hangzhou.aliyuncs.com/labring/aiproxy
-- Agent Sandbox Volume Manager 镜像: registry.cn-hangzhou.aliyuncs.com/fastgpt/fastgpt-agent-volume-manager
-- Agent Sandbox 镜像: registry.cn-hangzhou.aliyuncs.com/fastgpt/fastgpt-agent-sandbox
-- Agent Sandbox Proxy 镜像: registry.cn-hangzhou.aliyuncs.com/fastgpt/fastgpt-agent-sandbox-proxy
-- 商业版镜像: registry.cn-hangzhou.aliyuncs.com/fastgpt/fastgpt-pro
+- Agent Sandbox Volume Manager 镜像: ghcr.dockerproxy.net/labring/fastgpt-agent-volume-manager
+- Agent Sandbox 镜像: ghcr.dockerproxy.net/labring/fastgpt-agent-sandbox
+- Agent Sandbox Proxy 镜像: ghcr.dockerproxy.net/labring/fastgpt-agent-sandbox-proxy
+- 商业版镜像: ghcr.dockerproxy.net/labring/fastgpt-pro
 
 各服务使用目标版本部署模板指定的镜像 Tag。配套服务的版本号可能各自独立，升级前记录完整镜像组合与配置。
+
+> **注意**：全新部署模板中的数据库镜像与数据卷挂载路径会随大版本演进（例如默认 PostgreSQL 向量库 `fastgpt-vector` 与 AI Proxy 数据库 `fastgpt-aiproxy-pg` 已升级至 PG 18 且挂载路径调整为 `/var/lib/postgresql`，MongoDB 已更新至 `8.3.17`）。已有部署升级 FastGPT 应用时，请保留两套 PostgreSQL 与 MongoDB 原有的镜像及数据卷挂载配置，仅更新应用及配套服务镜像；数据库版本切换应作为独立迁移步骤在备份后单独执行。
+
+如果现有 Docker Compose 使用旧阿里云地址，升级时按上表更新 FastGPT 服务的完整镜像引用，包括仓库地址和标签。启用 Agent Sandbox 时，同时更新 Compose 中的预拉取镜像，并在 **管理员 → 子服务 → Agent 沙盒** 中更新「默认容器镜像」（V4.17.x 及更早版本更新 `AGENT_SANDBOX_OPENSANDBOX_IMAGE`），使它们指向同一镜像。
 
 ## Sealos 修改镜像
 

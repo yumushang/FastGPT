@@ -1,4 +1,5 @@
 import { type MutableRefObject, useEffect, useMemo, useRef } from 'react';
+import { cloneDeep } from 'lodash-es';
 import { useContextSelector } from 'use-context-selector';
 import { useTranslation } from 'next-i18next';
 import { useMemoizedFn } from 'ahooks';
@@ -8,6 +9,7 @@ import { getErrText } from '@fastgpt/global/common/error/utils';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
 import type {
   AIChatItemValueItemType,
+  ChatHistoryItemResType,
   SandboxStatusPhase,
   UserChatItemValueItemType
 } from '@fastgpt/global/core/chat/type';
@@ -32,20 +34,31 @@ import { WorkflowRuntimeContext } from '../../context/workflowRuntimeContext';
 import { ChatBoxContext } from '../Provider';
 import { formatChatValue2InputType, stripChatValueFileUrls } from '../utils/chatValue';
 import {
-  getInteractiveByHistories,
   refreshSubmittedFormInteractiveValues,
   resolveInteractiveResponseChatItemId,
   rewriteHistoriesByInteractiveResponse
 } from '../utils/interactive';
-import { shouldAppendResumeInteractive } from '../utils/resume';
+import {
+  findAllActivePendingInteractives,
+  isPendingInteractiveCard,
+  parseClientInteractiveCard
+} from '../utils/interactiveCard';
+import { getLastAiDataId } from '../utils/resume';
+import { applyChatStreamEvent } from '../utils/streamValues';
+import { isTerminalToolWithoutSubAgentRef } from '../utils/subAgentStreamStore';
 import { formatChatRequestVariables } from '../utils/requestVariables';
 import {
   createStreamRenderScheduler,
   shouldScheduleStreamRender
 } from '../utils/streamRenderScheduler';
-import type { ChatSiteItemType, ChatBoxInputType, SendPromptFnType } from '../type';
-import type { StartChatFnProps, generatingMessageProps } from '../../type';
-import { cloneDeep } from 'lodash-es';
+import type {
+  ChatSiteItemType,
+  ChatBoxInputType,
+  SendPromptFnType,
+  ChatGeneratingConflictRecovery,
+  ChatStreamDisconnectRecovery
+} from '../type';
+import type { StartChatFnProps, SubAgentStreamMessage, generatingMessageProps } from '../../type';
 import type { ResolvedChatAuthTargetInput } from '@/web/core/chat/type';
 import { useChatAuthApiTarget } from '@/web/core/chat/utils';
 import { getChatItemErrorText } from '@/global/core/chat/utils';
@@ -55,8 +68,6 @@ import {
   safeAbortController,
   shouldRestoreSubmittedChatInput
 } from '../utils/generate';
-import { getLastAiDataId } from '../utils/resume';
-import type { ChatGeneratingConflictRecovery } from '../type';
 
 import type { ChatInputSubmission } from '@/web/core/chat/inputDraft/useChatInputDraft';
 
@@ -116,10 +127,111 @@ type UseChatGenerateProps = {
   notifyChatGenerateStatusChange: NotifyChatGenerateStatusChange;
   finishChatGenerateStatus: FinishChatGenerateStatus;
   onChatGeneratingConflict?: (recovery: ChatGeneratingConflictRecovery) => void;
+  onStreamDisconnected?: (recovery: ChatStreamDisconnectRecovery) => boolean;
 };
 
 const isAbortByLeave = (reason: unknown) => {
   return reason === 'leave' || (reason instanceof Error && reason.message === 'leave');
+};
+
+type AiBubbleBaselineSnapshot = {
+  dataId: string;
+  value: AIChatItemValueItemType[];
+  responseData: ChatHistoryItemResType[];
+  durationSeconds?: number;
+};
+
+export type CaptureActiveAiBubbleBaselineOptions = {
+  targetAiDataId?: string;
+  record?: ChatSiteItemType;
+  force?: boolean;
+};
+
+const isEmptyTextPlaceholderOnly = (values: readonly AIChatItemValueItemType[]): boolean =>
+  values.length === 1 &&
+  values[0].text !== undefined &&
+  values[0].text !== null &&
+  !values[0].text.content &&
+  !values[0].reasoning &&
+  !values[0].interactive &&
+  !values[0].tools?.length &&
+  !values[0].tool &&
+  !values[0].skills?.length &&
+  !values[0].plan;
+
+/**
+ * 构造 `streamReset` / 断流重连首帧重置后的 AI 气泡 `value`：
+ * - 回滚至本轮基线快照（全新轮为空占位、`submit` 续跑保留暂停前文本/已回复卡/兄弟待办卡）；
+ * - 同步保活当前气泡内已有的活跃 `interactive` 项（按 `interruptId` 去重、绝不把已提交/已过期降级回 `pending`），
+ *   避免重连追帧清空 `mountedDockCards` 卸载 `<PendingInterruptDock />` 销毁未提交表单草稿与选中状态。
+ */
+const buildResetAiBubbleValue = ({
+  baselineValue,
+  currentValue
+}: {
+  baselineValue: readonly AIChatItemValueItemType[];
+  currentValue: readonly AIChatItemValueItemType[];
+}): AIChatItemValueItemType[] => {
+  const nextValues = cloneDeep([...baselineValue]);
+  const baselineIndexByInterruptId = new Map<string, number>();
+  nextValues.forEach((entry, index) => {
+    const id = !entry.displayOnly ? entry.interactive?.interruptId : undefined;
+    if (id) baselineIndexByInterruptId.set(id, index);
+  });
+
+  const extraActiveInteractiveEntries: AIChatItemValueItemType[] = [];
+  const extraIndexByInterruptId = new Map<string, number>();
+  for (const entry of currentValue) {
+    if (entry.displayOnly || !entry.interactive) continue;
+    const currentCard = parseClientInteractiveCard(entry.interactive);
+    if (!currentCard) continue;
+
+    const baselineIndex = baselineIndexByInterruptId.get(currentCard.interruptId);
+    if (baselineIndex !== undefined) {
+      const existingCard = parseClientInteractiveCard(nextValues[baselineIndex].interactive);
+      if (
+        existingCard &&
+        isPendingInteractiveCard(existingCard) &&
+        !isPendingInteractiveCard(currentCard)
+      ) {
+        nextValues[baselineIndex] = {
+          ...nextValues[baselineIndex],
+          interactive: cloneDeep(entry.interactive)
+        };
+      }
+      continue;
+    }
+
+    const extraIndex = extraIndexByInterruptId.get(currentCard.interruptId);
+    if (extraIndex !== undefined) {
+      const existingExtraCard = parseClientInteractiveCard(
+        extraActiveInteractiveEntries[extraIndex].interactive
+      );
+      if (
+        existingExtraCard &&
+        isPendingInteractiveCard(existingExtraCard) &&
+        !isPendingInteractiveCard(currentCard)
+      ) {
+        extraActiveInteractiveEntries[extraIndex] = {
+          interactive: cloneDeep(entry.interactive)
+        };
+      }
+      continue;
+    }
+
+    if (isPendingInteractiveCard(currentCard) || currentCard.status === 'submitted') {
+      extraIndexByInterruptId.set(currentCard.interruptId, extraActiveInteractiveEntries.length);
+      extraActiveInteractiveEntries.push({ interactive: cloneDeep(entry.interactive) });
+    }
+  }
+
+  if (extraActiveInteractiveEntries.length === 0) {
+    return nextValues.length > 0 ? nextValues : [{ text: { content: '' } }];
+  }
+  if (isEmptyTextPlaceholderOnly(nextValues)) {
+    return [...extraActiveInteractiveEntries, { text: { content: '' } }];
+  }
+  return [...nextValues, ...extraActiveInteractiveEntries];
 };
 
 /**
@@ -165,7 +277,8 @@ export const useChatGenerate = ({
   generatingScroll,
   notifyChatGenerateStatusChange,
   finishChatGenerateStatus,
-  onChatGeneratingConflict
+  onChatGeneratingConflict,
+  onStreamDisconnected
 }: UseChatGenerateProps) => {
   const { t } = useTranslation();
   const { toast } = useToast();
@@ -186,36 +299,31 @@ export const useChatGenerate = ({
   const splitText2Audio = useContextSelector(ChatBoxContext, (v) => v.splitText2Audio);
   const sourceTarget = useContextSelector(WorkflowRuntimeContext, (v) => v.sourceTarget);
   const outLinkAuthData = useContextSelector(WorkflowRuntimeContext, (v) => v.outLinkAuthData);
+  const subAgentStreamStore = useContextSelector(ChatBoxContext, (v) => v.subAgentStreamStore);
   const chatAuthTarget = useChatAuthApiTarget({ sourceTarget, outLinkAuthData });
 
   const generatingMessageQueueRef = useRef<QueuedGeneratingMessage[]>([]);
+  const subAgentMessageQueueRef = useRef<SubAgentStreamMessage[]>([]);
+  // 按单调递增 epoch 对 `streamReset` 控制事件去重，切会话或新一轮发送时清零。
+  const lastAppliedResetEpochRef = useRef(0);
+  // 按 responseChatId 记录本轮开始前的 AI 气泡基线快照（供 `resetActiveAiBubble` 无损回滚）。
+  const aiBubbleBaselineRef = useRef<AiBubbleBaselineSnapshot | undefined>(undefined);
   // React 状态提交前也要同步锁住发送，避免同一渲染周期创建两条本地生成流。
   const chatRequestActiveRef = useRef(false);
+  const activeStreamPromiseRef = useRef<Promise<void>>();
 
   const applyGeneratingMessage = useMemoizedFn(
-    (
-      state: ChatSiteItemType[],
-      {
-        responseValueId,
+    (state: ChatSiteItemType[], message: QueuedGeneratingMessage) => {
+      const {
         event,
-        text = '',
-        reasoningText,
         status,
         name,
-        tool,
-        interactive,
-        plan,
-        planStatus,
         sandboxStatus,
-        skill,
-        workflowBuilderVersion,
-        chatAgentBuilderVersion,
         variables,
         nodeResponse,
         durationSeconds,
         autoTTSResponse
-      }: QueuedGeneratingMessage
-    ) => {
+      } = message;
       const histories = nodeResponse?.formInputResult
         ? refreshSubmittedFormInteractiveValues({
             histories: state,
@@ -261,7 +369,7 @@ export const useChatGenerate = ({
         }
         if (event === SseResponseEventEnum.sandboxStatus && sandboxStatus) {
           const getSandboxPhaseLabel = (): string => {
-            const { phase, isWarmStart, skillName, message } = sandboxStatus;
+            const { phase, isWarmStart, skillName, message: statusMsg } = sandboxStatus;
             const phaseLabelMap: Record<Exclude<SandboxStatusPhase, 'ready' | 'failed'>, string> = {
               checkExisting: t('chat:sandbox_status_checkExisting'),
               connecting: t('chat:sandbox_status_connecting'),
@@ -283,8 +391,8 @@ export const useChatGenerate = ({
                 : t('chat:sandbox_status_ready_cold');
             }
             if (phase === 'failed') {
-              return message
-                ? t('chat:sandbox_status_failed_with_message', { message })
+              return statusMsg
+                ? t('chat:sandbox_status_failed_with_message', { message: statusMsg })
                 : t('chat:sandbox_status_failed');
             }
 
@@ -296,260 +404,24 @@ export const useChatGenerate = ({
             moduleName: getSandboxPhaseLabel()
           };
         }
-        if (event === SseResponseEventEnum.skillCall && skill) {
-          const alreadyExists = item.value.some(
-            (v) =>
-              v.id === responseValueId && v.skills?.some((s) => s.skillMdPath === skill.skillMdPath)
-          );
-          if (alreadyExists) return item;
-
-          const skillId = skill.id || responseValueId || getNanoid(10);
-          const val: AIChatItemValueItemType = {
-            id: responseValueId,
-            skills: [
-              {
-                id: skillId,
-                skillName: skill.skillName,
-                skillAvatar: skill.skillAvatar || '',
-                description: skill.description,
-                skillMdPath: skill.skillMdPath
-              }
-            ]
-          };
-          return {
-            ...item,
-            value: [...item.value, val]
-          };
-        }
-        if (event === SseResponseEventEnum.answer || event === SseResponseEventEnum.fastAnswer) {
-          const answerUpdateIndex = (() => {
-            if (responseValueId) {
-              return item.value.findIndex((item) => item.id === responseValueId);
-            }
-
-            const latestIndex = item.value.length - 1;
-            const latestValue = item.value[latestIndex];
-
-            // reason 流只能续写“纯 reasoning”占位；否则说明上一段回答已成型，需要新起一段。
-            if (
-              reasoningText &&
-              latestValue?.reasoning &&
-              !latestValue.text?.content &&
-              !latestValue.tools?.length &&
-              !latestValue.tool &&
-              !latestValue.skills?.length &&
-              !latestValue.interactive &&
-              !latestValue.plan &&
-              !latestValue.planStatus &&
-              !latestValue.agentPlanUpdate &&
-              !latestValue.agentAsk &&
-              !latestValue.contextCheckpoint
-            ) {
-              return latestIndex;
-            }
-
-            if (text) return latestIndex;
-
-            return -1;
-          })();
-          const answerUpdateValue: AIChatItemValueItemType | undefined =
-            answerUpdateIndex >= 0 ? cloneDeep(item.value[answerUpdateIndex]) : undefined;
-          const replaceUpdateValue = (nextValue: AIChatItemValueItemType) => ({
-            ...item,
-            value: [
-              ...item.value.slice(0, answerUpdateIndex),
-              nextValue,
-              ...item.value.slice(answerUpdateIndex + 1)
-            ]
-          });
-
-          if (reasoningText) {
-            if (answerUpdateValue?.reasoning) {
-              answerUpdateValue.reasoning.content += reasoningText;
-              return replaceUpdateValue(answerUpdateValue);
-            } else if (answerUpdateValue?.text && !answerUpdateValue.text.content) {
-              answerUpdateValue.reasoning = {
-                content: reasoningText
-              };
-              return replaceUpdateValue(answerUpdateValue);
-            } else {
-              const val: AIChatItemValueItemType = {
-                id: responseValueId,
-                reasoning: {
-                  content: reasoningText
-                }
-              };
-              return {
-                ...item,
-                value: [...item.value, val]
-              };
-            }
-          }
-          if (text) {
-            if (answerUpdateValue?.text) {
-              answerUpdateValue.text.content += text;
-              return replaceUpdateValue(answerUpdateValue);
-            } else if (answerUpdateValue?.reasoning) {
-              answerUpdateValue.text = {
-                content: text
-              };
-              return replaceUpdateValue(answerUpdateValue);
-            } else {
-              const newValue: AIChatItemValueItemType = {
-                id: responseValueId,
-                text: {
-                  content: text
-                }
-              };
-              return {
-                ...item,
-                value: item.value.concat(newValue)
-              };
-            }
-          }
-        }
-
-        if (event === SseResponseEventEnum.toolCall && tool) {
-          const val: AIChatItemValueItemType = {
-            id: responseValueId || tool.id,
-            tools: [tool]
-          };
-          return {
-            ...item,
-            value: [...item.value, val]
-          };
-        }
-        if (
-          (event === SseResponseEventEnum.toolParams ||
-            event === SseResponseEventEnum.toolResponse) &&
-          tool
-        ) {
-          const field = event === SseResponseEventEnum.toolParams ? 'params' : 'response';
-          const delta = tool[field];
-          if (typeof delta !== 'string' || (field === 'params' && !delta)) return item;
-
-          // 仅按工具 ID 合并；孤立增量不能落到最后一个正文或尚为空的新 AI 占位上。
-          return {
-            ...item,
-            value: item.value.map((value) => {
-              if (!value.tools?.some((currentTool) => currentTool.id === tool.id)) return value;
-
-              return {
-                ...value,
-                tools: value.tools.map((currentTool) =>
-                  currentTool.id === tool.id
-                    ? { ...currentTool, [field]: `${currentTool[field] || ''}${delta}` }
-                    : currentTool
-                )
-              };
-            })
-          };
-        }
-
-        if (event === SseResponseEventEnum.planStatus && planStatus) {
-          const planStatusIndex = item.value.findIndex(
-            (value) => !!value.planStatus || (!!responseValueId && value.id === responseValueId)
-          );
-          const nextPlanStatusValue: AIChatItemValueItemType = {
-            id: responseValueId,
-            planStatus
-          };
-
-          if (planStatusIndex >= 0) {
-            return {
-              ...item,
-              value: [
-                ...item.value.slice(0, planStatusIndex),
-                {
-                  ...item.value[planStatusIndex],
-                  ...nextPlanStatusValue
-                },
-                ...item.value.slice(planStatusIndex + 1)
-              ]
-            };
-          }
-
-          return {
-            ...item,
-            value: [...item.value, nextPlanStatusValue]
-          };
-        }
-        if (event === SseResponseEventEnum.plan && plan) {
-          const planIndex = item.value.findIndex(
-            (value) =>
-              (!!responseValueId && value.id === responseValueId) ||
-              !!value.planStatus ||
-              (value.plan?.planId && value.plan.planId === plan.planId)
-          );
-          const nextPlanValue = {
-            id: responseValueId || plan.planId,
-            plan,
-            planStatus: undefined
-          };
-
-          if (planIndex >= 0) {
-            return {
-              ...item,
-              value: [
-                ...item.value.slice(0, planIndex),
-                {
-                  ...item.value[planIndex],
-                  ...nextPlanValue
-                },
-                ...item.value.slice(planIndex + 1)
-              ]
-            };
-          }
-
-          return {
-            ...item,
-            value: [...item.value, nextPlanValue]
-          };
-        }
         if (event === SseResponseEventEnum.updateVariables && variables) {
           resetVariables({ variables });
+          return item;
         }
-        if (event === SseResponseEventEnum.interactive && interactive) {
-          if (
-            !shouldAppendResumeInteractive({
-              existingValues: item.value,
-              incomingInteractive: interactive
-            })
-          ) {
-            return item;
-          }
-
-          const val: AIChatItemValueItemType = {
-            interactive
-          };
-
-          return {
-            ...item,
-            value: item.value.concat(val)
-          };
-        }
-        if (event === AuxiliaryGenerationEventEnum.chatAgentConfig && chatAgentBuilderVersion) {
-          // 一轮内多次生成时展示最后一次成功配置，与最终落库的引用保持一致。
-          return {
-            ...item,
-            value: item.value
-              .filter((value) => !value.chatAgentBuilderVersion)
-              .concat({ chatAgentBuilderVersion })
-          };
-        }
-        if (event === SseResponseEventEnum.workflowBuilderVersion && workflowBuilderVersion) {
-          return {
-            ...item,
-            value: item.value.concat({ workflowBuilderVersion })
-          };
-        }
-
         if (event === SseResponseEventEnum.workflowDuration && durationSeconds) {
           return {
             ...item,
             durationSeconds: item.durationSeconds
               ? +(item.durationSeconds + durationSeconds).toFixed(2)
               : durationSeconds
+          };
+        }
+
+        const nextValue = applyChatStreamEvent(item.value, message);
+        if (nextValue !== item.value) {
+          return {
+            ...item,
+            value: nextValue
           };
         }
 
@@ -560,14 +432,23 @@ export const useChatGenerate = ({
 
   const commitGeneratingMessageQueue = useMemoizedFn(() => {
     const queue = generatingMessageQueueRef.current;
-    if (queue.length === 0) return false;
+    const subQueue = subAgentMessageQueueRef.current;
+    if (queue.length === 0 && subQueue.length === 0) return false;
 
-    generatingMessageQueueRef.current = [];
-    setChatRecords((state) =>
-      queue.reduce((histories, message) => applyGeneratingMessage(histories, message), state)
-    );
+    if (subQueue.length > 0) {
+      subAgentMessageQueueRef.current = [];
+      subAgentStreamStore.applyEvents(subQueue);
+    }
 
-    generatingScroll(queue.some((message) => message.event === SseResponseEventEnum.interactive));
+    if (queue.length > 0) {
+      generatingMessageQueueRef.current = [];
+      setChatRecords((state) =>
+        queue.reduce((histories, message) => applyGeneratingMessage(histories, message), state)
+      );
+
+      generatingScroll(queue.some((message) => message.event === SseResponseEventEnum.interactive));
+    }
+
     return true;
   });
   const getStreamRenderInterval = useMemoizedFn(() => {
@@ -609,10 +490,118 @@ export const useChatGenerate = ({
   const cancelGeneratingMessageQueue = useMemoizedFn(() => {
     streamRenderScheduler.cancel();
     generatingMessageQueueRef.current = [];
+    subAgentMessageQueueRef.current = [];
+  });
+  const resetStreamEpochTracker = useMemoizedFn(() => {
+    lastAppliedResetEpochRef.current = 0;
+  });
+
+  const captureActiveAiBubbleBaseline = useMemoizedFn(
+    (options?: CaptureActiveAiBubbleBaselineOptions) => {
+      const captureFromRecords = (records: readonly ChatSiteItemType[]) => {
+        const candidate =
+          options?.record ??
+          (options?.targetAiDataId
+            ? [...records]
+                .reverse()
+                .find(
+                  (item) => item.obj === ChatRoleEnum.AI && item.dataId === options.targetAiDataId
+                )
+            : records.at(-1));
+        if (!candidate || candidate.obj !== ChatRoleEnum.AI || !candidate.dataId) return;
+        if (options?.targetAiDataId && candidate.dataId !== options.targetAiDataId) return;
+        if (!options?.force && aiBubbleBaselineRef.current?.dataId === candidate.dataId) return;
+        aiBubbleBaselineRef.current = {
+          dataId: candidate.dataId,
+          value: cloneDeep(candidate.value),
+          responseData: cloneDeep(candidate.responseData ?? []),
+          durationSeconds: candidate.durationSeconds
+        };
+      };
+
+      if (options?.record) {
+        captureFromRecords([]);
+        return;
+      }
+
+      // 通过状态队列读取 React 最新已排队记录，规避 use-context-selector 跨层同步滞后 1 帧读到未提交旧值；原样返回 state 不触发多余重渲染。
+      setChatRecords((state) => {
+        captureFromRecords(state);
+        return state;
+      });
+    }
+  );
+
+  /** 静默重置当前正在生成的 AI 气泡（供 `streamReset` 续跑与断流重连 `/resume` 首次追平共用，防止重放内容重复拼接）。 */
+  const resetActiveAiBubble = useMemoizedFn((targetAiDataId?: string) => {
+    cancelGeneratingMessageQueue();
+    subAgentStreamStore.reset();
+    setChatRecords((state) => {
+      const lastIndex = state.length - 1;
+      const lastItem = state[lastIndex];
+      if (!lastItem || lastItem.obj !== ChatRoleEnum.AI) return state;
+      if (targetAiDataId && lastItem.dataId !== targetAiDataId) return state;
+      const baseline =
+        lastItem.dataId && aiBubbleBaselineRef.current?.dataId === lastItem.dataId
+          ? aiBubbleBaselineRef.current
+          : undefined;
+      const nextValue = buildResetAiBubbleValue({
+        baselineValue: baseline?.value ?? [{ text: { content: '' } }],
+        currentValue: lastItem.value
+      });
+      return state.map((item, index) =>
+        index !== lastIndex
+          ? item
+          : {
+              ...lastItem,
+              value: nextValue,
+              responseData: baseline ? cloneDeep(baseline.responseData) : [],
+              durationSeconds: baseline?.durationSeconds,
+              moduleName: undefined,
+              errorMsg: undefined,
+              status: ChatStatusEnum.loading
+            }
+      );
+    });
+  });
+
+  useEffect(() => {
+    lastAppliedResetEpochRef.current = 0;
+    aiBubbleBaselineRef.current = undefined;
+  }, [sourceKey, chatId]);
+
+  /** 子 Agent 事件全程走独立队列与 subAgentStreamStore，零触碰根 chatRecords 与滚动。 */
+  const handleSubAgentMessage = useMemoizedFn((event: SubAgentStreamMessage) => {
+    if (!shouldScheduleStreamRender(event.message.event)) {
+      const batch = subAgentMessageQueueRef.current;
+      subAgentMessageQueueRef.current = [];
+      batch.push(event);
+      subAgentStreamStore.applyEvents(batch);
+      return;
+    }
+    subAgentMessageQueueRef.current.push(event);
+    streamRenderScheduler.schedule();
   });
 
   const generatingMessage = useMemoizedFn(
     (message: generatingMessageProps & { autoTTSResponse?: boolean }) => {
+      if (message.event === SseResponseEventEnum.streamReset) {
+        const nextEpoch = typeof message.epoch === 'number' ? message.epoch : 0;
+        if (nextEpoch > 0 && nextEpoch <= lastAppliedResetEpochRef.current) {
+          return;
+        }
+        if (nextEpoch > 0) {
+          lastAppliedResetEpochRef.current = nextEpoch;
+        }
+        onGeneratingMessage?.(message);
+        resetActiveAiBubble();
+        return;
+      }
+      if (message.event === SseResponseEventEnum.subAgentEvent) {
+        if (message.subAgent) handleSubAgentMessage(message.subAgent);
+        return;
+      }
+
       onGeneratingMessage?.(message);
 
       if (message.event === SseResponseEventEnum.chatTitle && message.title) {
@@ -633,8 +622,23 @@ export const useChatGenerate = ({
       }
 
       if (!shouldScheduleStreamRender(message.event)) {
+        // 无 subAgentRef 的终态 toolResponse 先丢弃同路径未提交缓冲，再清理已入库实时轨迹，防止审核拦截内容残留至刷新前。
+        const retractedToolId =
+          message.event === SseResponseEventEnum.toolResponse &&
+          isTerminalToolWithoutSubAgentRef(message.tool)
+            ? message.tool.id
+            : undefined;
+        if (retractedToolId && subAgentMessageQueueRef.current.length > 0) {
+          subAgentMessageQueueRef.current = subAgentMessageQueueRef.current.filter(
+            (item) => item.toolCallPath[0] !== retractedToolId
+          );
+        }
+
         // 先提交之前的文本，保证工具和状态事件与 SSE 到达顺序一致。
         streamRenderScheduler.flush();
+        if (retractedToolId) {
+          subAgentStreamStore.clearPath([retractedToolId]);
+        }
         setChatRecords((state) => applyGeneratingMessage(state, message));
         generatingScroll(message.event === SseResponseEventEnum.interactive);
         return;
@@ -662,6 +666,12 @@ export const useChatGenerate = ({
     safeAbortController(resumeControllerRef.current, abortReason);
   });
 
+  /** 获取点击停止瞬间正在执行的生成请求控制器与收敛 Promise，避免切会话后误读新会话 ref。 */
+  const getActiveGenerateStopTarget = useMemoizedFn(() => ({
+    controllers: [chatControllerRef.current, questionGuideControllerRef.current],
+    streamPromise: activeStreamPromiseRef.current
+  }));
+
   useEffect(() => {
     // 刷新不保证触发 React 卸载；先标记为离开，避免断流被当作发送失败而复活已清理的草稿。
     // beforeunload 可能被用户取消，往返缓存中的页面也可能恢复，只在页面销毁时断开本地订阅。
@@ -678,14 +688,18 @@ export const useChatGenerate = ({
       files = [],
       history = chatRecords,
       interactive,
+      interruptId,
+      interruptAnswers,
       select,
       autoTTSResponse = false,
       hideInUI = false,
-      clearInput = false
+      clearInput = false,
+      submittedInput
     }) => {
       // 变量校验可能异步完成，发送快照必须在点击时固定，避免期间编辑的内容被清掉。
-      const submission = clearInput ? captureSubmittedInput({ text, files }) : undefined;
-      variablesForm.handleSubmit(
+      const submission =
+        submittedInput ?? (clearInput ? captureSubmittedInput({ text, files }) : undefined);
+      return variablesForm.handleSubmit(
         async ({ variables = {} }) => {
           if (!onStartChat) return;
           if (
@@ -708,7 +722,12 @@ export const useChatGenerate = ({
 
           text = text.trim();
 
-          if (!text && files.length === 0 && !select) {
+          if (
+            !text &&
+            files.length === 0 &&
+            !select &&
+            !(interruptAnswers && interruptAnswers.length > 0)
+          ) {
             toast({
               title: t('chat:content_empty'),
               status: 'warning'
@@ -723,10 +742,10 @@ export const useChatGenerate = ({
           const responseChatId = resolveInteractiveResponseChatItemId({
             histories: history,
             interactive,
-            interactiveVal: text,
             responseChatItemId: getNanoid(24)
           });
           const previousAiDataId = getLastAiDataId(history);
+          lastAppliedResetEpochRef.current = 0;
           chatRequestActiveRef.current = true;
           try {
             if (autoTTSResponse) {
@@ -812,15 +831,28 @@ export const useChatGenerate = ({
             targetChatId: chatId
           });
 
-          setChatRecords(
-            interactive
-              ? rewriteHistoriesByInteractiveResponse({
-                  histories: newChatList,
-                  interactive,
-                  interactiveVal: text
-                })
-              : newChatList
-          );
+          const nextChatRecords = interactive
+            ? rewriteHistoriesByInteractiveResponse({
+                histories: newChatList,
+                interactive,
+                interactiveVal: text,
+                interruptAnswers
+              })
+            : newChatList;
+          const nextTargetAi = nextChatRecords.at(-1);
+          aiBubbleBaselineRef.current =
+            nextTargetAi &&
+            nextTargetAi.obj === ChatRoleEnum.AI &&
+            nextTargetAi.dataId === responseChatId
+              ? {
+                  dataId: responseChatId,
+                  value: cloneDeep(nextTargetAi.value),
+                  responseData: cloneDeep(nextTargetAi.responseData ?? []),
+                  durationSeconds: nextTargetAi.durationSeconds
+                }
+              : undefined;
+
+          setChatRecords(nextChatRecords);
 
           if (submission) clearSubmittedInput(submission);
           setQuestionGuide([]);
@@ -829,6 +861,11 @@ export const useChatGenerate = ({
           const abortSignal = new AbortController();
           const isLeaveAborted = () =>
             abortSignal.signal.aborted && isAbortByLeave(abortSignal.signal.reason);
+          let resolveActiveStream: (() => void) | undefined;
+          const activeStreamPromise = new Promise<void>((resolve) => {
+            resolveActiveStream = resolve;
+          });
+          activeStreamPromiseRef.current = activeStreamPromise;
 
           try {
             chatControllerRef.current = abortSignal;
@@ -847,10 +884,13 @@ export const useChatGenerate = ({
               reserveTool: true,
               reserveSelect: true
             });
+            const requestInterruptId = interruptId ?? interactive?.interruptId;
             const { responseText } = await onStartChat({
               messages,
               responseChatItemId: responseChatId,
               interactive,
+              ...(requestInterruptId ? { interruptId: requestInterruptId } : {}),
+              ...(interruptAnswers && interruptAnswers.length > 0 ? { interruptAnswers } : {}),
               controller: abortSignal,
               generatingMessage: (e) => generatingMessage({ ...e, autoTTSResponse }),
               variables: requestVariables
@@ -862,6 +902,7 @@ export const useChatGenerate = ({
             flushGeneratingMessageQueue();
 
             let newChatHistories: ChatSiteItemType[] = [];
+            aiBubbleBaselineRef.current = undefined;
             setChatRecords((state) => {
               newChatHistories = state.map((item, index) => {
                 if (index !== state.length - 1) return item;
@@ -888,8 +929,11 @@ export const useChatGenerate = ({
                 };
               });
 
-              const { interactive: lastInteractive } = getInteractiveByHistories(state);
-              if (lastInteractive?.type === 'paymentPause' && !lastInteractive.params.continue) {
+              if (
+                findAllActivePendingInteractives(state).some(
+                  ({ card }) => card.type === 'paymentPause'
+                )
+              ) {
                 setNotSufficientModalType(TeamErrEnum.aiPointsNotEnough);
               }
 
@@ -897,7 +941,7 @@ export const useChatGenerate = ({
             });
 
             setTimeout(() => {
-              if (!getInteractiveByHistories(newChatHistories).interactive) {
+              if (findAllActivePendingInteractives(newChatHistories).length === 0) {
                 createQuestionGuide();
               }
 
@@ -928,10 +972,25 @@ export const useChatGenerate = ({
             // 流可能将中断包装为 AbortError，需同时检查 controller 上保留的离开原因。
             if (isLeaveAborted() || isAbortByLeave(err)) return;
 
+            if (
+              onStreamDisconnected &&
+              chatId &&
+              err?.isTransportError === true &&
+              err?.streamOpened === true
+            ) {
+              // 主流已建连（HTTP 200 SSE）后意外断连：仅在自动重连成功接管时丢弃本地未刷队列并保持 loading/generating 态；
+              // 若接管返回 false，回落刷完队列并走常规报错收敛，避免界面永久停留在生成中。
+              if (onStreamDisconnected({ responseChatItemId: responseChatId })) {
+                cancelGeneratingMessageQueue();
+                return;
+              }
+            }
+
             flushGeneratingMessageQueue();
 
             if (isChatGeneratingError(err) && onChatGeneratingConflict) {
-              // 服务端已有生成任务，本轮并未真正创建；回滚占位消息后再恢复原有流。
+              // 服务端已有生成任务，本轮并未真正创建；回滚占位消息与乐观基线后再恢复原有流。
+              aiBubbleBaselineRef.current = undefined;
               setChatRecords(history);
               if (shouldRestoreSubmittedChatInput({ clearInput })) {
                 if (submission) restoreSubmittedInput(submission);
@@ -958,11 +1017,12 @@ export const useChatGenerate = ({
             const errorMsg = t(getErrText(err, t('common:core.chat.error.Chat error') as any));
 
             if (isChatEntryModerationError(err)) {
-              // 仅在服务端明确标识入口审核拦截且尚未创建轮次时，弹出提示、回滚占位消息并恢复草稿输入。
+              // 仅在服务端明确标识入口审核拦截且尚未创建轮次时，弹出提示、回滚占位消息与乐观基线并恢复草稿输入。
               toast({
                 title: errorMsg,
                 status: 'warning'
               });
+              aiBubbleBaselineRef.current = undefined;
               setChatRecords(history);
               if (shouldRestoreSubmittedChatInput({ clearInput })) {
                 if (submission) restoreSubmittedInput(submission);
@@ -981,6 +1041,7 @@ export const useChatGenerate = ({
               return;
             }
 
+            aiBubbleBaselineRef.current = undefined;
             setChatRecords((state) =>
               state.map((item, index) => {
                 if (index !== state.length - 1) return item;
@@ -1015,6 +1076,10 @@ export const useChatGenerate = ({
             });
           } finally {
             chatRequestActiveRef.current = false;
+            resolveActiveStream?.();
+            if (activeStreamPromiseRef.current === activeStreamPromise) {
+              activeStreamPromiseRef.current = undefined;
+            }
             if (autoTTSResponse) {
               finishSegmentedAudio();
             }
@@ -1027,7 +1092,11 @@ export const useChatGenerate = ({
 
   return {
     abortRequest,
+    getActiveGenerateStopTarget,
     flushGeneratingMessages: flushGeneratingMessageQueue,
+    captureActiveAiBubbleBaseline,
+    resetActiveAiBubble,
+    resetStreamEpochTracker,
     generatingMessage,
     sendPrompt
   };

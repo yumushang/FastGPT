@@ -1,7 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { vi, describe, expect, it } from 'vitest';
+import { ZodError } from 'zod';
 import { AuthConfigSchema } from '@fastgpt/global/common/system/config/schemas/auth';
+import { SystemEnvSchema } from '@fastgpt/global/common/system/types';
+import {
+  clampLlmTraceRetentionHours,
+  PerformanceConfigSchema
+} from '@fastgpt/global/common/system/config/schemas/performance';
+import {
+  getSomarkRegionPreset,
+  resolveSomarkBaseUrl,
+  SOMARK_BASE_URL_CN,
+  SOMARK_BASE_URL_GLOBAL
+} from '@fastgpt/global/common/system/config/schemas/providers';
+import { ResourceConfigSchema } from '@fastgpt/global/common/system/config/schemas/resource';
 import {
   getDomainDefaultConfig,
+  parseAdminDomainOverrides,
   parseDomainOverrides,
   resolveDomainEffectiveConfig,
   resolveSystemInstanceConfig,
@@ -15,29 +29,25 @@ import {
 } from '@fastgpt/global/common/system/config/registry';
 
 describe('Domain default config and overrides validation', () => {
-  it('defaults independent sandbox overcommit factors to 1 and validates finite values >= 1', () => {
-    const defaults = getDomainDefaultConfig('subservice').agentSandbox.opensandbox;
-    expect(defaults.cpuOvercommitFactor).toBe(1);
-    expect(defaults.memoryOvercommitFactor).toBe(1);
-    for (const key of ['cpuOvercommitFactor', 'memoryOvercommitFactor'] as const) {
-      for (const value of [1, 1.5, 10]) {
-        expect(
-          resolveDomainEffectiveConfig({
-            domain: 'subservice',
-            overrides: { agentSandbox: { opensandbox: { [key]: value } } }
-          }).agentSandbox.opensandbox[key]
-        ).toBe(value);
-      }
-      for (const value of [0, 0.5, -1, NaN, Infinity]) {
-        expect(() =>
-          parseDomainOverrides({
-            domain: 'subservice',
-            overrides: { agentSandbox: { opensandbox: { [key]: value } } }
-          })
-        ).toThrow();
-      }
+  it('读取历史积分短信模板时忽略扩展字段，配置写入仍拒绝未知字段', () => {
+    const overrides = {
+      billingNotify: { pointsLow: { zh: 'SMS_LOW', legacy: 1 }, retired: { zh: 'SMS_OLD' } }
+    };
+    const { billingNotify } = parseSystemInstanceConfig({ commercial: overrides }).commercial;
+    expect(billingNotify.pointsLow).toEqual({ zh: 'SMS_LOW' });
+    expect(billingNotify).not.toHaveProperty('retired');
+    expect(() => parseAdminDomainOverrides({ domain: 'commercial', overrides })).toThrow(ZodError);
+  });
+
+  it('requires a positive per-channel link count and defaults to 100', () => {
+    expect(getDomainDefaultConfig('resource').outLinkMaxCount).toBe(100);
+    for (const outLinkMaxCount of [0, -1, 1.5, null, '']) {
+      expect(() =>
+        parseDomainOverrides({ domain: 'resource', overrides: { outLinkMaxCount } })
+      ).toThrow(ZodError);
     }
   });
+
   it('defaults evaluation rows to 1000 and preserves explicit limits including zero', () => {
     expect(getDomainDefaultConfig('resource').evaluationMaxRows).toBe(1000);
     for (const evaluationMaxRows of [0, 1, 2000]) {
@@ -194,14 +204,44 @@ describe('Domain default config and overrides validation', () => {
     expect(() => parseDomainOverrides({ domain: 'performance', overrides })).toThrow();
   });
 
-  it('ignores the retired retrieval log limit while preserving dataset concurrency', () => {
+  it('ignores the retired retrieval log limit while preserving deprecated dataset concurrency fields', () => {
     const overrides = { dataset: { retrievalResultsLimit: 20, vectorMaxProcess: 3 } };
+    expect(PerformanceConfigSchema.parse(overrides).dataset).toEqual({
+      ...getDomainDefaultConfig('performance').dataset,
+      vectorMaxProcess: 3
+    });
     expect(
       parseDomainOverrides({ domain: 'performance', overrides, options: { strict: false } })
     ).toEqual({
       dataset: { vectorMaxProcess: 3 }
     });
     expect(() => parseDomainOverrides({ domain: 'performance', overrides })).toThrow();
+    const datasetShape = PerformanceConfigSchema.shape.dataset.unwrap().shape;
+    for (const legacyField of [
+      'parseMaxProcess',
+      'vectorMaxProcess',
+      'qaMaxProcess',
+      'vlmMaxProcess'
+    ] as const) {
+      expect(datasetShape[legacyField].meta()?.deprecated).toBe(true);
+    }
+  });
+
+  it('resolves document and per-document chunk concurrency independently', () => {
+    expect(getDomainDefaultConfig('performance').dataset).toMatchObject({
+      documentMaxProcess: 10,
+      documentChunkMaxProcess: 2
+    });
+    const overrides = { dataset: { documentMaxProcess: 4, documentChunkMaxProcess: 3 } };
+    expect(
+      resolveDomainEffectiveConfig({ domain: 'performance', overrides }).dataset
+    ).toMatchObject(overrides.dataset);
+    expect(() =>
+      parseDomainOverrides({
+        domain: 'performance',
+        overrides: { dataset: { documentChunkMaxProcess: 0 } }
+      })
+    ).toThrow();
   });
 
   it('ignores retired stream resume settings and rejects configuring them again', () => {
@@ -331,6 +371,45 @@ describe('resolveDomainEffectiveConfig (Two-Phase Validation & Merge)', () => {
     expect(valid.workflow.parallelMaxConcurrency).toBe(5);
   });
 
+  it('supports skipConsistencyCheck to enforce strict types while skipping cross-field superRefine rules', () => {
+    expect(
+      resolveDomainEffectiveConfig({
+        domain: 'performance',
+        overrides: { workflow: { parallelMaxConcurrency: 10000 } },
+        options: { skipConsistencyCheck: true }
+      }).workflow.parallelMaxConcurrency
+    ).toBe(10000);
+    expect(
+      resolveDomainEffectiveConfig({
+        domain: 'providers',
+        overrides: { documentParse: { provider: 'customPdf' } },
+        options: { skipConsistencyCheck: true }
+      }).documentParse.provider
+    ).toBe('customPdf');
+    expect(
+      resolveDomainEffectiveConfig({
+        domain: 'subservice',
+        overrides: { agentSandbox: { enabled: true } },
+        options: { skipConsistencyCheck: true }
+      }).agentSandbox.enabled
+    ).toBe(true);
+
+    expect(() =>
+      resolveDomainEffectiveConfig({
+        domain: 'feature',
+        overrides: { unknownFeatureFlag: true } as any,
+        options: { skipConsistencyCheck: true }
+      })
+    ).toThrow();
+    expect(() =>
+      resolveDomainEffectiveConfig({
+        domain: 'site',
+        overrides: { navbarItems: [{}] as any },
+        options: { skipConsistencyCheck: true }
+      })
+    ).toThrow();
+  });
+
   it('requires evaluation concurrency to be an integer of at least one', () => {
     for (const evalConcurrency of [0, -1, 1.5]) {
       expect(() =>
@@ -400,6 +479,74 @@ describe('resolveDomainEffectiveConfig (Two-Phase Validation & Merge)', () => {
     });
     expect(somarkConfig.documentParse.provider).toBe('somark');
     expect(somarkConfig.documentParse.customPdf.somarkApiKey).toBe('sk-somark-xxx');
+    expect(somarkConfig.documentParse.customPdf.somarkBaseUrl).toBe(SOMARK_BASE_URL_GLOBAL);
+    expect(somarkConfig.documentParse.customPdf.timeoutSeconds).toBe(600);
+
+    for (const timeoutSeconds of [60, 600, 7200]) {
+      expect(
+        resolveDomainEffectiveConfig({
+          domain: 'providers',
+          overrides: { documentParse: { customPdf: { timeoutSeconds } } }
+        }).documentParse.customPdf.timeoutSeconds
+      ).toBe(timeoutSeconds);
+    }
+    for (const invalidTimeout of [0, 59, 7201, 12.5]) {
+      expect(() =>
+        parseDomainOverrides({
+          domain: 'providers',
+          overrides: { documentParse: { customPdf: { timeoutSeconds: invalidTimeout } } }
+        })
+      ).toThrow();
+    }
+
+    // 已移除独立的 sangfor.timeoutSeconds，宽松读取应剥离历史字段且严格保存应拒绝再次写入。
+    expect(
+      resolveDomainEffectiveConfig({
+        domain: 'providers',
+        overrides: { documentParse: { sangfor: { timeoutSeconds: 45 } } } as any,
+        options: { strict: false }
+      }).documentParse.sangfor
+    ).not.toHaveProperty('timeoutSeconds');
+    expect(() =>
+      parseDomainOverrides({
+        domain: 'providers',
+        overrides: { documentParse: { sangfor: { timeoutSeconds: 45 } } } as any
+      })
+    ).toThrow();
+
+    // somarkBaseUrl supports global, CN, custom HTTP(S) base URLs, and legacy empty string
+    for (const somarkBaseUrl of [
+      '',
+      SOMARK_BASE_URL_GLOBAL,
+      SOMARK_BASE_URL_CN,
+      'https://oxr.example.com/api/v1'
+    ]) {
+      expect(
+        resolveDomainEffectiveConfig({
+          domain: 'providers',
+          overrides: { documentParse: { customPdf: { somarkBaseUrl } } }
+        }).documentParse.customPdf.somarkBaseUrl
+      ).toBe(somarkBaseUrl);
+    }
+    for (const invalid of [
+      'ftp://somark.example.com/api/v1',
+      'https://user:pass@somark.example.com/api/v1',
+      'https://somark.example.com/api/v1?x=1',
+      'https://somark.example.com/api/v1#frag'
+    ]) {
+      expect(() =>
+        parseDomainOverrides({
+          domain: 'providers',
+          overrides: { documentParse: { customPdf: { somarkBaseUrl: invalid } } }
+        })
+      ).toThrow();
+    }
+    expect(resolveSomarkBaseUrl('')).toBe(SOMARK_BASE_URL_GLOBAL);
+    expect(resolveSomarkBaseUrl('  https://somark.cn/api/v1/  ')).toBe(SOMARK_BASE_URL_CN);
+    expect(getSomarkRegionPreset('')).toBe('global');
+    expect(getSomarkRegionPreset('https://somark.ai/api/v1/')).toBe('global');
+    expect(getSomarkRegionPreset('https://somark.cn/api/v1/')).toBe('cn');
+    expect(getSomarkRegionPreset('https://oxr.example.com/api/v1')).toBe('custom');
 
     // doc2x does not require customPdf.url
     const doc2xConfig = resolveDomainEffectiveConfig({
@@ -531,7 +678,7 @@ describe('resolveSystemInstanceConfig', () => {
     expect(fullConfig.site.name).toBe('My AI');
     expect(fullConfig.site.openApiPrefix).toBe('fastgpt');
     expect(fullConfig.performance.workflow.maxRunTimes).toBe(800);
-    expect(fullConfig.subservice.agentSandbox.provider).toBe('none');
+    expect(fullConfig.subservice.agentSandbox.enabled).toBe(false);
     expect(fullConfig.security.csrfEnabled).toBe(true);
   });
 });
@@ -567,6 +714,116 @@ describe('SystemInstanceDomainDocumentSchema', () => {
       })
     ).toThrow();
   });
+
+  it('defaults and validates resource.teamModel quota bounds', () => {
+    const defaults = parseSystemInstanceConfig({});
+    expect(defaults.resource.teamModel).toEqual({
+      maxModelsPerMember: 100,
+      maxChannelsPerMember: 20
+    });
+
+    const minConfig = parseSystemInstanceConfig({
+      resource: { teamModel: { maxModelsPerMember: 1, maxChannelsPerMember: 1 } }
+    });
+    expect(minConfig.resource.teamModel).toEqual({
+      maxModelsPerMember: 1,
+      maxChannelsPerMember: 1
+    });
+
+    const maxConfig = parseSystemInstanceConfig({
+      resource: { teamModel: { maxModelsPerMember: 1000, maxChannelsPerMember: 200 } }
+    });
+    expect(maxConfig.resource.teamModel).toEqual({
+      maxModelsPerMember: 1000,
+      maxChannelsPerMember: 200
+    });
+
+    for (const { overrides, path, code } of [
+      {
+        overrides: { maxModelsPerMember: 0 },
+        path: ['teamModel', 'maxModelsPerMember'],
+        code: 'too_small'
+      },
+      {
+        overrides: { maxModelsPerMember: -1 },
+        path: ['teamModel', 'maxModelsPerMember'],
+        code: 'too_small'
+      },
+      {
+        overrides: { maxModelsPerMember: 1001 },
+        path: ['teamModel', 'maxModelsPerMember'],
+        code: 'too_big'
+      },
+      {
+        overrides: { maxModelsPerMember: 1.5 },
+        path: ['teamModel', 'maxModelsPerMember'],
+        code: 'invalid_type'
+      },
+      {
+        overrides: { maxChannelsPerMember: 0 },
+        path: ['teamModel', 'maxChannelsPerMember'],
+        code: 'too_small'
+      },
+      {
+        overrides: { maxChannelsPerMember: -1 },
+        path: ['teamModel', 'maxChannelsPerMember'],
+        code: 'too_small'
+      },
+      {
+        overrides: { maxChannelsPerMember: 201 },
+        path: ['teamModel', 'maxChannelsPerMember'],
+        code: 'too_big'
+      },
+      {
+        overrides: { maxChannelsPerMember: 2.5 },
+        path: ['teamModel', 'maxChannelsPerMember'],
+        code: 'invalid_type'
+      }
+    ]) {
+      let caught: unknown;
+      try {
+        parseDomainOverrides({ domain: 'resource', overrides: { teamModel: overrides } });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, JSON.stringify(overrides)).toBeInstanceOf(ZodError);
+      if (caught instanceof ZodError) {
+        expect(caught.issues, JSON.stringify(overrides)).toContainEqual(
+          expect.objectContaining({ path, code })
+        );
+      }
+    }
+
+    // 读取侧允许未来新增字段向前兼容，管理端写入仍由 makeDomainOverrideSchema 保持严格校验。
+    expect(
+      ResourceConfigSchema.parse({
+        teamModel: { maxModelsPerMember: 150, futureQuotaField: 99 }
+      }).teamModel
+    ).toEqual({
+      maxModelsPerMember: 150,
+      maxChannelsPerMember: 20
+    });
+
+    let unknownKeyError: unknown;
+    try {
+      parseDomainOverrides({
+        domain: 'resource',
+        overrides: { teamModel: { futureQuotaField: 99 } }
+      });
+    } catch (error) {
+      unknownKeyError = error;
+    }
+    expect(unknownKeyError).toBeInstanceOf(ZodError);
+    if (unknownKeyError instanceof ZodError) {
+      expect(unknownKeyError.issues).toContainEqual(
+        expect.objectContaining({
+          code: 'unrecognized_keys',
+          path: ['teamModel'],
+          keys: ['futureQuotaField']
+        })
+      );
+    }
+  });
 });
 
 describe('systemInstanceConfigRegistry', () => {
@@ -586,7 +843,7 @@ describe('systemInstanceConfigRegistry', () => {
     // 可选开关没有默认值，显式提供后才能纳入叶子字段覆盖检查。
     const config = parseSystemInstanceConfig({
       security: { allowedOriginsEnabled: false }
-    }) as unknown as Record<string, unknown>;
+    });
 
     const getLeafPaths = (obj: Record<string, unknown>, prefix = ''): string[] => {
       const paths: string[] = [];
@@ -601,19 +858,42 @@ describe('systemInstanceConfigRegistry', () => {
       return paths;
     };
 
-    // 旧团队模式仅兼容解析；套餐使用专用输入，两者都不属于通用配置字段注册表。
+    // 旧团队模式、旧注册短信模板与旧训练队列并发仅保留 Schema 标记 deprecated: true 兼容历史读取；套餐使用专用输入，均不属于通用配置字段注册表。
     expect(AuthConfigSchema.shape.teamMode.meta()?.deprecated).toBe(true);
+    expect(
+      AuthConfigSchema.shape.loginProviders.unwrap().shape.sms.unwrap().shape.register.meta()
+        ?.deprecated
+    ).toBe(true);
+    for (const legacyEnvKey of [
+      'datasetParseMaxProcess',
+      'vectorMaxProcess',
+      'qaMaxProcess',
+      'vlmMaxProcess'
+    ] as const) {
+      expect(SystemEnvSchema.shape[legacyEnvKey].meta()?.deprecated).toBe(true);
+    }
     const editableConfig = Object.fromEntries(
       Object.entries(config).filter(([key]) =>
         systemInstanceConfigRegistry.some((item) => item.section === key)
       )
     );
-    const leafPaths = getLeafPaths(editableConfig).filter(
-      (path) => path !== 'auth.teamMode' && path !== 'commercial.subPlans'
-    );
+    const retiredPaths = new Set([
+      'auth.teamMode',
+      'auth.loginProviders.sms.register.zh',
+      'performance.dataset.parseMaxProcess',
+      'performance.dataset.vectorMaxProcess',
+      'performance.dataset.qaMaxProcess',
+      'performance.dataset.vlmMaxProcess',
+      'commercial.subPlans'
+    ]);
+    const leafPaths = getLeafPaths(editableConfig).filter((path) => !retiredPaths.has(path));
     const registryKeys = new Set(systemInstanceConfigRegistry.map((item) => item.key));
 
-    expect(registryKeys.has('auth.teamMode')).toBe(false);
+    for (const retiredKey of retiredPaths) {
+      if (retiredKey !== 'commercial.subPlans') {
+        expect(registryKeys.has(retiredKey)).toBe(false);
+      }
+    }
     for (const leafPath of leafPaths) {
       expect(registryKeys.has(leafPath), `Missing registry entry for ${leafPath}`).toBe(true);
     }
@@ -621,6 +901,38 @@ describe('systemInstanceConfigRegistry', () => {
     expect(() =>
       parseDomainOverrides({ domain: 'feature', overrides: { datasetSynonymEnabled: true } })
     ).toThrow();
+    expect(() =>
+      parseAdminDomainOverrides({ domain: 'auth', overrides: { teamMode: 'multi' } })
+    ).toThrow(ZodError);
+    expect(() =>
+      parseAdminDomainOverrides({
+        domain: 'auth',
+        overrides: { loginProviders: { sms: { register: { zh: 'SMS_REG' } } } }
+      })
+    ).toThrow(ZodError);
+    for (const legacyField of [
+      'parseMaxProcess',
+      'vectorMaxProcess',
+      'qaMaxProcess',
+      'vlmMaxProcess'
+    ] as const) {
+      expect(() =>
+        parseAdminDomainOverrides({
+          domain: 'performance',
+          overrides: { dataset: { [legacyField]: 3 } }
+        })
+      ).toThrow(ZodError);
+    }
+    // 非 Admin 合并/存储路径仍保留解析既有弃用字段的能力
+    expect(
+      parseDomainOverrides({
+        domain: 'auth',
+        overrides: { teamMode: 'multi', loginProviders: { sms: { register: { zh: 'SMS_REG' } } } }
+      })
+    ).toEqual({
+      teamMode: 'multi',
+      loginProviders: { sms: { register: { zh: 'SMS_REG' } } }
+    });
   });
 
   it('filters commercial fields by edition and SaaS boundary', () => {
@@ -645,28 +957,41 @@ describe('systemInstanceConfigRegistry', () => {
       expect(proKeys).not.toContain(key);
       expect(communityKeys).not.toContain(key);
     }
-  });
-  it('checks subservice resolveDomainEffectiveConfig errors', () => {
-    try {
-      resolveDomainEffectiveConfig({
-        domain: 'subservice',
-        overrides: {
-          agentSandbox: {
-            provider: 'sealosdevbox',
-            sealosdevbox: { baseUrl: '', token: '', image: '' }
-          }
-        }
-      });
-    } catch (e: any) {
-      console.error('SEALOS_FAIL:', e.message);
-    }
 
-    try {
+    // 深信服专用字段默认隐藏，仅开启 ENABLE_SANGFOR_ADMIN_CONFIG 后进入展示集合
+    const sangforKeys = [
+      'providers.documentParse.sangfor.url',
+      'providers.documentParse.sangfor.extensions',
+      'providers.documentParse.sangfor.key'
+    ];
+    const sangforEnabledKeys = getSystemInstanceConfigRegistry('community', {
+      enableSangforAdminConfig: true
+    }).map((item) => item.key);
+    for (const key of sangforKeys) {
+      expect(communityKeys).not.toContain(key);
+      expect(proKeys).not.toContain(key);
+      expect(saasProKeys).not.toContain(key);
+      expect(sangforEnabledKeys).toContain(key);
+    }
+  });
+  it('checks subservice resolveDomainEffectiveConfig errors and rejects retired provider field', () => {
+    expect(() =>
       resolveDomainEffectiveConfig({
         domain: 'subservice',
         overrides: {
           agentSandbox: {
-            provider: 'opensandbox',
+            provider: 'sealosdevbox'
+          } as any
+        }
+      })
+    ).toThrow();
+
+    expect(() =>
+      resolveDomainEffectiveConfig({
+        domain: 'subservice',
+        overrides: {
+          agentSandbox: {
+            enabled: true,
             opensandbox: {
               baseUrl: '',
               apiKey: '',
@@ -676,61 +1001,394 @@ describe('systemInstanceConfigRegistry', () => {
             }
           }
         }
-      });
-    } catch (e: any) {
-      console.error('OPEN_FAIL:', e.message);
+      })
+    ).toThrow();
+
+    const baseEnabled = {
+      enabled: true,
+      proxy: {
+        wsUrl: 'wss://proxy.example.test',
+        previewUrl: 'https://preview.example.test',
+        secret: 'proxy_secret_32_characters_minimum'
+      },
+      opensandbox: {
+        baseUrl: 'https://opensandbox.example.test',
+        apiKey: 'osb-key',
+        image: 'fastgpt/agent-sandbox:v0.5.0',
+        volumeManagerUrl: 'http://volume-manager:8081',
+        volumeManagerToken: 'vm-token'
+      }
+    };
+    expect(() =>
+      resolveDomainEffectiveConfig({
+        domain: 'subservice',
+        overrides: { agentSandbox: baseEnabled }
+      })
+    ).not.toThrow();
+
+    for (const missingField of [
+      'baseUrl',
+      'apiKey',
+      'image',
+      'volumeManagerUrl',
+      'volumeManagerToken'
+    ] as const) {
+      expect(() =>
+        resolveDomainEffectiveConfig({
+          domain: 'subservice',
+          overrides: {
+            agentSandbox: {
+              ...baseEnabled,
+              opensandbox: { ...baseEnabled.opensandbox, [missingField]: '' }
+            }
+          }
+        })
+      ).toThrow();
+    }
+    for (const invalidUrl of ['ftp://opensandbox.test', 'https://u:p@opensandbox.test']) {
+      expect(() =>
+        resolveDomainEffectiveConfig({
+          domain: 'subservice',
+          overrides: {
+            agentSandbox: {
+              ...baseEnabled,
+              opensandbox: { ...baseEnabled.opensandbox, volumeManagerUrl: invalidUrl }
+            }
+          }
+        })
+      ).toThrow();
+    }
+    for (const invalidImage of [
+      ':v2',
+      '@sha256:abcdef',
+      'repo/img:',
+      'repo/img@sha256:',
+      'repo img:v1'
+    ]) {
+      expect(() =>
+        resolveDomainEffectiveConfig({
+          domain: 'subservice',
+          overrides: {
+            agentSandbox: {
+              ...baseEnabled,
+              opensandbox: { ...baseEnabled.opensandbox, image: invalidImage }
+            }
+          }
+        })
+      ).toThrow();
+    }
+    expect(() =>
+      resolveDomainEffectiveConfig({
+        domain: 'subservice',
+        overrides: {
+          agentSandbox: {
+            ...baseEnabled,
+            opensandbox: { ...baseEnabled.opensandbox, image: '  fastgpt/agent-sandbox:v0.5.0  ' }
+          }
+        }
+      })
+    ).not.toThrow();
+    expect(() =>
+      resolveDomainEffectiveConfig({
+        domain: 'subservice',
+        overrides: {
+          agentSandbox: {
+            ...baseEnabled,
+            enabled: false,
+            opensandbox: { ...baseEnabled.opensandbox, image: ':v2' }
+          }
+        }
+      })
+    ).not.toThrow();
+  });
+});
+
+describe('agentSandbox subservice config validation', () => {
+  const resolveSandbox = (agentSandbox: Record<string, unknown>) =>
+    resolveDomainEffectiveConfig({ domain: 'subservice', overrides: { agentSandbox } })
+      .agentSandbox;
+  const parseSandbox = (agentSandbox: Record<string, unknown>) =>
+    parseDomainOverrides({ domain: 'subservice', overrides: { agentSandbox } });
+
+  it('validates defaults and bounds for storage, concurrency, overcommit, and dynamic PVC resize', () => {
+    const defaults = getDomainDefaultConfig('subservice').agentSandbox;
+    expect(defaults.common).toMatchObject({
+      storageSizeGi: 1,
+      devStorageSizeGi: 1,
+      lifecycleConcurrency: 10
+    });
+    expect(defaults.opensandbox).toMatchObject({
+      cpuOvercommitFactor: 1,
+      memoryOvercommitFactor: 1,
+      enableDynamicPvcResize: false
+    });
+    expect(
+      systemInstanceConfigRegistry.find(
+        (item) => item.key === 'subservice.agentSandbox.common.lifecycleConcurrency'
+      )?.applyMode
+    ).toBe('live');
+    expect(
+      resolveSandbox({ opensandbox: { enableDynamicPvcResize: true } }).opensandbox
+        .enableDynamicPvcResize
+    ).toBe(true);
+
+    const numericCases = [
+      { section: 'common', field: 'storageSizeGi', valid: [1, 10], invalid: [0, 0.1, 1.5, -2] },
+      { section: 'common', field: 'devStorageSizeGi', valid: [1, 10], invalid: [0, 0.1, 1.5, -2] },
+      {
+        section: 'common',
+        field: 'lifecycleConcurrency',
+        valid: [1, 10, 100],
+        invalid: [0, -1, 1.5, 101, NaN, Infinity]
+      },
+      {
+        section: 'opensandbox',
+        field: 'cpuOvercommitFactor',
+        valid: [1, 1.5, 10],
+        invalid: [0, 0.5, -1, NaN, Infinity]
+      },
+      {
+        section: 'opensandbox',
+        field: 'memoryOvercommitFactor',
+        valid: [1, 1.5, 10],
+        invalid: [0, 0.5, -1, NaN, Infinity]
+      }
+    ] as const;
+
+    for (const { section, field, valid, invalid } of numericCases) {
+      for (const value of valid) {
+        expect(Reflect.get(resolveSandbox({ [section]: { [field]: value } })[section], field)).toBe(
+          value
+        );
+      }
+      for (const value of invalid) {
+        expect(() => parseSandbox({ [section]: { [field]: value } })).toThrow();
+      }
+    }
+  });
+
+  it('validates volumeNamePrefix DNS label rules and outbound proxy settings', () => {
+    const defaults = getDomainDefaultConfig('subservice').agentSandbox;
+    expect(defaults.common).toMatchObject({ httpProxy: '', httpsProxy: '', noProxy: '' });
+    expect(defaults.opensandbox.enableUpstreamProxy).toBe(false);
+
+    const effective = resolveSandbox({
+      common: {
+        httpProxy: ' http://127.0.0.1:7890 ',
+        httpsProxy: 'https://user:pass@10.1.2.3:8443/',
+        noProxy: '.corp.local,10.0.0.0/8'
+      },
+      opensandbox: { volumeNamePrefix: 'fastgpt-session', enableUpstreamProxy: true }
+    });
+    expect(effective.common).toMatchObject({
+      httpProxy: 'http://127.0.0.1:7890',
+      httpsProxy: 'https://user:pass@10.1.2.3:8443/',
+      noProxy: '.corp.local,10.0.0.0/8'
+    });
+    expect(effective.opensandbox).toMatchObject({
+      volumeNamePrefix: 'fastgpt-session',
+      enableUpstreamProxy: true
+    });
+
+    for (const badProxy of ['ftp://proxy.corp.local:21', 'not-a-url']) {
+      expect(() => parseSandbox({ common: { httpProxy: badProxy } })).toThrow();
+    }
+    // 运行时 createSessionVolumeName 会对 `${prefix}-${id}` 做 DNS label 校验，管理端必须提前拒绝非法前缀。
+    for (const badPrefix of ['FastGPT', 'fast_gpt', 'fast.gpt', 'fastgpt-']) {
+      expect(() => resolveSandbox({ opensandbox: { volumeNamePrefix: badPrefix } })).toThrow();
     }
   });
 });
 
-describe('agentSandbox.opensandbox.volumeNamePrefix validation', () => {
-  const withPrefix = (volumeNamePrefix: string) => ({
-    agentSandbox: { opensandbox: { volumeNamePrefix } }
+describe('unvalidated instance config reads and strict saves', () => {
+  it('retains invalid known fields and incomplete opensandbox config on reads without warning while rejecting saves', () => {
+    const raw = {
+      agentSandbox: {
+        enabled: true,
+        common: { memoryMiB: -1 },
+        opensandbox: { baseUrl: 'not-a-url' }
+      }
+    };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const read = resolveDomainEffectiveConfig({
+        domain: 'subservice',
+        overrides: raw,
+        options: { strict: false }
+      });
+      expect(read.agentSandbox.enabled).toBe(true);
+      expect(read.agentSandbox.opensandbox.baseUrl).toBe('not-a-url');
+      expect(read.agentSandbox.common.memoryMiB).toBe(-1);
+      expect(read.agentSandbox.proxy.wsUrl).toBe('');
+      expect(warn).not.toHaveBeenCalled();
+      expect(() =>
+        resolveDomainEffectiveConfig({ domain: 'subservice', overrides: raw })
+      ).toThrow();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
-  it('accepts a DNS-label-safe prefix', () => {
-    const config = resolveDomainEffectiveConfig({
-      domain: 'subservice',
-      overrides: withPrefix('fastgpt-session')
+  it('strips retired unknown fields even when sibling known fields are invalid', () => {
+    const parsed = parseDomainOverrides({
+      domain: 'performance',
+      overrides: {
+        legacyTopLevelKey: true,
+        tracking: { batchUpdateTime: 5, retentionHours: -1 }
+      },
+      options: { strict: false }
     });
-    expect(config.agentSandbox.opensandbox.volumeNamePrefix).toBe('fastgpt-session');
+    expect(parsed).toEqual({
+      tracking: { retentionHours: -1 }
+    });
   });
 
-  it('rejects prefixes with uppercase, underscore, or dot (must match runtime volume name rules)', () => {
-    // 运行时 createSessionVolumeName 会对 `${prefix}-${id}` 做 DNS label 校验，
-    // 管理端必须提前拒绝非法前缀，否则保存成功但沙箱启动才报错。
-    expect(() =>
-      resolveDomainEffectiveConfig({ domain: 'subservice', overrides: withPrefix('FastGPT') })
-    ).toThrow();
-    expect(() =>
-      resolveDomainEffectiveConfig({ domain: 'subservice', overrides: withPrefix('fast_gpt') })
-    ).toThrow();
-    expect(() =>
-      resolveDomainEffectiveConfig({ domain: 'subservice', overrides: withPrefix('fast.gpt') })
-    ).toThrow();
-  });
-
-  it('rejects a prefix that does not end with an alphanumeric character', () => {
-    expect(() =>
-      resolveDomainEffectiveConfig({ domain: 'subservice', overrides: withPrefix('fastgpt-') })
-    ).toThrow();
-  });
-});
-
-describe('agentSandbox.common.storageSizeGi validation', () => {
-  const withStorageSize = (storageSizeGi: number) => ({
-    agentSandbox: { common: { storageSizeGi } }
-  });
-
-  it('rejects less than 1 Gi and keeps valid fractional sizes', () => {
-    expect(() =>
-      resolveDomainEffectiveConfig({ domain: 'subservice', overrides: withStorageSize(0.1) })
-    ).toThrow();
-    for (const size of [1, 1.5]) {
+  it('rejects invalid enum overrides on strict save while retaining them on lenient reads', () => {
+    const cases = [
+      { domain: 'auth' as const, overrides: { teamMode: 'legacy_mode' } },
+      { domain: 'storage' as const, overrides: { downloadMode: 'legacy_mode' } },
+      {
+        domain: 'providers' as const,
+        overrides: { documentParse: { provider: 'legacy_provider' } }
+      }
+    ];
+    for (const { domain, overrides } of cases) {
+      expect(() => parseDomainOverrides({ domain, overrides })).toThrow(ZodError);
       expect(
-        resolveDomainEffectiveConfig({ domain: 'subservice', overrides: withStorageSize(size) })
-          .agentSandbox.common.storageSizeGi
-      ).toBe(size);
+        resolveDomainEffectiveConfig({ domain, overrides, options: { strict: false } })
+      ).toMatchObject(overrides);
+    }
+  });
+
+  it('constrains performance.tracking.retentionHours strictly to 1..1000', () => {
+    expect(
+      resolveDomainEffectiveConfig({
+        domain: 'performance',
+        overrides: { tracking: { retentionHours: 1 } }
+      }).tracking.retentionHours
+    ).toBe(1);
+    expect(
+      resolveDomainEffectiveConfig({
+        domain: 'performance',
+        overrides: { tracking: { retentionHours: 1000 } }
+      }).tracking.retentionHours
+    ).toBe(1000);
+
+    const invalidInputs: unknown[] = [0, -1, 1001, 1.5, '48', null];
+    for (const invalid of invalidInputs) {
+      let caughtError: unknown;
+      try {
+        parseDomainOverrides({
+          domain: 'performance',
+          overrides: { tracking: { retentionHours: invalid } }
+        });
+      } catch (error) {
+        caughtError = error;
+      }
+      expect(caughtError).toBeInstanceOf(ZodError);
+      if (caughtError instanceof ZodError) {
+        expect(caughtError.issues[0]?.path).toEqual(['tracking', 'retentionHours']);
+      }
+    }
+
+    expect(clampLlmTraceRetentionHours(0)).toBe(1);
+    expect(clampLlmTraceRetentionHours(-5)).toBe(1);
+    expect(clampLlmTraceRetentionHours(1440)).toBe(1000);
+    expect(clampLlmTraceRetentionHours(24.8)).toBe(24);
+  });
+
+  it('distinguishes unset domain overrides from corrupted non-object root values', () => {
+    expect(
+      resolveDomainEffectiveConfig({
+        domain: 'security',
+        overrides: undefined,
+        options: { strict: false }
+      }).checkExternalFile
+    ).toBe(false);
+
+    for (const corrupted of ['invalid-domain', ['unexpected-array'], null, 42]) {
+      expect(
+        parseDomainOverrides({
+          domain: 'security',
+          overrides: corrupted,
+          options: { strict: false }
+        })
+      ).toEqual(corrupted);
+      expect(
+        resolveDomainEffectiveConfig({
+          domain: 'security',
+          overrides: corrupted,
+          options: { strict: false }
+        })
+      ).toEqual(corrupted);
+    }
+  });
+
+  it('fills missing element defaults for sparse array items while retaining invalid fields', () => {
+    const site = resolveDomainEffectiveConfig({
+      domain: 'site',
+      overrides: {
+        navbarItems: [
+          { id: 'nav-1', name: 'Docs', url: 'https://docs.example.test' },
+          { id: 'nav-2', name: 'Broken', isActive: 'invalid-flag' }
+        ]
+      },
+      options: { strict: false }
+    });
+    expect(site.navbarItems).toEqual([
+      {
+        id: 'nav-1',
+        name: 'Docs',
+        avatar: '',
+        url: 'https://docs.example.test',
+        isActive: true
+      },
+      {
+        id: 'nav-2',
+        name: 'Broken',
+        avatar: '',
+        url: '',
+        isActive: 'invalid-flag'
+      }
+    ]);
+
+    const providers = resolveDomainEffectiveConfig({
+      domain: 'providers',
+      overrides: {
+        externalProviderWorkflowVariables: [{ key: 'EXT_KEY', name: 'External Key' }]
+      },
+      options: { strict: false }
+    });
+    expect(providers.externalProviderWorkflowVariables).toEqual([
+      {
+        key: 'EXT_KEY',
+        name: 'External Key',
+        intro: '',
+        url: '',
+        isOpen: true
+      }
+    ]);
+  });
+
+  it('keeps valid sibling domains when a read contains wrong types without logging warnings', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const snapshot = resolveSystemInstanceConfig(
+        {
+          site: { name: 'Existing' },
+          providers: {
+            documentParse: { provider: 'custom', customPdf: { key: 'private-synthetic-secret' } }
+          },
+          performance: { dataset: { qaMaxProcess: 'invalid-number' } }
+        },
+        { strict: false }
+      );
+      expect(snapshot.site.name).toBe('Existing');
+      expect(snapshot.providers.documentParse.customPdf.key).toBe('private-synthetic-secret');
+      expect(snapshot.performance.dataset.qaMaxProcess).toBe('invalid-number');
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
     }
   });
 });

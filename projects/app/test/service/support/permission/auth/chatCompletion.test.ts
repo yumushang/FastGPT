@@ -1,4 +1,7 @@
+import { IncomingMessage } from 'node:http';
+import { Socket } from 'node:net';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AppReadChatLogRoleVal } from '@fastgpt/global/support/permission/app/constant';
 import { ChatSourceEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
@@ -8,17 +11,19 @@ import {
   PerResourceTypeEnum,
   ReadPermissionVal
 } from '@fastgpt/global/support/permission/constant';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
+import { insertAppDoc } from '@test/utils/appFixture';
+import { insertChatDoc } from '@test/utils/chatFixture';
 import { getUser } from '@test/datas/users';
 import { authCert } from '@fastgpt/service/support/permission/auth/common';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
+import { insertResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
+import { PluginPermissionEnum } from '@fastgpt/global/sdk/fastgpt-plugin';
+import { InvokeProcessor, prepareSystemToolInvoke } from '@fastgpt/service/support/invoke/invoke';
 import { authChatCompletionHeaderRequest } from '@/service/support/permission/auth/chatCompletion';
 
 type TestUser = Awaited<ReturnType<typeof getUser>>;
 
 const createApiApp = (owner: TestUser) => {
-  return MongoApp.create({
+  return insertAppDoc({
     name: `app-${owner.tmbId}`,
     type: AppTypeEnum.simple,
     teamId: owner.teamId,
@@ -31,13 +36,15 @@ const createApiKeyAuth = ({
   appId,
   legacyAppId,
   parsedAppId,
-  apiKeyAuthProxy = true
+  apiKeyAuthProxy = true,
+  isRoot
 }: {
   owner: TestUser;
   appId?: string;
   legacyAppId?: string;
   parsedAppId?: string;
   apiKeyAuthProxy?: boolean;
+  isRoot?: boolean;
 }) => ({
   ...owner,
   appId: appId || '',
@@ -47,7 +54,8 @@ const createApiKeyAuth = ({
   parsedAppId: parsedAppId || '',
   authType: AuthUserTypeEnum.apikey,
   apikey: 'test-api-key',
-  apiKeyAuthProxy
+  apiKeyAuthProxy,
+  ...(isRoot !== undefined ? { isRoot } : {})
 });
 
 const grantAppReadPermission = async ({
@@ -59,7 +67,7 @@ const grantAppReadPermission = async ({
   tmbId: string;
   appId: unknown;
 }) => {
-  await MongoResourcePermission.create({
+  await insertResourcePermissionDoc({
     teamId,
     tmbId,
     resourceType: PerResourceTypeEnum.app,
@@ -86,7 +94,8 @@ describe('authChatCompletionHeaderRequest', () => {
     const result = await authChatCompletionHeaderRequest({
       req: {
         auth: createApiKeyAuth({
-          owner
+          owner,
+          isRoot: true
         })
       } as any,
       appId: String(app._id),
@@ -97,6 +106,8 @@ describe('authChatCompletionHeaderRequest', () => {
     });
 
     expect(result.tmbId).toBe(member.tmbId);
+    expect(result.isRoot).toBe(false);
+    expect(result.isProxy).toBe(true);
     expect(result.teamId).toBe(owner.teamId);
     expect(result.apikey).toBe('test-api-key');
     expect(result.canReadModerationRecords).toBe(false);
@@ -119,7 +130,7 @@ describe('authChatCompletionHeaderRequest', () => {
       tmbId: member.tmbId,
       appId: app._id
     });
-    await MongoChat.create({
+    await insertChatDoc({
       appId: app._id,
       chatId,
       teamId: owner.teamId,
@@ -155,7 +166,7 @@ describe('authChatCompletionHeaderRequest', () => {
       tmbId: memberB.tmbId,
       appId: app._id
     });
-    await MongoChat.create({
+    await insertChatDoc({
       appId: app._id,
       chatId,
       teamId: owner.teamId,
@@ -181,12 +192,12 @@ describe('authChatCompletionHeaderRequest', () => {
   });
 
   it.each(['personal', 'app'])(
-    'keeps the first external user binding for %s keys',
+    'only accepts matching customUid on existing chats with app credentials (%s)',
     async (type) => {
       const owner = await getUser('completion-fixed-uid-' + type);
       const app = await createApiApp(owner);
       const chatId = 'fixed-uid';
-      await MongoChat.create({
+      await insertChatDoc({
         appId: app._id,
         chatId,
         teamId: owner.teamId,
@@ -205,7 +216,14 @@ describe('authChatCompletionHeaderRequest', () => {
         appId: String(app._id),
         chatId
       };
-      for (const customUid of [undefined, '', 'u2']) {
+      await expect(authChatCompletionHeaderRequest(params)).rejects.toBe(ChatErrEnum.unAuthChat);
+      if (type === 'personal') {
+        await expect(
+          authChatCompletionHeaderRequest({ ...params, customUid: 'u1' })
+        ).rejects.toThrow(ChatErrEnum.unAuthChat);
+        return;
+      }
+      for (const customUid of ['', 'u2']) {
         await expect(authChatCompletionHeaderRequest({ ...params, customUid })).rejects.toBe(
           ChatErrEnum.unAuthChat
         );
@@ -291,7 +309,6 @@ describe('authChatCompletionHeaderRequest', () => {
         } as any,
         appId: String(app._id),
         authProxy: {
-          username: 'completion-header-owner-proxy-app-per',
           tmbId: member.tmbId
         }
       })
@@ -321,5 +338,127 @@ describe('authChatCompletionHeaderRequest', () => {
     });
 
     expect(result.tmbId).toBe(member.tmbId);
+    expect(result.hasVerifiedMember).toBe(true);
+  });
+
+  it('propagates hasVerifiedMember=false for app API keys and true for personal API keys into tool invoke tokens', async () => {
+    const owner = await getUser('completion-header-owner-invoke-boundary');
+    const member = await getUser('completion-header-member-invoke-boundary', owner.teamId);
+    const app = await createApiApp(owner);
+    await grantAppReadPermission({
+      teamId: owner.teamId,
+      tmbId: member.tmbId,
+      appId: app._id
+    });
+
+    const appKeyAuth = await authChatCompletionHeaderRequest({
+      req: {
+        auth: createApiKeyAuth({
+          owner,
+          appId: String(app._id),
+          legacyAppId: String(app._id)
+        })
+      } as any,
+      appId: String(app._id)
+    });
+    expect(appKeyAuth.hasVerifiedMember).toBe(false);
+
+    const appKeyInvoke = await prepareSystemToolInvoke({
+      appId: String(appKeyAuth.app._id),
+      chatId: 'chat-app-key',
+      uId: 'biz-user-1',
+      teamId: appKeyAuth.teamId,
+      tmbId: appKeyAuth.tmbId,
+      hasVerifiedMember: appKeyAuth.hasVerifiedMember,
+      toolId: 'systemTool-kbSearch',
+      permissions: [PluginPermissionEnum['dataset:read']],
+      rawToolInput: {}
+    });
+    const appKeySession = InvokeProcessor.getInstanceFromToken(
+      appKeyInvoke.invokeToken
+    ).getDatasetReadSession();
+    expect(appKeySession.hasVerifiedMember).toBeUndefined();
+    expect(appKeySession.isAnonymousVisitor).toBeUndefined();
+
+    const personalKeyAuth = await authChatCompletionHeaderRequest({
+      req: {
+        auth: createApiKeyAuth({
+          owner
+        })
+      } as any,
+      appId: String(app._id),
+      authProxy: {
+        tmbId: member.tmbId
+      }
+    });
+    expect(personalKeyAuth.hasVerifiedMember).toBe(true);
+
+    const personalKeyInvoke = await prepareSystemToolInvoke({
+      appId: String(personalKeyAuth.app._id),
+      chatId: 'chat-personal-key',
+      uId: personalKeyAuth.tmbId,
+      teamId: personalKeyAuth.teamId,
+      tmbId: personalKeyAuth.tmbId,
+      hasVerifiedMember: personalKeyAuth.hasVerifiedMember,
+      toolId: 'systemTool-kbSearch',
+      permissions: [PluginPermissionEnum['dataset:read']],
+      rawToolInput: {}
+    });
+    const personalKeySession = InvokeProcessor.getInstanceFromToken(
+      personalKeyInvoke.invokeToken
+    ).getDatasetReadSession();
+    expect(personalKeySession.hasVerifiedMember).toBe(true);
+  });
+
+  it('rejects ReadChatLog collaborator on foreign online chat while keeping root, owner, and App API Key', async () => {
+    const o = await getUser('completion-header-rcl-owner');
+    const r = await getUser('completion-header-rcl-reader', o.teamId);
+    const v = await getUser('completion-header-rcl-victim', o.teamId);
+    const app = await createApiApp(o);
+    const appId = String(app._id);
+    const chatId = 'victim-online-chat';
+    await insertResourcePermissionDoc({
+      teamId: o.teamId,
+      tmbId: r.tmbId,
+      resourceType: PerResourceTypeEnum.app,
+      resourceId: appId,
+      permission: AppReadChatLogRoleVal
+    });
+    await grantAppReadPermission({ teamId: o.teamId, tmbId: v.tmbId, appId });
+    await insertChatDoc({
+      appId: app._id,
+      chatId,
+      teamId: o.teamId,
+      tmbId: v.tmbId,
+      sourceType: ChatSourceTypeEnum.app,
+      source: ChatSourceEnum.online
+    });
+    const call = (opts: Parameters<typeof createApiKeyAuth>[0], authProxy?: { tmbId: string }) =>
+      authChatCompletionHeaderRequest({
+        req: Object.assign(new IncomingMessage(new Socket()), {
+          query: {},
+          cookies: {},
+          body: {},
+          env: {},
+          auth: createApiKeyAuth(opts)
+        }),
+        appId,
+        chatId,
+        ...(authProxy ? { authProxy } : {})
+      });
+    const rootOpts = { owner: o, isRoot: true };
+
+    await expect(call(rootOpts, { tmbId: r.tmbId })).rejects.toBe(ChatErrEnum.unAuthChat);
+    await expect(call({ owner: r })).rejects.toBe(ChatErrEnum.unAuthChat);
+    await expect(call(rootOpts)).resolves.toMatchObject({ tmbId: o.tmbId, isRoot: true });
+    await expect(call(rootOpts, { tmbId: v.tmbId })).resolves.toMatchObject({
+      tmbId: v.tmbId,
+      isRoot: false,
+      isProxy: true
+    });
+    await expect(call({ owner: o, appId, legacyAppId: appId })).resolves.toMatchObject({
+      tmbId: o.tmbId,
+      isProxy: false
+    });
   });
 });

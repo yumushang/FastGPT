@@ -1,8 +1,14 @@
+import {
+  maxUsagePointsRules,
+  publishFormStyles,
+  requiredTextRules
+} from '@/web/core/app/constants';
+import LimitNumberInput from '@/components/support/outLink/LimitNumberInput';
 import React from 'react';
-import { Box, Button, Flex, Grid, Input, ModalBody, ModalFooter } from '@chakra-ui/react';
-import MyModal from '@fastgpt/web/components/common/MyModal';
+import { Button, Flex, Grid, Input } from '@chakra-ui/react';
+import MyModal from '@fastgpt/web/components/v2/common/MyModal';
 import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
-import type { WechatAppType, OutLinkEditType } from '@fastgpt/global/support/outLink/type';
+import type { OutLinkEditType } from '@fastgpt/global/support/outLink/type';
 import { useTranslation } from 'next-i18next';
 import { useForm } from 'react-hook-form';
 import { createShareChat, updateShareChat } from '@/web/support/outLink/api';
@@ -19,14 +25,19 @@ const WechatEditModal = ({
   isEdit = false
 }: {
   appId: string;
-  defaultData: OutLinkEditType<WechatAppType>;
+  defaultData: Omit<OutLinkEditType, 'app'>;
   onClose: () => void;
-  onCreate: (shareId: string) => Promise<string | undefined>;
+  onCreate: () => Promise<unknown>;
   onEdit: () => void;
   isEdit?: boolean;
 }) => {
   const { t } = useTranslation();
-  const { register, setValue, handleSubmit } = useForm({
+  const {
+    control,
+    register,
+    handleSubmit,
+    formState: { errors }
+  } = useForm({
     defaultValues: defaultData
   });
 
@@ -40,67 +51,68 @@ const WechatEditModal = ({
     {
       errorToast: t('common:create_failed'),
       successToast: t('common:create_success'),
-      onSuccess: async (shareId) => {
-        const _id = await onCreate(shareId);
-        if (_id) setValue('_id', _id);
+      onSuccess: async () => {
+        await onCreate();
         onClose();
       }
     }
   );
 
-  const { runAsync: onclickUpdate, loading: updating } = useRequest((e) => updateShareChat(e), {
-    errorToast: t('common:update_failed'),
-    successToast: t('common:update_success'),
-    onSuccess: () => {
-      onEdit();
-      onClose();
+  const { runAsync: onclickUpdate, loading: updating } = useRequest(
+    (e) => updateShareChat(e, defaultData.limit),
+    {
+      errorToast: t('common:update_failed'),
+      successToast: t('common:update_success'),
+      onSuccess: () => {
+        onEdit();
+        onClose();
+      }
     }
-  });
+  );
 
   return (
     <MyModal
-      iconSrc="core/app/publish/wechat"
       title={isEdit ? t('publish:wechat.edit') : t('publish:wechat.create')}
-      minW={['auto', '500px']}
+      size="md"
       onClose={onClose}
+      sx={publishFormStyles}
+      footer={
+        <>
+          <Button variant={'whiteBase'} onClick={onClose}>
+            {t('common:Close')}
+          </Button>
+          <Button
+            isLoading={creating || updating}
+            onClick={handleSubmit((data) => (isEdit ? onclickUpdate(data) : onclickCreate(data)))}
+          >
+            {t('common:Confirm')}
+          </Button>
+        </>
+      }
     >
-      <ModalBody fontSize={'14px'} p={8}>
-        <Grid gridTemplateColumns={'1fr'} gap={4}>
-          <Flex flexDir={'column'} gap={2}>
-            <FormLabel required>{t('common:Name')}</FormLabel>
-            <Input
-              placeholder={t('publish:wechat.name_placeholder')}
-              maxLength={100}
-              {...register('name', { required: t('common:name_is_empty') })}
-            />
-          </Flex>
+      <Grid gridTemplateColumns={'1fr'} gap={4}>
+        <Flex flexDir={'column'} gap={2}>
+          <FormLabel required>{t('common:Name')}</FormLabel>
+          <Input
+            isInvalid={!!errors.name}
+            placeholder={t('publish:wechat.name_placeholder')}
+            maxLength={100}
+            {...register('name', requiredTextRules)}
+          />
+        </Flex>
 
-          <Flex flexDir={'column'} gap={2}>
-            <FormLabel>
-              {t('common:support.outlink.Max usage points')}
-              <QuestionTip ml={1} label={t('common:support.outlink.Max usage points tip')} />
-            </FormLabel>
-            <Input
-              {...register('limit.maxUsagePoints', {
-                min: -1,
-                max: 10000000,
-                valueAsNumber: true
-              })}
-            />
-          </Flex>
-        </Grid>
-      </ModalBody>
-      <ModalFooter>
-        <Button variant={'whiteBase'} mr={3} onClick={onClose}>
-          {t('common:Close')}
-        </Button>
-        <Button
-          isLoading={creating || updating}
-          onClick={handleSubmit((data) => (isEdit ? onclickUpdate(data) : onclickCreate(data)))}
-        >
-          {t('common:Confirm')}
-        </Button>
-      </ModalFooter>
+        <Flex flexDir={'column'} gap={2}>
+          <FormLabel>
+            {t('common:support.outlink.Max usage points')}
+            <QuestionTip ml={1} label={t('common:support.outlink.Max usage points tip')} />
+          </FormLabel>
+          <LimitNumberInput
+            control={control}
+            name="limit.maxUsagePoints"
+            rules={{ ...maxUsagePointsRules, required: false }}
+          />
+        </Flex>
+      </Grid>
     </MyModal>
   );
 };

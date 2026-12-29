@@ -1,6 +1,7 @@
 import type { Types } from '../../../common/mongo';
 import { defineIndex, getMongoModel, Schema } from '../../../common/mongo';
 
+// GridFS 历史遗留集合（Mongo-only 只读兼容）：OceanBase 模式不建该表并走空降级，不迁入业务 DAL 仓储。
 export const bucketName = 'dataset_image';
 
 const MongoDatasetImage = new Schema({
@@ -24,7 +25,7 @@ defineIndex(MongoDatasetImage, {
 });
 defineIndex(MongoDatasetImage, { key: { 'metadata.expiredTime': -1 } });
 
-export const MongoDatasetImageSchema = getMongoModel<{
+export type DatasetImageSchemaType = {
   _id: Types.ObjectId;
   length: number;
   chunkSize: number;
@@ -37,4 +38,9 @@ export const MongoDatasetImageSchema = getMongoModel<{
     collectionId: string;
     expiredTime: Date;
   };
-}>(`${bucketName}.files`, MongoDatasetImage);
+};
+
+export const MongoDatasetImageSchema = getMongoModel<DatasetImageSchemaType>(
+  `${bucketName}.files`,
+  MongoDatasetImage
+);

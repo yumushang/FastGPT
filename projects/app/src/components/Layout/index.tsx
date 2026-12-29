@@ -7,6 +7,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useUserStore } from '@/web/support/user/useUserStore';
 import { useInvitationResultToast } from '@/web/support/user/team/useInvitationResultToast';
 import { getUnreadCount } from '@/web/support/user/inform/api';
+import { usePendingLeaveCount } from '@/web/support/user/team/usePendingLeaveCount';
 import dynamic from 'next/dynamic';
 import { useI18nLng } from '@fastgpt/web/hooks/useI18n';
 
@@ -44,6 +45,8 @@ const pcUnShowLayoutRoute: Record<string, boolean> = {
   '/login': true,
   '/login/provider': true,
   '/login/fastlogin': true,
+  '/oauth/authorize': true,
+  '/oauth/device': true,
   '/account/cancel': true,
   '/chat/share': true,
   '/app/edit': true,
@@ -59,6 +62,8 @@ const phoneUnShowLayoutRoute: Record<string, boolean> = {
   '/login': true,
   '/login/provider': true,
   '/login/fastlogin': true,
+  '/oauth/authorize': true,
+  '/oauth/device': true,
   '/account/cancel': true,
   '/chat': true,
   '/chat/share': true,
@@ -163,6 +168,7 @@ const Layout = ({ children }: { children: JSX.Element }) => {
   const isUnreadDataError = unreadQueryError || data === undefined || data === 0;
   const unread = data !== 0 ? (data?.unReadCount ?? 0) : 0;
   const importantInforms = data !== 0 ? (data?.importantInforms ?? []) : [];
+  const pendingLeaveCount = usePendingLeaveCount();
 
   const syncDefaultLanguage =
     router.pathname === '/chat/share' ? setShareDefaultLng : setUserDefaultLng;
@@ -174,8 +180,13 @@ const Layout = ({ children }: { children: JSX.Element }) => {
   // 仅 root 使用管理员模型列表检查一次系统模型配置，不触发用户模型目录加载。
   useEffect(() => {
     if (userInfo?.username !== 'root') return;
-    // 模型配置页会自行加载同一份数据；这里跳过，避免首屏重复请求。
-    if (router.pathname === '/admin/resources/model') return;
+    // 模型配置页与独立 OAuth 授权页不触发 root 无模型自动跳转，避免打断授权确认流程。
+    if (
+      router.pathname === '/admin/resources/model' ||
+      router.pathname === '/oauth/authorize' ||
+      router.pathname === '/oauth/device'
+    )
+      return;
 
     const identity = `${userInfo.team.teamId}:${userInfo.team.tmbId}:${modelLoginGeneration}`;
     if (checkedModelIdentityRef.current === identity) return;
@@ -250,7 +261,7 @@ const Layout = ({ children }: { children: JSX.Element }) => {
           >
             {showPcNavbar && (
               <Box position="fixed" left={0} top={0} w={navbarWidth} h="100%">
-                <Navbar unread={unread} />
+                <Navbar unread={unread} hasPendingLeave={pendingLeaveCount > 0} />
               </Box>
             )}
 

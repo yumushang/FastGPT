@@ -14,7 +14,8 @@ type FeatureConfigForm = SystemInstanceConfigDomainMap['feature'];
 
 const FeatureSettingComponent = () => {
   const { t } = useSafeTranslation();
-  const { filterConfigData } = useAdminPermission();
+  const { isFieldVisible, filterConfigData } = useAdminPermission();
+  const showHideChatCopyrightSetting = isFieldVisible('feature.hideChatCopyrightSetting');
   const tocItems: SettingTOCItem[] = useMemo(
     () => [
       { id: 'chatAndDisplay', label: t('admin:chat_display') },
@@ -27,9 +28,10 @@ const FeatureSettingComponent = () => {
 
   const { effectiveConfig, isLoading, isUpdating, patchConfig } = useDomainConfig('feature');
 
-  const { control, handleSubmit, reset } = useForm<FeatureConfigForm>({
+  const form = useForm<FeatureConfigForm>({
     defaultValues: effectiveConfig
   });
+  const { control, handleSubmit, reset } = form;
 
   useEffect(() => {
     if (effectiveConfig && Object.keys(effectiveConfig).length > 0) {
@@ -43,6 +45,7 @@ const FeatureSettingComponent = () => {
 
   return (
     <AdminSettingPage
+      form={form}
       headerTitle={t('admin:page_title_feature')}
       tocItems={tocItems}
       isLoading={isLoading}
@@ -52,24 +55,28 @@ const FeatureSettingComponent = () => {
       {/* 1. 会话展示 */}
       <AdminSettingSection id="chatAndDisplay" title={t('admin:chat_display')}>
         <SimpleGrid columns={[1, 2]} spacingX={16} spacingY={4}>
-          <Controller
-            name="hideChatCopyrightSetting"
-            control={control}
-            render={({ field }) => (
-              <AdminSwitchRow
-                label={t('admin:hide_chat_copyright_setting')}
-                tooltip={t('admin:when_enabled_share_pages_and_embedded_chat_windows_can_turn')}
-                isChecked={!field.value}
-                onChange={(checked) => field.onChange(!checked)}
-              />
-            )}
-          />
+          {showHideChatCopyrightSetting && (
+            <Controller
+              name="hideChatCopyrightSetting"
+              control={control}
+              render={({ field }) => (
+                <AdminSwitchRow
+                  name={field.name}
+                  label={t('admin:hide_chat_copyright_setting')}
+                  tooltip={t('admin:when_enabled_share_pages_and_embedded_chat_windows_can_turn')}
+                  isChecked={!field.value}
+                  onChange={(checked) => field.onChange(!checked)}
+                />
+              )}
+            />
+          )}
 
           <Controller
             name="showComplianceCopywriting"
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:show_compliance_copywriting')}
                 tooltip={t('admin:show_filing_and_compliance_copy_at_the_bottom_of_the_page')}
                 isChecked={field.value}
@@ -88,6 +95,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:allow_team_plugin_uploads')}
                 tooltip={t('admin:allow_regular_team_members_to_upload_custom_plugin_packages')}
                 isChecked={field.value}
@@ -102,6 +110,7 @@ const FeatureSettingComponent = () => {
               control={control}
               render={({ field }) => (
                 <AdminSwitchRow
+                  name={field.name}
                   label={t('admin:show_openai_account')}
                   tooltip={t('admin:show_openai_account_tip')}
                   isChecked={field.value}
@@ -115,6 +124,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:enable_team_model')}
                 tooltip={t('admin:enable_team_model_tip')}
                 isChecked={field.value}
@@ -137,6 +147,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:enable_feishu_data_source')}
                 tooltip={t('admin:show_the_feishu_data_source_entry_on_the_dataset_creation_pa')}
                 isChecked={field.value}
@@ -149,6 +160,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:enable_yuque_data_source')}
                 tooltip={t('admin:show_the_yuque_data_source_entry_on_the_dataset_creation_pag')}
                 isChecked={field.value}
@@ -161,6 +173,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:enable_dingtalk_data_source')}
                 tooltip={t('admin:show_the_dingtalk_data_source_entry_on_the_dataset_creation')}
                 isChecked={field.value}
@@ -183,6 +196,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:publish_channel_feishu')}
                 tooltip={t('admin:show_the_feishu_bot_publish_channel_on_the_app_publish_page')}
                 isChecked={field.value}
@@ -195,6 +209,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:publish_channel_dingtalk')}
                 tooltip={t('admin:show_the_dingtalk_bot_publish_channel_on_the_app_publish_pag')}
                 isChecked={field.value}
@@ -207,6 +222,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:publish_channel_wecom')}
                 tooltip={t('admin:show_the_wecom_publish_channel_on_the_app_publish_page')}
                 isChecked={field.value}
@@ -219,6 +235,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:publish_channel_official_account')}
                 tooltip={t('admin:show_the_wechat_official_account_publish_channel_on_the_app')}
                 isChecked={field.value}
@@ -231,6 +248,7 @@ const FeatureSettingComponent = () => {
             control={control}
             render={({ field }) => (
               <AdminSwitchRow
+                name={field.name}
                 label={t('admin:publish_channel_personal_wechat')}
                 tooltip={t('admin:show_the_personal_wechat_publish_channel_on_the_app')}
                 isChecked={field.value}

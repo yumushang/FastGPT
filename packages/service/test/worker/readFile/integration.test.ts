@@ -3,7 +3,12 @@ import JSZip from 'jszip';
 import path from 'path';
 import { existsSync, readFileSync } from 'fs';
 import XLSX from 'xlsx';
+import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
+import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
+import { writeXlsxFixture } from '@test/utils/xlsx';
 import { anydocTestExtensions, createAnydocFixture } from './anydocFixtures';
+
+const workerTestLogger = getLogger(LogCategories.INFRA.WORKER);
 
 const { mockUploadImage2S3Bucket } = vi.hoisted(() => ({
   mockUploadImage2S3Bucket: vi.fn()
@@ -77,7 +82,7 @@ const getPositiveIntegerEnv = (name: string, defaultValue: number) => {
   return Number.isInteger(value) && value > 0 ? value : defaultValue;
 };
 
-const createDocxWithImage = async () => {
+const createDocxWithImage = async (imageCount = 1) => {
   const zip = new JSZip();
   const png = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=',
@@ -118,11 +123,13 @@ const createDocxWithImage = async () => {
   xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
   <w:body>
     <w:p><w:r><w:t>hello docx image</w:t></w:r></w:p>
-    <w:p>
+    ${Array.from(
+      { length: imageCount },
+      (_, i) => `<w:p>
       <w:r>
         <w:drawing>
           <wp:inline>
-            <wp:docPr id="1" name="Picture 1"/>
+            <wp:docPr id="${i + 1}" name="Picture" descr="pic &amp; ${i + 1}"/>
             <a:graphic>
               <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
                 <pic:pic>
@@ -135,7 +142,8 @@ const createDocxWithImage = async () => {
           </wp:inline>
         </w:drawing>
       </w:r>
-    </w:p>
+    </w:p>`
+    ).join('')}
   </w:body>
 </w:document>`
   );
@@ -165,7 +173,7 @@ describeIfEnabled('readFile worker (real spawn integration)', () => {
   let availableMemorySpy: ReturnType<typeof vi.spyOn>;
 
   if (process.env.RUN_READ_FILE_WORKER_INTEGRATION === 'true' && !existsSync(REAL_WORKER_PATH)) {
-    console.warn(
+    workerTestLogger.warn(
       `[skipped] readFile worker integration requires RUN_READ_FILE_WORKER_INTEGRATION=true and worker bundle at ${REAL_WORKER_PATH}.`
     );
   }
@@ -225,6 +233,37 @@ describeIfEnabled('readFile worker (real spawn integration)', () => {
     expect(result.sourceMetadata).toEqual(
       expect.objectContaining({ filename: 'trusted.txt', extension: 'txt' })
     );
+  });
+
+  it('独占 ArrayBuffer 转交给真实 worker 后主线程 Buffer 已释放', async () => {
+    const text = 'exclusive buffer transfer ' + 'x'.repeat(64 * 1024);
+    const buffer = Buffer.from(new ArrayBuffer(Buffer.byteLength(text)));
+    buffer.write(text, 'utf8');
+    const result = await readRawContentFromSource({
+      source: {
+        kind: 's3',
+        sizeBytes: buffer.length,
+        metadata: {
+          filename: 'exclusive.txt',
+          extension: 'txt',
+          encoding: 'utf-8',
+          contentType: 'text/plain'
+        },
+        materialize: async () => ({
+          buffer,
+          metadata: {
+            filename: 'exclusive.txt',
+            extension: 'txt',
+            encoding: 'utf-8',
+            contentType: 'text/plain'
+          }
+        })
+      } as any
+    });
+
+    expect(result.rawText).toBe(text);
+    expect(buffer.byteLength).toBe(0);
+    expect(buffer.buffer.byteLength).toBe(0);
   });
 
   it('流式物化不可信 External HTTP FileSource，更新读取进度并传播最终元数据', async () => {
@@ -362,6 +401,53 @@ describeIfEnabled('readFile worker (real spawn integration)', () => {
     expect(result.formatText).toContain('| Alice\\|A | 保留｜字符 |');
   });
 
+  it('真实 worker 保留本地备份的稀疏列并执行实例回导上限', async () => {
+    const buffer = writeXlsxFixture([
+      {
+        name: 'Dataset',
+        rows: [
+          ['q', 'a', '', 'metadata'],
+          ['Q', 'A', '', 'JSON']
+        ]
+      }
+    ]);
+    const metadata = { filename: 'backup.xlsx' };
+    const restore = () =>
+      readRawContentFromSource({
+        sparseXlsxRows: true,
+        source: {
+          kind: 'localFile',
+          sizeBytes: buffer.length,
+          metadata,
+          materialize: async () => ({ buffer: Buffer.from(buffer), metadata })
+        }
+      });
+
+    expect(await restore()).toMatchObject({
+      rawText: '',
+      xlsxRows: [
+        new Map([
+          [0, 'q'],
+          [1, 'a'],
+          [3, 'metadata']
+        ]),
+        new Map([
+          [0, 'Q'],
+          [1, 'A'],
+          [3, 'JSON']
+        ])
+      ]
+    });
+    const parse = getTestInstanceConfig().performance.parse;
+    const previousMaxRows = parse.xlsxMaxRows;
+    try {
+      parse.xlsxMaxRows = 1;
+      await expect(restore()).rejects.toThrow(RangeError);
+    } finally {
+      parse.xlsxMaxRows = previousMaxRows;
+    }
+  });
+
   itIfXlsxFixture('通过真实 worker 解析指定的 XLSX 文件', async () => {
     const result = await readRawContentFromBuffer({
       extension: 'xlsx',
@@ -370,7 +456,7 @@ describeIfEnabled('readFile worker (real spawn integration)', () => {
     });
 
     expect(result.rawText.length).toBeGreaterThan(0);
-    expect(result.formatText.length).toBeGreaterThan(0);
+    expect(result.formatText?.length).toBeGreaterThan(0);
     expect(result.tableInfo?.sheetCount).toBeGreaterThan(0);
   });
 
@@ -397,6 +483,36 @@ describeIfEnabled('readFile worker (real spawn integration)', () => {
         filename: expect.stringMatching(/\.png$/)
       })
     );
+  });
+
+  it('DOCX 上传乱序完成时保留原图位置和 alt，单图失败只跳过该图', async () => {
+    const first = Promise.withResolvers<string>();
+    mockUploadImage2S3Bucket.mockClear();
+    mockUploadImage2S3Bucket
+      .mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new Error('image upload failed'))
+      .mockResolvedValueOnce('third.png')
+      .mockResolvedValueOnce('fourth.png');
+
+    const pending = readRawContentFromBuffer({
+      extension: 'docx',
+      encoding: 'utf-8',
+      buffer: await createDocxWithImage(4),
+      imageKeyOptions: { prefix: 'dataset/test/docx-parsed' }
+    });
+    try {
+      await vi.waitFor(() => expect(mockUploadImage2S3Bucket).toHaveBeenCalledTimes(4), {
+        timeout: 5000
+      });
+    } finally {
+      first.resolve('first.png');
+    }
+    const { rawText } = await pending;
+    expect(rawText.match(/!\[.*?\]\(.*?\)/g)).toEqual([
+      '![pic & 1](first.png)',
+      '![pic & 3](third.png)',
+      '![pic & 4](fourth.png)'
+    ]);
   });
 
   it('通过 anydoc 解析带图片 docm 时并上传内嵌图片', async () => {
@@ -501,7 +617,7 @@ describeIfEnabled('readFile worker (real spawn integration)', () => {
       expect(pool.workerQueue.length).toBeLessThanOrEqual(pool.maxReservedThreads);
       const memoryUsage = process.memoryUsage();
 
-      console.info('pdf worker stress summary', {
+      workerTestLogger.info('pdf worker stress summary', {
         concurrency,
         rounds,
         totalTasks: concurrency * rounds,
@@ -521,7 +637,7 @@ describeIfEnabled('readFile worker (real spawn integration)', () => {
       await destroyReadFilePool();
       await new Promise((resolve) => setTimeout(resolve, 500));
       const memoryAfterPoolDestroy = process.memoryUsage();
-      console.info('pdf worker memory after pool destroy', {
+      workerTestLogger.info('pdf worker memory after pool destroy', {
         rssMiB: toMiB(memoryAfterPoolDestroy.rss),
         releasedRssMiB: toMiB(memoryUsage.rss - memoryAfterPoolDestroy.rss)
       });
@@ -557,7 +673,7 @@ describeIfEnabled('readFile worker (real spawn integration)', () => {
       expect(pool.waitQueue).toHaveLength(0);
       expect(pool.workerQueue.length).toBeLessThanOrEqual(pool.maxReservedThreads);
 
-      console.info('doc worker stress summary', {
+      workerTestLogger.info('doc worker stress summary', {
         concurrency,
         fileSizeMiB: toMiB(fileBuffer.length),
         wallMs: Date.now() - startedAt,

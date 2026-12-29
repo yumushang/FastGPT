@@ -1,30 +1,16 @@
 import json5 from 'json5';
-import { ChatRoleEnum } from '../../../core/chat/constants';
-import type { ChatItemMiniType } from '../../../core/chat/type';
-import type { NodeOutputItemType, RuntimeNodeItemType } from './type';
+import type { AIChatItemValueItemType } from '../../../core/chat/type';
+import type { RuntimeNodeItemType } from './type';
 import { createChatCompletionDeltaResponse } from '../../ai/llm/utils';
-import {
-  NodeInputKeyEnum,
-  NodeOutputKeyEnum,
-  VARIABLE_NODE_ID,
-  WorkflowIOValueTypeEnum
-} from '../constants';
+import { NodeInputKeyEnum, NodeOutputKeyEnum, WorkflowIOValueTypeEnum } from '../constants';
 import { FlowNodeTypeEnum } from '../node/constant';
-import {
-  InteractiveNodeResponseTypeSchema,
-  type InteractiveNodeResponseType,
-  type WorkflowInteractiveResponseType
-} from '../template/system/interactive/type';
+import type { PersistedInteractiveCard } from '../template/system/interactive/type';
 import type { RuntimeEdgeItemType, StoreEdgeItemType } from '../type/edge';
-import type { FlowNodeOutputItemType, ReferenceValueType } from '../type/io';
 import type { StoreNodeItemType } from '../type/node';
-import { isValidReferenceValueFormat } from '../../../common/workflow/reference';
 import { parseSecretValue } from '../../../common/secret/utils';
-import { isChildInteractive } from '../template/system/interactive/constants';
 
 /**
  * 统一判断 Agent Ask 类型，供运行时交互及结构化用户输入共用，并保留调用方的具体类型。
- * 只判断当前层标记；嵌套工作流交互需先通过 extractDeepestInteractive 提取。
  */
 export const isAgentAskInteractive = <T extends { type: string }>(
   interactive: T | null | undefined
@@ -32,41 +18,11 @@ export const isAgentAskInteractive = <T extends { type: string }>(
 
 /**
  * 识别通过新建 user 消息回答的 Ask 交互，统一 Agent Ask 和工作流方案确认的公共行为。
- * 只判断当前层类型，不校验载荷；嵌套交互需先通过 extractDeepestInteractive 提取。
  */
 export const isAskInteractive = <T extends { type: string }>(
   interactive: T | null | undefined
 ): interactive is T & { type: 'agentAsk' | 'workflowBuilderPreview' } =>
   isAgentAskInteractive(interactive) || interactive?.type === 'workflowBuilderPreview';
-
-export const extractDeepestInteractive = (
-  interactive: WorkflowInteractiveResponseType
-): WorkflowInteractiveResponseType => {
-  const MAX_DEPTH = 100;
-  let current = interactive;
-  let depth = 0;
-
-  while (
-    depth < MAX_DEPTH &&
-    current?.params &&
-    typeof current.params === 'object' &&
-    'childrenResponse' in current.params
-  ) {
-    current = current.params.childrenResponse;
-    depth++;
-  }
-
-  return current;
-};
-
-/**
- * 校验可展示及等待回复的叶子交互，跳过缺字段、旧协议和未完整展开的子交互。
- * 仅校验节点载荷，不要求历史消息包含调度字段，也不替换原对象，保留恢复执行所需元数据。
- */
-export const isValidInteractive = (value: unknown): value is InteractiveNodeResponseType => {
-  const result = InteractiveNodeResponseTypeSchema.safeParse(value);
-  return result.success && !isChildInteractive(result.data.type);
-};
 
 export const getMaxHistoryLimitFromNodes = (nodes: StoreNodeItemType[]): number => {
   // Agent 的恢复来源是完整 ChatItem；Mongo limit=0 表示不裁剪，模型侧仍按最新 checkpoint 压缩。
@@ -95,11 +51,15 @@ export const getMaxHistoryLimitFromNodes = (nodes: StoreNodeItemType[]): number 
 };
 
 /** 按目标 workflow 类型转换运行时值；只有密码输入会保留合法 secret wrapper。 */
-export const valueTypeFormat = (
-  value: any,
-  valueType?: WorkflowIOValueTypeEnum,
+export const valueTypeFormat = ({
+  value,
+  valueType,
   isSecretInput = false
-) => {
+}: {
+  value: any;
+  valueType?: WorkflowIOValueTypeEnum;
+  isSecretInput?: boolean;
+}) => {
   const isObjectString = (value: any) => {
     if (typeof value === 'string' && value !== 'false' && value !== 'true') {
       const trimmedValue = value.trim();
@@ -205,138 +165,20 @@ export const valueTypeFormat = (
   return value;
 };
 
-/*
-  Get interaction information (if any) from the last AI message.
-  What can be done:
-  1. Get the interactive data
-  2. Check that the workflow starts at the interaction node
-*/
-export const getLastInteractiveValue = (
-  histories: ChatItemMiniType[]
-): WorkflowInteractiveResponseType | undefined => {
-  const lastAIIndex = histories.findLastIndex((item) => item.obj === ChatRoleEnum.AI);
-  const lastAIMessage = histories[lastAIIndex];
-
-  if (lastAIMessage?.obj === ChatRoleEnum.AI) {
-    const lastValue = lastAIMessage.value.findLast(
-      (value) =>
-        !value.displayOnly && !value.workflowBuilderVersion && !value.chatAgentBuilderVersion
-    );
-
-    if (!lastValue || !lastValue.interactive) {
-      return;
-    }
-
-    const finalInteractive = extractDeepestInteractive(lastValue.interactive);
-    if (!isValidInteractive(finalInteractive)) return;
-    if (isAskInteractive(finalInteractive)) {
-      return histories[lastAIIndex + 1]?.obj === ChatRoleEnum.Human
-        ? undefined
-        : lastValue.interactive;
-    }
-
-    if (isChildInteractive(lastValue.interactive.type)) {
-      return lastValue.interactive;
-    }
-
-    // Check is user select
-    if (
-      lastValue.interactive.type === 'userSelect' &&
-      !lastValue.interactive?.params?.userSelectedVal
-    ) {
-      return lastValue.interactive;
-    }
-
-    // Check is user input
-    if (lastValue.interactive.type === 'userInput' && !lastValue.interactive?.params?.submitted) {
-      return lastValue.interactive;
-    }
-
-    if (lastValue.interactive.type === 'paymentPause' && !lastValue.interactive.params.continue) {
-      return lastValue.interactive;
-    }
-  }
-
-  return;
-};
-
-export const storeEdges2RuntimeEdges = (
-  edges: StoreEdgeItemType[],
-  lastInteractive?: WorkflowInteractiveResponseType
-): RuntimeEdgeItemType[] => {
-  if (lastInteractive) {
-    const memoryEdges = lastInteractive.memoryEdges || [];
-    if (memoryEdges && memoryEdges.length > 0) {
-      const runtimeEdges = memoryEdges.map((edge) => ({ ...edge }));
-      // 工具集父边属于持久化图结构，暂停快照只保存展开后的子工具边。
-      edges?.forEach((edge) => {
-        if (
-          edge.sourceHandle === NodeOutputKeyEnum.selectedTools &&
-          edge.targetHandle === NodeOutputKeyEnum.selectedTools &&
-          !runtimeEdges.some(
-            (runtimeEdge) =>
-              runtimeEdge.source === edge.source &&
-              runtimeEdge.sourceHandle === edge.sourceHandle &&
-              runtimeEdge.target === edge.target &&
-              runtimeEdge.targetHandle === edge.targetHandle
-          )
-        ) {
-          runtimeEdges.push({ ...edge, status: 'waiting' });
-        }
-      });
-      return runtimeEdges;
-    }
-  }
-
+export const storeEdges2RuntimeEdges = (edges: StoreEdgeItemType[]): RuntimeEdgeItemType[] => {
   return edges?.map((edge) => ({ ...edge, status: 'waiting' })) || [];
 };
 
-export const getWorkflowEntryNodeIds = (
-  nodes: (StoreNodeItemType | RuntimeNodeItemType)[],
-  lastInteractive?: WorkflowInteractiveResponseType
-) => {
-  if (lastInteractive) {
-    const entryNodeIds = lastInteractive.entryNodeIds || [];
-    if (Array.isArray(entryNodeIds) && entryNodeIds.length > 0) {
-      return entryNodeIds;
-    }
-  }
-
-  const entryList = [FlowNodeTypeEnum.workflowStart, FlowNodeTypeEnum.pluginInput];
-  return nodes
-    .filter(
-      (node) =>
-        entryList.includes(node.flowNodeType as any) ||
-        (!nodes.some((item) => entryList.includes(item.flowNodeType as any)) &&
-          node.flowNodeType === FlowNodeTypeEnum.tool)
-    )
-    .map((item) => item.nodeId);
-};
-
-export const storeNodes2RuntimeNodes = (
-  nodes: StoreNodeItemType[],
-  entryNodeIds: string[]
-): RuntimeNodeItemType[] => {
-  return (
-    nodes.map<RuntimeNodeItemType>((node) => {
-      return {
-        nodeId: node.nodeId,
-        name: node.name,
-        avatar: node.avatar,
-        intro: node.intro,
-        flowNodeType: node.flowNodeType,
-        showStatus: node.showStatus,
-        isEntry: entryNodeIds.includes(node.nodeId),
-        inputs: node.inputs,
-        outputs: node.outputs,
-        pluginId: node.pluginId,
-        version: node.version,
-        ...(node.metadataLocale !== undefined ? { metadataLocale: node.metadataLocale } : {}),
-        toolConfig: node.toolConfig,
-        catchError: node.catchError
-      };
-    }) || []
+export const getWorkflowEntryNodeIds = (nodes: (StoreNodeItemType | RuntimeNodeItemType)[]) => {
+  const entries = nodes.filter(
+    (node) =>
+      node.flowNodeType === FlowNodeTypeEnum.workflowStart ||
+      node.flowNodeType === FlowNodeTypeEnum.pluginInput
   );
+  // 无显式入口的旧工具仍以 tool 为入口。局部执行和断点由调用方提供入口，不走整图推导。
+  return (
+    entries.length ? entries : nodes.filter((node) => node.flowNodeType === FlowNodeTypeEnum.tool)
+  ).map((node) => node.nodeId);
 };
 
 export const filterWorkflowEdges = (edges: RuntimeEdgeItemType[]) => {
@@ -345,64 +187,6 @@ export const filterWorkflowEdges = (edges: RuntimeEdgeItemType[]) => {
       edge.sourceHandle !== NodeOutputKeyEnum.selectedTools &&
       edge.targetHandle !== NodeOutputKeyEnum.selectedTools
   );
-};
-
-/*
-  Get the value of the reference variable/node output
-  1. [string,string]
-  2. [string,string][]
-*/
-export const getReferenceVariableValue = ({
-  value,
-  nodesMap,
-  variables,
-  isReferenceVal = true
-}: {
-  value?: ReferenceValueType;
-  nodesMap: Record<string, RuntimeNodeItemType> | Map<string, RuntimeNodeItemType>;
-  variables: Record<string, unknown>;
-  isReferenceVal?: boolean;
-}) => {
-  if (!value || !isReferenceVal) return value;
-
-  const resoleValue = (value: [string, string | undefined]) => {
-    const sourceNodeId = value[0];
-    const outputId = value[1];
-
-    if (sourceNodeId === VARIABLE_NODE_ID) {
-      if (!outputId) return undefined;
-      return variables[outputId];
-    }
-
-    // 避免 value 刚好就是二个元素的字符串数组
-    const node = nodesMap instanceof Map ? nodesMap.get(sourceNodeId) : nodesMap[sourceNodeId];
-    if (!node) {
-      return value;
-    }
-
-    return node.outputs.find((output) => output.id === outputId)?.value;
-  };
-
-  // handle single reference value
-  if (isValidReferenceValueFormat(value)) {
-    return resoleValue(value as [string, string | undefined]);
-  }
-
-  // handle reference array
-  if (
-    Array.isArray(value) &&
-    value.length > 0 &&
-    value.every((item) => isValidReferenceValueFormat(item, nodesMap))
-  ) {
-    return value
-      .map<any>((val) => {
-        return resoleValue(val as [string, string | undefined]);
-      })
-      .flat()
-      .filter((item) => item !== undefined);
-  }
-
-  return value;
 };
 
 export const formatVariableValByType = (val: any, valueType?: WorkflowIOValueTypeEnum) => {
@@ -451,62 +235,79 @@ export const textAdaptGptResponse = ({
   });
 };
 
-/* Update runtimeNode's outputs with interactive data from history */
-export function rewriteNodeOutputByHistories(
-  runtimeNodes: RuntimeNodeItemType[],
-  lastInteractive?: WorkflowInteractiveResponseType
-) {
-  const interactive = lastInteractive;
-  if (!interactive?.nodeOutputs) {
-    return runtimeNodes;
-  }
-
-  return runtimeNodes.map((node) => {
-    return {
-      ...node,
-      outputs: node.outputs.map((output: FlowNodeOutputItemType) => {
-        return {
-          ...output,
-          value: (() => {
-            const nodeOutput = interactive.nodeOutputs?.find(
-              (item: NodeOutputItemType) => item.nodeId === node.nodeId && item.key === output.key
-            );
-            return nodeOutput ? nodeOutput.value : output.value;
-          })()
-        };
-      })
-    };
-  });
-}
-
-/** 补齐交互的工作流恢复字段，按调用 ID 更新唯一 value，不回写历史 AI。 */
-export const appendWorkflowInteractiveValue = ({
-  values,
-  interactive
-}: {
-  values: import('../../chat/type').AIChatItemValueItemType[];
-  interactive: WorkflowInteractiveResponseType;
-}) => {
-  const latest = extractDeepestInteractive(interactive);
-  if (isAskInteractive(latest)) {
-    const existingIndex = values.findIndex((value) => {
-      if (value.displayOnly || !value.interactive) return false;
-      const current = extractDeepestInteractive(value.interactive);
-      return isAgentAskInteractive(latest)
-        ? !!latest.params?.toolCallId &&
-            isAgentAskInteractive(current) &&
-            current.params?.toolCallId === latest.params.toolCallId
-        : current?.type === 'workflowBuilderPreview' &&
-            current.params.toolCallId === latest.params.toolCallId;
-    });
-    if (existingIndex !== -1) {
-      // 避免原地修改被子流程 nodeOutputs（如 history 输出）共享引用的 item，防止形成循环引用
-      values[existingIndex] = {
-        ...values[existingIndex],
-        interactive
-      };
+/**
+ * 将扁平 PersistedInteractiveCard 挂载到 AI 消息的 values 列表：
+ * - 对直调（!card.parentToolCallId）的 agentAsk / workflowBuilderPreview，
+ *   按 params.toolCallId 定位既有模型响应分组并以浅拷贝原位替换，
+ *   完整保留 group.modelResponseId 与同轮 reasoning / 并行 tool_calls 的分组归属；
+ * - 其余交互（userSelect / userInput / paymentPause / 子工具透传交互）直接追加在末尾。
+ */
+export const attachClientInteractiveCard = (
+  values: AIChatItemValueItemType[],
+  card: PersistedInteractiveCard
+): void => {
+  // 按 interruptId 原位去重，防止早推卡与静止收口或多轮部分续跑重复挂载同一卡片。
+  const sameInterruptIndex = values.findIndex(
+    (value) => value.interactive?.interruptId === card.interruptId
+  );
+  if (sameInterruptIndex !== -1) {
+    const existingCard = values[sameInterruptIndex]?.interactive;
+    // 与 mergeResumedAssistantValues 对齐：禁止 pending 覆盖已处于非 pending 终态的同 interruptId 卡片。
+    if (existingCard && existingCard.status !== 'pending' && card.status === 'pending') {
       return;
     }
+    values[sameInterruptIndex] = {
+      ...values[sameInterruptIndex],
+      interactive: card
+    };
+    return;
   }
-  values.push({ interactive });
+  if (!card.parentToolCallId && isAskInteractive(card)) {
+    const toolCallId = card.params.toolCallId;
+    if (toolCallId) {
+      const isEligibleSlot = (value: AIChatItemValueItemType): boolean => {
+        if (value.displayOnly) return false;
+        if (!value.interactive) {
+          // 排除已承载同 toolCallId 普通工具调用的分组，防止滚动升级遗留无 parentModelResponseId 的旧 Ask 误挂进普通工具组。
+          return (
+            Boolean(value.toolCallIds?.includes(toolCallId)) &&
+            !value.tools?.some((tool) => tool.id === toolCallId) &&
+            value.tool?.id !== toolCallId
+          );
+        }
+        // 仅允许替换同 toolCallId 的临时 pending 占位卡（interruptId === toolCallId），
+        // 严禁覆盖已挂载其他正式 interruptId 或已终态的兄弟分支卡片。
+        return (
+          !value.interactive.parentToolCallId &&
+          value.interactive.type === card.type &&
+          value.interactive.params.toolCallId === toolCallId &&
+          value.interactive.status === 'pending' &&
+          value.interactive.interruptId === toolCallId
+        );
+      };
+      const targetModelResponseId = card.parentModelResponseId;
+      let existingIndex = -1;
+      if (targetModelResponseId) {
+        existingIndex = values.findIndex(
+          (value) => value.modelResponseId === targetModelResponseId && isEligibleSlot(value)
+        );
+        if (existingIndex === -1) {
+          existingIndex = values.findIndex(
+            (value) => !value.modelResponseId && isEligibleSlot(value)
+          );
+        }
+      } else {
+        existingIndex = values.findIndex(isEligibleSlot);
+      }
+      if (existingIndex !== -1) {
+        // 避免原地修改可能被其他结构共享引用的 value 条目。
+        values[existingIndex] = {
+          ...values[existingIndex],
+          interactive: card
+        };
+        return;
+      }
+    }
+  }
+  values.push({ interactive: card });
 };

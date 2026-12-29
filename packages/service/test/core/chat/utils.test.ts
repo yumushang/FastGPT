@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ChatFileTypeEnum } from '@fastgpt/global/core/chat/constants';
+import { ChatFileTypeEnum, ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+import type { HistoricalChatItemType } from '@fastgpt/global/core/chat/type';
 import {
   VariableInputEnum,
   WorkflowIOValueTypeEnum
@@ -60,6 +61,7 @@ describe('presignVariablesFileUrls', () => {
         {
           key: 'imageFiles',
           label: '图片',
+          description: '',
           type: VariableInputEnum.file,
           valueType: WorkflowIOValueTypeEnum.arrayString
         }
@@ -97,6 +99,7 @@ describe('presignVariablesFileUrls', () => {
         {
           key: 'files',
           label: '文件',
+          description: '',
           type: VariableInputEnum.file,
           valueType: WorkflowIOValueTypeEnum.arrayString
         }
@@ -132,6 +135,7 @@ describe('presignVariablesFileUrls', () => {
         {
           key: 'files',
           label: '文件',
+          description: '',
           type: VariableInputEnum.file,
           valueType: WorkflowIOValueTypeEnum.arrayString
         }
@@ -170,6 +174,7 @@ describe('presignVariablesFileUrls', () => {
         {
           key: 'files',
           label: '文件',
+          description: '',
           type: VariableInputEnum.file,
           valueType: WorkflowIOValueTypeEnum.arrayString
         }
@@ -202,9 +207,9 @@ describe('addPreviewUrlToChatItems', () => {
       }
     ];
 
-    await expect(addPreviewUrlToChatItems(histories as any, 'chatFlow')).resolves.toEqual(
-      histories
-    );
+    await expect(
+      addPreviewUrlToChatItems({ histories: histories as any, type: 'chatFlow' })
+    ).resolves.toEqual(histories);
     expect(mockCreateGetChatFileURL).not.toHaveBeenCalled();
   });
 
@@ -213,17 +218,22 @@ describe('addPreviewUrlToChatItems', () => {
       url: 'https://preview.example.com/image.png'
     });
 
-    const histories = [
+    const histories: HistoricalChatItemType[] = [
       {
-        obj: 'AI',
+        obj: ChatRoleEnum.AI,
         value: [
           {
             interactive: {
               type: 'userInput',
+              interruptId: 'interrupt-1',
+              status: 'submitted',
               params: {
+                description: '',
                 inputForm: [
                   {
                     key: 'upload',
+                    label: 'upload',
+                    required: false,
                     type: FlowNodeInputTypeEnum.fileSelect,
                     value: [
                       {
@@ -242,16 +252,27 @@ describe('addPreviewUrlToChatItems', () => {
     ];
 
     const originalHistories = structuredClone(histories);
-    const result = await addPreviewUrlToChatItems(histories as any, 'chatFlow');
+    const result = await addPreviewUrlToChatItems({
+      histories,
+      type: 'chatFlow'
+    });
 
-    expect(result[0].value[0].interactive.params.inputForm[0].value).toEqual([
-      {
-        key: 'chat/files/image.png',
-        name: 'image.png',
-        type: ChatFileTypeEnum.image,
-        url: 'https://preview.example.com/image.png'
+    const aiItem = result[0];
+    expect(aiItem.obj).toBe(ChatRoleEnum.AI);
+    if (aiItem.obj === ChatRoleEnum.AI) {
+      const interactive = aiItem.value[0]?.interactive;
+      expect(interactive?.type).toBe('userInput');
+      if (interactive?.type === 'userInput') {
+        expect(interactive.params.inputForm[0]?.value).toEqual([
+          {
+            key: 'chat/files/image.png',
+            name: 'image.png',
+            type: ChatFileTypeEnum.image,
+            url: 'https://preview.example.com/image.png'
+          }
+        ]);
       }
-    ]);
+    }
     expect(mockCreateGetChatFileURL).toHaveBeenCalledWith({
       key: 'chat/files/image.png',
       filename: 'image.png',
@@ -261,17 +282,22 @@ describe('addPreviewUrlToChatItems', () => {
   });
 
   it('清理无法重新签发的历史 interactive fileSelect 文件', async () => {
-    const histories = [
+    const histories: HistoricalChatItemType[] = [
       {
-        obj: 'AI',
+        obj: ChatRoleEnum.AI,
         value: [
           {
             interactive: {
               type: 'userInput',
+              interruptId: 'interrupt-2',
+              status: 'submitted',
               params: {
+                description: '',
                 inputForm: [
                   {
                     key: 'upload',
+                    label: 'upload',
+                    required: false,
                     type: FlowNodeInputTypeEnum.fileSelect,
                     value: [
                       {
@@ -291,13 +317,21 @@ describe('addPreviewUrlToChatItems', () => {
     ];
 
     const originalHistories = structuredClone(histories);
-    const result = await addPreviewUrlToChatItems(
-      histories as any,
-      'chatFlow',
-      async () => undefined
-    );
+    const result = await addPreviewUrlToChatItems({
+      histories,
+      type: 'chatFlow',
+      getPreviewUrl: async () => undefined
+    });
 
-    expect(result[0].value[0].interactive.params.inputForm[0].value).toEqual([]);
+    const aiItem = result[0];
+    expect(aiItem.obj).toBe(ChatRoleEnum.AI);
+    if (aiItem.obj === ChatRoleEnum.AI) {
+      const interactive = aiItem.value[0]?.interactive;
+      expect(interactive?.type).toBe('userInput');
+      if (interactive?.type === 'userInput') {
+        expect(interactive.params.inputForm[0]?.value).toEqual([]);
+      }
+    }
     expect(histories).toEqual(originalHistories);
   });
 
@@ -306,9 +340,9 @@ describe('addPreviewUrlToChatItems', () => {
       url: 'https://preview.example.com/doc.pdf'
     });
 
-    const histories = [
+    const histories: HistoricalChatItemType[] = [
       {
-        obj: 'Human',
+        obj: ChatRoleEnum.Human,
         value: [
           {
             text: {
@@ -331,21 +365,28 @@ describe('addPreviewUrlToChatItems', () => {
     ];
 
     const originalHistories = structuredClone(histories);
-    const result = await addPreviewUrlToChatItems(histories as any, 'workflowTool');
+    const result = await addPreviewUrlToChatItems({
+      histories,
+      type: 'workflowTool'
+    });
 
-    expect(JSON.parse(result[0].value[0].text.content)).toEqual([
-      {
-        renderTypeList: [FlowNodeInputTypeEnum.fileSelect],
-        value: [
-          {
-            key: 'chat/files/doc.pdf',
-            name: 'doc.pdf',
-            type: ChatFileTypeEnum.file,
-            url: 'https://preview.example.com/doc.pdf'
-          }
-        ]
-      }
-    ]);
+    const humanItem = result[0];
+    expect(humanItem.obj).toBe(ChatRoleEnum.Human);
+    if (humanItem.obj === ChatRoleEnum.Human) {
+      expect(JSON.parse(humanItem.value[0]?.text?.content ?? '')).toEqual([
+        {
+          renderTypeList: [FlowNodeInputTypeEnum.fileSelect],
+          value: [
+            {
+              key: 'chat/files/doc.pdf',
+              name: 'doc.pdf',
+              type: ChatFileTypeEnum.file,
+              url: 'https://preview.example.com/doc.pdf'
+            }
+          ]
+        }
+      ]);
+    }
     expect(mockCreateGetChatFileURL).toHaveBeenCalledWith({
       key: 'chat/files/doc.pdf',
       filename: 'doc.pdf',
@@ -355,9 +396,9 @@ describe('addPreviewUrlToChatItems', () => {
   });
 
   it('清理 workflowTool 历史中无法重新签发的 fileSelect 文件', async () => {
-    const histories = [
+    const histories: HistoricalChatItemType[] = [
       {
-        obj: 'Human',
+        obj: ChatRoleEnum.Human,
         value: [
           {
             text: {
@@ -381,18 +422,22 @@ describe('addPreviewUrlToChatItems', () => {
     ];
 
     const originalHistories = structuredClone(histories);
-    const result = await addPreviewUrlToChatItems(
-      histories as any,
-      'workflowTool',
-      async () => undefined
-    );
+    const result = await addPreviewUrlToChatItems({
+      histories,
+      type: 'workflowTool',
+      getPreviewUrl: async () => undefined
+    });
 
-    expect(JSON.parse(result[0].value[0].text.content)).toEqual([
-      {
-        renderTypeList: [FlowNodeInputTypeEnum.fileSelect],
-        value: []
-      }
-    ]);
+    const humanItem = result[0];
+    expect(humanItem.obj).toBe(ChatRoleEnum.Human);
+    if (humanItem.obj === ChatRoleEnum.Human) {
+      expect(JSON.parse(humanItem.value[0]?.text?.content ?? '')).toEqual([
+        {
+          renderTypeList: [FlowNodeInputTypeEnum.fileSelect],
+          value: []
+        }
+      ]);
+    }
     expect(histories).toEqual(originalHistories);
   });
 
@@ -417,9 +462,119 @@ describe('addPreviewUrlToChatItems', () => {
     const systemError = new Error('S3 signer unavailable');
 
     await expect(
-      addPreviewUrlToChatItems(histories as any, 'workflowTool', async () => {
-        throw systemError;
+      addPreviewUrlToChatItems({
+        histories: histories as any,
+        type: 'workflowTool',
+        getPreviewUrl: async () => {
+          throw systemError;
+        }
       })
     ).rejects.toBe(systemError);
+  });
+
+  it('刷新 AI.inputContext.content 中带 S3 key 的媒体短链，并与 Human.file 复用签发结果', async () => {
+    const getPreviewUrl = vi.fn(async (key: string) => {
+      if (key === 'chat/app/app-1/u-1/c-1/deleted.png') return undefined;
+      return `https://fresh.example.com/${key}`;
+    });
+
+    const histories: HistoricalChatItemType[] = [
+      {
+        obj: ChatRoleEnum.Human,
+        value: [
+          {
+            file: {
+              type: ChatFileTypeEnum.image,
+              name: '',
+              key: 'chat/app/app-1/u-1/c-1/chart.png',
+              url: 'https://old.example.com/expired.png'
+            }
+          },
+          { text: { content: 'describe chart' } }
+        ]
+      },
+      {
+        obj: ChatRoleEnum.AI,
+        value: [
+          {
+            inputContext: {
+              content: [
+                {
+                  type: 'image_url',
+                  key: 'chat/app/app-1/u-1/c-1/chart.png',
+                  image_url: { url: 'https://old.example.com/expired.png', detail: 'high' }
+                },
+                {
+                  type: 'file_url',
+                  key: 'chat/app/app-1/u-1/c-1/report.pdf',
+                  name: 'report.pdf',
+                  url: 'https://old.example.com/expired.pdf',
+                  fileType: ChatFileTypeEnum.file
+                },
+                {
+                  type: 'image_url',
+                  key: 'chat/app/app-1/u-1/c-1/deleted.png',
+                  image_url: { url: 'https://old.example.com/deleted.png' }
+                },
+                {
+                  type: 'image_url',
+                  image_url: { url: 'https://external.example.com/keep.png' }
+                },
+                { type: 'text', text: '<system-reminder>ctx</system-reminder>\ndescribe chart' }
+              ]
+            },
+            text: { content: 'It is a bar chart.' }
+          }
+        ]
+      }
+    ];
+
+    const originalHistories = structuredClone(histories);
+    const result = await addPreviewUrlToChatItems({
+      histories,
+      type: 'chatFlow',
+      getPreviewUrl
+    });
+
+    const refreshedHuman = result[0];
+    const refreshedAi = result[1];
+    expect(refreshedHuman.obj).toBe(ChatRoleEnum.Human);
+    expect(refreshedAi.obj).toBe(ChatRoleEnum.AI);
+    if (refreshedHuman.obj === ChatRoleEnum.Human) {
+      expect(refreshedHuman.value[0]?.file?.url).toBe(
+        'https://fresh.example.com/chat/app/app-1/u-1/c-1/chart.png'
+      );
+    }
+    if (refreshedAi.obj === ChatRoleEnum.AI) {
+      expect(refreshedAi.value[0]?.inputContext).toEqual({
+        content: [
+          {
+            type: 'image_url',
+            key: 'chat/app/app-1/u-1/c-1/chart.png',
+            image_url: {
+              url: 'https://fresh.example.com/chat/app/app-1/u-1/c-1/chart.png',
+              detail: 'high'
+            }
+          },
+          {
+            type: 'file_url',
+            key: 'chat/app/app-1/u-1/c-1/report.pdf',
+            name: 'report.pdf',
+            url: 'https://fresh.example.com/chat/app/app-1/u-1/c-1/report.pdf',
+            fileType: ChatFileTypeEnum.file
+          },
+          {
+            type: 'image_url',
+            image_url: { url: 'https://external.example.com/keep.png' }
+          },
+          { type: 'text', text: '<system-reminder>ctx</system-reminder>\ndescribe chart' }
+        ]
+      });
+    }
+    // 同 key 在 Human.file 与 AI.inputContext 中只签发一次
+    expect(
+      getPreviewUrl.mock.calls.filter(([key]) => key === 'chat/app/app-1/u-1/c-1/chart.png')
+    ).toHaveLength(1);
+    expect(histories).toEqual(originalHistories);
   });
 });

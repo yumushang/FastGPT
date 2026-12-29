@@ -1,3 +1,4 @@
+import type { UnknownEnumValue } from '@fastgpt/global/common/zod/enum';
 import { getSystemInstanceConfig } from '../../common/system/systemInstanceConfig/runtime';
 import { SystemToolCodec } from '@fastgpt/global/core/app/tool/systemTool/codec';
 import { SystemToolSystemSecretStatusEnum } from '@fastgpt/global/core/app/tool/systemTool/constants';
@@ -6,6 +7,7 @@ import {
   getTeamPluginSource,
   isDebugToolSource,
   isTeamPluginSource,
+  parseDebugToolSource,
   parseTeamPluginSource
 } from '@fastgpt/global/core/app/tool/utils';
 import {
@@ -15,8 +17,10 @@ import {
   type TeamPluginInstallSourceEnum
 } from '@fastgpt/global/core/plugin/schema/type';
 import { PluginStatusEnum, type PluginStatusType } from '@fastgpt/global/core/plugin/type';
+import type { TeamInstalledPluginDomainDTO } from '@fastgpt/dal/db/repos/teamInstalledPlugin/repo.type';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
-import { MongoTeamInstalledPlugin } from './schema/teamInstalledPluginSchema';
+import { teamInstalledPluginService } from './teamInstalledPlugin/service';
 import { SystemToolRepo } from '../app/tool/systemTool/systemTool.repo';
 
 export type TeamPluginPolicyRecord = TeamInstalledPluginSchemaType;
@@ -24,7 +28,7 @@ export type TeamPluginPolicyRecord = TeamInstalledPluginSchemaType;
 export type TeamPluginListItem = SystemToolListItemType & {
   registrySource: TeamPluginRegistrySourceEnum;
   installSource?: TeamPluginInstallSourceEnum;
-  teamInstallStatus: TeamPluginPolicyStatusEnum | 'system';
+  teamInstallStatus: TeamPluginPolicyStatusEnum | 'system' | UnknownEnumValue;
   confirmedPermissions?: string[];
   installedVersion?: string;
   installedEtag?: string;
@@ -58,29 +62,51 @@ export const getTeamPluginPolicyStatus = (policy?: TeamInstalledPluginSchemaType
     : TeamPluginPolicyStatusEnum.installed;
 };
 
-export const getTeamPluginPolicyMap = async (teamId: string) => {
-  const policies = await MongoTeamInstalledPlugin.find({ teamId }).lean();
-  return new Map(policies.map((policy) => [policy.pluginId, policy]));
-};
+export const getTeamPluginPolicyMap = async (
+  teamId: string,
+  options?: {
+    tx?: DbSession;
+    useReadReplica?: boolean;
+  }
+): Promise<Map<string, TeamInstalledPluginDomainDTO>> =>
+  teamInstalledPluginService.getPolicyMap({
+    teamId,
+    tx: options?.tx,
+    useReadReplica: options?.useReadReplica
+  });
 
 export const getTeamPluginPolicy = async ({
   teamId,
-  pluginId
+  pluginId,
+  tx,
+  useReadReplica
 }: {
   teamId: string;
   pluginId: string;
-}) => MongoTeamInstalledPlugin.findOne({ teamId, pluginId }).lean();
+  tx?: DbSession;
+  useReadReplica?: boolean;
+}): Promise<TeamInstalledPluginDomainDTO | null> =>
+  teamInstalledPluginService.getPolicy({
+    teamId,
+    pluginId,
+    tx,
+    useReadReplica
+  });
 
 export const assertTeamPluginInstalled = async ({
   teamId,
-  pluginId
+  pluginId,
+  tx,
+  useReadReplica
 }: {
   teamId: string;
   pluginId: string;
-}) => {
-  const policy = await getTeamPluginPolicy({ teamId, pluginId });
+  tx?: DbSession;
+  useReadReplica?: boolean;
+}): Promise<TeamInstalledPluginDomainDTO> => {
+  const policy = await getTeamPluginPolicy({ teamId, pluginId, tx, useReadReplica });
 
-  if (getTeamPluginPolicyStatus(policy) !== TeamPluginPolicyStatusEnum.installed) {
+  if (!policy || getTeamPluginPolicyStatus(policy) !== TeamPluginPolicyStatusEnum.installed) {
     return Promise.reject('plugin.team_not_installed');
   }
 
@@ -91,18 +117,40 @@ export const assertTeamPluginInstalled = async ({
 export const assertTeamPluginSourceAccess = async ({
   teamId,
   source,
-  pluginId
+  pluginId,
+  tx,
+  useReadReplica
 }: {
   teamId: string;
   source: string;
   pluginId: string;
+  tx?: DbSession;
+  useReadReplica?: boolean;
 }) => {
   const parsedSource = parseTeamPluginSource(source);
   if (!parsedSource || parsedSource.teamId !== teamId) {
     return Promise.reject('plugin.team_source_forbidden');
   }
 
-  await assertTeamPluginInstalled({ teamId, pluginId });
+  await assertTeamPluginInstalled({ teamId, pluginId, tx, useReadReplica });
+  return source;
+};
+
+/** 校验调试工具 source 属于当前执行成员，防止未认证或跨成员读取/执行他人调试插件。 */
+export const assertDebugToolSourceAccess = async ({
+  tmbId,
+  source
+}: {
+  tmbId?: string;
+  source: string;
+}) => {
+  if (!tmbId) {
+    return Promise.reject('plugin.debug_tmb_id_required');
+  }
+  const parsedSource = parseDebugToolSource(source);
+  if (!parsedSource || parsedSource.tmbId !== tmbId) {
+    return Promise.reject('plugin.debug_source_forbidden');
+  }
   return source;
 };
 
@@ -136,7 +184,8 @@ export const upsertTeamInstalledPluginPolicy = async ({
   etag,
   installSource,
   confirmedPermissions,
-  packageSource
+  packageSource,
+  tx
 }: {
   teamId: string;
   tmbId: string;
@@ -146,68 +195,37 @@ export const upsertTeamInstalledPluginPolicy = async ({
   installSource: TeamPluginInstallSourceEnum;
   confirmedPermissions?: string[];
   packageSource?: TeamInstalledPluginSchemaType['packageSource'];
-}) => {
-  const now = new Date();
-
-  return MongoTeamInstalledPlugin.findOneAndUpdate(
-    { teamId, pluginId },
-    {
-      $set: {
-        teamId,
-        pluginType: 'tool',
-        pluginId,
-        version,
-        etag,
-        installSource,
-        status: TeamPluginPolicyStatusEnum.installed,
-        installed: true,
-        confirmedPermissions: confirmedPermissions ?? [],
-        permissionsConfirmedAt: now,
-        packageSource,
-        installedByTmbId: tmbId,
-        installedAt: now,
-        updatedByTmbId: tmbId,
-        updatedAt: now,
-        updateTime: now
-      },
-      $setOnInsert: {
-        createTime: now
-      }
-    },
-    {
-      upsert: true,
-      new: true
-    }
-  );
-};
+  tx?: DbSession;
+}): Promise<TeamInstalledPluginDomainDTO> =>
+  teamInstalledPluginService.upsertInstalledPolicy({
+    teamId,
+    tmbId,
+    pluginId,
+    version,
+    etag,
+    installSource,
+    confirmedPermissions,
+    packageSource,
+    tx
+  });
 
 export const setTeamPluginDeleted = async ({
   teamId,
   tmbId,
-  pluginId
+  pluginId,
+  tx
 }: {
   teamId: string;
   tmbId: string;
   pluginId: string;
-}) => {
-  const now = new Date();
-
-  return MongoTeamInstalledPlugin.findOneAndUpdate(
-    { teamId, pluginId },
-    {
-      $set: {
-        status: TeamPluginPolicyStatusEnum.deleted,
-        installed: false,
-        deletedByTmbId: tmbId,
-        deletedAt: now,
-        updatedByTmbId: tmbId,
-        updatedAt: now,
-        updateTime: now
-      }
-    },
-    { new: true }
-  );
-};
+  tx?: DbSession;
+}): Promise<TeamInstalledPluginDomainDTO | null> =>
+  teamInstalledPluginService.markPluginDeleted({
+    teamId,
+    tmbId,
+    pluginId,
+    tx
+  });
 
 const getToolRegistrySource = ({
   tool,

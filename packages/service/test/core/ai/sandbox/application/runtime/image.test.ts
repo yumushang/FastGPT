@@ -1,78 +1,97 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-const mocks = vi.hoisted(() => ({
-  getSandboxAdapterConfig: vi.fn()
-}));
-
-vi.mock('@fastgpt/service/core/ai/sandbox/infrastructure/provider/config', () => ({
-  getSandboxAdapterConfig: mocks.getSandboxAdapterConfig
-}));
+import { describe, expect, it } from 'vitest';
 
 import {
+  getSandboxImageStoredForms,
   isSandboxRuntimeImageMatched,
-  normalizeSandboxImage,
-  resolveSandboxRuntimeImage
-} from '@fastgpt/service/core/ai/sandbox/application/runtime/image';
-
-describe('normalizeSandboxImage', () => {
-  it('normalizes string and object image forms without treating registry ports as tags', () => {
-    expect(normalizeSandboxImage('registry.example.com/team/runtime:v2')).toEqual({
-      repository: 'registry.example.com/team/runtime',
-      tag: 'v2'
-    });
-    expect(normalizeSandboxImage('registry.example.com:5000/team/runtime')).toEqual({
-      repository: 'registry.example.com:5000/team/runtime',
-      tag: ''
-    });
-    expect(normalizeSandboxImage({ repository: 'team/runtime:v3' })).toEqual({
-      repository: 'team/runtime',
-      tag: 'v3'
-    });
-    expect(normalizeSandboxImage({ repository: 'team/runtime', tag: 'stable' })).toEqual({
-      repository: 'team/runtime',
-      tag: 'stable'
-    });
-    expect(normalizeSandboxImage()).toBeUndefined();
-  });
-});
+  resolveSandboxImage
+} from '@fastgpt/global/core/ai/sandbox/image';
 
 describe('isSandboxRuntimeImageMatched', () => {
-  it('compares only normalized repository and tag', () => {
-    const runtimeImage = { repository: 'team/runtime', tag: 'v2' };
-
+  it('compares normalized image strings strictly', () => {
     expect(isSandboxRuntimeImageMatched(undefined, undefined)).toBe(true);
-    expect(isSandboxRuntimeImageMatched(runtimeImage, 'team/runtime:v2')).toBe(true);
-    expect(isSandboxRuntimeImageMatched(runtimeImage, { repository: 'team/runtime:v2' })).toBe(
-      true
-    );
-    expect(isSandboxRuntimeImageMatched(runtimeImage, undefined)).toBe(false);
-    expect(isSandboxRuntimeImageMatched(runtimeImage, 'team/runtime:v1')).toBe(false);
-    expect(isSandboxRuntimeImageMatched(runtimeImage, 'other/runtime:v2')).toBe(false);
-  });
-});
-
-describe('resolveSandboxRuntimeImage', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+    expect(isSandboxRuntimeImageMatched('', 'team/runtime:v1')).toBe(true);
+    expect(isSandboxRuntimeImageMatched('team/runtime:v2', '  team/runtime:v2  ')).toBe(true);
+    expect(isSandboxRuntimeImageMatched('team/runtime:v2', undefined)).toBe(false);
+    expect(isSandboxRuntimeImageMatched('team/runtime:v2', 'team/runtime:v1')).toBe(false);
+    expect(isSandboxRuntimeImageMatched('team/runtime:latest', 'team/runtime')).toBe(false);
   });
 
-  it('uses the backend runtime create config as the target image source', () => {
-    mocks.getSandboxAdapterConfig.mockReturnValue({
-      createConfig: { image: 'team/runtime:v4' }
-    });
-
+  it('reads legacy { repository, tag } persisted records compatibly', () => {
     expect(
-      resolveSandboxRuntimeImage({
-        provider: 'opensandbox',
-        sandboxId: 'app-sandbox',
-        createConfig: { env: { KEY: 'value' } }
+      isSandboxRuntimeImageMatched('team/runtime:v2', { repository: 'team/runtime', tag: 'v2' })
+    ).toBe(true);
+    expect(
+      isSandboxRuntimeImageMatched('registry.example.com:5000/team/runtime', {
+        repository: 'registry.example.com:5000/team/runtime',
+        tag: ''
       })
-    ).toEqual({ repository: 'team/runtime', tag: 'v4' });
-    expect(mocks.getSandboxAdapterConfig).toHaveBeenCalledWith({
-      provider: 'opensandbox',
-      runtime: true,
-      sessionId: 'app-sandbox',
-      createConfig: { env: { KEY: 'value' } }
-    });
+    ).toBe(true);
+    expect(
+      isSandboxRuntimeImageMatched('registry.example.com:5000/team/runtime:v2@sha256:abc', {
+        repository: 'registry.example.com:5000/team/runtime',
+        tag: 'v2@sha256:abc'
+      })
+    ).toBe(true);
+    expect(
+      isSandboxRuntimeImageMatched('registry.example.com:5000/team/runtime@sha256:abc', {
+        repository: 'registry.example.com:5000/team/runtime',
+        tag: '@sha256:abc'
+      })
+    ).toBe(true);
+    expect(
+      isSandboxRuntimeImageMatched('team/runtime:v2', { repository: 'team/runtime', tag: 'v1' })
+    ).toBe(false);
+    expect(isSandboxRuntimeImageMatched('team/runtime:v2', { repository: '', tag: 'v2' })).toBe(
+      false
+    );
+  });
+
+  it('computes exact inverse stored forms covering tags, ports, digests, and no-tag legacy objects', () => {
+    expect(getSandboxImageStoredForms(undefined)).toEqual([]);
+    expect(getSandboxImageStoredForms('   ')).toEqual([]);
+
+    const cases = [
+      {
+        image: 'host:5000/repo:tag',
+        expectedSubsets: [
+          'host:5000/repo:tag',
+          { repository: 'host:5000/repo', tag: 'tag' },
+          { repository: 'host:5000/repo:tag' }
+        ]
+      },
+      {
+        image: 'registry.example.com:5000/team/runtime@sha256:abc',
+        expectedSubsets: [
+          'registry.example.com:5000/team/runtime@sha256:abc',
+          { repository: 'registry.example.com:5000/team/runtime', tag: '@sha256:abc' },
+          { repository: 'registry.example.com:5000/team/runtime@sha256:abc' }
+        ]
+      },
+      {
+        image: 'registry.example.com:5000/team/runtime:v2@sha256:abc',
+        expectedSubsets: [
+          'registry.example.com:5000/team/runtime:v2@sha256:abc',
+          { repository: 'registry.example.com:5000/team/runtime', tag: 'v2@sha256:abc' },
+          { repository: 'registry.example.com:5000/team/runtime:v2', tag: '@sha256:abc' }
+        ]
+      },
+      {
+        image: 'registry.example.com:5000/team/runtime',
+        expectedSubsets: [
+          'registry.example.com:5000/team/runtime',
+          { repository: 'registry.example.com:5000/team/runtime' }
+        ]
+      }
+    ];
+
+    for (const { image, expectedSubsets } of cases) {
+      const forms = getSandboxImageStoredForms(`  ${image}  `);
+      for (const expected of expectedSubsets) {
+        expect(forms).toContainEqual(expected);
+      }
+      for (const form of forms) {
+        expect(resolveSandboxImage(form)).toBe(image);
+      }
+    }
   });
 });

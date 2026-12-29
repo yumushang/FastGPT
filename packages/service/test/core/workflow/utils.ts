@@ -18,28 +18,22 @@ export const createNode = (
 });
 
 // 辅助函数：创建测试边
-export const createEdge = (
-  source: string,
-  target: string,
-  status: 'waiting' | 'active' | 'skipped' = 'waiting',
-  sourceHandle?: string,
-  targetHandle?: string
-): RuntimeEdgeItemType => ({
+export const createEdge = ({
+  source,
+  target,
+  status = 'waiting',
+  sourceHandle,
+  targetHandle
+}: {
+  source: string;
+  target: string;
+  status?: 'waiting' | 'active' | 'skipped';
+  sourceHandle?: string;
+  targetHandle?: string;
+}): RuntimeEdgeItemType => ({
   source,
   target,
   status,
   sourceHandle: sourceHandle || `${source}-source-right`,
   targetHandle: targetHandle || `${target}-target-left`
 });
-
-export const setEdgeStatus = (
-  edges: RuntimeEdgeItemType[],
-  source: string,
-  target: string,
-  status: 'active' | 'waiting' | 'skipped'
-) => {
-  const edge = edges.find((e) => e.source === source && e.target === target);
-  if (edge) {
-    edge.status = status;
-  }
-};

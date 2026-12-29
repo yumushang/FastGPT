@@ -1,5 +1,3 @@
-import { S3Sources } from '../../contracts/type';
-import { encodeS3ObjectKey } from '../../keySanitizer';
 import { S3PrivateBucket } from '../../buckets/private';
 import streamConsumer from 'node:stream/consumers';
 import {
@@ -7,28 +5,36 @@ import {
   CreateGetDatasetFileURLParamsSchema,
   type CreateUploadDatasetFileParams,
   CreateUploadDatasetFileParamsSchema,
-  type DeleteDatasetFilesByPrefixParams,
-  DeleteDatasetFilesByPrefixParamsSchema,
   type GetDatasetFileContentParams,
   GetDatasetFileContentParamsSchema,
   type UploadParams,
   UploadParamsSchema
 } from './type';
-import { MongoS3TTL } from '../../models/ttl';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { addHours } from 'date-fns';
-import { getLogger, LogCategories } from '../../../logger';
 import { readFileContentBySource } from '../../../file/read/utils';
 import { ensureTextContentTypeCharset, isTextLikeFile, resolveMimeType } from '../../utils/mime';
-import { createUploadConstraints, datasetAllowedExtensions } from '../../utils/uploadConstraints';
+import { resolveS3DownloadMimeFallbackExtension } from '../../accessLink/utils';
+import {
+  createUploadConstraints,
+  datasetAllowedExtensions,
+  datasetAudioAllowedExtensions,
+  datasetVideoAllowedExtensions
+} from '../../utils/uploadConstraints';
 import { getFileS3Key } from '../../utils';
 import { isAuthorizedDatasetFileS3Key } from './key';
 import type { S3RawTextSource } from '../rawText';
 import { getS3RawTextSource } from '../rawText';
 import { getS3UploadContentDisposition, encodeS3Filename } from '../../filename';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
+import { UserConfigError } from '@fastgpt/global/common/error/utils';
+import { DATASET_MEDIA_INLINE_MAX_UPLOAD_FILE_SIZE_MB } from '@fastgpt/global/common/file/limit';
+import { withStorageKeyFallback } from '../../utils/assert';
 import { createS3FileSource } from '../../../file/read/source';
 
-const logger = getLogger(LogCategories.INFRA.S3);
+/** 代理或 Base64 内联模式下单个音视频文件的内存编码上限，避免超大视频引发 Worker OOM。 */
+const MAX_INLINE_MEDIA_DATA_URL_BYTES = DATASET_MEDIA_INLINE_MAX_UPLOAD_FILE_SIZE_MB * 1024 * 1024;
 
 export class S3DatasetSource extends S3PrivateBucket {
   private rawTextSource: S3RawTextSource;
@@ -60,26 +66,41 @@ export class S3DatasetSource extends S3PrivateBucket {
         : undefined;
 
     if (external) {
+      // 无后缀的对象（如老数据或无扩展名上传的图片）仍可借助 S3 对象 MIME 为短链补充真实扩展名。
+      const fallbackExtension = resolveS3DownloadMimeFallbackExtension(fileMetadata?.contentType);
+
       return await this.createExternalUrl({
         key,
         expiredHours,
         responseContentType,
-        filename: fileMetadata?.filename
+        filename: fileMetadata?.filename,
+        ...(fallbackExtension ? { fallbackExtension } : {})
       });
     }
     return await this.createPreviewUrl({ key, expiredHours, responseContentType });
   }
 
   async createUploadDatasetFileURL(params: CreateUploadDatasetFileParams) {
-    const { filename, datasetId, maxFileSize, size } =
-      CreateUploadDatasetFileParamsSchema.parse(params);
+    const {
+      filename,
+      datasetId,
+      maxFileSize,
+      size,
+      fileCategory = 'document'
+    } = CreateUploadDatasetFileParamsSchema.parse(params);
     const { fileKey } = getFileS3Key.dataset({ datasetId, filename });
+    const allowedExtensions =
+      fileCategory === 'audio'
+        ? datasetAudioAllowedExtensions
+        : fileCategory === 'video'
+          ? datasetVideoAllowedExtensions
+          : datasetAllowedExtensions;
     const uploadPolicy = createUploadConstraints({
       filename,
       source: 'local-file',
       ...(size !== undefined ? { size } : {}),
       uploadConstraints: {
-        allowedExtensions: datasetAllowedExtensions
+        allowedExtensions
       }
     });
 
@@ -98,42 +119,6 @@ export class S3DatasetSource extends S3PrivateBucket {
     );
   }
 
-  // 单个键删除
-  deleteDatasetFileByKey(key?: string) {
-    return this.addDeleteJob({ key });
-  }
-
-  // 多个键删除
-  deleteDatasetFilesByKeys(keys: string[]) {
-    return this.addDeleteJob({ keys });
-  }
-
-  /**
-   * 清理尚未被 Collection 事务提升为永久对象的上传文件。必须先确认对象删除成功，再移除 TTL；
-   * 删除失败时保留 TTL，让生命周期任务继续兜底。
-   */
-  async cleanupPendingDatasetFile(key: string) {
-    try {
-      await this.removeObject(key);
-    } catch (error) {
-      logger.warn('Pending dataset file cleanup failed; keep TTL for retry', { key, error });
-      throw error;
-    }
-
-    await MongoS3TTL.deleteOne({ minioKey: key, bucketName: this.bucketName });
-  }
-
-  /**
-   * 可以根据 datasetId 或者 prefix 删除文件
-   * 如果存在 rawPrefix 则优先使用 rawPrefix 去删除文件，否则使用 datasetId 拼接前缀去删除文件
-   * 比如根据被解析的文档前缀去删除解析出来的图片
-   **/
-  deleteDatasetFilesByPrefix(params: DeleteDatasetFilesByPrefixParams) {
-    const { datasetId } = DeleteDatasetFilesByPrefixParamsSchema.parse(params);
-    const prefix = encodeS3ObjectKey([S3Sources.dataset, datasetId].filter(Boolean).join('/'));
-    return this.addDeleteJob({ prefix });
-  }
-
   async getDatasetBase64Image(key: string): Promise<string> {
     const [downloadResponse, fileMetadata] = await Promise.all([
       this.client.downloadObject({ key }),
@@ -143,6 +128,44 @@ export class S3DatasetSource extends S3PrivateBucket {
     const buffer = await streamConsumer.buffer(downloadResponse.body);
     const base64 = buffer.toString('base64');
     return `data:${fileMetadata?.contentType || 'image/jpeg'};base64,${base64}`;
+  }
+
+  /** 将私有桶中的音视频对象直接编码为 data URL，供代理模式或强制 Base64 场景调用多模态模型。 */
+  async getDatasetMediaDataUrl(
+    key: string,
+    fallbackContentType: string
+  ): Promise<{ dataUrl: string; base64: string; contentType: string; filename: string }> {
+    const assertInlineMediaByteLimit = (bytes: number) => {
+      if (bytes <= MAX_INLINE_MEDIA_DATA_URL_BYTES) return;
+      throw new UserConfigError(
+        `Media file (${Math.ceil(bytes / (1024 * 1024))}MB) exceeds inline base64 limit (${MAX_INLINE_MEDIA_DATA_URL_BYTES / (1024 * 1024)}MB); configure a public site.publicUrl and disable MULTIPLE_DATA_TO_BASE64 for large media files`
+      );
+    };
+
+    const fileMetadata = await this.getFileMetadata(key);
+    if (!fileMetadata) {
+      throw CommonErrEnum.fileNotFound;
+    }
+    if (typeof fileMetadata.contentLength === 'number') {
+      assertInlineMediaByteLimit(fileMetadata.contentLength);
+    }
+
+    const downloadResponse = await withStorageKeyFallback(key, (candidate) =>
+      this.client.downloadObject({ key: candidate })
+    );
+    if (!downloadResponse) {
+      throw CommonErrEnum.fileNotFound;
+    }
+    const buffer = await streamConsumer.buffer(downloadResponse.body);
+    assertInlineMediaByteLimit(buffer.length);
+    const contentType = fileMetadata.contentType || fallbackContentType;
+    const base64 = buffer.toString('base64');
+    return {
+      dataUrl: `data:${contentType};base64,${base64}`,
+      base64,
+      contentType,
+      filename: fileMetadata.filename || ''
+    };
   }
 
   async getDatasetFileRawText(params: GetDatasetFileContentParams) {
@@ -177,6 +200,7 @@ export class S3DatasetSource extends S3PrivateBucket {
     const filename = source.metadata.filename || '';
     const { fileParsedPrefix } = getFileS3Key.s3Key(fileId);
     const { rawText } = await readFileContentBySource({
+      caller: 'dataset',
       teamId,
       tmbId,
       source,
@@ -238,13 +262,34 @@ export class S3DatasetSource extends S3PrivateBucket {
     });
   }
 
+  /**
+   * 读取由同步/爬虫路径暂存到私有桶的预拉取原文（UTF-8）。
+   * 强校验 key 归属目标 datasetId，防止跨库越权读取。
+   */
+  async getDatasetRawTextObject({
+    key,
+    datasetId
+  }: {
+    key: string;
+    datasetId: string;
+  }): Promise<string> {
+    if (!isAuthorizedDatasetFileS3Key({ key, datasetId })) {
+      throw new Error('Invalid dataset file key');
+    }
+    const stream = await this.getFileStream(key);
+    if (!stream) {
+      throw new Error('Dataset parse raw text object is empty');
+    }
+    return streamConsumer.text(stream);
+  }
+
   // 根据文件 Buffer 上传文件
   async upload(params: UploadParams): Promise<string> {
     const { datasetId, filename, contentType, ...file } = UploadParamsSchema.parse(params);
 
     const { fileKey: key } = getFileS3Key.dataset({ datasetId, filename });
 
-    await MongoS3TTL.create({
+    await injectRepo(S3TtlRepoToken).create({
       minioKey: key,
       bucketName: this.bucketName,
       expiredTime: addHours(new Date(), 3)

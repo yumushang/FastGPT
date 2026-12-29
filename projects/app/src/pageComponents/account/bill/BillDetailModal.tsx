@@ -5,12 +5,12 @@ import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import dayjs from 'dayjs';
 import FormLabel from '@fastgpt/web/components/common/MyBox/FormLabel';
 import {
-  billTypeMap,
-  billStatusMap,
-  billPayWayMap
-} from '@fastgpt/global/support/wallet/bill/constants';
+  getBillPayWayLabel,
+  getBillStatusLabel,
+  getBillTypeLabel
+} from '@fastgpt/global/support/wallet/bill/tools';
 import { formatStorePrice2Read } from '@fastgpt/global/support/wallet/usage/tools';
-import { standardSubLevelMap, subModeMap } from '@fastgpt/global/support/wallet/sub/constants';
+import { getStandardPlanLabel, getSubModeLabel } from '@fastgpt/global/support/wallet/sub/utils';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { getBillDetail } from '@/web/support/wallet/bill/api';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
@@ -64,6 +64,13 @@ const BillDetailModal = ({ billId, onClose }: BillDetailModalProps) => {
       items.push({
         key: i18nT('account:requests_per_minute'),
         value: config.requestsPerMinute,
+        unit: ''
+      });
+    }
+    if (config.teamModelRequestsPerMinute !== undefined) {
+      items.push({
+        key: i18nT('account:team_model_requests_per_minute'),
+        value: config.teamModelRequestsPerMinute,
         unit: ''
       });
     }
@@ -140,25 +147,25 @@ const BillDetailModal = ({ billId, onClose }: BillDetailModalProps) => {
       {bill?.type && (
         <Flex alignItems={'center'} pb={4}>
           <FormLabel flex={'0 0 120px'}>{t('account:order_type')}:</FormLabel>
-          <Box>{t(billTypeMap[bill.type]?.label as any)}</Box>
+          <Box>{t(getBillTypeLabel(bill.type))}</Box>
         </Flex>
       )}
       {bill?.status && (
         <Flex alignItems={'center'} pb={4}>
           <FormLabel flex={'0 0 120px'}>{t('account:status')}:</FormLabel>
-          <Box>{t(billStatusMap[bill.status]?.label as any)}</Box>
+          <Box>{t(getBillStatusLabel(bill.status))}</Box>
         </Flex>
       )}
       {!!bill?.discountCouponName && (
         <Flex alignItems={'center'} pb={4}>
           <FormLabel flex={'0 0 120px'}>{t('discount_coupon:discount_coupon')}:</FormLabel>
-          <Box>{t(bill?.discountCouponName as any)}</Box>
+          <Box>{t(bill.discountCouponName)}</Box>
         </Flex>
       )}
-      {!!bill?.metadata?.payWay && (
+      {bill && (
         <Flex alignItems={'center'} pb={4}>
           <FormLabel flex={'0 0 120px'}>{t('account:payment_method')}:</FormLabel>
-          <Box>{t(billPayWayMap[bill?.metadata.payWay]?.label as any)}</Box>
+          <Box>{bill.metadata?.payWay ? t(getBillPayWayLabel(bill.metadata.payWay)) : '-'}</Box>
         </Flex>
       )}
       {!!bill?.price && (
@@ -180,13 +187,13 @@ const BillDetailModal = ({ billId, onClose }: BillDetailModalProps) => {
       {!!bill?.metadata?.subMode && (
         <Flex alignItems={'center'} pb={4}>
           <FormLabel flex={'0 0 120px'}>{t('account:subscription_period')}:</FormLabel>
-          <Box>{t(subModeMap[bill.metadata.subMode]?.label as any)}</Box>
+          <Box>{t(getSubModeLabel(bill.metadata.subMode))}</Box>
         </Flex>
       )}
       {!!bill?.metadata?.standSubLevel && (
         <Flex alignItems={'center'} pb={4}>
           <FormLabel flex={'0 0 120px'}>{t('account:subscription_package')}:</FormLabel>
-          <Box>{t(standardSubLevelMap[bill.metadata.standSubLevel]?.label as any)}</Box>
+          <Box>{t(getStandardPlanLabel(bill.metadata.standSubLevel))}</Box>
         </Flex>
       )}
       {bill?.metadata?.month !== undefined && (
@@ -213,7 +220,7 @@ const BillDetailModal = ({ billId, onClose }: BillDetailModalProps) => {
           <Box flex={1} fontSize="sm" color="gray.600">
             {customConfigItems.map((item, idx) => (
               <Box key={idx} pb={0.5}>
-                {t(item.key as any)}: {item.value}
+                {t(item.key)}: {item.value}
                 {item.unit &&
                   (item.unit === 'day'
                     ? t('account:day')

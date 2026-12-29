@@ -9,14 +9,20 @@ import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import type { DragEvent } from 'react';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import { delTemplate, postCreateTemplate, putUpdateTemplate } from '@/web/admin/app/templates/api';
 import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
 import FillRowTabs from '@fastgpt/web/components/common/Tabs/FillRowTabs';
-import type { AppTemplateSchemaType, TemplateTypeSchemaType } from '@fastgpt/global/core/app/type';
+import {
+  isKnownAppTemplateUserGuideType,
+  isKnownAppType,
+  type AppTemplateSchemaType,
+  type AppTypeRead,
+  type TemplateTypeSchemaType
+} from '@fastgpt/global/core/app/type';
 import dynamic from 'next/dynamic';
 import { getAppType } from '@fastgpt/global/core/app/utils';
 import { getUploadAvatarPresignedUrl } from '@/web/common/file/api';
@@ -25,6 +31,299 @@ import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
 import LeftRadio from '@fastgpt/web/components/common/Radio/LeftRadio';
 import MultipleSelect from '@fastgpt/web/components/common/MySelect/MultipleSelect';
 import { UserTagsEnum } from '@fastgpt/global/support/user/type';
+import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import { isValidHttpUrl } from '@fastgpt/global/common/string/url';
+import { isPlainRecord } from '@fastgpt/global/common/system/utils';
+import {
+  CreateTemplateBodySchema,
+  type CreateTemplateBodyType,
+  type UpdateTemplateBodyType
+} from '@fastgpt/global/openapi/admin/app/templates/api';
+
+/**
+ * 计算模板保存时的 experienceUrl 补丁与合法性：
+ * 编辑态仅在实际改动时校验并提交，避免覆盖社区模板继承地址或因存量旧值阻塞保存其他字段；主动清空显式传空串。
+ */
+export const resolveTemplateExperienceUrlPatch = ({
+  isEdit,
+  initialExperienceUrl,
+  inputExperienceUrl
+}: {
+  isEdit: boolean;
+  initialExperienceUrl?: string;
+  inputExperienceUrl?: string;
+}):
+  | { valid: false }
+  | { valid: true; include: false }
+  | { valid: true; include: true; value: string } => {
+  const initial = (initialExperienceUrl ?? '').trim();
+  const current = (inputExperienceUrl ?? '').trim();
+
+  if (isEdit && current === initial) return { valid: true, include: false };
+  if (current === '') {
+    return isEdit ? { valid: true, include: true, value: '' } : { valid: true, include: false };
+  }
+  if (!isValidHttpUrl(current)) return { valid: false };
+  return { valid: true, include: true, value: current };
+};
+
+const serializeTemplateWorkflow = (workflow: unknown): string => {
+  try {
+    return JSON.stringify(workflow, null, 2) ?? '';
+  } catch {
+    return '';
+  }
+};
+
+const isSameStringArray = (a?: readonly string[], b?: readonly string[]) => {
+  const left = a ?? [];
+  const right = b ?? [];
+  return left.length === right.length && left.every((item, index) => item === right[index]);
+};
+
+const isSameTemplateUserGuide = (
+  current: AppTemplateSchemaType['userGuide'],
+  initial: AppTemplateSchemaType['userGuide']
+) => {
+  const currentContent = current?.content ?? '';
+  const initialContent = initial?.content ?? '';
+  const currentLink = current?.link ?? '';
+  const initialLink = initial?.link ?? '';
+  const currentType = current?.type;
+  const initialType = initial?.type;
+
+  // 原模板未配置指引且表单既未主动选择指引类型也未输入内容时，视为未改动。
+  if (!initial && !currentType && !currentContent && !currentLink) {
+    return true;
+  }
+
+  return (
+    currentType === initialType && currentContent === initialContent && currentLink === initialLink
+  );
+};
+
+type ParsedTemplateWorkflowResult =
+  | { ok: false; errorKey: string }
+  | {
+      ok: true;
+      type: AppTypeEnum.simple | AppTypeEnum.workflow | AppTypeEnum.workflowTool;
+      workflow: CreateTemplateBodyType['workflow'];
+    };
+
+/**
+ * 解析并校验模板编排 JSON：
+ * 统一用于预览类型识别与创建/更新提交，拒绝空文本、非法 JSON、非纯对象（如 `123`/`null`/数组）、
+ * 不符合模板工作流契约的对象及无法识别为受支持类型的配置，彻底消除 `as` 强转与 `getAppType` 非对象崩溃。
+ */
+export const parseTemplateWorkflowConfig = (workflowStr: string): ParsedTemplateWorkflowResult => {
+  if (!workflowStr.trim()) {
+    return { ok: false, errorKey: i18nT('admin:please_upload_the_configuration_file_first') };
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(workflowStr);
+  } catch {
+    return { ok: false, errorKey: i18nT('admin:invalid_configuration_file_json') };
+  }
+
+  if (!isPlainRecord(raw)) {
+    return { ok: false, errorKey: i18nT('admin:invalid_configuration_file_json') };
+  }
+
+  const parsedWorkflow = CreateTemplateBodySchema.shape.workflow.safeParse(raw);
+  if (!parsedWorkflow.success) {
+    return { ok: false, errorKey: i18nT('admin:invalid_configuration_file_json') };
+  }
+
+  const detectedType = getAppType(parsedWorkflow.data);
+  if (!detectedType) {
+    return { ok: false, errorKey: i18nT('admin:app_type_not_recognized') };
+  }
+
+  return {
+    ok: true,
+    type: detectedType,
+    workflow: parsedWorkflow.data
+  };
+};
+
+/**
+ * 计算模板配置弹窗当前应展示的应用类型：
+ * - 系统插件模板或编辑态原始类型为未知的模板始终回显原始 `type`；
+ * - 编辑态编排文本未修改（含修改后撤销恢复原值）时直接回显模板原始 `type`；
+ * - 新建或编辑态修改编排文本时复用 `parseTemplateWorkflowConfig` 识别，失败返回空串。
+ */
+export const resolveTemplatePreviewType = ({
+  isEdit,
+  isPluginSystemTemplate,
+  originalType,
+  initialWorkflowStr,
+  workflowStr
+}: {
+  isEdit: boolean;
+  isPluginSystemTemplate: boolean;
+  originalType: AppTypeRead;
+  initialWorkflowStr: string;
+  workflowStr: string;
+}): AppTypeRead | '' => {
+  if (isPluginSystemTemplate || (isEdit && !isKnownAppType(originalType))) {
+    return originalType;
+  }
+  if (isEdit && workflowStr === initialWorkflowStr) {
+    return originalType;
+  }
+
+  const parsed = parseTemplateWorkflowConfig(workflowStr);
+  return parsed.ok ? parsed.type : '';
+};
+
+type TemplateSubmitPayloadResult =
+  | { ok: false; errorKey: string }
+  | { ok: true; mode: 'create'; body: CreateTemplateBodyType }
+  | { ok: true; mode: 'update'; body: UpdateTemplateBodyType };
+
+/**
+ * 构造模板创建或增量更新请求体：
+ * - 编辑态严格遵循增量语义，仅提交相对 `defaultForm` 实际修改的字段，避免把未知模板 `type`、
+ *   未知 `userGuide`（如 `video`）、已被读边界过滤的标签或未改动的 `workflow` 覆写为默认值；
+ * - 原始 `type` 为未知类型的模板禁止替换 `workflow` / 重算 `type`。
+ */
+export const buildTemplateSubmitPayload = ({
+  isEdit,
+  isPluginSystemTemplate,
+  defaultForm,
+  data,
+  initialWorkflowStr,
+  workflowStr
+}: {
+  isEdit: boolean;
+  isPluginSystemTemplate: boolean;
+  defaultForm: AppTemplateSchemaType;
+  data: TemplateFormType;
+  initialWorkflowStr: string;
+  workflowStr: string;
+}): TemplateSubmitPayloadResult => {
+  const experienceUrlPatch = resolveTemplateExperienceUrlPatch({
+    isEdit,
+    initialExperienceUrl: defaultForm.experienceUrl,
+    inputExperienceUrl: data.experienceUrl
+  });
+  if (!experienceUrlPatch.valid) {
+    return { ok: false, errorKey: i18nT('admin:experience_url_invalid') };
+  }
+
+  if (!isEdit) {
+    const parsedWorkflow = parseTemplateWorkflowConfig(workflowStr);
+    if (!parsedWorkflow.ok) {
+      return parsedWorkflow;
+    }
+
+    const createGuideType = data.userGuide?.type ?? 'markdown';
+    if (!isKnownAppTemplateUserGuideType(createGuideType)) {
+      return { ok: false, errorKey: i18nT('app:unknown_app_type_tip') };
+    }
+
+    return {
+      ok: true,
+      mode: 'create',
+      body: {
+        isActive: data.isActive,
+        isPromoted: data.isPromoted,
+        promoteTags: data.promoteTags,
+        hideTags: data.hideTags,
+        recommendText: data.recommendText,
+        ...(experienceUrlPatch.include ? { experienceUrl: experienceUrlPatch.value } : {}),
+        name: data.name,
+        intro: data.intro,
+        avatar: data.avatar,
+        tags: data.tags,
+        author: data.author,
+        type: parsedWorkflow.type,
+        userGuide: {
+          type: createGuideType,
+          content: data.userGuide?.content ?? '',
+          link: data.userGuide?.link ?? ''
+        },
+        workflow: parsedWorkflow.workflow
+      }
+    };
+  }
+
+  const updateBody: UpdateTemplateBodyType = {
+    templateId: data.templateId
+  };
+
+  if (data.isActive !== defaultForm.isActive) {
+    updateBody.isActive = data.isActive;
+  }
+  if (data.isPromoted !== defaultForm.isPromoted) {
+    updateBody.isPromoted = data.isPromoted;
+  }
+  if (!isSameStringArray(data.promoteTags, defaultForm.promoteTags)) {
+    updateBody.promoteTags = data.promoteTags;
+  }
+  if (!isSameStringArray(data.hideTags, defaultForm.hideTags)) {
+    updateBody.hideTags = data.hideTags;
+  }
+  if ((data.recommendText ?? '') !== (defaultForm.recommendText ?? '')) {
+    updateBody.recommendText = data.recommendText;
+  }
+  if (experienceUrlPatch.include) {
+    updateBody.experienceUrl = experienceUrlPatch.value;
+  }
+
+  if (!isPluginSystemTemplate) {
+    if (data.name !== defaultForm.name) {
+      updateBody.name = data.name;
+    }
+    if ((data.intro ?? '') !== (defaultForm.intro ?? '')) {
+      updateBody.intro = data.intro;
+    }
+    if ((data.avatar ?? '') !== (defaultForm.avatar ?? '')) {
+      updateBody.avatar = data.avatar;
+    }
+    if ((data.author ?? '') !== (defaultForm.author ?? '')) {
+      updateBody.author = data.author;
+    }
+    if (!isSameStringArray(data.tags, defaultForm.tags)) {
+      updateBody.tags = data.tags;
+    }
+
+    if (!isSameTemplateUserGuide(data.userGuide, defaultForm.userGuide)) {
+      const nextGuideType =
+        data.userGuide?.type ?? (!defaultForm.userGuide ? 'markdown' : undefined);
+      if (!isKnownAppTemplateUserGuideType(nextGuideType)) {
+        return { ok: false, errorKey: i18nT('app:unknown_app_type_tip') };
+      }
+      updateBody.userGuide = {
+        type: nextGuideType,
+        content: data.userGuide?.content ?? '',
+        link: data.userGuide?.link ?? ''
+      };
+    }
+
+    const isWorkflowModified = workflowStr !== initialWorkflowStr;
+    if (isWorkflowModified) {
+      // 原始类型为未知类型的模板禁止在旧版后台替换配置或改写类型。
+      if (!isKnownAppType(defaultForm.type)) {
+        return { ok: false, errorKey: i18nT('admin:app_type_not_recognized') };
+      }
+      const parsedWorkflow = parseTemplateWorkflowConfig(workflowStr);
+      if (!parsedWorkflow.ok) {
+        return parsedWorkflow;
+      }
+      updateBody.type = parsedWorkflow.type;
+      updateBody.workflow = parsedWorkflow.workflow;
+    }
+  }
+
+  return {
+    ok: true,
+    mode: 'update',
+    body: updateBody
+  };
+};
 
 export const defaultTemplate: AppTemplateSchemaType = {
   templateId: '',
@@ -33,12 +332,13 @@ export const defaultTemplate: AppTemplateSchemaType = {
   avatar: '',
   author: '',
   tags: [AppTemplateTypeEnum.writing],
-  type: 'advanced',
+  type: AppTypeEnum.workflow,
   isActive: true,
   isPromoted: false,
   promoteTags: [],
   hideTags: [],
   recommendText: '',
+  experienceUrl: '',
   userGuide: {
     type: 'markdown',
     content: '',
@@ -65,6 +365,10 @@ export const appTypeMap = {
   [AppTypeEnum.httpPlugin]: 'HTTP 插件'
 };
 
+type TemplateFormType = Omit<AppTemplateSchemaType, 'workflow' | 'type'> & {
+  type: AppTypeRead | '';
+};
+
 const TemplateConfigModal = ({
   defaultForm = defaultTemplate,
   templateTypes = [],
@@ -80,21 +384,27 @@ const TemplateConfigModal = ({
   const { t } = useSafeTranslation();
   const { isPc } = useSystem();
   const [isDragging, setIsDragging] = useState(false);
-  const [workflowStr, setWorkflowStr] = useState('');
+  const initialWorkflowStr = useMemo(
+    () => serializeTemplateWorkflow(defaultForm.workflow),
+    [defaultForm.workflow]
+  );
+  const [workflowStr, setWorkflowStr] = useState(initialWorkflowStr);
 
-  const { register, setValue, watch, handleSubmit } = useForm({
+  const { register, setValue, watch, handleSubmit } = useForm<TemplateFormType>({
     defaultValues: defaultForm
   });
 
   const avatar = watch('avatar');
-  const workflow = watch('workflow');
   const templateId = watch('templateId');
-  const userGuideType = watch('userGuide.type') ?? 'markdown';
-  const type = watch('type');
+  const rawUserGuideType = watch('userGuide.type');
+  const isUnknownUserGuideType =
+    rawUserGuideType !== undefined && !isKnownAppTemplateUserGuideType(rawUserGuideType);
+  const userGuideType = isUnknownUserGuideType ? '' : (rawUserGuideType ?? 'markdown');
   const tags = watch('tags');
   const isPromoted = watch('isPromoted');
   const intro = watch('intro');
   const recommendText = watch('recommendText');
+  const experienceUrl = watch('experienceUrl');
   const promoteTags = watch('promoteTags') || [];
   const hideTags = watch('hideTags') || [];
 
@@ -108,6 +418,7 @@ const TemplateConfigModal = ({
   const isCommunity = source === AppToolSourceEnum.community;
   const isEdit = !!defaultForm.templateId;
   const isPluginSystemTemplate = isEdit && isCommunity;
+  const isUnknownOriginalType = isEdit && !isKnownAppType(defaultForm.type);
   const templateType = tags.find((tag) => tag !== AppTemplateTypeEnum.recommendation);
   const templateTypeName = templateTypes.find(
     (templateTypeItem) => templateTypeItem.typeId === templateType
@@ -152,10 +463,14 @@ const TemplateConfigModal = ({
     [toast, t]
   );
 
-  const handleDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setIsDragging(true);
-  }, []);
+  const handleDragEnter = useCallback(
+    (e: DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      if (isUnknownOriginalType) return;
+      setIsDragging(true);
+    },
+    [isUnknownOriginalType]
+  );
 
   const handleDragLeave = useCallback((e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -165,19 +480,21 @@ const TemplateConfigModal = ({
   const handleDrop = useCallback(
     async (e: DragEvent<HTMLDivElement>) => {
       e.preventDefault();
-      const file = e.dataTransfer.files[0];
-      readJSONFile(file);
       setIsDragging(false);
+      if (isUnknownOriginalType) return;
+      const file = e.dataTransfer.files[0];
+      if (file) readJSONFile(file);
     },
-    [readJSONFile]
+    [isUnknownOriginalType, readJSONFile]
   );
 
   const onSelectConfigFile = useCallback(
     async (e: File[]) => {
+      if (isUnknownOriginalType) return;
       const file = e[0];
-      readJSONFile(file);
+      if (file) readJSONFile(file);
     },
-    [readJSONFile]
+    [isUnknownOriginalType, readJSONFile]
   );
 
   const { ConfirmModal: DeleteConfirmModal, openConfirm: openDeleteConfirm } = useConfirm({
@@ -196,56 +513,24 @@ const TemplateConfigModal = ({
     }
   });
 
-  const { runAsync: onSubmit, loading } = useRequest(
-    async (data: AppTemplateSchemaType) => {
-      if (!isPluginSystemTemplate && !workflowStr) {
-        return Promise.reject(t('admin:please_upload_the_configuration_file_first'));
+  const { run: onSubmit, loading } = useRequest(
+    async (data: TemplateFormType) => {
+      const result = buildTemplateSubmitPayload({
+        isEdit,
+        isPluginSystemTemplate,
+        defaultForm,
+        data,
+        initialWorkflowStr,
+        workflowStr
+      });
+      if (!result.ok) {
+        return Promise.reject(t(result.errorKey));
       }
 
-      if (!data.type) {
-        return Promise.reject(t('admin:app_type_not_recognized'));
-      }
-
-      let workflow = data.workflow;
-      if (!isPluginSystemTemplate) {
-        try {
-          workflow = JSON.parse(workflowStr);
-        } catch {
-          return Promise.reject(t('admin:invalid_configuration_file_json'));
-        }
-      }
-
-      const pluginSystemTemplateConfigBody = {
-        templateId: data.templateId,
-        isActive: data.isActive,
-        isPromoted: data.isPromoted,
-        promoteTags: data.promoteTags,
-        hideTags: data.hideTags,
-        recommendText: data.recommendText
-      };
-
-      const fullTemplateBody = {
-        ...pluginSystemTemplateConfigBody,
-        name: data.name,
-        intro: data.intro,
-        avatar: data.avatar,
-        tags: data.tags,
-        author: data.author,
-        type: data.type,
-        userGuide: {
-          type: data.userGuide?.type ?? 'markdown',
-          content: data.userGuide?.content ?? '',
-          link: data.userGuide?.link ?? ''
-        },
-        workflow
-      };
-
-      if (isEdit) {
-        await putUpdateTemplate(
-          isPluginSystemTemplate ? pluginSystemTemplateConfigBody : fullTemplateBody
-        );
+      if (result.mode === 'update') {
+        await putUpdateTemplate(result.body);
       } else {
-        await postCreateTemplate(fullTemplateBody);
+        await postCreateTemplate(result.body);
       }
     },
     {
@@ -257,27 +542,25 @@ const TemplateConfigModal = ({
     }
   );
 
-  useEffect(() => {
-    try {
-      setWorkflowStr(JSON.stringify(workflow, null, 2));
-    } catch (err) {
-      console.error('JSON 序列化失败:', err);
-      setWorkflowStr('');
-    }
-  }, [workflow]);
+  const previewType = useMemo(
+    () =>
+      resolveTemplatePreviewType({
+        isEdit,
+        isPluginSystemTemplate,
+        originalType: defaultForm.type,
+        initialWorkflowStr,
+        workflowStr
+      }),
+    [defaultForm.type, initialWorkflowStr, isEdit, isPluginSystemTemplate, workflowStr]
+  );
 
   useEffect(() => {
-    if (isPluginSystemTemplate || !workflowStr.trim()) {
-      return;
-    }
+    setWorkflowStr(initialWorkflowStr);
+  }, [initialWorkflowStr]);
 
-    try {
-      const workflow = JSON.parse(workflowStr);
-      setValue('type', getAppType(workflow));
-    } catch {
-      return;
-    }
-  }, [isPluginSystemTemplate, setValue, workflowStr]);
+  useEffect(() => {
+    setValue('type', previewType);
+  }, [previewType, setValue]);
 
   return (
     <MyModal
@@ -316,7 +599,7 @@ const TemplateConfigModal = ({
         </>
       }
     >
-      <Flex w={'full'} gap={8} h={isPluginSystemTemplate ? 'auto' : 560}>
+      <Flex w={'full'} gap={8} minH={isPluginSystemTemplate ? 'auto' : 560} flexShrink={0}>
         <Flex flexDirection={'column'} gap={6} w={'full'}>
           {isPluginSystemTemplate ? (
             <Box>
@@ -363,7 +646,7 @@ const TemplateConfigModal = ({
                     color={'myGray.600'}
                     fontSize={'xs'}
                   >
-                    {templateTypeName ? t(templateTypeName as any) : '未分类'}
+                    {templateTypeName ? t(templateTypeName) : '未分类'}
                   </Box>
                   <Box
                     px={2}
@@ -373,7 +656,7 @@ const TemplateConfigModal = ({
                     color={'myGray.600'}
                     fontSize={'xs'}
                   >
-                    {type ? appTypeMap[type as AppTypeEnum] : '未识别到应用属性'}
+                    {isKnownAppType(previewType) ? appTypeMap[previewType] : '未识别到应用属性'}
                   </Box>
                 </Flex>
               </Box>
@@ -381,10 +664,10 @@ const TemplateConfigModal = ({
           ) : (
             <Box>
               <Box color={'myGray.900'} fontSize={'sm'} fontWeight={'medium'}>
-                {t('admin:enter_a_name')}
+                {t('common:avatar_and_name')}
               </Box>
               <Flex mt={2} alignItems={'center'}>
-                <MyTooltip label={'点击上传头像'}>
+                <MyTooltip label={t('common:set_avatar')}>
                   {avatar ? (
                     <Avatar
                       flexShrink={0}
@@ -448,6 +731,16 @@ const TemplateConfigModal = ({
               gridTemplateColumns={'repeat(2, 1fr)'}
             />
           </Box>
+          <Box>
+            <Box color={'myGray.900'} fontSize={'sm'} fontWeight={'medium'} mb={2}>
+              {t('admin:experience_url')}
+            </Box>
+            <Input
+              value={experienceUrl ?? ''}
+              onChange={(e) => setValue('experienceUrl', e.target.value)}
+              placeholder={t('admin:experience_url_placeholder')}
+            />
+          </Box>
           {/* 介绍/推荐语 */}
           {isPromoted ? (
             <Box>
@@ -483,7 +776,7 @@ const TemplateConfigModal = ({
                 <MySelect
                   value={templateType}
                   list={templateTypes.map((templateType) => ({
-                    label: t(templateType.typeName as any),
+                    label: t(templateType.typeName),
                     value: templateType.typeId
                   }))}
                   onChange={(e) => {
@@ -560,7 +853,12 @@ const TemplateConfigModal = ({
                     <Box fontSize={'sm'} fontWeight={'500'}>
                       {t('admin:config_file')}
                     </Box>
-                    <Button onClick={onOpenSelectConfigFile} variant={'whiteBase'} p={0}>
+                    <Button
+                      onClick={onOpenSelectConfigFile}
+                      variant={'whiteBase'}
+                      p={0}
+                      isDisabled={isUnknownOriginalType}
+                    >
                       <Flex
                         px={'14px'}
                         color={'myGray.600'}
@@ -588,7 +886,10 @@ const TemplateConfigModal = ({
                       placeholder={isPc ? '粘贴配置或拖入 JSON 文件' : '粘贴配置'}
                       rows={4}
                       minH={'100px'}
+                      isReadOnly={isUnknownOriginalType}
+                      isDisabled={isUnknownOriginalType}
                       onChange={(e) => {
+                        if (isUnknownOriginalType) return;
                         setWorkflowStr(e.target.value);
                       }}
                     />
@@ -602,7 +903,7 @@ const TemplateConfigModal = ({
                 <Box color={'myGray.500'}>{'(自动识别)'}</Box>
               </Flex>
               <Flex fontSize={'sm'} fontWeight={'medium'}>
-                {type ? appTypeMap[type as AppTypeEnum] : '未识别到应用属性'}
+                {isKnownAppType(previewType) ? appTypeMap[previewType] : '未识别到应用属性'}
               </Flex>
             </HStack>
             <Box>
@@ -621,7 +922,19 @@ const TemplateConfigModal = ({
                   px={2}
                 />
               </Flex>
-              {userGuideType === 'markdown' ? (
+              {isUnknownUserGuideType ? (
+                <Box
+                  p={3}
+                  border={'1px solid'}
+                  borderColor={'myGray.200'}
+                  borderRadius={'md'}
+                  bg={'myGray.50'}
+                  color={'myGray.600'}
+                  fontSize={'xs'}
+                >
+                  {t('app:unknown_app_type_tip')}
+                </Box>
+              ) : userGuideType === 'markdown' ? (
                 <Textarea
                   {...register('userGuide.content')}
                   placeholder={'使用 markdown 语法'}

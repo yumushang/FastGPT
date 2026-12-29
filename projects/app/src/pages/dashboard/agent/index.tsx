@@ -15,6 +15,7 @@ import { delAppById, resumeInheritPer } from '@/web/core/app/api';
 import { AppRoleList } from '@fastgpt/global/support/permission/app/constant';
 import { getCollaboratorList, postUpdateAppCollaborators } from '@/web/core/app/api/collaborator';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import { isStandardAppFolderType } from '@fastgpt/global/core/app/type';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import JsonImportModal from '@/pageComponents/dashboard/agent/JsonImportModal';
@@ -34,6 +35,7 @@ import { ReadRoleVal } from '@fastgpt/global/support/permission/constant';
 import TemplateCreatePanel from '@/pageComponents/dashboard/agent/TemplateCreatePanel';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import AppListFilters from '@/pageComponents/dashboard/agent/filters/AppListFilters';
+import ModelIssuesBanner from '@/pageComponents/model/ModelIssuesBanner';
 
 const EditFolderModal = dynamic(
   () => import('@fastgpt/web/components/common/MyModal/EditFolderModal')
@@ -63,7 +65,11 @@ const MyApps = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
   const { userInfo } = useUserStore();
   const { feConfigs } = useSystemStore();
   const maxFolderDepth = feConfigs?.limit?.maxFolderDepth ?? DEFAULT_MAX_FOLDER_DEPTH;
-  const canCreateFolder = canCreateSubFolder(parentId, paths, maxFolderDepth);
+  const canCreateFolder = canCreateSubFolder({
+    parentId,
+    pathsOrLength: paths,
+    maxFolderLevel: maxFolderDepth
+  });
   const folderDepthLimitTip = t('common:folder_depth_limit_tip');
 
   const {
@@ -72,7 +78,7 @@ const MyApps = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
     onClose: onCloseJsonImportModal
   } = useDisclosure();
   const hasCreatePer = parentId
-    ? Boolean(folderDetail?.permission.hasWritePer && folderDetail.type !== AppTypeEnum.httpPlugin)
+    ? Boolean(folderDetail?.permission.hasWritePer && isStandardAppFolderType(folderDetail.type))
     : userInfo?.team.permission.hasAppCreatePer;
 
   //if there is a workflow url in the session storage, open the json import modal and import the workflow
@@ -86,7 +92,7 @@ const MyApps = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
     onSuccess() {
       loadMyApps();
     },
-    errorToast: 'Error'
+    errorToast: 'common:Error'
   });
   const { runAsync: onDeleFolder } = useRequest(delAppById, {
     onSuccess(data) {
@@ -100,7 +106,7 @@ const MyApps = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
         }
       });
     },
-    errorToast: 'Error'
+    errorToast: 'common:Error'
   });
 
   return (
@@ -123,6 +129,7 @@ const MyApps = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
             {paths.length > 0 && isPc ? (
               <Box flexShrink={0}>
                 <FolderPath
+                  rootName={t('common:navbar.Agent')}
                   paths={paths}
                   hoverStyle={{ bg: 'myGray.200' }}
                   forbidLastClick
@@ -211,6 +218,7 @@ const MyApps = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
               {paths.length > 0 && (
                 <Box overflowX={'auto'}>
                   <FolderPath
+                    rootName={t('common:navbar.Agent')}
                     paths={paths}
                     forbidLastClick
                     onClick={(parentId) => {
@@ -229,6 +237,7 @@ const MyApps = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
             </Flex>
           )}
 
+          <ModelIssuesBanner category={'agent'} onReplaced={loadMyApps} />
           <MyBox flex={'1 0 0'} minH={0}>
             <List />
           </MyBox>

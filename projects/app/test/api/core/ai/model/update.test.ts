@@ -1,13 +1,21 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AIModelCatalogRepoToken } from '@fastgpt/dal/db/repos/aiModelCatalog/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import { ModelPricingSchema } from '@fastgpt/global/core/ai/model/schema';
-import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
+import { ModelTypeEnum, ModelScopeEnum } from '@fastgpt/global/core/ai/constants';
 import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
-import { ModelScopeEnum } from '@fastgpt/global/core/ai/constants';
 import {
   clearTeamModelCatalogCache,
   publishSystemModelHandle
 } from '@fastgpt/service/core/ai/model/catalog/cache';
-import { incrementModelCatalogRevision } from '@fastgpt/service/core/ai/model/catalog/entity';
-import { MongoAIModel } from '@fastgpt/service/core/ai/model/schema';
+import {
+  countAIModelDocs,
+  findAIModelDocById,
+  findAIModelDocs,
+  findOneAIModelDoc,
+  getAIModelCollection,
+  insertAIModelRawDoc
+} from '@test/utils/aiModelFixture';
 import { Call } from '@test/utils/request';
 import { getRootUser } from '@test/datas/users';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,13 +27,13 @@ const configMocks = vi.hoisted(() => ({
 const providerMocks = vi.hoisted(() => ({ preloadModelProviders: vi.fn() }));
 const channelMocks = vi.hoisted(() => ({
   syncModelNameInChannels: vi.fn(),
-  updateModelChannelBindings: vi.fn()
+  appendModelsToChannels: vi.fn()
 }));
 
 vi.mock('@fastgpt/service/core/ai/model/channel/binding', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@fastgpt/service/core/ai/model/channel/binding')>()),
   syncModelNameInChannels: channelMocks.syncModelNameInChannels,
-  updateModelChannelBindings: channelMocks.updateModelChannelBindings
+  appendModelsToChannels: channelMocks.appendModelsToChannels
 }));
 
 vi.mock('@fastgpt/service/core/ai/model/catalog/service', async (importOriginal) => {
@@ -76,9 +84,14 @@ const buildLlmUpdateData = () => {
 
 /** 直接写库的模型必须同步递增目录修订号，否则配置鉴权读取的目录快照中不存在该模型。 */
 const insertSystemModel = async (doc: Record<string, unknown>) => {
-  const model = await MongoAIModel.create(doc);
-  await mongoSessionRun((session) =>
-    incrementModelCatalogRevision({ scope: ModelScopeEnum.system }, session)
+  const model = await insertAIModelRawDoc(doc);
+  await runInTransaction(
+    (tx) =>
+      injectRepo(AIModelCatalogRepoToken).incrementRevision({
+        scope: { scope: ModelScopeEnum.system },
+        tx
+      }),
+    { repos: [AIModelCatalogRepoToken] }
   );
   return model;
 };
@@ -115,7 +128,9 @@ describe('admin settings model create/update api', () => {
       global.ModelProviderRawCache = [];
     });
     channelMocks.syncModelNameInChannels.mockReset().mockResolvedValue(undefined);
-    channelMocks.updateModelChannelBindings.mockReset().mockResolvedValue(undefined);
+    channelMocks.appendModelsToChannels
+      .mockReset()
+      .mockResolvedValue({ addedModelsByChannel: [], failures: [] });
     // 丢弃 fixture 目录，配置鉴权从数据库目录快照读取模型。
     publishSystemModelHandle(undefined);
     clearTeamModelCatalogCache();
@@ -141,8 +156,8 @@ describe('admin settings model create/update api', () => {
         body: { modelId: String(existing._id), modelData: { ...modelData, pricing } }
       });
       expect(update.error).toBeDefined();
-      expect(await MongoAIModel.countDocuments({})).toBe(1);
-      expect((await MongoAIModel.findById(existing._id).lean())?.pricing).toMatchObject({
+      expect(await countAIModelDocs({})).toBe(1);
+      expect((await findAIModelDocById(existing._id))?.pricing).toMatchObject({
         type: 'duration',
         unitPrice: 0.2
       });
@@ -170,7 +185,7 @@ describe('admin settings model create/update api', () => {
         body: { modelData: { ...buildLlmDocument(), ...pricing, sortOrder: 123 } }
       });
       expect(result.code).toBe(200);
-      const stored = await MongoAIModel.findById(result.data.modelId).lean();
+      const stored = await findAIModelDocById(result.data.modelId);
       expect(stored?.sortOrder).toBe(0);
       expect(stored).not.toHaveProperty('inputPrice');
       expect(stored).not.toHaveProperty('pricing.unitPrice');
@@ -209,7 +224,7 @@ describe('admin settings model create/update api', () => {
       ['template-rounded', 0.13],
       ['template-free', 0]
     ] as const) {
-      const stored = await MongoAIModel.findOne({ model: name }).lean();
+      const stored = await findOneAIModelDoc({ model: name });
       const model = formatDbModelToRuntimeModel(stored!, { fallbackProvider: true });
       expect(calculateModelPrice({ config: model, inputTokens: 1000000 }).totalPoints).toBe(
         expected
@@ -226,9 +241,11 @@ describe('admin settings model create/update api', () => {
           pricing: {
             tiers: [
               {
-                maxInputTokens: 0.000125,
+                maxInputTokensK: 125,
                 inputPrice: 0.125,
-                outputPrice: 2.345
+                outputPrice: 2.345,
+                cacheReadPrice: 0,
+                cacheCreationPrice: 0.125
               }
             ]
           }
@@ -238,12 +255,14 @@ describe('admin settings model create/update api', () => {
     expect(result.code).toBe(200);
     const modelId = result.data.modelId;
     expect(
-      ModelPricingSchema.parse((await MongoAIModel.findById(modelId).lean())?.pricing).tiers
+      ModelPricingSchema.parse((await findAIModelDocById(modelId))?.pricing).tiers
     ).toMatchObject([
       {
-        maxInputTokens: 0.000125,
+        maxInputTokensK: 125,
         inputPrice: 0.13,
-        outputPrice: 2.35
+        outputPrice: 2.35,
+        cacheReadPrice: 0,
+        cacheCreationPrice: 0.13
       }
     ]);
     const updated = await callApi({
@@ -255,9 +274,10 @@ describe('admin settings model create/update api', () => {
           pricing: {
             tiers: [
               {
-                maxInputTokens: 0.000125,
+                maxInputTokensK: 125,
                 inputPrice: 0.335,
-                outputPrice: 3.335
+                outputPrice: 3.335,
+                cacheReadPrice: 1.005
               }
             ]
           }
@@ -265,12 +285,13 @@ describe('admin settings model create/update api', () => {
       }
     });
     expect(updated.code).toBe(200);
-    const stored = await MongoAIModel.findById(modelId).lean();
+    const stored = await findAIModelDocById(modelId);
     expect(ModelPricingSchema.parse(stored?.pricing).tiers).toMatchObject([
       {
-        maxInputTokens: 0.000125,
+        maxInputTokensK: 125,
         inputPrice: 0.34,
-        outputPrice: 3.34
+        outputPrice: 3.34,
+        cacheReadPrice: 1.01
       }
     ]);
     expect(
@@ -279,6 +300,16 @@ describe('admin settings model create/update api', () => {
         inputTokens: 1000000
       }).totalPoints
     ).toBe(0.34);
+    expect(ModelPricingSchema.parse(stored?.pricing).tiers?.[0]).not.toHaveProperty(
+      'cacheCreationPrice'
+    );
+    expect(
+      calculateModelPrice({
+        config: formatDbModelToRuntimeModel(stored!, { fallbackProvider: true }),
+        inputTokens: 1000000,
+        cacheReadTokens: 1000000
+      }).totalPoints
+    ).toBe(1.01);
   });
 
   it.each([ModelTypeEnum.tts, ModelTypeEnum.stt])(
@@ -291,14 +322,14 @@ describe('admin settings model create/update api', () => {
         pricing:
           type === ModelTypeEnum.stt
             ? { type: 'duration' as const, unitPrice: 0.125 }
-            : { unitPrice: 0.125 }
+            : { type: 'characters' as const, unitPrice: 0.125 }
       };
       const created = await callApi({ handler: createModelApi, body: { modelData: doc } });
       expect(created.code).toBe(200);
       const modelId = created.data.modelId;
-      expect(
-        ModelPricingSchema.parse((await MongoAIModel.findById(modelId).lean())?.pricing).unitPrice
-      ).toBe(0.13);
+      expect(ModelPricingSchema.parse((await findAIModelDocById(modelId))?.pricing).unitPrice).toBe(
+        0.13
+      );
       const { model: _model, ...modelData } = doc;
       const updated = await callApi({
         handler: updateModelApi,
@@ -308,14 +339,16 @@ describe('admin settings model create/update api', () => {
         }
       });
       expect(updated.code).toBe(200);
-      const stored = await MongoAIModel.findById(modelId).lean();
+      const stored = await findAIModelDocById(modelId);
       expect(ModelPricingSchema.parse(stored?.pricing).unitPrice).toBe(1.01);
       const multiple = type === ModelTypeEnum.stt ? 60 : 1000000;
       expect(
         calculateModelPrice({
           config: formatDbModelToRuntimeModel(stored!, { fallbackProvider: true }),
-          inputTokens: type === ModelTypeEnum.stt ? undefined : multiple,
-          sttUsage: type === ModelTypeEnum.stt ? { type: 'duration', seconds: multiple } : undefined
+          sttUsage:
+            type === ModelTypeEnum.stt ? { type: 'duration', seconds: multiple } : undefined,
+          ttsUsage:
+            type === ModelTypeEnum.tts ? { type: 'characters', charsLength: multiple } : undefined
         }).totalPoints
       ).toBe(1.01);
     }
@@ -334,7 +367,7 @@ describe('admin settings model create/update api', () => {
 
     expect(res.error).toBeUndefined();
     await expect(
-      MongoAIModel.find({ scope: ModelScopeEnum.system }).sort({ sortOrder: 1 }).lean()
+      findAIModelDocs({ scope: ModelScopeEnum.system }, { sort: { sortOrder: 1 } })
     ).resolves.toMatchObject([
       { model: 'first', sortOrder: 1 },
       { model: 'second', sortOrder: 2 }
@@ -347,7 +380,7 @@ describe('admin settings model create/update api', () => {
       }
     });
     expect(invalidAnchor.error).toBeDefined();
-    await expect(MongoAIModel.findById(first._id).lean()).resolves.toMatchObject({
+    await expect(findAIModelDocById(first._id)).resolves.toMatchObject({
       sortOrder: 1
     });
   });
@@ -360,7 +393,7 @@ describe('admin settings model create/update api', () => {
 
     expect(res.error).toBeUndefined();
     expect(res.data?.modelId).toBeTruthy();
-    const created = await MongoAIModel.findById(res.data?.modelId).lean();
+    const created = await findAIModelDocById(res.data?.modelId);
     expect(created).toMatchObject({
       model: 'test-llm',
       scope: 'system',
@@ -378,15 +411,15 @@ describe('admin settings model create/update api', () => {
     const res = await callApi({ handler: createModelApi, body: { modelData } });
 
     expect(res.error).toBeUndefined();
-    await expect(MongoAIModel.findById(res.data?.modelId).lean()).resolves.toMatchObject({
+    await expect(findAIModelDocById(res.data?.modelId)).resolves.toMatchObject({
       isActive: false
     });
   });
 
   it('retains deprecated DB prices for old nodes while saving only new pricing', async () => {
     const model = await insertSystemModel(buildLlmDocument());
-    // 旧文档通过原生集合写入，新版 Mongoose 不再声明或写入这些字段。
-    await MongoAIModel.collection.updateOne(
+    // 旧文档通过原生集合写入，新版不再声明或写入这些字段。
+    await getAIModelCollection().updateOne(
       { model: model.model, scope: ModelScopeEnum.system },
       {
         $set: {
@@ -405,7 +438,7 @@ describe('admin settings model create/update api', () => {
       }
     });
     expect(response.code).toBe(200);
-    const updated = await MongoAIModel.findById(model._id).lean();
+    const updated = await findAIModelDocById(model._id);
     expect(updated).toMatchObject({
       inputPrice: 1,
       outputPrice: 3,
@@ -433,7 +466,7 @@ describe('admin settings model create/update api', () => {
       }
     });
     expect(created.error).toBeUndefined();
-    await expect(MongoAIModel.findById(created.data?.modelId).lean()).resolves.toMatchObject({
+    await expect(findAIModelDocById(created.data?.modelId)).resolves.toMatchObject({
       requestUrl: 'https://first.example.com/v1/chat/completions',
       requestAuth: 'first-secret'
     });
@@ -451,7 +484,7 @@ describe('admin settings model create/update api', () => {
     });
 
     expect(updated.error).toBeUndefined();
-    await expect(MongoAIModel.findById(created.data?.modelId).lean()).resolves.toMatchObject({
+    await expect(findAIModelDocById(created.data?.modelId)).resolves.toMatchObject({
       requestUrl: 'https://second.example.com/v1/chat/completions',
       requestAuth: 'second-secret'
     });
@@ -467,7 +500,7 @@ describe('admin settings model create/update api', () => {
       }
     });
     expect(res.error).toBeDefined();
-    expect((await MongoAIModel.findById(existing._id).lean())?.name).toBe('Test LLM');
+    expect((await findAIModelDocById(existing._id))?.name).toBe('Test LLM');
   });
 
   it('updates an existing model only by modelId', async () => {
@@ -485,7 +518,7 @@ describe('admin settings model create/update api', () => {
     });
 
     expect(res.error).toBeUndefined();
-    await expect(MongoAIModel.findById(existing._id).lean()).resolves.toMatchObject({
+    await expect(findAIModelDocById(existing._id)).resolves.toMatchObject({
       name: 'Updated alias',
       config: { maxContext: 16000, maxTemperature: 1.2 }
     });
@@ -510,7 +543,7 @@ describe('admin settings model create/update api', () => {
     });
 
     expect(res.error).toBeUndefined();
-    const updated = await MongoAIModel.findById(existing._id).lean();
+    const updated = await findAIModelDocById(existing._id);
     expect(updated).not.toHaveProperty('requestUrl');
     expect(updated).not.toHaveProperty('requestAuth');
     expect(updated).not.toHaveProperty('testMode');
@@ -534,7 +567,7 @@ describe('admin settings model create/update api', () => {
     });
 
     expect(res.error).toBeUndefined();
-    await expect(MongoAIModel.findById(existing._id).lean()).resolves.toMatchObject({
+    await expect(findAIModelDocById(existing._id)).resolves.toMatchObject({
       config: { maxTemperature: null }
     });
   });
@@ -553,7 +586,7 @@ describe('admin settings model create/update api', () => {
     });
 
     expect(res.error?.name).toBe('ApiRequestInputParseError');
-    const unchanged = await MongoAIModel.findById(existing._id).lean();
+    const unchanged = await findAIModelDocById(existing._id);
     expect(unchanged?.config).toMatchObject({ maxContext: 16000, maxResponse: 8000 });
     expect(unchanged?.config).not.toHaveProperty('maxTemperature');
   });
@@ -565,7 +598,7 @@ describe('admin settings model create/update api', () => {
     });
 
     expect(res.error?.name).toBe('ApiRequestInputParseError');
-    await expect(MongoAIModel.countDocuments()).resolves.toBe(0);
+    await expect(countAIModelDocs()).resolves.toBe(0);
   });
 
   it('rejects a non-ObjectId modelId at the API boundary', async () => {
@@ -575,7 +608,7 @@ describe('admin settings model create/update api', () => {
     });
 
     expect(res.error?.name).toBe('ApiRequestInputParseError');
-    await expect(MongoAIModel.countDocuments()).resolves.toBe(0);
+    await expect(countAIModelDocs()).resolves.toBe(0);
   });
 
   it('ignores a client-provided modelId when creating a model', async () => {
@@ -587,7 +620,7 @@ describe('admin settings model create/update api', () => {
 
     expect(res.error).toBeUndefined();
     expect(res.data?.modelId).not.toBe(clientModelId);
-    await expect(MongoAIModel.countDocuments()).resolves.toBe(1);
+    await expect(countAIModelDocs()).resolves.toBe(1);
     expect(configMocks.updatedReloadSystemModel).toHaveBeenCalledTimes(1);
   });
 

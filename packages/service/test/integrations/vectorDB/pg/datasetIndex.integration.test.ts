@@ -1,3 +1,5 @@
+import { insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
+import { DatasetDataIndexTypeEnum } from '@fastgpt/global/core/dataset/data/constants';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from 'pg';
 
@@ -16,7 +18,7 @@ const target = vi.hoisted(() => {
 vi.unmock('@fastgpt/service/common/vectorDB/pg');
 vi.unmock('@fastgpt/service/common/mongo/sessionRun');
 vi.mock('@fastgpt/service/common/s3/sources/dataset', () => ({
-  getS3DatasetSource: () => ({ deleteDatasetFilesByPrefix: vi.fn() })
+  getS3DatasetSource: () => ({})
 }));
 vi.mock('@fastgpt/service/common/vectorDB/constants', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -25,6 +27,9 @@ vi.mock('@fastgpt/service/common/vectorDB/constants', async (importOriginal) => 
   getVectorType: () => 'pg'
 }));
 
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import type { DatasetRepository } from '@fastgpt/dal/db/repos/dataset/repo.type';
 import { PgVectorCtrl } from '@fastgpt/service/common/vectorDB/pg';
 import {
   ensurePgDatasetIndex,
@@ -34,9 +39,28 @@ import {
 import { buildPgVectorRecallQuery } from '@fastgpt/service/common/vectorDB/pg/utils';
 import { connectPg } from '@fastgpt/service/common/vectorDB/pg/controller';
 import { datasetDeleteProcessor } from '@fastgpt/service/core/dataset/delete/processor';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { Types } from '@fastgpt/service/common/mongo';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { resetDalRepoOverrides } from '@fastgpt/service/test/utils/dalRepoMock';
+
+const { datasetRepoOverrides, realDatasetRepo } = vi.hoisted(() => ({
+  datasetRepoOverrides: {} as Partial<DatasetRepository>,
+  realDatasetRepo: { current: undefined as DatasetRepository | undefined }
+}));
+
+vi.mock('@fastgpt/dal/db/container', async () => {
+  const [{ createDalRepoContainerMock }, { DatasetRepoToken: token }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    import('@fastgpt/dal/db/repos/dataset/repo'),
+    vi.importActual<typeof import('@fastgpt/dal/db/container')>('@fastgpt/dal/db/container')
+  ]);
+  realDatasetRepo.current = actual.injectRepo(token);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'DatasetRepository',
+    overrides: datasetRepoOverrides
+  });
+});
 
 const describeStorage = describe.skipIf(!target).each(['vector', 'halfvec']);
 describeStorage('local PG FP16 dataset index with %s storage', (storage) => {
@@ -62,7 +86,7 @@ describeStorage('local PG FP16 dataset index with %s storage', (storage) => {
     const pool = await connectPg();
     await pool.query(`CREATE TABLE modeldata (
       id bigserial PRIMARY KEY, team_id varchar(50), dataset_id varchar(50), collection_id varchar(50),
-      vector ${storage}(${dimensions}), createtime timestamp DEFAULT now()
+      vector ${storage}(${dimensions}), fulltext_tsv tsvector, fulltext_len integer, createtime timestamp DEFAULT now()
     )`);
     await ctrl.init();
     // vector 样本核验 FP16 相同候选仍按 FP32 区分；halfvec 样本使用可精确表示的分数。
@@ -232,12 +256,15 @@ describeStorage('local PG FP16 dataset index with %s storage', (storage) => {
     );
   });
 
-  it('inserts, refreshes, counts and deletes vectors with a local index present', async () => {
+  it('inserts, lists, counts and deletes vectors with a local index present', async () => {
     const scope = { teamId, datasetId };
+    // 独立集合避免新 ID 落在已有万条向量的第一页之外。
+    const collectionId = 'roundtrip';
     const count = await ctrl.getVectorCount(scope);
     const { insertIds } = await ctrl.insert({
       ...scope,
-      collectionId: 'allowed',
+      collectionId,
+      texts: ['roundtrip'],
       vectors: [[3, ...vector.slice(1)]]
     });
     try {
@@ -254,23 +281,15 @@ describeStorage('local PG FP16 dataset index with %s storage', (storage) => {
       const indexed = await ctrl.embRecall(props);
       expect(indexed.results[0]).toEqual({
         id: insertIds[0],
-        collectionId: 'allowed',
+        collectionId,
         score: scoreFor(3)
       });
       expect(indexed.results).toEqual(
         (await ctrl.embRecall({ ...props, datasetVectorData: [] })).results
       );
-      await (
-        await connectPg()
-      ).query("UPDATE modeldata SET createtime = '2000-01-01' WHERE id = $1", [insertIds[0]]);
-      await ctrl.refreshCreateTime({ teamId, idList: insertIds });
-      const { rows } = await (
-        await connectPg()
-      ).query(
-        "SELECT createtime > '2000-01-01'::timestamp AS refreshed FROM modeldata WHERE id = $1",
-        [insertIds[0]]
+      expect(await ctrl.listVectorIds({ teamId, datasetId, collectionId, limit: 100 })).toContain(
+        insertIds[0]
       );
-      expect(rows[0].refreshed).toBe(true);
     } finally {
       await ctrl.delete({ teamId, idList: insertIds });
     }
@@ -341,6 +360,36 @@ describeStorage('local PG FP16 dataset index with %s storage', (storage) => {
       [topScores[3], topScores[2], topScores[1]].map(scoreFor)
     );
   }, 240000);
+
+  it('hits local HNSW without B-tree Skip Scan for both single-large and multi-collection allowlists', async () => {
+    const pool = await connectPg();
+    const baseProps = {
+      teamId,
+      datasetIds: [datasetId, repairId],
+      vector,
+      limit: 100,
+      hnswEfSearch: 200,
+      forbidCollectionIdList: [],
+      datasetVectorData: [datasetId, repairId].map((id) => ({
+        datasetId: id,
+        rows: 10001,
+        pgIndex: 'ready' as const
+      }))
+    };
+
+    for (const filterCollectionIdList of [
+      ['allowed'],
+      ['allowed', ...Array.from({ length: 124 }, (_, i) => `extra_col_${i}`)]
+    ]) {
+      const query = buildPgVectorRecallQuery({ ...baseProps, filterCollectionIdList })!;
+      const plan = await pool.query(`EXPLAIN (FORMAT JSON) ${query.text}`, query.values);
+      const planJson = JSON.stringify(plan.rows);
+      for (const id of [datasetId, repairId]) {
+        expect(planJson).toContain(getPgDatasetIndexName(id));
+      }
+      expect(planJson).not.toContain('team_dataset_collection_index');
+    }
+  });
 
   it('retains at 5000..10000, removes below 5000, and rebuilds only above 10000', async () => {
     const pool = await connectPg();
@@ -501,65 +550,81 @@ describeStorage('local PG FP16 dataset index with %s storage', (storage) => {
   it('removes a folder subtree from PG and Mongo only after its owned index is gone', async () => {
     const rootId = '507f1f77bcf86cd799439016';
     const childId = '507f1f77bcf86cd799439017';
-    await MongoDataset.create([
-      {
+    const datasetRepo = injectRepo(DatasetRepoToken);
+    await datasetRepo.create({
+      data: {
         _id: rootId,
         teamId,
-        tmbId: new Types.ObjectId(),
+        tmbId: String(new Types.ObjectId()),
         name: 'delete-root',
         type: DatasetTypeEnum.folder,
         deleteTime: new Date()
-      },
-      {
+      }
+    });
+    await datasetRepo.create({
+      data: {
         _id: childId,
         parentId: rootId,
         teamId,
-        tmbId: new Types.ObjectId(),
+        tmbId: String(new Types.ObjectId()),
         name: 'delete-child',
         type: DatasetTypeEnum.dataset,
         deleteTime: new Date()
       }
-    ]);
+    });
     const pool = await connectPg();
     const qualifiedTable = `${target!.schema}.modeldata`;
     const name = getPgDatasetIndexName(childId);
-    await pool.query(
+    const collectionId = String(new Types.ObjectId());
+    const { rows: inserted } = await pool.query<{ id: string }>(
       `INSERT INTO ${qualifiedTable} (team_id,dataset_id,collection_id,vector)
-       SELECT $1,$2,'delete-file',array_fill(0::real, ARRAY[${dimensions}])::vector FROM generate_series(1,400)`,
-      [teamId, childId]
+       SELECT $1,$2,$3,array_fill(0::real, ARRAY[${dimensions}])::vector FROM generate_series(1,501) RETURNING id::text AS id`,
+      [teamId, childId, collectionId]
+    );
+    // 跨过 500 条的批次边界，检查尾批向量也从 PG 清除。
+    await insertDatasetDataDocs(
+      inserted.map(({ id }, chunkIndex) => ({
+        teamId,
+        datasetId: childId,
+        collectionId,
+        chunkIndex,
+        q: 'delete-file',
+        indexes: [{ type: DatasetDataIndexTypeEnum.custom, text: 'delete-file', dataId: id }]
+      }))
     );
     await pool.query(
       `CREATE INDEX ${name} ON ${qualifiedTable} USING hnsw ((vector::halfvec(${dimensions})) halfvec_ip_ops)
        WHERE dataset_id='${childId}'`
     );
     // 在真正删除 Mongo 记录的边界读取 PG 目录，证明顺序，而非只检查最终状态。
-    const originalDelete = MongoDataset.deleteMany.bind(MongoDataset);
-    let checkedBeforeDelete = false;
-    const removeRecords = vi.spyOn(MongoDataset, 'deleteMany').mockImplementation((...args) => {
-      const query = originalDelete(...args);
-      const execute = query.exec.bind(query);
-      query.exec = async () => {
-        expect(
-          (await pool.query('SELECT to_regclass($1) AS index', [`${target!.schema}.${name}`]))
-            .rows[0].index
-        ).toBeNull();
-        checkedBeforeDelete = true;
-        return execute();
-      };
-      return query;
+    const removeRecords = vi.fn(async (params: Parameters<DatasetRepository['deleteByIds']>[0]) => {
+      expect(
+        (await pool.query('SELECT to_regclass($1) AS index', [`${target!.schema}.${name}`])).rows[0]
+          .index
+      ).toBeNull();
+      return realDatasetRepo.current!.deleteByIds(params);
     });
+    datasetRepoOverrides.deleteByIds = removeRecords;
     try {
-      await datasetDeleteProcessor({ data: { teamId, datasetId: rootId } } as never);
+      await datasetDeleteProcessor({
+        data: { teamId, datasetId: rootId }
+      });
       expect(
         (await pool.query('SELECT to_regclass($1) AS index', [`${target!.schema}.${name}`])).rows[0]
           .index
       ).toBeNull();
       expect(await ctrl.getVectorCount({ teamId, datasetId: childId })).toBe(0);
-      expect(await MongoDataset.countDocuments({ _id: { $in: [rootId, childId] } })).toBe(0);
-      expect(removeRecords).toHaveBeenCalledOnce();
-      expect(checkedBeforeDelete).toBe(true);
+      expect(
+        await connectionMongo.connection.collection('datasets').countDocuments({
+          _id: { $in: [new Types.ObjectId(rootId), new Types.ObjectId(childId)] }
+        })
+      ).toBe(0);
+      expect(removeRecords.mock.calls.map(([params]) => params.datasetIds)).toEqual([
+        [childId],
+        [rootId]
+      ]);
     } finally {
-      removeRecords.mockRestore();
+      resetDalRepoOverrides(datasetRepoOverrides);
     }
   });
 

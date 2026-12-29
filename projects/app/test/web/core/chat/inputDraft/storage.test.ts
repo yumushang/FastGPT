@@ -164,6 +164,38 @@ describe('chat input draft storage', () => {
     expect(readChatInputDraft(identity)?.text).toBe('latest');
     expect(readChatInputDraft({ ...identity, chatId: 'future' })).toBeUndefined();
     expect(readChatInputDraft({ ...identity, chatId: 'empty' })).toBeUndefined();
+
+    // 跨版本未知附件类型应降级为 unknown 保留草稿附件，结构损坏项再按项过滤，不影响文字草稿与合法附件恢复。
+    window.sessionStorage.setItem(
+      CHAT_INPUT_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            ...valid,
+            text: 'keep draft text',
+            files: [
+              file,
+              { key: 'k-future', url: 'https://cdn/a.wav', name: 'a.wav', type: 'audio_v9' },
+              { key: '', url: 'https://cdn/broken.bin', name: 'broken.bin', type: 'file' }
+            ],
+            updatedAt: now
+          }
+        ]
+      })
+    );
+    expect(readChatInputDraft(identity)).toMatchObject({
+      text: 'keep draft text',
+      files: [
+        file,
+        {
+          key: 'k-future',
+          url: 'https://cdn/a.wav',
+          name: 'a.wav',
+          type: ChatFileTypeEnum.unknown
+        }
+      ]
+    });
   });
 
   it('does not clear a newer draft for an older submitted version', () => {
@@ -210,11 +242,9 @@ describe('chat input draft storage', () => {
     expect(getChatInputDraftEpoch(identity)).not.toBe(epoch);
   });
 
-  it('cleans only legacy input keys and is safe without a browser', () => {
-    window.sessionStorage.setItem('chatInput_old', 'old');
+  it('leaves unrelated sessionStorage keys intact and is safe without a browser', () => {
     window.sessionStorage.setItem('other-setting', 'keep');
     readChatInputDraft();
-    expect(window.sessionStorage.getItem('chatInput_old')).toBeNull();
     expect(window.sessionStorage.getItem('other-setting')).toBe('keep');
     vi.stubGlobal('window', { sessionStorage: dom.window.sessionStorage });
     expect(removeChatInputDraft({ identity })).toBe(true);

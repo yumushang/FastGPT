@@ -1,6 +1,6 @@
 import type { Readable, Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
-import archiver from 'archiver';
+import { ZipArchive } from 'archiver';
 import {
   LeaseCache,
   RedisLeaseUnavailableError,
@@ -41,12 +41,16 @@ export const assertDatasetArchiveCollectionsReadable = async ({
   datasetId,
   tmbId,
   isRoot,
+  ignoreTeamOwner = false,
   collectionIds
 }: {
   teamId: string;
   datasetId: string;
   tmbId: string;
+  /** 必须是有效 root（已应用全局开关 `DISABLE_APIDATASET_SUPER_ADMIN`），header 原值会在托管库上错误放行。 */
   isRoot: boolean;
+  /** 托管库要求团队 owner 同样遵守文件 ACL。 */
+  ignoreTeamOwner?: boolean;
   collectionIds: string[];
 }) => {
   const uniqueCollectionIds = [...new Set(collectionIds)];
@@ -55,7 +59,8 @@ export const assertDatasetArchiveCollectionsReadable = async ({
   const canShortCircuit = await canShortCircuitCollectionPermission({
     teamId,
     datasetIds: [datasetId],
-    tmbId
+    tmbId,
+    ignoreTeamOwner
   });
   if (canShortCircuit) return;
 
@@ -253,7 +258,7 @@ export const writeDatasetArchive = async ({
   signal: AbortSignal;
   getFileStream: (key: string, signal: AbortSignal) => Promise<Readable | undefined>;
 }) => {
-  const archive = archiver('zip', { store: true, forceZip64: true });
+  const archive = new ZipArchive({ store: true, forceZip64: true });
   let currentStream: Readable | undefined;
   let stopped = false;
   let rejectFailure!: (error: unknown) => void;

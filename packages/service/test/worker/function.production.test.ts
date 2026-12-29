@@ -1,21 +1,27 @@
 import { availableParallelism } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
-import { WorkerNameEnum } from '@fastgpt/service/worker/utils';
+import { getWorkerResourceLimits, WorkerNameEnum } from '@fastgpt/service/worker/utils';
 
 const { mockRun, mockGetWorkerController } = vi.hoisted(() => ({
   mockRun: vi.fn(),
   mockGetWorkerController: vi.fn()
 }));
 
-vi.mock('@fastgpt/global/common/system/constants', () => ({
+vi.mock('@fastgpt/global/common/system/constants', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@fastgpt/global/common/system/constants')>()),
   isTestEnv: false
 }));
 
-vi.mock('@fastgpt/service/env', () => ({
-  serviceEnv: {
-    PARSE_FILE_TIMEOUT_SECONDS: 300
-  }
-}));
+vi.mock('@fastgpt/service/env', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fastgpt/service/env')>();
+  return {
+    ...actual,
+    serviceEnv: {
+      ...actual.serviceEnv,
+      PARSE_FILE_TIMEOUT_SECONDS: 300
+    }
+  };
+});
 
 vi.mock('@fastgpt/service/worker/utils', async (importOriginal) => {
   const mod = await importOriginal<typeof import('@fastgpt/service/worker/utils')>();
@@ -37,9 +43,12 @@ describe('worker/function production text2Chunks', () => {
 
     const poolConfig = mockGetWorkerController.mock.calls[0][0];
     expect(poolConfig.name).toBe(WorkerNameEnum.text2Chunks);
-    expect(poolConfig.maxReservedThreads).toBe(Math.min(availableParallelism(), 5));
+    expect(poolConfig.maxReservedThreads).toBe(Math.min(availableParallelism(), 8));
+    expect(poolConfig.resourceLimits()).toEqual(
+      getWorkerResourceLimits({ maxOldGenerationSizeMbCap: 1024 })
+    );
     expect(poolConfig.taskTimeoutMs).toBe(5 * 60 * 1000);
-    expect(poolConfig.maxTasksPerWorker).toBe(100);
+    expect(poolConfig.maxTasksPerWorker).toBe(10_000);
     expect(poolConfig.resourcePolicy.queueTimeoutMs).toBe(30 * 60 * 1000);
     expect(poolConfig.resourcePolicy.resourcePollIntervalMs).toBe(30 * 1000);
     expect(poolConfig.resourcePolicy.getTaskResourceBytes(props)).toBe(0);

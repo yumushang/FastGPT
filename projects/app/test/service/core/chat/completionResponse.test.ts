@@ -4,7 +4,9 @@ import {
   formatCompletionResponseContent,
   getChatItemValueType
 } from '@/service/core/chat/utils';
-import type { AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
+import { sanitizeOutLinkChatHistoryItem } from '@/global/core/chat/utils';
+import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+import type { AIChatItemValueItemType, ChatItemMiniType } from '@fastgpt/global/core/chat/type';
 
 describe('getChatItemValueType', () => {
   it('infers every legacy chat value type and keeps text as the highest priority', () => {
@@ -39,7 +41,11 @@ describe('formatCompletionResponseContent', () => {
           toolCallIds: ['private-call-id'],
           toolResponses: [{ id: 'call', response: 'private-resume-result' }]
         },
-        { contextCheckpoint: 'private-checkpoint' },
+        {
+          contextCheckpoint: 'private-checkpoint',
+          contextCheckpointTail: [{ role: 'user', content: 'private-tail-message' }],
+          contextPrunedToolCalls: { call: 'private-pruned-placeholder' }
+        },
         { userMessage: { source: 'server', content: 'private-continuation' }, hideInUI: true },
         { text: { content: 'private-hidden-text' }, hideInUI: true },
         { tools: [tool, { ...tool, id: 'hidden', hideInUI: true }] },
@@ -78,29 +84,6 @@ describe('formatCompletionResponseContent', () => {
     }
   );
 
-  it.each(['toolChildrenInteractive', 'loopRunInteractive'] as const)(
-    'redacts malformed runtime wrappers: %s',
-    (type) => {
-      const result = formatCompletionResponseContent({
-        responseContent: [
-          {
-            interactive: {
-              type,
-              params: {
-                childrenResponse: null,
-                toolParams: { memoryRequestMessages: ['private-input'] },
-                loopHistory: ['private-history']
-              }
-            } as unknown as AIChatItemValueItemType['interactive']
-          }
-        ],
-        detail: true,
-        includeLegacyType: false
-      });
-      expect(result).toEqual([{ interactive: { type, params: {} } }]);
-    }
-  );
-
   it('keeps plain single text response OpenAI compatible', () => {
     const result = formatCompletionResponseContent({
       detail: true,
@@ -121,13 +104,15 @@ describe('formatCompletionResponseContent', () => {
   });
 
   it('adds type to v1 interactive detail values', () => {
-    const interactive = {
+    const interactive: NonNullable<AIChatItemValueItemType['interactive']> = {
       type: 'userSelect',
+      interruptId: 'int-v1-select',
+      status: 'pending',
       params: {
         description: '请选择',
-        userSelectOptions: [{ label: 'A', value: 'A' }]
+        userSelectOptions: [{ key: 'opt_a', value: 'A' }]
       }
-    } as AIChatItemValueItemType['interactive'];
+    };
 
     const result = formatCompletionResponseContent({
       detail: true,
@@ -142,7 +127,12 @@ describe('formatCompletionResponseContent', () => {
     expect(result).toEqual([
       {
         type: 'interactive',
-        interactive
+        interactive: {
+          type: 'userSelect',
+          interruptId: 'int-v1-select',
+          status: 'pending',
+          params: interactive.params
+        }
       }
     ]);
   });
@@ -228,60 +218,244 @@ describe('formatCompletionResponseContent', () => {
     ]);
   });
 
-  it('returns only public interactive fields and extracts deepest child interactive', () => {
-    const interactive = {
-      type: 'childrenInteractive',
-      entryNodeIds: ['parent'],
-      interactiveId: 'internal-interactive-id',
-      nodeResponseId: 'internal-node-response-id',
-      memoryEdges: [{ id: 'edge' }],
-      nodeOutputs: [{ id: 'output' }],
+  it('projects public ClientInteractiveCard fields via toClientInteractiveCard, strips internal/extra fields, and ignores invalid cards while keeping visible content', () => {
+    const pendingFormCard: AIChatItemValueItemType['interactive'] = {
+      type: 'userInput',
+      interruptId: 'int-card-1',
+      status: 'pending',
+      nodeName: 'Form Branch',
+      parentToolCallId: 'tool_call_1',
       params: {
-        childrenResponse: {
-          type: 'userInput',
-          entryNodeIds: ['child'],
-          interactiveId: 'child-interactive-id',
-          memoryEdges: [{ id: 'child-edge' }],
-          nodeOutputs: [{ id: 'child-output' }],
-          params: {
-            description: '填写信息',
-            inputForm: []
-          }
-        }
+        description: '填写信息',
+        inputForm: []
       }
-    } as unknown as AIChatItemValueItemType['interactive'];
+    };
+    const submittedFormCard: AIChatItemValueItemType['interactive'] = {
+      type: 'userInput',
+      interruptId: 'int-card-2',
+      status: 'submitted',
+      parentToolCallId: 'tool_call_2',
+      params: {
+        description: '已填表单',
+        inputForm: []
+      }
+    };
+    const pendingSelectCard: AIChatItemValueItemType['interactive'] = {
+      type: 'userSelect',
+      interruptId: 'int-card-3',
+      status: 'pending',
+      nodeName: 'Select Branch',
+      params: Object.assign(
+        {
+          description: '请选择',
+          userSelectOptions: [{ key: 'opt_1', value: 'A' }]
+        },
+        { probe: 'undeclared-extra-field' }
+      )
+    };
+    const invalidCard: AIChatItemValueItemType['interactive'] = JSON.parse(
+      '{"type":"userSelect","interruptId":"","status":"pending","params":{}}'
+    );
 
-    const result = formatCompletionResponseContent({
+    const v2Result = formatCompletionResponseContent({
       detail: true,
       includeLegacyType: false,
       responseContent: [
-        {
-          interactive
-        }
+        { interactive: pendingFormCard },
+        { interactive: submittedFormCard },
+        { interactive: pendingSelectCard },
+        { text: { content: '保留可见文本' }, interactive: invalidCard },
+        { hideInUI: true, interactive: invalidCard }
       ]
     });
 
-    expect(result).toEqual([
+    expect(v2Result).toEqual([
       {
         interactive: {
           type: 'userInput',
+          interruptId: 'int-card-1',
+          status: 'pending',
+          nodeName: 'Form Branch',
           params: {
             description: '填写信息',
             inputForm: []
           }
         }
+      },
+      {
+        interactive: {
+          type: 'userInput',
+          interruptId: 'int-card-2',
+          status: 'submitted',
+          params: {
+            description: '已填表单',
+            inputForm: [],
+            submitted: true
+          }
+        }
+      },
+      {
+        interactive: {
+          type: 'userSelect',
+          interruptId: 'int-card-3',
+          status: 'pending',
+          nodeName: 'Select Branch',
+          params: {
+            description: '请选择',
+            userSelectOptions: [{ key: 'opt_1', value: 'A' }]
+          }
+        }
+      },
+      {
+        text: { content: '保留可见文本' }
       }
     ]);
+    expect(JSON.stringify(v2Result)).not.toContain('parentToolCallId');
+    expect(JSON.stringify(v2Result)).not.toContain('undeclared-extra-field');
+
+    // 并行双 call_0 工具与双直调 agentAsk(call_0) 在非流式 v1/v2 detail=true 保持精确归属且剥离 parentModelResponseId
+    const askArgs = JSON.stringify({
+      reason: 'Confirm',
+      blockerType: 'user_choice',
+      questions: [
+        {
+          question: 'Pick?',
+          options: [
+            { summary: 'Y', value: 'yes' },
+            { summary: 'N', value: 'no' }
+          ]
+        }
+      ]
+    });
+    const parallelValues: AIChatItemValueItemType[] = [
+      {
+        modelResponseId: 'resp-a',
+        toolCallIds: ['call_0'],
+        tools: [
+          {
+            id: 'call_0',
+            toolName: 'Sub',
+            toolAvatar: '',
+            functionName: 'sub_tool',
+            params: '{"branch":"A"}',
+            response: 'res-A'
+          }
+        ]
+      },
+      {
+        modelResponseId: 'resp-b',
+        toolCallIds: ['call_0'],
+        tools: [
+          {
+            id: 'call_0',
+            toolName: 'Sub',
+            toolAvatar: '',
+            functionName: 'sub_tool',
+            params: '{"branch":"B"}',
+            response: 'res-B'
+          }
+        ]
+      },
+      {
+        modelResponseId: 'resp-ask-a',
+        toolCallIds: ['call_0'],
+        interactive: {
+          type: 'agentAsk',
+          interruptId: 'int-ask-a',
+          parentModelResponseId: 'resp-ask-a',
+          status: 'pending',
+          params: { toolCallId: 'call_0', arguments: askArgs }
+        }
+      },
+      {
+        modelResponseId: 'resp-ask-b',
+        toolCallIds: ['call_0'],
+        interactive: {
+          type: 'agentAsk',
+          interruptId: 'int-ask-b',
+          parentModelResponseId: 'resp-ask-b',
+          status: 'pending',
+          params: { toolCallId: 'call_0', arguments: askArgs }
+        }
+      }
+    ];
+    for (const includeLegacyType of [false, true]) {
+      const formatted = formatCompletionResponseContent({
+        detail: true,
+        includeLegacyType,
+        responseContent: parallelValues
+      });
+      expect(Array.isArray(formatted)).toBe(true);
+      if (!Array.isArray(formatted)) throw new Error('expected detail array');
+      expect(formatted[0].tools?.[0]).toMatchObject({
+        params: '{"branch":"A"}',
+        response: 'res-A'
+      });
+      expect(formatted[1].tools?.[0]).toMatchObject({
+        params: '{"branch":"B"}',
+        response: 'res-B'
+      });
+      expect(formatted[2].interactive).toMatchObject({ interruptId: 'int-ask-a' });
+      expect(formatted[3].interactive).toMatchObject({ interruptId: 'int-ask-b' });
+      expect(JSON.stringify(formatted)).not.toContain('parentModelResponseId');
+    }
+
+    const v1Result = formatCompletionResponseContent({
+      detail: true,
+      includeLegacyType: true,
+      responseContent: [
+        { interactive: pendingFormCard },
+        { interactive: pendingSelectCard },
+        { text: { content: '保留可见文本' }, interactive: invalidCard }
+      ]
+    });
+
+    expect(v1Result).toEqual([
+      {
+        type: 'interactive',
+        interactive: {
+          type: 'userInput',
+          interruptId: 'int-card-1',
+          status: 'pending',
+          nodeName: 'Form Branch',
+          params: {
+            description: '填写信息',
+            inputForm: []
+          }
+        }
+      },
+      {
+        type: 'interactive',
+        interactive: {
+          type: 'userSelect',
+          interruptId: 'int-card-3',
+          status: 'pending',
+          nodeName: 'Select Branch',
+          params: {
+            description: '请选择',
+            userSelectOptions: [{ key: 'opt_1', value: 'A' }]
+          }
+        }
+      },
+      {
+        type: 'text',
+        text: { content: '保留可见文本' }
+      }
+    ]);
+    expect(JSON.stringify(v1Result)).not.toContain('undeclared-extra-field');
   });
 
   it('preserves interactive payload while hiding silent text and reasoning when hideInUI is true', () => {
-    const interactive = {
+    const interactive: AIChatItemValueItemType['interactive'] = {
       type: 'agentAsk',
+      interruptId: 'call_ask_silent',
+      status: 'pending',
       params: {
         toolCallId: 'call_ask_silent',
-        arguments: '{"reason":"Need choice","blockerType":"user_choice","questions":[]}'
+        arguments:
+          '{"reason":"Need choice","blockerType":"user_choice","questions":[{"question":"Pick one","options":[{"summary":"A","value":"A"},{"summary":"B","value":"B"}]}]}'
       }
-    } as unknown as AIChatItemValueItemType['interactive'];
+    };
 
     const result = formatCompletionResponseContent({
       detail: true,
@@ -298,33 +472,11 @@ describe('formatCompletionResponseContent', () => {
 
     expect(result).toEqual([
       {
-        interactive
-      }
-    ]);
-  });
-
-  it('stops extracting cyclic child interactive and strips childrenResponse', () => {
-    const interactive = {
-      type: 'childrenInteractive',
-      params: {}
-    } as Record<string, any>;
-    interactive.params.childrenResponse = interactive;
-
-    const result = formatCompletionResponseContent({
-      detail: true,
-      includeLegacyType: false,
-      responseContent: [
-        {
-          interactive: interactive as AIChatItemValueItemType['interactive']
-        }
-      ]
-    });
-
-    expect(result).toEqual([
-      {
         interactive: {
-          type: 'childrenInteractive',
-          params: {}
+          type: 'agentAsk',
+          interruptId: 'call_ask_silent',
+          status: 'pending',
+          params: interactive.params
         }
       }
     ]);
@@ -358,5 +510,34 @@ describe('formatCompletionResponseContent', () => {
       reasoning: 'think 1\nthink 2',
       content: 'hello\nworld'
     });
+  });
+
+  it('strips contextCheckpointTail and contextPrunedToolCalls from outLink chat history items without mutating input', () => {
+    const original: ChatItemMiniType = {
+      dataId: 'ai-outlink',
+      obj: ChatRoleEnum.AI,
+      value: [
+        {
+          contextCheckpoint: 'summary',
+          contextCheckpointTail: [{ role: 'user', content: 'private tail' }],
+          contextPrunedToolCalls: { call_1: '[Pruned]' },
+          hideInUI: true
+        },
+        {
+          text: { content: 'public answer' }
+        }
+      ]
+    };
+
+    const sanitized = sanitizeOutLinkChatHistoryItem(original, false);
+    expect(sanitized.obj).toBe(ChatRoleEnum.AI);
+    if (sanitized.obj === ChatRoleEnum.AI) {
+      expect(sanitized.value[0]).not.toHaveProperty('contextCheckpointTail');
+      expect(sanitized.value[0]).not.toHaveProperty('contextPrunedToolCalls');
+      expect(sanitized.value[1]).toEqual({ text: { content: 'public answer' } });
+    }
+    // Original item must not be mutated.
+    expect(original.value[0]).toHaveProperty('contextCheckpointTail');
+    expect(original.value[0]).toHaveProperty('contextPrunedToolCalls');
   });
 });

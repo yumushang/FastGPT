@@ -19,10 +19,11 @@ vi.mock('@fastgpt/service/common/logger', async (importOriginal) => ({
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import healthApi, { handler } from '@/pages/api/support/openapi/health';
 import { jsonRes } from '@fastgpt/service/common/response';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoOpenApi } from '@fastgpt/service/support/openapi/schema';
+import { insertAppDoc } from '@test/utils/appFixture';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { getRootUser } from '@test/datas/users';
+import { createOpenApiKey, insertRawOpenApiDoc } from '@test/utils/openApiFixture';
+import { Types } from '@fastgpt/service/common/mongo';
 
 describe('support/openapi/health', () => {
   it.each([
@@ -35,28 +36,24 @@ describe('support/openapi/health', () => {
     { label: 'explicit App key', type: ApiKeyTypeEnum.app, expectedType: 'app' }
   ])('reports the actual scope for a $label', async ({ type, expectedType }) => {
     const user = await getRootUser();
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       teamId: user.teamId,
       tmbId: user.tmbId,
       name: 'legacy app',
       type: AppTypeEnum.simple
     });
     // 保留旧版字符串 appId，迁移后记录及新应用 Key 则沿用当前 BSON 存储。
-    const openapi = new MongoOpenApi({
+    await insertRawOpenApiDoc({
       ...(type === undefined ? {} : { type }),
       teamId: user.teamId,
       tmbId: user.tmbId,
-      appId: String(app._id),
+      appId: type === undefined ? String(app._id) : new Types.ObjectId(app._id),
       apiKey: 'fastgpt-legacy-app-key',
       name: 'legacy app key',
       usagePoints: 25,
       limit: {
         maxUsagePoints: 1000
       }
-    });
-    await MongoOpenApi.collection.insertOne({
-      ...openapi.toObject({ getters: false }),
-      ...(type === undefined ? { appId: String(app._id) } : {})
     });
 
     const result = await handler({
@@ -76,7 +73,7 @@ describe('support/openapi/health', () => {
 
   it('omits appId for system APIKey', async () => {
     const user = await getRootUser();
-    await MongoOpenApi.create({
+    await createOpenApiKey({
       type: ApiKeyTypeEnum.personal,
       teamId: user.teamId,
       tmbId: user.tmbId,
@@ -100,7 +97,7 @@ describe('support/openapi/health', () => {
 
   it('supports raw APIKey in Authorization header and rejects query-only requests', async () => {
     const user = await getRootUser();
-    await MongoOpenApi.create({
+    await createOpenApiKey({
       type: ApiKeyTypeEnum.personal,
       teamId: user.teamId,
       tmbId: user.tmbId,

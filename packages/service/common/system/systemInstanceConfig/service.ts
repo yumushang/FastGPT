@@ -10,11 +10,13 @@ import {
   getLicenseSourceKey,
   publishSystemInstanceConfigSnapshot
 } from './runtime';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import type { batchUpdateDomainConfigs, getDomainConfigForAdmin } from './controller';
 import type { startSystemConfigPolling } from './polling';
-import type { ClientSession } from '../../mongo';
 
 type UpdateConfigInput = Parameters<typeof batchUpdateDomainConfigs>[0];
+type ReadForEditArgs = Parameters<typeof getDomainConfigForAdmin>;
+type StartSystemConfigPollingOptions = Parameters<typeof startSystemConfigPolling>[0];
 
 /**
  * 配置的统一入口。同步方法只读取唯一 global 快照，异步命令才加载数据库依赖。
@@ -63,9 +65,7 @@ export class SystemInstanceConfigManager {
   refresh(): Promise<SystemInstanceConfig> {
     const work = this.refreshQueue.then(async () => {
       const { getSystemInstanceConfigSnapshot } = await import('./controller');
-      const { assertStorageDownloadConfig } = await import('../../s3/config/utils');
       const { snapshot, versionTag } = await getSystemInstanceConfigSnapshot();
-      assertStorageDownloadConfig(snapshot.storage);
       publishSystemInstanceConfigSnapshot({ snapshot, versionTag });
       return this.get();
     });
@@ -74,19 +74,19 @@ export class SystemInstanceConfigManager {
   }
 
   /** 保存结果来自事务提交值；本进程刷新失败不会把已提交的保存误报为失败。 */
-  async update(input: UpdateConfigInput, session?: ClientSession) {
+  async update(input: UpdateConfigInput, tx?: DbSession) {
     const { batchUpdateDomainConfigs } = await import('./controller');
-    return session ? batchUpdateDomainConfigs(input, session) : batchUpdateDomainConfigs(input);
+    return tx ? batchUpdateDomainConfigs(input, tx) : batchUpdateDomainConfigs(input);
   }
 
   /** 管理表单从主库取 overrides 和 revision，业务读取不使用此异步接口。 */
-  async readForEdit(...args: Parameters<typeof getDomainConfigForAdmin>) {
+  async readForEdit(...args: ReadForEditArgs) {
     const { getDomainConfigForAdmin } = await import('./controller');
     return getDomainConfigForAdmin(...args);
   }
 
   /** 沿用进程级轮询；调用方仅提供本进程需重新应用的资源刷新，不注入配置来源。 */
-  async startPolling(options: Parameters<typeof startSystemConfigPolling>[0]) {
+  async startPolling(options: StartSystemConfigPollingOptions) {
     const { startSystemConfigPolling } = await import('./polling');
     return startSystemConfigPolling(options);
   }

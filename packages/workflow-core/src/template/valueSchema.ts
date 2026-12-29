@@ -8,7 +8,7 @@ import type { NodeInputAutomationMeta } from '@fastgpt/global/core/workflow/temp
 /**
  * 为描述符、输入写入和草稿校验提供同一份值契约。
  * 工具授权从 inputList 派生画布实际使用的明文、密文或引用结构；
- * 允许草稿保留待填字段，完整授权仍由运行/发布前检查，不支持尚未实现的团队密钥来源。
+ * 允许草稿保留待填字段，完整授权仍由运行/发布前检查；支持系统密钥、托管命名密钥（team）与手工临时密钥。
  */
 export const getNodeInputValueSchema = ({
   input,
@@ -75,6 +75,15 @@ export const getNodeInputValueSchema = ({
       },
       {
         type: 'object',
+        required: ['type', 'secretId'],
+        additionalProperties: false,
+        properties: {
+          type: { const: SystemToolSecretInputTypeEnum.team },
+          secretId: { type: 'string', minLength: 1 }
+        }
+      },
+      {
+        type: 'object',
         required: ['type', 'value'],
         additionalProperties: false,
         properties: {
@@ -110,8 +119,30 @@ type JsonSchema = {
   maximum?: number;
 };
 
-const valuesEqual = (left: unknown, right: unknown) =>
-  Object.is(left, right) || JSON.stringify(left) === JSON.stringify(right);
+/** 比较 JSON 值时忽略对象字段顺序，保留数组元素顺序。 */
+const valuesEqual = (left: unknown, right: unknown): boolean => {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => valuesEqual(item, right[index]))
+    );
+  }
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
+    return false;
+  }
+
+  const leftEntries = Object.entries(left);
+  const rightEntries = new Map<string, unknown>(Object.entries(right));
+  return (
+    leftEntries.length === rightEntries.size &&
+    leftEntries.every(
+      ([key, value]) => rightEntries.has(key) && valuesEqual(value, rightEntries.get(key))
+    )
+  );
+};
 
 const valueMatchesType = (value: unknown, type: string) => {
   if (type === 'null') return value === null;

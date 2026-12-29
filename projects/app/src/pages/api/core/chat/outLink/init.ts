@@ -1,12 +1,16 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { ChatRepoToken } from '@fastgpt/dal/db/repos/chat/repo';
 import { getChatGenerationStatuses } from '@fastgpt/service/core/chat/generationLease';
 import { getOutLinkBranding } from '@fastgpt/service/support/outLink/branding/service';
-import { getTeamCanHideShareBrand } from '@fastgpt/service/support/wallet/sub/service';
+import {
+  getTeamCanHideShareBrand,
+  getTeamFileUploadLimits
+} from '@fastgpt/service/support/wallet/sub/service';
 import type { NextApiRequest } from 'next';
 import { getAppChatConfig } from '@fastgpt/global/common/app/chat';
 import { authOutLink } from '@fastgpt/service/support/permission/publish/authChat';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
 import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
 import { getAppLatestVersion } from '@fastgpt/service/core/app/version/controller';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -20,7 +24,6 @@ import {
 } from '@fastgpt/global/openapi/core/chat/outLink/api';
 import { ChatGenerateStatusEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
-import { buildChatSourceQuery } from '@fastgpt/service/core/chat/source';
 import { buildChatTargetResponse } from '@fastgpt/global/openapi/core/chat/api';
 
 export async function handler(req: NextApiRequest): Promise<InitOutLinkChatResponseType> {
@@ -33,13 +36,18 @@ export async function handler(req: NextApiRequest): Promise<InitOutLinkChatRespo
   // auth link permission
   const { uid, appId, outLinkConfig } = await authOutLink({ shareId, outLinkUid, req });
 
+  const chatRepo = injectRepo(ChatRepoToken);
+
   // auth app permission
   const [chat, app] = await Promise.all([
-    MongoChat.findOne({
-      ...buildChatSourceQuery({ sourceType: ChatSourceTypeEnum.app, sourceId: String(appId) }),
-      chatId
-    }).lean(),
-    MongoApp.findById(appId).lean()
+    chatId
+      ? chatRepo.findInitDetailBySourceChatId({
+          sourceType: ChatSourceTypeEnum.app,
+          sourceId: String(appId),
+          chatId
+        })
+      : Promise.resolve(null),
+    injectRepo(AppRepoToken).findById({ id: appId })
   ]);
 
   if (!app) {
@@ -58,13 +66,11 @@ export async function handler(req: NextApiRequest): Promise<InitOutLinkChatRespo
   });
   const chatGenerateStatus = generationStatuses.get(chatId ?? '') ?? ChatGenerateStatusEnum.done;
   if (chat?.hasBeenRead === false && chatGenerateStatus !== ChatGenerateStatusEnum.generating) {
-    await MongoChat.updateOne(
-      {
-        ...buildChatSourceQuery({ sourceType: ChatSourceTypeEnum.app, sourceId: String(appId) }),
-        chatId
-      },
-      { $set: { hasBeenRead: true } }
-    );
+    await chatRepo.markAsRead({
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: String(appId),
+      chatId: chat.chatId
+    });
     chat.hasBeenRead = true;
   }
 
@@ -85,12 +91,16 @@ export async function handler(req: NextApiRequest): Promise<InitOutLinkChatRespo
     variableConfig: appChatConfig.variables
   });
 
-  const branding = await getOutLinkBranding({
-    outLink: outLinkConfig,
-    getTeamCanHideShareBrand
-  });
+  const [branding, uploadLimits] = await Promise.all([
+    getOutLinkBranding({
+      outLink: outLinkConfig,
+      getTeamCanHideShareBrand
+    }),
+    getTeamFileUploadLimits(String(outLinkConfig.teamId))
+  ]);
   return InitOutLinkChatResponseSchema.parse({
     branding,
+    uploadLimits,
     chatId,
     ...buildChatTargetResponse({
       sourceType: ChatSourceTypeEnum.app,
@@ -104,7 +114,7 @@ export async function handler(req: NextApiRequest): Promise<InitOutLinkChatRespo
     app: {
       chatConfig: appChatConfig,
       name: app.name,
-      avatar: app.avatar ?? '',
+      avatar: app.avatar ?? undefined,
       intro: app.intro ?? '',
       type: app.type,
       pluginInputs

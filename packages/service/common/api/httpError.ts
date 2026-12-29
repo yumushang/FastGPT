@@ -1,5 +1,14 @@
 import { getErrText } from '@fastgpt/global/common/error/utils';
 
+/** Retry-After 支持秒数和 HTTP 日期，由调用方按剩余超时预算决定是否继续等待。 */
+export const parseRetryAfterMs = (value: unknown): number | undefined => {
+  if (typeof value !== 'string' || !value.trim()) return;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return seconds >= 0 ? seconds * 1000 : undefined;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
+};
+
 /**
  * 将 HTTP 请求异常整理成可序列化、可展示的错误摘要。
  *
@@ -13,7 +22,7 @@ export const formatHttpError = (error: any) => {
 
   /** 响应体只用于补充错误摘要；重复、空白或无法序列化时保留原摘要。 */
   const getErrorData = (): string => {
-    if (data == null) return '';
+    if (data === null || data === undefined) return '';
 
     try {
       const text = (() => {

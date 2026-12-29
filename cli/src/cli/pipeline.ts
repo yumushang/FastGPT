@@ -46,6 +46,7 @@ export type CliCommandSpec = {
   readonly summary: string;
   readonly risk: CliRiskLevel;
   readonly authModes: readonly CliAuthModeRequirement[];
+  readonly skipAuth?: (options: Readonly<Record<string, unknown>>) => boolean;
   readonly positionalArgs?: readonly CommandPositionalMeta[];
   readonly options: readonly CommandOptionMeta[];
   readonly inputSchema?: z.ZodTypeAny;
@@ -118,21 +119,23 @@ function createBoundHttpClient({
   }
 
   const baseClient = container.createHttpClient({
+    profileName:
+      resolvedAuth.credential.source === 'profile' ? resolvedAuth.profileName : undefined,
     baseUrl: resolvedAuth.baseUrl,
+    profileBaseUrl: resolvedAuth.profile?.baseUrl,
     insecure: global.insecure,
     caCertPath: global.caCert
   });
 
-  const authPayload = {
-    authType: resolvedAuth.credential.authType,
-    secret: resolvedAuth.credential.secret
-  };
+  const authPayload = resolvedAuth.credential;
 
   return {
     baseUrl: baseClient.baseUrl,
     request: (params) => baseClient.request({ auth: authPayload, ...params }),
     requestRaw: (params) => baseClient.requestRaw({ auth: authPayload, ...params }),
     uploadMultipart: (params) => baseClient.uploadMultipart({ auth: authPayload, ...params }),
+    uploadBinary: (params) => baseClient.uploadBinary({ auth: authPayload, ...params }),
+    putPresignedUrl: (params) => baseClient.putPresignedUrl(params),
     streamSse: (params) => baseClient.streamSse({ auth: authPayload, ...params })
   };
 }
@@ -192,7 +195,7 @@ export async function executeCommandWithPipeline({
   };
 
   const resolvedAuth: ResolvedAuthContext | undefined = await (async () => {
-    if (spec.authModes.includes('none')) {
+    if (spec.authModes.includes('none') || spec.skipAuth?.(rawOptions)) {
       return undefined;
     }
     const resolved = await resolveEffectiveAuth({

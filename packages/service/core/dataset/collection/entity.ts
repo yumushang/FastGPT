@@ -1,6 +1,7 @@
-import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
-import { Types } from '../../../common/mongo';
-import { MongoDatasetCollection } from './schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import { UserError } from '@fastgpt/global/common/error/utils';
 
 /**
  * 批量统计指定团队知识库内所有层级的非目录 collection 数量，不按文件权限过滤。
@@ -13,25 +14,52 @@ export const countDatasetCollectionsByDatasetIds = async ({
 }: {
   teamId: string;
   datasetIds: string[];
-}): Promise<Map<string, number>> => {
-  const counts = new Map<string, number>();
-  datasetIds.forEach((id) => counts.set(id, 0));
+}): Promise<Map<string, number>> =>
+  injectRepo(DatasetCollectionRepoToken).countNonFolderByDatasetIds({
+    teamId: String(teamId),
+    datasetIds: datasetIds.map(String)
+  });
 
-  const validIds = datasetIds.filter((id) => Types.ObjectId.isValid(id));
-  if (validIds.length === 0) return counts;
-
-  // Mongo 聚合不会执行 Mongoose 的自动转型，teamId 和 datasetId 必须显式转 ObjectId。
-  const rows = await MongoDatasetCollection.aggregate<{ _id: Types.ObjectId; count: number }>([
-    {
-      $match: {
-        teamId: new Types.ObjectId(teamId),
-        datasetId: { $in: validIds.map((id) => new Types.ObjectId(id)) },
-        type: { $ne: DatasetCollectionTypeEnum.folder }
-      }
-    },
-    { $group: { _id: '$datasetId', count: { $sum: 1 } } }
-  ]);
-
-  rows.forEach((row) => counts.set(String(row._id), row.count));
-  return counts;
+/** 首次直接上传时原子初始化稳定图片目录；重训继承该值，不依赖当前集合 _id 清理旧目录。 */
+export const getOrCreateChunkImagePrefixId = async ({
+  teamId,
+  datasetId,
+  collectionId,
+  tx
+}: {
+  teamId: string;
+  datasetId: string;
+  collectionId: string;
+  tx?: DbSession;
+}) => {
+  const prefixId = await injectRepo(DatasetCollectionRepoToken).ensureChunkImagePrefixId({
+    teamId: String(teamId),
+    datasetId: String(datasetId),
+    collectionId: String(collectionId),
+    tx
+  });
+  if (!prefixId) throw new UserError('Collection no longer exists');
+  return prefixId;
 };
+
+/** 校验指定集合是否持有给定的正文图片目录标识；用于同事务内联图片归属核验。 */
+export const hasCollectionChunkImagePrefix = async ({
+  teamId,
+  datasetId,
+  collectionId,
+  chunkImagePrefixId,
+  tx
+}: {
+  teamId: string;
+  datasetId: string;
+  collectionId: string;
+  chunkImagePrefixId: string;
+  tx?: DbSession;
+}): Promise<boolean> =>
+  injectRepo(DatasetCollectionRepoToken).hasChunkImagePrefixId({
+    teamId: String(teamId),
+    datasetId: String(datasetId),
+    collectionId: String(collectionId),
+    chunkImagePrefixId,
+    tx
+  });

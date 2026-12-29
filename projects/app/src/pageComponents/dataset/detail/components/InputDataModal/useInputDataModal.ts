@@ -11,11 +11,17 @@ import {
 import { defaultCollectionDetail } from '@/web/core/dataset/constants';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import {
+  isMediaCollectionType,
+  parseDatasetDataMediaMeta
+} from '@fastgpt/global/core/dataset/utils';
 import { DatasetDataIndexTypeEnum } from '@fastgpt/global/core/dataset/data/constants';
-import { isDatasetDataSystemIndexType } from '@fastgpt/global/core/dataset/data/utils';
+import { isDatasetDataEditableIndexType } from '@fastgpt/global/core/dataset/data/utils';
 import type {
-  DatasetDataIndexItemType,
-  DatasetDataItemType
+  DatasetCollectionTypeRead,
+  DatasetDataIndexItemReadType,
+  DatasetDataItemType,
+  DatasetDataMediaMetaType
 } from '@fastgpt/global/core/dataset/type';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { useToast } from '@fastgpt/web/hooks/useToast';
@@ -24,10 +30,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useFieldArray, useForm, useWatch } from 'react-hook-form';
 
 export type InputDataType = Pick<DatasetDataItemType, 'indexStatus' | 'indexErrorMsg'> & {
+  title?: string;
   q: string;
   a: string;
+  metadata?: Record<string, any>;
   imagePreivewUrl?: string;
-  indexes: (Omit<DatasetDataIndexItemType, 'dataId'> & {
+  indexes: (Omit<DatasetDataIndexItemReadType, 'dataId'> & {
     // Backend index data id. New client-side rows do not have it until create succeeds.
     dataId?: string;
     // Stable client identity for optimistic rows and rapid edits.
@@ -50,8 +58,8 @@ const clearEditingIndexDelay = 600;
 
 const sortIndexesForDisplay = (indexes: InputDataIndexType[] = []) => {
   const getOrder = (index: InputDataIndexType) => {
-    // Keep editable indexes before the generated system indexes.
-    if (isDatasetDataSystemIndexType(index.type)) return 1;
+    // Keep editable indexes before read-only (system and unknown) indexes.
+    if (!isDatasetDataEditableIndexType(index.type)) return 1;
     return 0;
   };
 
@@ -59,7 +67,7 @@ const sortIndexesForDisplay = (indexes: InputDataIndexType[] = []) => {
 };
 
 const formatIndexesForForm = (
-  indexes: DatasetDataIndexItemType[] = [],
+  indexes: DatasetDataIndexItemReadType[] = [],
   previousIndexes: InputDataIndexType[] = []
 ) => {
   const previousIndexMap = previousIndexes.reduce<Record<string, InputDataIndexType>>(
@@ -85,39 +93,53 @@ const formatIndexesForForm = (
   );
 };
 
-const formatIndexesForRequest = (indexes: InputDataType['indexes'] = []) =>
-  indexes
-    .filter((item) => !isDatasetDataSystemIndexType(item.type) && !!item.text?.trim())
-    .map((item) => ({
-      // Strip UI-only fields before submitting to the import API.
-      type: item.type,
-      text: item.text.trim()
-    }));
+/** 仅提交可编辑的已知人工索引，过滤系统索引与高版本未知只读索引，避免被伪装为 custom 写回。 */
+export const formatIndexesForRequest = (indexes: InputDataType['indexes'] = []) =>
+  indexes.flatMap((item) => {
+    if (!isDatasetDataEditableIndexType(item.type) || !item.text?.trim()) {
+      return [];
+    }
+    return [
+      {
+        // Strip UI-only fields before submitting to the import API.
+        type: item.type,
+        text: item.text.trim()
+      }
+    ];
+  });
 
 const formatDataForForm = (
   data: Partial<
-    Pick<InputDataType, 'q' | 'a' | 'imagePreivewUrl' | 'indexStatus' | 'indexErrorMsg'>
+    Pick<
+      InputDataType,
+      'q' | 'a' | 'imagePreivewUrl' | 'indexStatus' | 'indexErrorMsg' | 'metadata'
+    >
   > & {
-    indexes?: DatasetDataIndexItemType[];
+    indexes?: DatasetDataIndexItemReadType[];
   } = {},
   dataId?: string,
-  previousIndexes?: InputDataIndexType[]
-): InputDataType & { dataId?: string } => ({
-  ...(dataId ? { dataId } : {}),
-  q: data.q || '',
-  a: data.a || '',
-  imagePreivewUrl: data.imagePreivewUrl,
-  // 保存后的详情状态需随回调同步到卡片；显式 undefined 可清除旧错误信息。
-  indexStatus: data.indexStatus,
-  indexErrorMsg: data.indexErrorMsg,
-  indexes: formatIndexesForForm(data.indexes, previousIndexes)
-});
+  previousIndexes?: InputDataIndexType[],
+  mediaMeta?: DatasetDataMediaMetaType
+): InputDataType & { dataId?: string } => {
+  return {
+    ...(dataId ? { dataId } : {}),
+    ...(mediaMeta ? { title: mediaMeta.title ?? '' } : {}),
+    q: data.q || '',
+    a: data.a || '',
+    metadata: data.metadata,
+    imagePreivewUrl: data.imagePreivewUrl,
+    // 保存后的详情状态需随回调同步到卡片；显式 undefined 可清除旧错误信息。
+    indexStatus: data.indexStatus,
+    indexErrorMsg: data.indexErrorMsg,
+    indexes: formatIndexesForForm(data.indexes, previousIndexes)
+  };
+};
 
 const getInitialTab = ({
   collectionType,
   hasAnswer
 }: {
-  collectionType: `${DatasetCollectionTypeEnum}`;
+  collectionType: DatasetCollectionTypeRead;
   hasAnswer?: boolean;
 }) => {
   if (collectionType === DatasetCollectionTypeEnum.images) return TabEnum.image;
@@ -139,7 +161,9 @@ export const useInputDataModal = ({
   const { toast } = useToast();
 
   const [currentTab, setCurrentTab] = useState<TabEnum>();
+  const [mediaMeta, setMediaMeta] = useState<DatasetDataMediaMetaType>();
   const [deletingIndexClientId, setDeletingIndexClientId] = useState<string>();
+  const [savingIndexClientIds, setSavingIndexClientIds] = useState<string[]>([]);
   const [focusIndexClientId, setFocusIndexClientId] = useState<string>();
   const [editingIndexClientId, setEditingIndexClientId] = useState<string>();
 
@@ -191,13 +215,27 @@ export const useInputDataModal = ({
       if (!dataId) return;
 
       const formData = getValues();
+      if (mediaMeta) {
+        const nextTitle = (formData.title ?? '').trim();
+        return {
+          ...formData,
+          metadata: {
+            ...(formData.metadata ?? {}),
+            startSeconds: mediaMeta.startSeconds,
+            endSeconds: mediaMeta.endSeconds,
+            ...(nextTitle ? { title: nextTitle } : {})
+          },
+          indexes,
+          dataId
+        };
+      }
       return {
         ...formData,
         indexes,
         dataId
       };
     },
-    [dataId, getValues]
+    [dataId, getValues, mediaMeta]
   );
 
   const findIndexByClientId = useCallback(
@@ -263,20 +301,25 @@ export const useInputDataModal = ({
   }, []);
 
   const refreshDataForm = useCallback(
-    async (targetDataId: string) => {
+    async (targetDataId: string, isMedia?: boolean) => {
       const currentIndexes = getValues().indexes || [];
       const latestData = await getDatasetDataItemById(targetDataId);
+      const nextMediaMeta = isMedia ? parseDatasetDataMediaMeta(latestData.metadata) : undefined;
+      if (isMedia) {
+        setMediaMeta(nextMediaMeta);
+      }
       const refreshedData = formatDataForForm(
         latestData,
         targetDataId,
-        currentIndexes
+        currentIndexes,
+        nextMediaMeta
       ) as InputDataType & {
         dataId: string;
       };
 
       resetSavedIndexes(refreshedData.indexes);
       reset(refreshedData);
-      return refreshedData;
+      return { formData: refreshedData, latestData };
     },
     [getValues, reset, resetSavedIndexes]
   );
@@ -293,17 +336,21 @@ export const useInputDataModal = ({
       deletingIntentClientIdsRef.current.clear();
       queuedSaveIndexClientIdsRef.current.clear();
       setDeletingIndexClientId(undefined);
+      setSavingIndexClientIds([]);
       setFocusIndexClientId(undefined);
       setEditingIndexClientId(undefined);
 
       const initialData = dataItem || defaultValue;
+      const isMedia = isMediaCollectionType(collection.type);
+      const parsedMediaMeta = isMedia ? parseDatasetDataMediaMeta(dataItem?.metadata) : undefined;
+      setMediaMeta(parsedMediaMeta);
       setCurrentTab(
         getInitialTab({
           collectionType: collection.type,
-          hasAnswer: !!initialData?.a
+          hasAnswer: !isMedia && !!initialData?.a
         })
       );
-      const formData = formatDataForForm(initialData);
+      const formData = formatDataForForm(initialData, undefined, undefined, parsedMediaMeta);
       resetSavedIndexes(formData.indexes);
       reset(formData);
 
@@ -373,20 +420,27 @@ export const useInputDataModal = ({
     async (e: InputDataType) => {
       if (!dataId) return Promise.reject(t('common:error.unKnow'));
 
+      const isMedia = isMediaCollectionType(collection.type) && Boolean(mediaMeta);
+      const nextTitle = isMedia ? (e.title ?? '').trim() : undefined;
+
       const updateResult = await putDatasetDataById({
         dataId,
         q: e.q,
-        a: currentTab === TabEnum.qa ? e.a : ''
+        a: currentTab === TabEnum.qa ? e.a : '',
+        ...(isMedia ? { title: nextTitle } : {})
       });
-      const refreshedData = await refreshDataForm(dataId);
+      const { formData: refreshedData, latestData } = await refreshDataForm(dataId, isMedia);
       return {
         ...refreshedData,
-        q: updateResult.q ?? refreshedData.q,
-        a: updateResult.a ?? refreshedData.a
+        q: updateResult.q ?? latestData.q ?? refreshedData.q,
+        a: updateResult.a ?? latestData.a ?? refreshedData.a,
+        ...(updateResult.metadata || latestData.metadata
+          ? { metadata: updateResult.metadata ?? latestData.metadata }
+          : {})
       };
     },
     {
-      refreshDeps: [currentTab, refreshDataForm],
+      refreshDeps: [collection.type, currentTab, mediaMeta, refreshDataForm],
       successToast: t('common:dataset.data.Update Success Tip'),
       onSuccess(data) {
         onSuccess(data);
@@ -407,11 +461,13 @@ export const useInputDataModal = ({
 
       const targetIndex = getValues().indexes[currentIndex];
       const text = targetIndex?.text?.trim() || '';
-      const type = targetIndex?.type || DatasetDataIndexTypeEnum.custom;
+      const rawType = targetIndex?.type;
 
-      if (isDatasetDataSystemIndexType(type)) {
+      // 系统索引与高版本未知索引保持只读，禁止提交为 custom 覆盖原值。
+      if (!isDatasetDataEditableIndexType(rawType)) {
         return;
       }
+      const type = rawType;
 
       if (!text) {
         if (!targetIndex?.dataId) {
@@ -433,6 +489,7 @@ export const useInputDataModal = ({
       if (blockMissingIndexModel()) return;
 
       pendingIndexClientIdsRef.current.add(clientId);
+      setSavingIndexClientIds((prev) => (prev.includes(clientId) ? prev : [...prev, clientId]));
       let shouldSaveLatest = false;
       let saveError: unknown;
       try {
@@ -499,6 +556,7 @@ export const useInputDataModal = ({
         saveError = error;
       } finally {
         pendingIndexClientIdsRef.current.delete(clientId);
+        setSavingIndexClientIds((prev) => prev.filter((id) => id !== clientId));
       }
 
       if (deletingIntentClientIdsRef.current.has(clientId)) {
@@ -554,7 +612,12 @@ export const useInputDataModal = ({
       }
 
       const targetIndex = getValues().indexes[currentIndex];
-      const indexDataId = targetIndex?.dataId;
+      if (!targetIndex || !isDatasetDataEditableIndexType(targetIndex.type)) {
+        deletingIntentClientIdsRef.current.delete(clientId);
+        setEditingIndexClientId((state) => (state === clientId ? undefined : state));
+        return;
+      }
+      const indexDataId = targetIndex.dataId;
       if (!indexDataId) {
         // Draft rows are not persisted, so deleting them is only a field-array operation.
         removeIndexes(currentIndex);
@@ -612,18 +675,23 @@ export const useInputDataModal = ({
     if (blockMissingIndexModel()) return;
     return dataId ? onUpdateData(data) : sureImportData(data);
   });
-  const showTabs = currentTab === TabEnum.chunk || currentTab === TabEnum.qa;
+  const showTabs =
+    !isMediaCollectionType(collection.type) &&
+    (currentTab === TabEnum.chunk || currentTab === TabEnum.qa);
 
   return {
     collection,
     currentTab,
+    mediaMeta,
     deletingIndexClientId,
+    savingIndexClientIds,
     editingIndexClientId,
     focusIndexClientId,
     imagePreivewUrl,
     indexes,
     initLoading,
     isDeletingIndex,
+    isSavingIndex: savingIndexClientIds.length > 0,
     isImporting,
     isUpdating,
     maxToken,

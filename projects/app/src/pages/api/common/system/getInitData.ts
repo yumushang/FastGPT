@@ -17,6 +17,7 @@ import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 import { getSsoConfigured } from '@fastgpt/service/common/system/sso';
 import { resolveEffectiveTeamMode } from '@fastgpt/global/common/system/config/teamMode';
 import { applyEnvAuthoritativeFeConfigs } from '@/service/common/system/envAuthoritativeFeConfigs';
+import { isDatasetMediaParseInlineMode } from '@fastgpt/service/core/dataset/mediaParse';
 
 const logger = getLogger(LogCategories.SYSTEM);
 
@@ -79,19 +80,20 @@ async function handler(
       // 探测结果未知时不擅自降级；Pro 不可用时业务请求本身会失败。
       externalUserSystemConfigured: ssoConfigured !== false
     });
-    const shouldDowngradeSyncTeamMode = effectiveTeamMode !== configuredTeamMode;
-    const effectiveRegisterMethod = shouldDowngradeSyncTeamMode
-      ? runtimeSnapshot.feConfigs?.register_method?.filter((method) => method !== 'sync')
-      : runtimeSnapshot.feConfigs?.register_method;
 
+    const {
+      register_method: _deprecatedRegisterMethod,
+      datasetMediaInlineBase64: _ignoredDatasetMediaInlineBase64,
+      ...feConfigsSnapshot
+    } = runtimeSnapshot.feConfigs ?? {};
     const config = {
-      ...runtimeSnapshot.feConfigs,
+      ...feConfigsSnapshot,
       ...(effectiveTeamMode !== undefined ? { teamMode: effectiveTeamMode } : {}),
-      ...(effectiveRegisterMethod !== undefined
-        ? { register_method: effectiveRegisterMethod }
-        : {}),
       // 每次响应直接读取环境变量，忽略文件、数据库和热更新配置中的同名字段。
       showAuxiliaryGenerationRunDetail: serviceEnv.AUXILIARY_GENERATION_SHOW_RUN_DETAIL,
+      ...(feConfigsSnapshot.isPlus
+        ? { datasetMediaInlineBase64: isDatasetMediaParseInlineMode() }
+        : {}),
       sso: (() => {
         if (!runtimeSnapshot.feConfigs?.sso && ssoConfigured !== true) return undefined;
         // 只信任 Pro 的部署能力，旧库地址和存储的前端能力标志都不是权威来源。
@@ -111,7 +113,6 @@ async function handler(
     };
     const loginConfig = {
       login_method: config.login_method,
-      register_method: config.register_method,
       find_password_method: config.find_password_method,
       loginGuideDocUrl: config.loginGuideDocUrl,
       chineseRedirectUrl: config.chineseRedirectUrl,
@@ -139,7 +140,7 @@ async function handler(
     ? applyEnvAuthoritativeFeConfigs(projectedFeConfigs)
     : projectedFeConfigs;
 
-  const response = (() => {
+  const response: GetSystemInitDataResponse = (() => {
     if (isAuthenticated) {
       if (
         bufferId &&
@@ -165,7 +166,7 @@ async function handler(
     // Pro 环境变化不改变 Mongo revision，必须把能力及不可用状态加入匿名缓存标识。
     const ssoVersion = ssoConfigured === undefined ? 'unavailable' : ssoConfigured ? '1' : '0';
     const unAuthBufferId = runtimeSnapshot.systemInitBufferId
-      ? `unAuth_v11_sso_${ssoVersion}_${runtimeSnapshot.systemInitBufferId}`
+      ? `unAuth_v13_sso_${ssoVersion}_${runtimeSnapshot.systemInitBufferId}`
       : '';
     if (bufferId && unAuthBufferId === bufferId) {
       return {
@@ -181,7 +182,27 @@ async function handler(
     };
   })();
 
-  return GetSystemInitDataResponseSchema.parse(response);
+  const parsed = GetSystemInitDataResponseSchema.safeParse(response);
+  if (parsed.success) return parsed.data;
+
+  // 旧配置不能阻断前台和管理员修复入口。仅省略非法公开展示字段，
+  // 管理配置读取仍保留原值；最后继续按白名单解析，避免异常分支泄漏扩展字段。
+  const projected = { ...response, feConfigs: response.feConfigs && { ...response.feConfigs } };
+  for (const issue of parsed.error.issues) {
+    const [scope, field] = issue.path;
+    if (scope === 'feConfigs' && typeof field === 'string' && projected.feConfigs) {
+      delete projected.feConfigs[field as keyof typeof projected.feConfigs];
+    } else if (scope === 'subPlans') {
+      delete projected.subPlans;
+    } else {
+      // 非配置数据的接口不变量仍按内部错误报告。
+      throw parsed.error;
+    }
+  }
+  logger.warn('Invalid public configuration omitted from frontend projection', {
+    issues: parsed.error.issues.map(({ path, code }) => ({ path: path.join('.'), code }))
+  });
+  return GetSystemInitDataResponseSchema.parse(projected);
 }
 
 export default NextAPI(handler);

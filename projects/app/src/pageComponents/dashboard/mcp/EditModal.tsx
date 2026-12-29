@@ -1,3 +1,4 @@
+import ScrollList from '@fastgpt/web/components/common/ScrollList';
 import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
 import React, { useState } from 'react';
 import {
@@ -33,13 +34,14 @@ import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { getAppBasicInfoByIds, getMyAppsV2 } from '@/web/core/app/api';
 import { type ParentIdType } from '@fastgpt/global/common/parentFolder/type';
 import { getAppFolderPath } from '@/web/core/app/api/app';
-import { AppFolderTypeList } from '@fastgpt/global/core/app/constants';
+import { isAppFolderType, isKnownAppType } from '@fastgpt/global/core/app/type';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { postCreateMcpServer, putUpdateMcpServer } from '../../../web/support/mcp/api';
 import QuestionTip from '@fastgpt/web/components/common/MyTooltip/QuestionTip';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import { useUserStore } from '@/web/support/user/useUserStore';
-import { useVirtualList } from '@fastgpt/web/hooks/useVirtualList';
+import { useScrollPagination } from '@fastgpt/web/hooks/useScrollPagination';
+import VirtualList from '@fastgpt/web/components/common/VirtualList';
 
 export type EditMcForm = {
   id?: string;
@@ -70,7 +72,7 @@ const SelectAppModal = ({
       appId: string;
       toolName: string;
       appName: string;
-      avatar: string;
+      avatar?: string;
       description: string;
     }[]
   >([]);
@@ -96,16 +98,12 @@ const SelectAppModal = ({
   const [parentId, setParentId] = useState<ParentIdType>('');
 
   const {
-    scrollDataList,
-    totalData,
-    ScrollList,
+    data: totalData,
+    scrollProps,
     isLoading: loadingApps
-  } = useVirtualList(getMyAppsV2, {
+  } = useScrollPagination(getMyAppsV2, {
     params: { searchKey, parentId },
-    pageSize: 20,
-    itemHeight: 40,
-    EmptyTip: <EmptyTip text={t('common:folder.empty')} />,
-    refreshDeps: [searchKey, parentId]
+    EmptyTip: <EmptyTip text={t('common:folder.empty')} />
   });
   const { data: paths = [] } = useRequest(
     () => getAppFolderPath({ sourceId: parentId, type: 'current' }),
@@ -164,61 +162,76 @@ const SelectAppModal = ({
               </Box>
             )}
 
-            <ScrollList mt="3" flex={'1 0 0'} minH={0} minW={0} w={'100%'}>
-              {scrollDataList.map(({ data: item }) => {
-                const selected = selectedList.some((app) => app.appId === item._id);
-                const isFolder = AppFolderTypeList.includes(item.type);
+            <ScrollList {...scrollProps} mt="3" flex={'1 0 0'} minH={0} minW={0} w={'100%'}>
+              <VirtualList data={totalData} itemHeight={40}>
+                {(item) => {
+                  const selected = selectedList.some((app) => app.appId === item._id);
+                  const isKnownType = isKnownAppType(item.type);
+                  const isFolder = isAppFolderType(item.type);
 
-                const handleItemClick = () => {
-                  if (isFolder) {
-                    setParentId(item._id);
-                  } else if (selected) {
-                    setSelectedList((state) => state.filter((app) => app.appId !== item._id));
-                  } else {
-                    setSelectedList((state) => [
-                      ...state,
-                      {
-                        appId: item._id,
-                        toolName: item.name,
-                        appName: item.name,
-                        avatar: item.avatar,
-                        description: item.intro
+                  const handleItemClick = () => {
+                    if (!isKnownType) return;
+                    if (isFolder) {
+                      setParentId(item._id);
+                    } else if (selected) {
+                      setSelectedList((state) => state.filter((app) => app.appId !== item._id));
+                    } else {
+                      setSelectedList((state) => [
+                        ...state,
+                        {
+                          appId: item._id,
+                          toolName: item.name,
+                          appName: item.name,
+                          avatar: item.avatar,
+                          description: item.intro
+                        }
+                      ]);
+                    }
+                  };
+
+                  return (
+                    <HStack
+                      key={item._id}
+                      py={2}
+                      px={3}
+                      borderRadius={'md'}
+                      cursor={isKnownType ? 'pointer' : 'not-allowed'}
+                      opacity={isKnownType ? 1 : 0.5}
+                      minW={0}
+                      overflow={'hidden'}
+                      _hover={
+                        isKnownType
+                          ? {
+                              bg: 'myGray.100'
+                            }
+                          : undefined
                       }
-                    ]);
-                  }
-                };
-
-                return (
-                  <HStack
-                    key={item._id}
-                    py={2}
-                    px={3}
-                    borderRadius={'md'}
-                    cursor={'pointer'}
-                    minW={0}
-                    overflow={'hidden'}
-                    _hover={{
-                      bg: 'myGray.100'
-                    }}
-                    onClick={handleItemClick}
-                  >
-                    <Flex
-                      alignItems={'center'}
-                      flexShrink={0}
-                      w={'1.25rem'}
-                      onClick={(e) => e.stopPropagation()}
+                      onClick={handleItemClick}
                     >
-                      {!isFolder && <Checkbox isChecked={selected} onChange={handleItemClick} />}
-                    </Flex>
-                    <Avatar src={item.avatar} w="1.5rem" borderRadius={'sm'} flexShrink={0} />
-                    <Box flex={'1 1 0'} minW={0}>
-                      <MyTooltip label={item.name} showOnlyWhenOverflow shouldWrapChildren={false}>
-                        <Box className="textEllipsis">{item.name}</Box>
-                      </MyTooltip>
-                    </Box>
-                  </HStack>
-                );
-              })}
+                      <Flex
+                        alignItems={'center'}
+                        flexShrink={0}
+                        w={'1.25rem'}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {isKnownType && !isFolder && (
+                          <Checkbox isChecked={selected} onChange={handleItemClick} />
+                        )}
+                      </Flex>
+                      <Avatar src={item.avatar} w="1.5rem" borderRadius={'sm'} flexShrink={0} />
+                      <Box flex={'1 1 0'} minW={0}>
+                        <MyTooltip
+                          label={item.name}
+                          showOnlyWhenOverflow
+                          shouldWrapChildren={false}
+                        >
+                          <Box className="textEllipsis">{item.name}</Box>
+                        </MyTooltip>
+                      </Box>
+                    </HStack>
+                  );
+                }}
+              </VirtualList>
             </ScrollList>
           </Flex>
 

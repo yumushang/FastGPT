@@ -1,7 +1,23 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { Types } from '@fastgpt/service/common/mongo';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import type { DatasetRepository } from '@fastgpt/dal/db/repos/dataset/repo.type';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { resetDalRepoOverrides } from '@fastgpt/service/test/utils/dalRepoMock';
+
+const datasetRepoOverrides = vi.hoisted<Partial<DatasetRepository>>(() => ({}));
+vi.mock('@fastgpt/dal/db/container', async () => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    vi.importActual<typeof import('@fastgpt/dal/db/container')>('@fastgpt/dal/db/container')
+  ]);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'DatasetRepository',
+    overrides: datasetRepoOverrides
+  });
+});
 
 const mocks = vi.hoisted(() => ({
   add: vi.fn(),
@@ -12,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   getWorker: vi.fn(),
   getQueue: vi.fn(),
   ensureIndex: vi.fn(),
+  ensureOpenGaussIndex: vi.fn(),
   cancelBuild: vi.fn(),
   provider: 'pg',
   info: vi.fn(),
@@ -23,6 +40,9 @@ vi.mock('@fastgpt/dal/redis/bullmq/binding', () => ({
 vi.mock('@fastgpt/service/common/vectorDB/pg/datasetIndex', () => ({
   ensurePgDatasetIndex: mocks.ensureIndex,
   cancelPgDatasetIndexBuild: mocks.cancelBuild
+}));
+vi.mock('@fastgpt/service/common/vectorDB/opengauss/datasetIndex', () => ({
+  ensureOpenGaussDatasetIndex: mocks.ensureOpenGaussIndex
 }));
 vi.mock('@fastgpt/service/common/vectorDB/constants', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -43,15 +63,42 @@ const scope = {
   teamId: '507f1f77bcf86cd799439011',
   datasetId: '507f1f77bcf86cd799439012'
 };
-const createDataset = (extra: Record<string, unknown> = {}) =>
-  MongoDataset.create({
-    _id: scope.datasetId,
-    teamId: scope.teamId,
-    tmbId: new Types.ObjectId(),
-    name: 'vectors',
-    type: DatasetTypeEnum.dataset,
-    ...extra
+const rawDatasets = () => connectionMongo.connection.collection('datasets');
+const datasetObjId = () => new Types.ObjectId(scope.datasetId);
+const findDataset = () => injectRepo(DatasetRepoToken).findById({ id: scope.datasetId });
+const createDataset = async (
+  extra: {
+    vectorData?: {
+      pgIndex?: string;
+      pgIndexCheckedAt?: Date;
+      openGaussIndex?: string;
+      openGaussIndexCheckedAt?: Date;
+    };
+    deleteTime?: Date | null;
+  } = {}
+) => {
+  const dataset = await injectRepo(DatasetRepoToken).create({
+    data: {
+      _id: scope.datasetId,
+      teamId: scope.teamId,
+      tmbId: String(new Types.ObjectId()),
+      name: 'vectors',
+      type: DatasetTypeEnum.dataset,
+      ...(extra.deleteTime !== undefined ? { deleteTime: extra.deleteTime } : {})
+    }
   });
+  if (extra.vectorData !== undefined) {
+    await rawDatasets().updateOne(
+      { _id: datasetObjId() },
+      { $set: { vectorData: extra.vectorData } }
+    );
+  }
+  return dataset;
+};
+
+afterEach(() => {
+  resetDalRepoOverrides(datasetRepoOverrides);
+});
 
 beforeEach(() => {
   mocks.provider = 'pg';
@@ -72,6 +119,7 @@ beforeEach(() => {
     setGlobalConcurrency: mocks.setGlobalConcurrency
   });
   mocks.ensureIndex.mockReset().mockResolvedValue({ pgIndex: 'ready', created: true });
+  mocks.ensureOpenGaussIndex.mockReset().mockResolvedValue({ indexState: 'ready', created: true });
   mocks.info.mockClear();
   mocks.error.mockClear();
 });
@@ -81,9 +129,9 @@ describe('onDatasetVectorCounted', () => {
     await createDataset();
     await onDatasetVectorCounted({ ...scope, rows: 4999 });
     expect(mocks.add).not.toHaveBeenCalled();
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData).toBeUndefined();
-    await MongoDataset.updateOne(
-      { _id: scope.datasetId },
+    expect((await findDataset())?.vectorData).toBeUndefined();
+    await rawDatasets().updateOne(
+      { _id: datasetObjId() },
       { $set: { vectorData: { pgIndex: 'none', pgIndexCheckedAt: new Date() } } }
     );
     await onDatasetVectorCounted({ ...scope, rows: 0 });
@@ -109,7 +157,7 @@ describe('onDatasetVectorCounted', () => {
     expect(mocks.cancelBuild.mock.invocationCallOrder[0]).toBeGreaterThan(
       mocks.add.mock.invocationCallOrder[0]
     );
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData).toEqual({
+    expect((await findDataset())?.vectorData).toEqual({
       pgIndex: 'ready',
       pgIndexCheckedAt: checked
     });
@@ -131,7 +179,7 @@ describe('onDatasetVectorCounted', () => {
     });
     expect(mocks.getQueue.mock.calls[0][1].defaultJobOptions).not.toHaveProperty('delay');
     expect(mocks.getQueue.mock.calls[0][1].defaultJobOptions).not.toHaveProperty('backoff');
-    const dataset = await MongoDataset.findById(scope.datasetId).lean();
+    const dataset = await rawDatasets().findOne({ _id: datasetObjId() });
     expect(dataset?.vectorData).toEqual({ pgIndex: 'pending', pgIndexCheckedAt: expect.any(Date) });
     expect(dataset?.vectorData).not.toHaveProperty('rows');
     expect(mocks.cancelBuild).not.toHaveBeenCalled();
@@ -148,7 +196,7 @@ describe('onDatasetVectorCounted', () => {
         { jobId: `${scope.datasetId}-build` },
         { jobId: `${scope.datasetId}-build` }
       ]);
-      expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData).toEqual({
+      expect((await findDataset())?.vectorData).toEqual({
         pgIndex,
         pgIndexCheckedAt: checked
       });
@@ -191,7 +239,7 @@ describe('onDatasetVectorCounted', () => {
 
     await expect(onDatasetVectorCounted({ ...scope, rows: 10001 })).rejects.toThrow('redis down');
     expect(mocks.add).not.toHaveBeenCalled();
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData).toBeUndefined();
+    expect((await findDataset())?.vectorData).toBeUndefined();
 
     await onDatasetVectorCounted({ ...scope, rows: 10001 });
     expect(mocks.add).toHaveBeenCalledExactlyOnceWith('build', scope, {
@@ -211,9 +259,7 @@ describe('onDatasetVectorCounted', () => {
         ['cleanup', scope, { jobId: `${scope.datasetId}-cleanup` }],
         ['cleanup', scope, { jobId: `${scope.datasetId}-cleanup` }]
       ]);
-      expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-        pgIndex
-      );
+      expect((await findDataset())?.vectorData?.pgIndex).toBe(pgIndex);
     }
   );
 
@@ -221,11 +267,9 @@ describe('onDatasetVectorCounted', () => {
     await createDataset();
     mocks.add.mockRejectedValueOnce(new Error('redis down'));
     await expect(onDatasetVectorCounted({ ...scope, rows: 40000 })).rejects.toThrow('redis down');
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData).toBeUndefined();
+    expect((await findDataset())?.vectorData).toBeUndefined();
     await onDatasetVectorCounted({ ...scope, rows: 40000 });
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-      'pending'
-    );
+    expect((await findDataset())?.vectorData?.pgIndex).toBe('pending');
   });
 
   it('keeps cleanup queued when cancellation fails, and never cancels before reliable delivery', async () => {
@@ -254,8 +298,8 @@ describe('onDatasetVectorCounted', () => {
           : {}
       );
       mocks.add.mockImplementationOnce(async () => {
-        await MongoDataset.updateOne(
-          { _id: scope.datasetId },
+        await rawDatasets().updateOne(
+          { _id: datasetObjId() },
           {
             $set: {
               vectorData: { pgIndex, pgIndexCheckedAt: new Date(2000) }
@@ -265,9 +309,7 @@ describe('onDatasetVectorCounted', () => {
         return { id: `${scope.datasetId}-build` };
       });
       await onDatasetVectorCounted({ ...scope, rows: 40000 });
-      expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-        pgIndex
-      );
+      expect((await findDataset())?.vectorData?.pgIndex).toBe(pgIndex);
     }
   );
 
@@ -275,7 +317,7 @@ describe('onDatasetVectorCounted', () => {
     await onDatasetVectorCounted({ ...scope, rows: 40000 });
     await createDataset({ deleteTime: new Date() });
     await onDatasetVectorCounted({ ...scope, rows: 40000 });
-    await MongoDataset.updateOne({ _id: scope.datasetId }, { $set: { deleteTime: null } });
+    await rawDatasets().updateOne({ _id: datasetObjId() }, { $set: { deleteTime: null } });
     await onDatasetVectorCounted({ ...scope, teamId: '507f1f77bcf86cd799439099', rows: 40000 });
     mocks.provider = 'milvus';
     await onDatasetVectorCounted({ ...scope, rows: 40000 });
@@ -288,9 +330,7 @@ describe('processDatasetVectorIndex', () => {
     await createDataset();
     await processDatasetVectorIndex(scope, { operation: 'build' });
     expect(mocks.add).not.toHaveBeenCalled();
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-      'ready'
-    );
+    expect((await findDataset())?.vectorData?.pgIndex).toBe('ready');
   });
 
   it('skips building when cleanup was queued before its PG connection existed', async () => {
@@ -302,7 +342,7 @@ describe('processDatasetVectorIndex', () => {
     });
     await processDatasetVectorIndex(scope, { operation: 'build' });
     expect(mocks.getJob).toHaveBeenCalledExactlyOnceWith(`${scope.datasetId}-cleanup`);
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe('none');
+    expect((await findDataset())?.vectorData?.pgIndex).toBe('none');
   });
 
   it.each(['soft-deleted', 'removed'])(
@@ -311,19 +351,22 @@ describe('processDatasetVectorIndex', () => {
       await createDataset();
       mocks.ensureIndex.mockImplementation(async ({ onBuilding }) => {
         if (state === 'soft-deleted') {
-          await MongoDataset.updateOne(
-            { _id: scope.datasetId },
-            { $set: { deleteTime: new Date() } }
-          );
+          await injectRepo(DatasetRepoToken).markDeleted({
+            teamId: scope.teamId,
+            datasetIds: [scope.datasetId]
+          });
         } else {
-          await MongoDataset.deleteOne({ _id: scope.datasetId });
+          await injectRepo(DatasetRepoToken).deleteByIds({
+            teamId: scope.teamId,
+            datasetIds: [scope.datasetId]
+          });
         }
         expect(await onBuilding()).toBe(false);
         return { pgIndex: 'none', created: false };
       });
       await processDatasetVectorIndex(scope, { operation: 'build' });
       expect(mocks.ensureIndex).toHaveBeenCalledOnce();
-      expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData).toBeUndefined();
+      expect((await findDataset())?.vectorData).toBeUndefined();
     }
   );
 
@@ -331,13 +374,11 @@ describe('processDatasetVectorIndex', () => {
     await createDataset({ vectorData: { pgIndex: 'ready', pgIndexCheckedAt: new Date() } });
     mocks.ensureIndex.mockImplementation(async ({ onRemoving }) => {
       await onRemoving();
-      expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-        'removing'
-      );
+      expect((await findDataset())?.vectorData?.pgIndex).toBe('removing');
       return { pgIndex: 'none', created: false };
     });
     await processDatasetVectorIndex(scope, { operation: 'cleanup' });
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData).toEqual({
+    expect((await findDataset())?.vectorData).toEqual({
       pgIndex: 'none',
       pgIndexCheckedAt: expect.any(Date)
     });
@@ -352,25 +393,21 @@ describe('processDatasetVectorIndex', () => {
     await expect(processDatasetVectorIndex(scope, { operation: 'cleanup' })).rejects.toThrow(
       'DROP connection lost'
     );
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-      'failed'
-    );
+    expect((await findDataset())?.vectorData?.pgIndex).toBe('failed');
     await onDatasetVectorCounted({ ...scope, rows: 0 });
     expect(mocks.add).toHaveBeenCalledExactlyOnceWith('cleanup', scope, {
       jobId: `${scope.datasetId}-cleanup`
     });
     mocks.ensureIndex.mockResolvedValueOnce({ pgIndex: 'none', created: false });
     await processDatasetVectorIndex(scope, { operation: 'cleanup' });
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe('none');
+    expect((await findDataset())?.vectorData?.pgIndex).toBe('none');
   });
 
   it('publishes building and real phase progress, then ready only after catalog verification', async () => {
     await createDataset();
     mocks.ensureIndex.mockImplementation(async ({ onBuilding, onProgress }) => {
       expect(await onBuilding()).toBe(true);
-      expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-        'building'
-      );
+      expect((await findDataset())?.vectorData?.pgIndex).toBe('building');
       onProgress({
         phase: 'building index: loading tuples',
         blocksDone: 1,
@@ -388,9 +425,7 @@ describe('processDatasetVectorIndex', () => {
       return { pgIndex: 'ready', created: true };
     });
     await processDatasetVectorIndex(scope, { operation: 'build' });
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-      'ready'
-    );
+    expect((await findDataset())?.vectorData?.pgIndex).toBe('ready');
     expect(mocks.info).toHaveBeenCalledWith(
       'PG dataset FP16 index build progress',
       expect.objectContaining({ phasePercent: 50 })
@@ -405,9 +440,7 @@ describe('processDatasetVectorIndex', () => {
     await createDataset();
     mocks.ensureIndex.mockResolvedValue({ pgIndex, created: false });
     await processDatasetVectorIndex(scope, { operation: 'build' });
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-      pgIndex
-    );
+    expect((await findDataset())?.vectorData?.pgIndex).toBe(pgIndex);
   });
 
   it('keeps failed after a build error until a new count schedules another attempt', async () => {
@@ -422,40 +455,30 @@ describe('processDatasetVectorIndex', () => {
       'shared memory'
     );
     expect(mocks.error).toHaveBeenCalledWith(
-      'PG dataset FP16 index task failed',
+      'Dataset HNSW index task failed',
       expect.objectContaining({ ...scope, error })
     );
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-      'failed'
-    );
+    expect((await findDataset())?.vectorData?.pgIndex).toBe('failed');
     expect(mocks.add).toHaveBeenCalledOnce();
     await onDatasetVectorCounted({ ...scope, rows: 40000 });
     expect(mocks.add).toHaveBeenCalledTimes(2);
     expect(mocks.add).toHaveBeenLastCalledWith('build', scope, {
       jobId: `${scope.datasetId}-build`
     });
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-      'pending'
-    );
+    expect((await findDataset())?.vectorData?.pgIndex).toBe('pending');
     await processDatasetVectorIndex(scope, { operation: 'build' });
-    expect((await MongoDataset.findById(scope.datasetId).lean())?.vectorData?.pgIndex).toBe(
-      'ready'
-    );
+    expect((await findDataset())?.vectorData?.pgIndex).toBe('ready');
   });
 
   it('preserves the build error when recording failed status is also unavailable', async () => {
     await createDataset();
     mocks.ensureIndex.mockRejectedValueOnce(new Error('PG offline'));
-    const update = vi
-      .spyOn(MongoDataset, 'updateOne')
+    datasetRepoOverrides.updateVectorIndexState = vi
+      .fn()
       .mockRejectedValueOnce(new Error('Mongo offline'));
-    try {
-      await expect(processDatasetVectorIndex(scope, { operation: 'build' })).rejects.toThrow(
-        'PG offline'
-      );
-    } finally {
-      update.mockRestore();
-    }
+    await expect(processDatasetVectorIndex(scope, { operation: 'build' })).rejects.toThrow(
+      'PG offline'
+    );
   });
 
   it('skips jobs for already deleted datasets', async () => {
@@ -478,7 +501,7 @@ describe('initDatasetVectorIndexWorker', () => {
     }
     expect(mocks.ensureIndex.mock.calls.map(([props]) => props.allowCreate)).toEqual([true, false]);
     expect(() => mocks.getWorker.mock.calls[0][1]({ data: scope, name: 'unknown' })).toThrow(
-      'Unknown PG dataset index task'
+      'Unknown dataset index task'
     );
   });
 
@@ -489,5 +512,22 @@ describe('initDatasetVectorIndexWorker', () => {
     mocks.provider = 'milvus';
     await initDatasetVectorIndexWorker();
     expect(mocks.getWorker).not.toHaveBeenCalled();
+  });
+});
+
+it('tracks openGauss index state independently of PostgreSQL', async () => {
+  mocks.provider = 'opengauss';
+  await createDataset({ vectorData: { pgIndex: 'ready', pgIndexCheckedAt: new Date() } });
+  await onDatasetVectorCounted({ ...scope, rows: 10001 });
+  expect((await findDataset())?.vectorData).toMatchObject({
+    pgIndex: 'ready',
+    openGaussIndex: 'pending'
+  });
+  await processDatasetVectorIndex(scope, { operation: 'build' });
+  expect(mocks.ensureOpenGaussIndex).toHaveBeenCalledOnce();
+  expect(mocks.ensureIndex).not.toHaveBeenCalled();
+  expect((await findDataset())?.vectorData).toMatchObject({
+    pgIndex: 'ready',
+    openGaussIndex: 'ready'
   });
 });

@@ -1,6 +1,7 @@
 import { SubPlanSchema } from '../../../support/wallet/sub/type';
 import { z } from 'zod';
 import { BoolSchema, IntSchema, NumSchema, optionalNullToUndefined } from '../../zod';
+import { strictEnum } from '../../zod/enum';
 import type {
   LicensePayload,
   LicenseSchemaVersionType,
@@ -47,13 +48,19 @@ export const ExternalProviderWorkflowVarSchema = z.object({
 });
 export type ExternalProviderWorkflowVarType = z.infer<typeof ExternalProviderWorkflowVarSchema>;
 
-export const FastGPTRegisterMethodSchema = z.enum(['email', 'phone']);
+export const FastGPTRegisterMethodSchema = strictEnum(['email', 'phone'], {
+  reason: '认证渠道白名单基础枚举，供登录/找回密码/通知绑定投影与响应边界强校验'
+});
 export type FastGPTRegisterMethodType = z.infer<typeof FastGPTRegisterMethodSchema>;
 
-export const FastGPTRegisterMethodCompatSchema = z.enum(['email', 'phone', 'sync']);
+export const FastGPTRegisterMethodCompatSchema = strictEnum(['email', 'phone', 'sync'], {
+  reason: '已弃用注册渠道兼容枚举，供前端初始化响应白名单契约强校验'
+});
 export type FastGPTRegisterMethodCompatType = z.infer<typeof FastGPTRegisterMethodCompatSchema>;
 
-export const FastGPTTeamModeSchema = z.enum(['multi', 'single', 'sync']);
+export const FastGPTTeamModeSchema = strictEnum(['multi', 'single', 'sync'], {
+  reason: '团队模式基础枚举，供 Pro 启动 ENV 与管理员配置写契约强校验'
+});
 export type FastGPTTeamModeType = z.infer<typeof FastGPTTeamModeSchema>;
 
 export const FastGPTFeConfigsSchema = z.looseObject({
@@ -82,19 +89,24 @@ export const FastGPTFeConfigsSchema = z.looseObject({
     .boolean()
     .optional()
     .meta({ description: '是否隐藏对话版权自定义设置' }),
-  register_method: z.array(FastGPTRegisterMethodCompatSchema).optional().meta({
-    description: '用户自助注册方式列表（支持邮箱、手机号，兼容历史 sync 配置）'
-  }),
   enableSaasAdminConfig: z.boolean().optional().meta({
     description: '是否在管理端展示 SaaS 专用配置项，默认为 false（私有化部署隐藏）'
+  }),
+  enableSangforAdminConfig: z.boolean().optional().meta({
+    description: '是否在管理端展示深信服专用配置项，默认为 false（默认隐藏）'
   }),
   teamMode: FastGPTTeamModeSchema.optional().meta({
     description: '团队模式（单团队/多团队/账号同步）'
   }),
-  login_method: z
-    .array(FastGPTRegisterMethodSchema)
-    .optional()
-    .meta({ description: '支持的账号登录方式列表（邮箱、手机号）' }),
+  register_method: z.array(FastGPTRegisterMethodCompatSchema).optional().meta({
+    deprecated: true,
+    description:
+      '已弃用；独立自助注册已退役，请改用 login_method 与 teamMode。仅保留用于兼容历史响应，getInitData 新响应不再输出该字段'
+  }),
+  login_method: z.array(FastGPTRegisterMethodSchema).optional().meta({
+    description:
+      '商业版开放的邮箱/手机号登录（含验证码登录）渠道列表；为空表示仅支持用户名密码或第三方登录'
+  }),
   find_password_method: z
     .array(FastGPTRegisterMethodSchema)
     .optional()
@@ -138,6 +150,10 @@ export const FastGPTFeConfigsSchema = z.looseObject({
     })
     .optional()
     .meta({ description: '账号注销配置' }),
+  allowMemberEditName: z.boolean().optional().meta({
+    example: true,
+    description: '是否开放成员自行修改成员名（仅非同步模式生效，默认 true）'
+  }),
   /** 仅暴露注销验证的布尔能力，不包含任何 Provider 密钥。 */
   accountVerification: z
     .object({
@@ -291,6 +307,9 @@ export const FastGPTFeConfigsSchema = z.looseObject({
       workflowParallelRunMaxConcurrency: NumSchema.optional().meta({
         description: '工作流并行分支最大并发数'
       }),
+      outLinkMaxCount: NumSchema.optional().meta({
+        description: '每个应用在单个发布渠道下可创建的链接数量上限'
+      }),
       maxFolderDepth: NumSchema.optional().meta({
         description: '应用与知识库目录支持的最大嵌套深度'
       })
@@ -409,11 +428,24 @@ export const SystemEnvSchema = z.looseObject({
   openapiPrefix: z.string().optional(),
 
   datasetParseMaxProcess: NumSchema.default(10).meta({
-    description: '知识库解析最大并发处理进程数'
+    deprecated: true,
+    description:
+      '已弃用：旧知识库解析最大并发处理进程数，请改用 performance.dataset.documentMaxProcess'
   }),
-  vectorMaxProcess: NumSchema.default(10).meta({ description: '向量化处理最大并发进程数' }),
-  qaMaxProcess: NumSchema.default(10).meta({ description: 'QA 问答对拆分最大并发进程数' }),
-  vlmMaxProcess: NumSchema.default(10).meta({ description: '视觉语言模型处理最大并发进程数' }),
+  vectorMaxProcess: NumSchema.default(10).meta({
+    deprecated: true,
+    description: '已弃用：旧向量化处理最大并发进程数，请改用 performance.dataset.documentMaxProcess'
+  }),
+  qaMaxProcess: NumSchema.default(10).meta({
+    deprecated: true,
+    description:
+      '已弃用：旧 QA 问答对拆分最大并发处理进程数，请改用 performance.dataset.documentMaxProcess'
+  }),
+  vlmMaxProcess: NumSchema.default(10).meta({
+    deprecated: true,
+    description:
+      '已弃用：旧视觉语言模型处理最大并发进程数，请改用 performance.dataset.documentMaxProcess'
+  }),
 
   hnswEfSearch: NumSchema.default(200).meta({ description: 'HNSW 向量检索 efSearch 参数' }),
   vectorRecallConcurrency: IntSchema.min(0).max(1000).default(0).meta({

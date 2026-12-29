@@ -7,12 +7,12 @@ description: FastGPT CI workflow 双轨同步。当用户修改或新增 .github
 
 FastGPT 同时维护两套 CI workflow：
 
-- `.github/workflows/` —— 跑在 **GitHub 托管 runner** 上，发布到 ghcr.io + 阿里云 + Docker Hub，面向开源社区。
+- `.github/workflows/` —— 跑在 **GitHub 托管 runner** 上，发布到 ghcr.io，面向开源社区。
 - `.forgejo/workflows/` —— 跑在 **内网 Forgejo + 自建 runner** 上，发布到 Forgejo 自带 registry，面向内网镜像分发。内网环境需要代理、镜像源、自建 registry。
 
 两套同名 workflow 必须保持**功能一致**：构建步骤、测试逻辑、触发条件对齐。但 Forgejo 版本需要移除 GitHub 特有能力（attestations、github-script、PR 评论）并注入内网代理/镜像配置。
 
-> 为什么这么做：内网 Forgejo runner 无法访问 ghcr.io / 阿里云 / Docker Hub 登录凭据，也没有 GitHub PR 评论 API；但构建和测试本身必须在内网跑通。所以不是"复制粘贴"，而是"等价改写"。
+> 为什么这么做：内网 Forgejo runner 无法访问 ghcr.io 登录凭据，也没有 GitHub PR 评论 API；但构建和测试本身必须在内网跑通。所以不是"复制粘贴"，而是"等价改写"。
 
 ## 何时使用此技能
 
@@ -23,25 +23,22 @@ FastGPT 同时维护两套 CI workflow：
 
 ## 当前配对清单（改前先核对）
 
-**已有 Forgejo 对应（9 个，改动时必须同步）：**
+**已有 Forgejo 对应（6 个，改动时必须同步）：**
 
 | GitHub | Forgejo | 类型 |
 | --- | --- | --- |
 | `build-fastgpt.yml` | ✅ | 镜像构建 |
 | `build-code-sandbox.yml` | ✅ | 镜像构建 |
-| `build-agent-sandbox.yml` | ✅ | 镜像构建 |
-| `build-fastgpt-ide-agent.yml` | ✅ | 镜像构建 |
 | `build-marketplace.yml` | ✅ | 镜像构建 |
 | `build-mcp-server.yml` | ✅ | 镜像构建 |
 | `test-fastgpt.yaml` | ✅ | 测试 + 覆盖率 |
 | `test-sandbox.yaml` | ✅ | 测试 |
-| `test-rust-agent.yaml` | ✅ | 测试（当前**完全一致**，无转换） |
 
 > 清单会随仓库演进变化。每次动手前用 `ls .forgejo/workflows/` 核对实际文件，不要只信上表。
 
-**仅 GitHub、当前无 Forgejo 对应（13 个，通常无需同步）：**
+**仅 GitHub、当前无 Forgejo 对应（15 个，通常无需同步）：**
 
-`auto-close-issue.yml`、`build-admin.yml`、`build-browser-sandbox.yml`、`build-docs.yml`、`build-sso-service-image.yml`、`helm-release.yaml`、`preview-admin-build.yml`、`preview-admin-push.yml`、`preview-docs-build.yml`、`preview-docs-push.yml`、`preview-fastgpt-build.yml`、`preview-fastgpt-push.yml`、`test-fastgpt-pro.yaml`
+`auto-close-issue.yml`、`build-admin.yml`、`build-agent-sandbox.yml`、`build-agent-sandbox-proxy.yml`、`build-browser-sandbox.yml`、`build-docs.yml`、`build-sso-service-image.yml`、`helm-release.yaml`、`pr-size.yml`、`preview-docs-build.yml`、`preview-docs-push.yml`、`preview-fastgpt-build.yml`、`preview-fastgpt-push.yml`、`preview-pro.yml`、`test-fastgpt-pro.yaml`
 
 > 这些是 GitHub 专属能力（PR 预览部署、文档站构建、自动关 issue、Pro 版测试），内网不需要。但如果用户新建的是一个**构建镜像或跑测试**的 workflow，应主动询问是否需要新建 Forgejo 版本（见下方决策树）。
 
@@ -104,31 +101,17 @@ password: ${{ secrets.REGISTRY_TOKEN }}
 ${{ env.REGISTRY }}/${{ github.repository_owner }}/<repo>:<tag>
 ```
 
-### 模式 2 · 移除外部 registry 登录
+### 模式 2 · 移除外部 registry 登录（如历史 Docker Hub / 第三方仓）
 
-GitHub 同时登录 ghcr.io + 阿里云 + Docker Hub 并打多组 tag；Forgejo 只登录自建 registry，**删除**阿里云、Docker Hub 的 login step 和对应 tag 环境变量。
+如果 GitHub workflow 中包含除 `ghcr.io` 以外的外部 registry 登录与多组 tag（当前主仓库已移除 Docker Hub 推送，仅留 `ghcr.io`），Forgejo 只登录自建 registry，**删除**外部 registry 的 login step 和对应 tag 环境变量。
 
 ```yaml
-# GitHub（要删）
-- name: Login to Ali Hub
+# GitHub（若存在外部 registry 登录则删）
+- name: Login to External Registry
   uses: docker/login-action@v3
   with:
-    registry: registry.cn-hangzhou.aliyuncs.com
-    username: ${{ secrets.FASTGPT_ALI_IMAGE_USER }}
-    password: ${{ secrets.FASTGPT_ALI_IMAGE_PSW }}
-- name: Login to Docker Hub
-  uses: docker/login-action@v3
-  with:
-    username: ${{ secrets.DOCKER_HUB_NAME }}
-    password: ${{ secrets.DOCKER_HUB_PASSWORD }}
-# env 计算里
-echo "Ali_Tag=..." >> $GITHUB_ENV
-echo "Ali_Latest=..." >> $GITHUB_ENV
-echo "Docker_Hub_Tag=..." >> $GITHUB_ENV
-echo "Docker_Hub_Latest=..." >> $GITHUB_ENV
-# TAGS 拼接里
-TAGS="$(echo -e "${Git_Tag}\n${Git_Latest}\n${Ali_Tag}\n${Ali_Latest}\n${Docker_Hub_Tag}\n${Docker_Hub_Latest}")"
-
+    username: ${{ secrets.EXT_USER }}
+    password: ${{ secrets.EXT_PASSWORD }}
 # Forgejo（只留 Git_*）
 TAGS="$(echo -e "${Git_Tag}\n${Git_Latest}")"
 ```
@@ -439,17 +422,6 @@ GitHub 用 `actions/github-script` 调 `github.rest.issues.createComment` 在 PR
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Login to Ali Hub           # ← Forgejo 整段删
-        uses: docker/login-action@v3
-        with:
-          registry: registry.cn-hangzhou.aliyuncs.com
-          username: ${{ secrets.FASTGPT_ALI_IMAGE_USER }}
-          password: ${{ secrets.FASTGPT_ALI_IMAGE_PSW }}
-      - name: Login to Docker Hub        # ← Forgejo 整段删
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_HUB_NAME }}
-          password: ${{ secrets.DOCKER_HUB_PASSWORD }}
       - uses: actions/download-artifact@v4
         with:
           pattern: digests-${{ matrix.sub_routes.repo }}-${{ github.sha }}-*
@@ -485,7 +457,7 @@ GitHub 用 `actions/github-script` 调 `github.rest.issues.createComment` 在 PR
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.REGISTRY_TOKEN }}
-      # 无 Ali Hub / Docker Hub login
+      # 无外部 registry login
       - name: Download digests
         uses: forgejo/download-artifact@v4
         with:
@@ -510,7 +482,7 @@ GitHub 用 `actions/github-script` 调 `github.rest.issues.createComment` 在 PR
 
 - [ ] `.forgejo/workflows/<name>` 与 `.github/workflows/<name>` 的**构建/测试业务步骤**一致。
 - [ ] Forgejo 版本无 `ghcr.io` 硬编码，改用 `${{ env.REGISTRY }}`。
-- [ ] Forgejo 版本无阿里云 / Docker Hub login step 及对应 tag 变量。
+- [ ] Forgejo 版本无任何外部 registry（如 Docker Hub）login step 及对应 tag 变量。
 - [ ] 所有 `actions/*` 引用已换成 `forgejo/*`；`actions/github-script` step 已删除或改写。
 - [ ] `permissions` 块里没有 `attestations: write` / `id-token: write` / `issues: write` / `pull-requests: write`。
 - [ ] 构建 job 开头有 "Capture proxy envs" + "Write buildkitd config" 两步。
@@ -519,7 +491,7 @@ GitHub 用 `actions/github-script` 调 `github.rest.issues.createComment` 在 PR
 - [ ] `runs-on` 矩阵每条都显式写了 runner，job 级用 `matrix.runs-on` 无兜底。
 - [ ] 构建类 workflow 的 `on:` 里有 `workflow_dispatch.inputs.version`，版本解析脚本处理了 `workflow_dispatch` 分支。
 - [ ] YAML 语法校验通过。
-- [ ] 若删掉了 GitHub 专有能力（PR 评论、attestation、ali/docker hub 推送），已在回复里告知用户。
+- [ ] 若删掉了 GitHub 专有能力（PR 评论、attestation、外部 registry 推送），已在回复里告知用户。
 
 ## 反模式（不要做）
 
@@ -527,7 +499,7 @@ GitHub 用 `actions/github-script` 调 `github.rest.issues.createComment` 在 PR
 - ❌ 只改 registry 地址不改 artifact 下载方式 —— `pattern` + `merge-multiple` 在 forgejo/download-artifact 上会报错。
 - ❌ 保留 `actions/github-script` step —— Forgejo 没有这个 action，job 会直接 fail。
 - ❌ 把内网代理变量写死成真实代理 URL —— 必须用 `vars.AB_*` 仓库变量，URL 会变。
-- ❌ 为了"对齐"而给 Forgejo 版加回阿里云 / Docker Hub 登录 —— 内网没有这些凭据，也没必要。
+- ❌ 为了"对齐"而给 Forgejo 版加回外部 registry 登录 —— 内网没有这些凭据，也没必要。
 - ❌ 改了 GitHub 侧却忘了同步 Forgejo 侧（最常见错误）—— 改 `.github/workflows/` 时必须同时检查 `.forgejo/workflows/`。
 - ❌ 删掉业务逻辑步骤以求"简化" —— 转换只改执行环境，不改构建/测试内容。
 - ❌ 对 `preview-*` / `build-docs` / `helm-release` 等 GitHub 专属 workflow 也强行造 Forgejo 版本 —— 它们依赖 GitHub Pages / Vercel / Helm repo，内网无对应能力。

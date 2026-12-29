@@ -19,18 +19,30 @@ import {
   PerResourceTypeEnum,
   ReadPermissionVal
 } from '@fastgpt/global/support/permission/constant';
-import { Types } from '@fastgpt/service/common/mongo';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
 import { getSecretValue } from '@fastgpt/service/common/secret/utils';
 import { getCachedSystemModelHandle } from '@fastgpt/service/core/ai/model/catalog/cache';
-import { MongoAgentSkills } from '@fastgpt/service/core/ai/skill/model/schema';
+import { insertAgentSkillDoc } from '@test/utils/agentSkillFixture';
 import { beforeUpdateAppFormat } from '@fastgpt/service/core/app/controller';
+import { getZodParseErrorInputSource } from '@fastgpt/service/common/zod/requestParseError';
 import { extractAppResources } from '@fastgpt/service/core/app/resource/utils';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoAppVersion } from '@fastgpt/service/core/app/version/schema';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { APP_COLLECTION_NAME, insertAppDoc } from '@test/utils/appFixture';
+import { createAppVersionDoc, getAppVersionCollection } from '@test/utils/appVersionFixture';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { checkAppResourceReadPermissions } from '@fastgpt/service/support/permission/app/resource';
 import { resolveAppResourcesByPermission } from '@fastgpt/service/core/app/resource/service';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
+import {
+  getAppDraftWorkflow,
+  getAppLatestVersion,
+  getAppPublishedWorkflowMap,
+  getAppVersionById
+} from '@fastgpt/service/core/app/version/controller';
+import {
+  insertResourcePermissionDoc,
+  insertResourcePermissionDocs
+} from '@test/utils/resourcePermissionFixture';
 import { getUser } from '@test/datas/users';
 import { getModelTestDefaults, setModelTestSnapshot } from '@test/modelCache';
 import { describe, expect, it, vi } from 'vitest';
@@ -57,15 +69,18 @@ describe('beforeUpdateAppFormat', () => {
       }
     }));
     const businessValue = { headerSecret: 'ordinary-business-value' };
-    const nodes = [
+    const nodes: StoreNodeItemType[] = [
       {
+        nodeId: 'agent-1',
+        name: 'Agent',
         flowNodeType: FlowNodeTypeEnum.agent,
         inputs: [
-          { key: NodeInputKeyEnum.selectedTools, renderTypeList: [], value: tools },
-          { key: 'business', renderTypeList: [], value: businessValue }
-        ]
+          { key: NodeInputKeyEnum.selectedTools, label: '', renderTypeList: [], value: tools },
+          { key: 'business', label: '', renderTypeList: [], value: businessValue }
+        ],
+        outputs: []
       }
-    ] as unknown as StoreNodeItemType[];
+    ];
     tools.forEach(() => mocks.getClientToolPreviewNode.mockRejectedValueOnce(new Error('missing')));
 
     await beforeUpdateAppFormat({ nodes });
@@ -382,6 +397,43 @@ describe('beforeUpdateAppFormat', () => {
     });
   });
 
+  it('保存 Agent 嵌套调试工具配置时把 tmbId 传给预览接口', async () => {
+    mocks.getClientToolPreviewNode.mockResolvedValueOnce({ inputs: [] });
+    const nodes: StoreNodeItemType[] = [
+      {
+        nodeId: 'agent-debug-tool',
+        name: 'Agent',
+        flowNodeType: FlowNodeTypeEnum.agent,
+        inputs: [
+          {
+            key: NodeInputKeyEnum.selectedTools,
+            label: 'Tools',
+            renderTypeList: [FlowNodeInputTypeEnum.selectTool],
+            value: [
+              {
+                id: 'systemTool-weather',
+                source: 'debug:tmbId:tmb-1',
+                config: {}
+              }
+            ]
+          }
+        ],
+        outputs: []
+      }
+    ];
+
+    await beforeUpdateAppFormat({ nodes, teamId: 'team-1', tmbId: 'tmb-1' });
+
+    expect(mocks.getClientToolPreviewNode).toHaveBeenCalledWith({
+      appId: 'systemTool-weather',
+      versionId: undefined,
+      source: 'debug:tmbId:tmb-1',
+      lang: 'en',
+      teamId: 'team-1',
+      tmbId: 'tmb-1'
+    });
+  });
+
   it.each([FlowNodeTypeEnum.datasetSearchNode, FlowNodeTypeEnum.agent])(
     '保存 %s 知识库选择项时仅保留 datasetId',
     async (flowNodeType) => {
@@ -667,13 +719,31 @@ describe('beforeUpdateAppFormat', () => {
       }
     ]);
   });
+
+  it('保存前校验非法 skill source 时抛出 400 入参校验错误', async () => {
+    const invalidNodes = [
+      {
+        flowNodeType: FlowNodeTypeEnum.agent,
+        inputs: [
+          {
+            key: NodeInputKeyEnum.skills,
+            renderTypeList: [FlowNodeInputTypeEnum.selectSkill],
+            selectedType: FlowNodeInputTypeEnum.selectSkill,
+            value: [{ skillId: 'skill-bad', source: 'invalid-source' }]
+          }
+        ]
+      } as StoreNodeItemType
+    ];
+    const error = await beforeUpdateAppFormat({ nodes: invalidNodes }).catch((err) => err);
+    expect(getZodParseErrorInputSource(error)).toEqual({ inputSource: 'body' });
+  });
 });
 
 describe('checkAppResourceReadPermissions', () => {
   it('发布应用时校验静态绑定的 Agent Skill 读权限', async () => {
     const owner = await getUser(`publish-skill-owner-${getNanoid(6)}`);
     const member = await getUser(`publish-skill-member-${getNanoid(6)}`, owner.teamId);
-    const skill = await MongoAgentSkills.create({
+    const skill = await insertAgentSkillDoc({
       name: 'Protected Skill',
       source: AgentSkillSourceEnum.personal,
       teamId: owner.teamId,
@@ -714,17 +784,19 @@ describe('checkAppResourceReadPermissions', () => {
     const owner = await getUser(`legacy-inherit-owner-${getNanoid(6)}`);
     const member = await getUser(`legacy-inherit-member-${getNanoid(6)}`, owner.teamId);
     const [appFolder, datasetFolder] = await Promise.all([
-      MongoApp.create({
+      insertAppDoc({
         name: 'App folder',
         type: AppTypeEnum.folder,
         teamId: owner.teamId,
         tmbId: owner.tmbId
       }),
-      MongoDataset.create({
-        name: 'Dataset folder',
-        type: DatasetTypeEnum.folder,
-        teamId: owner.teamId,
-        tmbId: owner.tmbId
+      injectRepo(DatasetRepoToken).create({
+        data: {
+          name: 'Dataset folder',
+          type: DatasetTypeEnum.folder,
+          teamId: String(owner.teamId),
+          tmbId: String(owner.tmbId)
+        }
       })
     ]);
     const childAppId = new Types.ObjectId();
@@ -732,7 +804,7 @@ describe('checkAppResourceReadPermissions', () => {
 
     // 绕过 Schema 默认值，模拟升级前未写 inheritPermission 的历史数据。
     await Promise.all([
-      MongoApp.collection.insertOne({
+      connectionMongo.connection.collection(APP_COLLECTION_NAME).insertOne({
         _id: childAppId,
         name: 'Legacy child app',
         type: AppTypeEnum.workflow,
@@ -740,15 +812,15 @@ describe('checkAppResourceReadPermissions', () => {
         teamId: new Types.ObjectId(owner.teamId),
         tmbId: new Types.ObjectId(owner.tmbId)
       }),
-      MongoDataset.collection.insertOne({
+      connectionMongo.connection.collection('datasets').insertOne({
         _id: childDatasetId,
         name: 'Legacy child dataset',
         type: DatasetTypeEnum.dataset,
-        parentId: datasetFolder._id,
+        parentId: new Types.ObjectId(datasetFolder._id),
         teamId: new Types.ObjectId(owner.teamId),
         tmbId: new Types.ObjectId(owner.tmbId)
       }),
-      MongoResourcePermission.create([
+      insertResourcePermissionDocs([
         {
           resourceType: PerResourceTypeEnum.app,
           resourceId: appFolder._id,
@@ -796,7 +868,7 @@ describe('checkAppResourceReadPermissions', () => {
     });
 
     try {
-      await MongoResourcePermission.create({
+      await insertResourcePermissionDoc({
         teamId: owner.teamId,
         tmbId: owner.tmbId,
         resourceType: PerResourceTypeEnum.model,
@@ -830,7 +902,7 @@ describe('resolveAppResourcesByPermission', () => {
   it('does not recheck resources already present in the draft baseline', async () => {
     const owner = await getUser(`draft-resource-owner-${getNanoid(6)}`);
     const member = await getUser(`draft-resource-member-${getNanoid(6)}`, owner.teamId);
-    const workflowApp = await MongoApp.create({
+    const workflowApp = await insertAppDoc({
       name: 'Workflow app',
       type: AppTypeEnum.workflow,
       modules: [],
@@ -838,7 +910,7 @@ describe('resolveAppResourcesByPermission', () => {
       teamId: owner.teamId,
       tmbId: owner.tmbId
     });
-    const toolset = await MongoApp.create({
+    const toolset = await insertAppDoc({
       name: 'Protected toolset',
       type: AppTypeEnum.mcpToolSet,
       modules: [],
@@ -847,7 +919,7 @@ describe('resolveAppResourcesByPermission', () => {
       tmbId: owner.tmbId
     });
     const baselineResource = { type: 'tool' as const, id: String(toolset._id) };
-    await MongoAppVersion.create({
+    await createAppVersionDoc({
       appId: workflowApp._id,
       tmbId: owner.tmbId,
       nodes: [],
@@ -886,7 +958,7 @@ describe('resolveAppResourcesByPermission', () => {
   it('treats an invalid stored snapshot as empty for permission checks', async () => {
     const owner = await getUser(`invalid-draft-resource-owner-${getNanoid(6)}`);
     const member = await getUser(`invalid-draft-resource-member-${getNanoid(6)}`, owner.teamId);
-    const workflowApp = await MongoApp.create({
+    const workflowApp = await insertAppDoc({
       name: 'Workflow app with invalid snapshot',
       type: AppTypeEnum.workflow,
       modules: [],
@@ -894,7 +966,7 @@ describe('resolveAppResourcesByPermission', () => {
       teamId: owner.teamId,
       tmbId: owner.tmbId
     });
-    const protectedToolset = await MongoApp.create({
+    const protectedToolset = await insertAppDoc({
       name: 'Protected toolset',
       type: AppTypeEnum.mcpToolSet,
       modules: [],
@@ -902,12 +974,14 @@ describe('resolveAppResourcesByPermission', () => {
       teamId: owner.teamId,
       tmbId: owner.tmbId
     });
-    await MongoAppVersion.create({
+    await getAppVersionCollection().insertOne({
+      _id: new Types.ObjectId(),
       appId: workflowApp._id,
       tmbId: owner.tmbId,
+      time: new Date(),
       nodes: [],
       edges: [],
-      resources: [{ invalid: true } as any]
+      resources: [{ invalid: true }]
     });
 
     await expect(
@@ -924,7 +998,7 @@ describe('resolveAppResourcesByPermission', () => {
     const owner = await getUser(`unmigrated-draft-owner-${getNanoid(6)}`);
     const member = await getUser(`unmigrated-draft-member-${getNanoid(6)}`, owner.teamId);
     const stranger = await getUser(`unmigrated-draft-stranger-${getNanoid(6)}`);
-    const workflowApp = await MongoApp.create({
+    const workflowApp = await insertAppDoc({
       name: 'Workflow app with unmigrated draft',
       type: AppTypeEnum.workflow,
       modules: [],
@@ -932,7 +1006,7 @@ describe('resolveAppResourcesByPermission', () => {
       teamId: owner.teamId,
       tmbId: owner.tmbId
     });
-    const protectedToolset = await MongoApp.create({
+    const protectedToolset = await insertAppDoc({
       name: 'Protected toolset',
       type: AppTypeEnum.mcpToolSet,
       modules: [],
@@ -942,7 +1016,7 @@ describe('resolveAppResourcesByPermission', () => {
     });
 
     // 模拟尚未跑迁移的历史草稿：未包含 resources 字段，但 nodes 中已引用受保护工具
-    await MongoAppVersion.collection.insertOne({
+    await getAppVersionCollection().insertOne({
       _id: new Types.ObjectId(),
       appId: workflowApp._id,
       tmbId: member.tmbId,
@@ -982,7 +1056,7 @@ describe('resolveAppResourcesByPermission', () => {
   it('retains authorized resources from an unmigrated draft based on app owner permissions', async () => {
     const owner = await getUser(`owner-baseline-${getNanoid(6)}`);
     const member = await getUser(`member-baseline-${getNanoid(6)}`, owner.teamId);
-    const workflowApp = await MongoApp.create({
+    const workflowApp = await insertAppDoc({
       name: 'Workflow app owned by owner',
       type: AppTypeEnum.workflow,
       modules: [],
@@ -990,7 +1064,7 @@ describe('resolveAppResourcesByPermission', () => {
       teamId: owner.teamId,
       tmbId: owner.tmbId
     });
-    const toolset = await MongoApp.create({
+    const toolset = await insertAppDoc({
       name: 'Toolset with owner permission',
       type: AppTypeEnum.mcpToolSet,
       modules: [],
@@ -1000,7 +1074,7 @@ describe('resolveAppResourcesByPermission', () => {
     });
 
     // 仅授权 owner 拥有该工具集的权限，member 无个人权限
-    await MongoResourcePermission.create({
+    await insertResourcePermissionDoc({
       resourceType: PerResourceTypeEnum.app,
       resourceId: toolset._id,
       teamId: owner.teamId,
@@ -1009,7 +1083,7 @@ describe('resolveAppResourcesByPermission', () => {
     });
 
     // 模拟历史草稿（未包含 resources），由 member 创建但包含 owner 有权访问的工具
-    await MongoAppVersion.collection.insertOne({
+    await getAppVersionCollection().insertOne({
       _id: new Types.ObjectId(),
       appId: workflowApp._id,
       tmbId: member.tmbId,
@@ -1034,5 +1108,129 @@ describe('resolveAppResourcesByPermission', () => {
         blockOnUnauthorized: true
       })
     ).resolves.toEqual([toolResource]);
+  });
+});
+
+describe('legacy AppVersion workflow compatibility', () => {
+  it('loads a v4.8.6 version without tmbId via pinned version pointer, latest version, and draft workflow', async () => {
+    const owner = await getUser(`legacy-v486-owner-${getNanoid(6)}`);
+    const legacyVersionId = new Types.ObjectId();
+    const app = await insertAppDoc({
+      name: 'Legacy v4.8.6 workflow plugin',
+      type: AppTypeEnum.workflowTool,
+      modules: [],
+      edges: [],
+      teamId: owner.teamId,
+      tmbId: owner.tmbId,
+      publishedVersionId: legacyVersionId
+    });
+
+    // 模拟 v4.8.6 发布形态：仅写入 appId 与工作流，不含 tmbId / resources / referenceSnapshots
+    await getAppVersionCollection().insertOne({
+      _id: legacyVersionId,
+      appId: app._id,
+      nodes: [
+        {
+          nodeId: 'v486-input',
+          name: 'Plugin Input',
+          flowNodeType: FlowNodeTypeEnum.pluginInput,
+          inputs: [],
+          outputs: []
+        }
+      ],
+      edges: [],
+      isPublish: true,
+      versionName: 'v4.8.6'
+    });
+
+    const byPinnedPointer = await getAppVersionById({
+      appId: String(app._id),
+      versionId: String(legacyVersionId)
+    });
+    expect(byPinnedPointer.versionId).toBe(String(legacyVersionId));
+    expect(byPinnedPointer.versionName).toBe('v4.8.6');
+    expect(byPinnedPointer.nodes.map((node) => node.nodeId)).toEqual(['v486-input']);
+    expect(byPinnedPointer.resources).toEqual([]);
+
+    const latest = await getAppLatestVersion(String(app._id));
+    expect(latest.versionId).toBe(String(legacyVersionId));
+    expect(latest.nodes.map((node) => node.nodeId)).toEqual(['v486-input']);
+
+    const draft = await getAppDraftWorkflow(String(app._id));
+    expect(draft.versionId).toBe(String(legacyVersionId));
+    expect(draft.nodes.map((node) => node.nodeId)).toEqual(['v486-input']);
+  });
+
+  it('recovers skills from resourceRefs on non-array resources, preserves explicit empty array, and keeps batch workflow rows', async () => {
+    const owner = await getUser(`legacy-bad-res-owner-${getNanoid(6)}`);
+    const corruptedResVersionId = new Types.ObjectId();
+    const explicitEmptyResVersionId = new Types.ObjectId();
+    const app = await insertAppDoc({
+      name: 'Legacy corrupted resources app',
+      type: AppTypeEnum.workflow,
+      modules: [],
+      edges: [],
+      teamId: owner.teamId,
+      tmbId: owner.tmbId,
+      publishedVersionId: corruptedResVersionId
+    });
+    const appDoc = await injectRepo(AppRepoToken).findById({ id: String(app._id) });
+    expect(appDoc).not.toBeNull();
+
+    const agentNode = {
+      nodeId: 'agent-node',
+      name: 'Agent',
+      flowNodeType: FlowNodeTypeEnum.appModule,
+      pluginId: 'linked-agent-id',
+      inputs: [],
+      outputs: []
+    };
+
+    // 非数组 resources + 有效 resourceRefs.skillIds：应回退提取节点与历史 skill，且批量工作流读取不丢行
+    await getAppVersionCollection().insertOne({
+      _id: corruptedResVersionId,
+      appId: app._id,
+      tmbId: owner.tmbId,
+      time: new Date('2026-06-05T00:00:00.000Z'),
+      nodes: [agentNode],
+      edges: [],
+      isPublish: true,
+      resources: 'corrupted-not-array',
+      resourceRefs: { skillIds: ['legacy-skill-id'] }
+    });
+
+    // 显式空数组 resources: [] + resourceRefs.skillIds：必须保留显式空快照语义，不回退提取
+    await getAppVersionCollection().insertOne({
+      _id: explicitEmptyResVersionId,
+      appId: app._id,
+      tmbId: owner.tmbId,
+      time: new Date('2026-06-04T00:00:00.000Z'),
+      nodes: [agentNode],
+      edges: [],
+      isPublish: true,
+      resources: [],
+      resourceRefs: { skillIds: ['ignored-skill-id'] }
+    });
+
+    const recovered = await getAppVersionById({
+      appId: String(app._id),
+      versionId: String(corruptedResVersionId)
+    });
+    expect(recovered.nodes.map((node) => node.nodeId)).toEqual(['agent-node']);
+    expect(recovered.resources).toEqual([
+      { type: 'agent', id: 'linked-agent-id' },
+      { type: 'skill', id: 'legacy-skill-id' }
+    ]);
+
+    const explicitEmpty = await getAppVersionById({
+      appId: String(app._id),
+      versionId: String(explicitEmptyResVersionId)
+    });
+    expect(explicitEmpty.resources).toEqual([]);
+
+    const workflowMap = await getAppPublishedWorkflowMap(appDoc ? [appDoc] : []);
+    expect(workflowMap.get(String(app._id))?.nodes.map((node) => node.nodeId)).toEqual([
+      'agent-node'
+    ]);
   });
 });

@@ -1,13 +1,16 @@
+import { getWorkerLogger } from '../../utils/logger';
 import { type ReadRawTextByBuffer, type ReadFileResponse } from '../type';
-import { readPdfByLiteParse } from '../utils/LiteParse';
+import { isLiteParseWasmRuntimeError, readPdfByLiteParse } from '../utils/LiteParse';
 import { readPdfByPdfJs } from '../utils/pdf/pdfjs';
+
+const logger = getWorkerLogger();
 
 type PdfReader = (params: ReadRawTextByBuffer) => Promise<ReadFileResponse>;
 
 type PdfFallbackReaders = {
   readByLiteParse: PdfReader;
   readByPdfJs: PdfReader;
-  warn?: typeof console.warn;
+  warn?: (message: string, error?: unknown) => void;
 };
 
 const LITE_PARSE_WASM_LOAD_ERROR_PATTERNS = [
@@ -34,10 +37,10 @@ export const isLiteParseWasmLoadError = (error: unknown) => {
 };
 
 /**
- * 解析 PDF 文本，优先使用 LiteParse，失败时回退到 PDF.js。
+ * 解析 PDF 文本，优先使用 LiteParse，在 WASM 依赖缺失或运行时崩溃时回退到 PDF.js。
  *
- * LiteParse WASM 是默认解析内核。PDF.js 仅作为 WASM 包或资源加载失败时的兼容路径，
- * 避免构建产物缺失 wasm 文件时 PDF 解析整体不可用。
+ * LiteParse WASM 是默认解析内核。PDF.js 作为 WASM 资源加载失败或 WASM 运行时 trap
+ * （如 `RuntimeError: unreachable`）时的兼容路径；普通 PDF 内容错误继续抛出。
  */
 export const readPdfFileWithFallback = async (
   params: ReadRawTextByBuffer,
@@ -46,12 +49,17 @@ export const readPdfFileWithFallback = async (
   try {
     return await readers.readByLiteParse(params);
   } catch (error) {
-    if (!isLiteParseWasmLoadError(error)) {
-      throw error;
+    if (isLiteParseWasmLoadError(error)) {
+      readers.warn?.('LiteParse WASM dependency failed, fallback to PDF.js', error);
+      return readers.readByPdfJs(params);
     }
 
-    readers.warn?.('LiteParse WASM dependency failed, fallback to PDF.js', error);
-    return readers.readByPdfJs(params);
+    if (isLiteParseWasmRuntimeError(error)) {
+      readers.warn?.('LiteParse WASM runtime error, fallback to PDF.js', error);
+      return readers.readByPdfJs(params);
+    }
+
+    throw error;
   }
 };
 
@@ -59,10 +67,11 @@ export const readPdfFileWithFallback = async (
  * 使用生产解析器读取 PDF。
  *
  * 默认使用 LiteParse WASM；只有 WASM 包加载失败时才注入 PDF.js 兼容路径。
+ * 告警经由当前 worker 任务的 AsyncLocalStorage 上下文转发到主线程 OTel logger。
  */
 export const readPdfFile = async (params: ReadRawTextByBuffer): Promise<ReadFileResponse> =>
   readPdfFileWithFallback(params, {
     readByLiteParse: readPdfByLiteParse,
     readByPdfJs: readPdfByPdfJs,
-    warn: console.warn
+    warn: (message, error) => logger.warn(message, { error })
   });

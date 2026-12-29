@@ -1,6 +1,15 @@
 import z from 'zod';
+import { NormalizedIdSchema } from '../../../common/string/entityId';
+import { ObjectIdSchema } from '../../../common/type/mongo';
+import { optionalEmptyToUndefined } from '../../../common/zod';
+import { optionalFallbackEnum } from '../../../common/zod/enum';
 import { PaginationResponseSchema, createPaginationSchema } from '../../api';
-import { UserStatusEnum } from '../../../support/user/constant';
+import {
+  AdminUserStatusFilterSchema,
+  UserStatusReadSchema,
+  UserStatusWriteSchema
+} from '../../../support/user/type';
+import { PASSWORD_AVAILABILITY_REASONS } from '../../../support/user/account/password/type';
 import { TeamMemberNameSchema } from '../../../support/user/team/memberName';
 import { TeamTmbItemSchema } from '../../../support/user/team/type';
 
@@ -30,13 +39,18 @@ export const UserItemSchema = z.object({
   teams: z.array(AdminUserTeamSchema).default([]).meta({
     description: '用户未离开的团队成员信息，包含停用成员，排除已删除团队；无团队时为空数组'
   }),
-  status: z.enum(UserStatusEnum).meta({
+  status: UserStatusReadSchema.meta({
     description: '用户实际状态；注销仅为管理端按用户名推断的虚拟状态，不改变此字段'
   }),
   createTime: z.date().meta({ description: '创建时间' }),
   isSsoUser: z
     .boolean()
-    .meta({ description: '是否为 SSO 用户（SSO 关闭密码时用于禁用密码相关操作）' })
+    .meta({ description: '是否为 SSO 用户（SSO 关闭密码时用于禁用密码相关操作）' }),
+  passwordAvailability: optionalFallbackEnum(PASSWORD_AVAILABILITY_REASONS).meta({
+    description:
+      '平台密码可用性（available=允许维护平台密码，sso=受 SSO 禁用密码策略限制，wecom=SaaS 企业微信账号不可用）',
+    example: 'available'
+  })
 });
 export type UserItemType = z.infer<typeof UserItemSchema>;
 
@@ -44,13 +58,9 @@ export type UserItemType = z.infer<typeof UserItemSchema>;
  * API: 获取用户列表
  * Route: POST /proApi/admin/user/getUsers
  * Method: POST
- * Description: 分页获取用户列表及各团队成员名、部门路径，支持按用户名搜索与活跃、待激活、禁用、注销状态过滤
+ * Description: 分页获取用户列表及各团队成员名、部门路径，支持按用户名模糊搜索、用户ID精确搜索与活跃、待激活、禁用、注销状态过滤
  * Tags: ['Admin', 'Users', 'Read']
  * ============================================================================ */
-
-// cancelled 只用于管理端筛选与展示，不能写入 users.status。
-export const AdminUserStatusFilterEnum = z.enum({ ...UserStatusEnum, cancelled: 'cancelled' });
-export type AdminUserStatusFilterType = z.infer<typeof AdminUserStatusFilterEnum>;
 
 export const GetUsersBodySchema = createPaginationSchema({
   username: z
@@ -59,8 +69,11 @@ export const GetUsersBodySchema = createPaginationSchema({
     .max(100)
     .optional()
     .meta({ description: '搜索用户名（支持模糊匹配）' }),
+  userId: optionalEmptyToUndefined(ObjectIdSchema).meta({
+    description: '用户ID（精确匹配）'
+  }),
   statuses: z
-    .array(AdminUserStatusFilterEnum)
+    .array(AdminUserStatusFilterSchema)
     .optional()
     .meta({
       description:
@@ -87,10 +100,10 @@ export type AddUserResponseType = z.infer<typeof AddUserResponseSchema>;
 
 // updateUser
 export const UpdateUserBodySchema = z.object({
-  _id: z.string().min(1).meta({ description: '用户ID' }),
+  _id: NormalizedIdSchema.meta({ description: '用户ID' }),
   username: z.string().min(1).optional().meta({ description: '新用户名' }),
   password: z.string().min(1).optional().meta({ description: '新密码' }),
-  status: z.enum(UserStatusEnum).optional().meta({ description: '用户状态' })
+  status: UserStatusWriteSchema.optional().meta({ description: '用户状态' })
 });
 export type UpdateUserBodyType = z.infer<typeof UpdateUserBodySchema>;
 

@@ -1,7 +1,6 @@
 import { getSystemInstanceConfig } from '../system/systemInstanceConfig/runtime';
 import { serviceEnv } from '../../env';
 import { getStorageExternalEndpoint, getStorageS3CdnEndpoint } from '../s3/config/constants';
-import { logInstanceConfigRead } from '../system/migrationCoverageLog';
 
 const appendHost = ({
   list,
@@ -39,26 +38,19 @@ const getSystemWhiteList = () => {
   return list;
 };
 
+/** 校验外链域名准入；仅明确关闭或合法空名单时不限域名，异常配置及校验失败一律拒绝。 */
 export const validateFileUrlDomain = (url: string): boolean => {
   try {
-    const { checkExternalFile, fileUrlWhitelist } = getSystemInstanceConfig().security;
-    logInstanceConfigRead({
-      callsite: 'runtime.common.security.fileUrlValidator',
-      source: 'instance-config',
-      fields: [
-        {
-          path: 'security.checkExternalFile',
-          value: checkExternalFile
-        },
-        {
-          path: 'security.fileUrlWhitelist',
-          value: fileUrlWhitelist
-        }
-      ]
-    });
+    const security = getSystemInstanceConfig().security;
+    const checkExternalFile = security?.checkExternalFile;
+    const fileUrlWhitelist = security?.fileUrlWhitelist;
 
-    // 关闭时保留已保存名单但不执行域名限制；开启后空名单仍表示不限域名。
-    if (!checkExternalFile || fileUrlWhitelist.length === 0) {
+    // 宽容读取可能保留错误类型；不能把损坏的开关或名单解释为关闭限制。
+    if (checkExternalFile === false) return true;
+    if (checkExternalFile !== true || !Array.isArray(fileUrlWhitelist)) return false;
+
+    // 合法空名单沿用不限域名语义，不能用对象伪造的 length: 0 触发此分支。
+    if (fileUrlWhitelist.length === 0) {
       return true;
     }
 
@@ -77,6 +69,6 @@ export const validateFileUrlDomain = (url: string): boolean => {
 
     return true;
   } catch {
-    return true;
+    return false;
   }
 };

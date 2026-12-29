@@ -1,14 +1,16 @@
 import {
   FlowNodeTemplateTypeEnum,
-  WorkflowIOValueTypeEnum
+  WorkflowIOValueTypeEnum,
+  VARIABLE_NODE_ID
 } from '@fastgpt/global/core/workflow/constants';
 import {
   FlowNodeOutputTypeEnum,
   FlowNodeTypeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
-import type { FlowNodeItemType } from '@fastgpt/global/core/workflow/type/node';
-import type { FlowNodeTemplateType } from '@fastgpt/global/core/workflow/type/node';
-import { VARIABLE_NODE_ID } from '@fastgpt/global/core/workflow/constants';
+import type {
+  FlowNodeItemType,
+  FlowNodeTemplateType
+} from '@fastgpt/global/core/workflow/type/node';
 import { getWorkflowGlobalVariables } from './utils';
 import type { TFunction } from 'next-i18next';
 import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
@@ -46,7 +48,8 @@ export const getGlobalVariableNode = ({
       type: FlowNodeOutputTypeEnum.static,
       label: item.label,
       key: item.key,
-      valueType: item.valueType || WorkflowIOValueTypeEnum.any
+      valueType: item.valueType || WorkflowIOValueTypeEnum.any,
+      icon: item.icon
     }))
   };
 

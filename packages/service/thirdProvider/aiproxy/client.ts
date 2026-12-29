@@ -1,10 +1,15 @@
+import pLimit from 'p-limit';
 import { axiosWithoutSSRF } from '../../common/api/axios';
 import { isAiproxyNotFoundError } from './error';
 import { getAIProxyAdminConfig } from './config';
 import {
+  AIPROXY_BATCH_STATUS_CONCURRENCY,
   AIPROXY_LIST_PAGE_SIZE,
+  AiproxyChannelModelsSchema,
+  MAX_AIPROXY_LIST_ALL_PAGES,
   type AddChannelData,
   type AiproxyChannel,
+  type AiproxyChannelModel,
   type AiproxyDashboardParams,
   type AiproxyDashboardPoint,
   type AiproxyEnvelope,
@@ -14,6 +19,7 @@ import {
   type AiproxyLogSearchParams,
   type AiproxyLogSearchResult,
   type AiproxyTypeMetaItem,
+  type BatchChannelStatusResult,
   type ChannelListParams,
   type ChannelListResult,
   type ChannelStatus,
@@ -142,6 +148,11 @@ export class AIProxyClient {
         if (!Array.isArray(channels)) break;
         all.push(...channels);
         if (channels.length === 0 || all.length >= total) break;
+        if (page >= MAX_AIPROXY_LIST_ALL_PAGES) {
+          throw new Error(
+            `AIProxy channel list exceeded maximum page limit (${MAX_AIPROXY_LIST_ALL_PAGES})`
+          );
+        }
         page += 1;
       }
       return all;
@@ -151,6 +162,10 @@ export class AIProxyClient {
       list,
       listAll,
       get: (id: number): Promise<T> => this.get<T>(`${basePath}/channel/${id}`),
+      getModelCatalog: async (id: number): Promise<AiproxyChannelModel[]> =>
+        AiproxyChannelModelsSchema.parse(
+          await this.get<unknown>(`${basePath}/channel/${id}/models`)
+        ),
       /** 上游旧版创建返回空 data；在同一分组内分页精确查名补齐资源 ID，协议差异不泄露到 UI。 */
       create: async (data: AddChannelData): Promise<{ id: number }> => {
         const result = await this.post<{ id: number } | null>(`${basePath}/channel/`, data);
@@ -172,11 +187,29 @@ export class AIProxyClient {
       },
       updateStatus: (id: number, status: ChannelStatus): Promise<void> =>
         this.post<void>(`${basePath}/channel/${id}/status`, { status }),
-      batchUpdateStatus: async (ids: number[], status: ChannelStatus): Promise<void> => {
-        if (ids.length === 0) return;
-        await Promise.all(
-          ids.map((id) => this.post<void>(`${basePath}/channel/${id}/status`, { status }))
+      batchUpdateStatus: async (
+        ids: number[],
+        status: ChannelStatus
+      ): Promise<BatchChannelStatusResult> => {
+        const uniqueIds = Array.from(new Set(ids));
+        if (uniqueIds.length === 0) return { succeededIds: [], failures: [] };
+        const limit = pLimit(AIPROXY_BATCH_STATUS_CONCURRENCY);
+        const settled = await Promise.allSettled(
+          uniqueIds.map((id) =>
+            limit(() => this.post<void>(`${basePath}/channel/${id}/status`, { status }))
+          )
         );
+        const succeededIds: number[] = [];
+        const failures: BatchChannelStatusResult['failures'] = [];
+        settled.forEach((result, index) => {
+          const id = uniqueIds[index];
+          if (result.status === 'fulfilled') {
+            succeededIds.push(id);
+          } else {
+            failures.push({ id, error: result.reason });
+          }
+        });
+        return { succeededIds, failures };
       },
       test: (id: number, model: string): Promise<void> =>
         this.get<void>(`${basePath}/channel/${id}/test/${encodeURIComponent(model)}`)
@@ -238,6 +271,9 @@ export class AIProxyClient {
             channel_id: item.channel_id ?? item.group_channel_id ?? 0,
             max_rpm: item.max_rpm ?? 0,
             max_tpm: item.max_tpm ?? 0,
+            // 旧版监控响应没有缓存数量时保持普通输入计价。
+            cached_tokens: item.cached_tokens ?? 0,
+            cache_creation_tokens: item.cache_creation_tokens ?? 0,
             cache_hit_count: item.cache_hit_count ?? 0
           }))
         }));
@@ -257,14 +293,15 @@ export class AIProxyClient {
 
   public group(groupId: string) {
     const encodedGroupId = encodeURIComponent(groupId);
+    const basePath = `/api/group/${encodedGroupId}`;
 
     return {
-      channels: this.createChannelOperations<AiproxyGroupChannel>(`/api/group/${encodedGroupId}`, {
+      channels: this.createChannelOperations<AiproxyGroupChannel>(basePath, {
         fallbackEmptyOnNotFound: true
       }),
       logs: this.createLogOperations(`/api/log/${encodedGroupId}/group_channel`),
       dashboard: this.createDashboardOperations(
-        (query) => `/api/group/${encodedGroupId}/channel-dashboardv2${query}`,
+        (query) => `${basePath}/channel-dashboardv2${query}`,
         { isGroup: true }
       )
     };

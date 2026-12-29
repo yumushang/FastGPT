@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   normalizePagination,
+  parseCursor,
   parsePaginationRequest
 } from '@fastgpt/service/common/api/pagination';
 import { ApiRequestInputParseError } from '@fastgpt/service/common/zod/requestParseError';
@@ -66,4 +67,34 @@ describe('parsePaginationRequest', () => {
       expect(parse(body, query)).toEqual(expected);
     }
   );
+});
+
+describe('parseCursor', () => {
+  it('converts milliseconds and log ID into normalized query values', () => {
+    const id = '68ad85a7463006c963799a05';
+    const timestamp = 1735689600000;
+
+    expect(parseCursor({ timestamp, id })).toEqual({
+      updateTime: new Date(timestamp),
+      id
+    });
+  });
+
+  it('normalizes uppercase hex IDs and BSON ObjectId-like values consistently', () => {
+    const id = '68ad85a7463006c963799a05';
+    const timestamp = 1735689600000;
+    const objectIdLike = {
+      toHexString: () => id,
+      toString: () => id
+    };
+
+    expect(parseCursor({ timestamp, id: id.toUpperCase() })).toEqual({
+      updateTime: new Date(timestamp),
+      id
+    });
+    expect(Reflect.apply(parseCursor, undefined, [{ timestamp, id: objectIdLike }])).toEqual({
+      updateTime: new Date(timestamp),
+      id
+    });
+  });
 });

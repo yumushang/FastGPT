@@ -18,8 +18,10 @@ import {
   buildSandboxPreviewFileUrl,
   createSandboxPreviewFileUrl,
   createSandboxPreviewSession,
+  isSandboxPreviewSessionInvalidError,
   resolveSandboxPreviewPath,
   resolveSandboxPreviewSession,
+  SandboxPreviewSessionInvalidError,
   SandboxPreviewSessionLimitError
 } from '@fastgpt/service/core/ai/sandbox/application/preview';
 import {
@@ -43,17 +45,23 @@ const sessionContext = {
 
 describe('sandbox preview application', () => {
   beforeEach(() => {
-    // Provider 和代理地址统一从当前实例配置读取。
+    // 启用开关、服务地址和代理地址统一从当前实例配置读取。
     global.systemInstanceConfig = resolveSystemInstanceConfig({
       subservice: {
         agentSandbox: {
-          provider: 'opensandbox',
+          enabled: true,
           proxy: {
             wsUrl: 'wss://agent-proxy.example.com/base/',
             previewUrl: 'https://agent-preview.example.com:3007/base/',
             secret: 'test-agent-sandbox-proxy-secret-32-characters'
           },
-          opensandbox: { baseUrl: 'https://sandbox.example.com' }
+          opensandbox: {
+            baseUrl: 'https://sandbox.example.com',
+            apiKey: 'test-api-key',
+            image: 'fastgpt/sandbox:latest',
+            volumeManagerUrl: 'http://volume-manager.example.com',
+            volumeManagerToken: 'vm-token'
+          }
         }
       }
     });
@@ -97,7 +105,7 @@ describe('sandbox preview application', () => {
       };
       const url = await createSandboxPreviewFileUrl({
         context,
-        filePath: '/workspace/dist/index.html'
+        filePath: '/home/sandbox/workspace/dist/index.html'
       });
       const [scriptOptions] = redisMock.evalScript.mock.calls[0];
       const sessionId = String(scriptOptions.args[4]);
@@ -120,46 +128,30 @@ describe('sandbox preview application', () => {
     );
   });
 
-  it('resolves session context until the Redis TTL expires', async () => {
-    redisMock.get.mockResolvedValueOnce(JSON.stringify(sessionContext)).mockResolvedValue(null);
+  it('resolves session context until the Redis TTL expires and keeps Redis outages distinct', async () => {
+    redisMock.get
+      .mockResolvedValueOnce(JSON.stringify(sessionContext))
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error('redis down'));
 
     const sessionId = 'a12345678901234567890123';
     await expect(resolveSandboxPreviewSession(sessionId)).resolves.toEqual(sessionContext);
-    await expect(resolveSandboxPreviewSession(sessionId)).rejects.toThrow(
-      'Invalid or expired sandbox preview session'
-    );
-  });
+    const expiredErr = await resolveSandboxPreviewSession(sessionId).catch((err) => err);
+    expect(expiredErr).toBeInstanceOf(SandboxPreviewSessionInvalidError);
+    expect(isSandboxPreviewSessionInvalidError(expiredErr)).toBe(true);
+    expect(expiredErr.message).toBe('Invalid or expired sandbox preview session');
 
-  it.each(['app', 'skilledit'])(
-    'resolves legacy %s sessions from their original Redis key',
-    async (prefix) => {
-      const legacySandboxId = `${prefix}-0123456789abcdef`;
-      const context = {
-        ...sessionContext,
-        sandboxId: legacySandboxId,
-        sourceType: prefix === 'app' ? ChatSourceTypeEnum.app : ChatSourceTypeEnum.skillEdit
-      };
-      const sessionId = 'a12345678901234567890123';
-      redisMock.get.mockResolvedValueOnce(JSON.stringify(context)).mockResolvedValue(null);
+    const crossChunkErr = Object.assign(new Error('Invalid or expired sandbox preview session'), {
+      [Symbol.for('fastgpt.SandboxPreviewSessionInvalidError')]: true
+    });
+    expect(isSandboxPreviewSessionInvalidError(crossChunkErr)).toBe(true);
+    // 仅展开保留 Symbol 标记但丢失 Error 原型与 message 的普通对象不得通过守卫
+    expect(isSandboxPreviewSessionInvalidError({ ...expiredErr })).toBe(false);
 
-      await expect(
-        resolveSandboxPreviewSession(`${legacySandboxId}:${sessionId}`)
-      ).resolves.toEqual(context);
-      expect(redisMock.get).toHaveBeenCalledWith(`sandbox:preview:${legacySandboxId}:${sessionId}`);
-      await expect(resolveSandboxPreviewSession(`${legacySandboxId}:${sessionId}`)).rejects.toThrow(
-        'Invalid or expired sandbox preview session'
-      );
-      expect(redisMock.get).toHaveBeenCalledTimes(2);
-      expect(redisMock.evalScript).not.toHaveBeenCalled();
-    }
-  );
-
-  it('rejects legacy sessions whose stored sandbox does not match the credential', async () => {
-    redisMock.get.mockResolvedValueOnce(JSON.stringify(sessionContext));
-
-    await expect(
-      resolveSandboxPreviewSession('app-0123456789abcdef:a12345678901234567890123')
-    ).rejects.toThrow('Invalid sandbox preview session');
+    const outageErr = await resolveSandboxPreviewSession(sessionId).catch((err) => err);
+    expect(outageErr).not.toBeInstanceOf(SandboxPreviewSessionInvalidError);
+    expect(isSandboxPreviewSessionInvalidError(outageErr)).toBe(false);
+    expect(outageErr.message).toBe('redis down');
   });
 
   it.each([
@@ -176,6 +168,7 @@ describe('sandbox preview application', () => {
     'app-0123456789abcdeG:a12345678901234567890123',
     'app-0123456789abcde:a12345678901234567890123',
     'app-0123456789abcdef0:a12345678901234567890123',
+    'app-0123456789abcdef:a12345678901234567890123',
     'app-0123456789abcdef:',
     'app-0123456789abcdef:A12345678901234567890123',
     'app-0123456789abcdef:a1234567890123456789012-',
@@ -189,7 +182,7 @@ describe('sandbox preview application', () => {
     expect(
       buildSandboxPreviewFileUrl({
         sessionId: 'a12345678901234567890123',
-        filePath: '/workspace/test dir/预览.html'
+        filePath: '/home/sandbox/workspace/test dir/预览.html'
       })
     ).toBe(
       'https://agent-preview.example.com:3007/base/preview/a12345678901234567890123/test%20dir/%E9%A2%84%E8%A7%88.html'
@@ -203,7 +196,7 @@ describe('sandbox preview application', () => {
     expect(
       buildSandboxPreviewFileUrl({
         sessionId: 'a12345678901234567890123',
-        filePath: '/workspace/index.html'
+        filePath: '/home/sandbox/workspace/index.html'
       })
     ).toBe('https://updated-preview.test/new-base/preview/a12345678901234567890123/index.html');
     vi.unstubAllEnvs();
@@ -215,20 +208,23 @@ describe('sandbox preview application', () => {
     expect(() =>
       buildSandboxPreviewFileUrl({
         sessionId: 'a12345678901234567890123',
-        filePath: '/workspace/index.html'
+        filePath: '/home/sandbox/workspace/index.html'
       })
     ).toThrow('Agent Sandbox preview proxy URL is not configured');
   });
 
   it('normalizes relative and workspace absolute paths', () => {
     expect(resolveSandboxPreviewPath('./dir/file.txt')).toEqual({
-      providerPath: '/workspace/dir/file.txt',
+      providerPath: '/home/sandbox/workspace/dir/file.txt',
       relativePath: 'dir/file.txt'
     });
-    expect(resolveSandboxPreviewPath('/workspace/dir/file.txt')).toEqual({
-      providerPath: '/workspace/dir/file.txt',
+    expect(resolveSandboxPreviewPath('/home/sandbox/workspace/dir/file.txt')).toEqual({
+      providerPath: '/home/sandbox/workspace/dir/file.txt',
       relativePath: 'dir/file.txt'
     });
+    expect(() => resolveSandboxPreviewPath('/workspace/dir/file.txt')).toThrow(
+      'Sandbox path is outside workspace'
+    );
   });
 
   it('rejects workspace roots, traversal, outside absolute paths and noncanonical segments', () => {

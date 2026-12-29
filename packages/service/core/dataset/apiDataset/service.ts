@@ -5,18 +5,35 @@ import type {
 } from '@fastgpt/global/openapi/core/dataset/collection/createApi';
 import {
   API_FILE_FILE_COMMIT_TIMEOUT_MS,
+  COLLECTION_ASYNC_STAGING_BASE_TX_REPOS,
+  cloneCollectionTagLabels,
   createApiFileCollectionsBatch,
+  resolveCollectionCreateTxRepos,
   bulkInsertFolderCollections,
   bulkMoveCollectionsParent,
   type BulkMoveCollectionParentItem,
   type DatasetModelAuthContext
 } from '../collection/controller';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import { runInTransaction, withMongoCommitTimeout } from '@fastgpt/dal/db/transaction';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
-import { MongoDatasetCollection } from '../collection/schema';
+import type { APIFileItemType } from '@fastgpt/global/core/dataset/apiDataset/type';
+import { enqueueDatasetTrainingBatch } from '../training/runtime';
 import { getApiDatasetRequest } from './index';
-import { buildApiFileRecords, buildApiFileTree, toApiFileDirId, type ApiFileRecord } from './tree';
+import {
+  buildApiFileRecords,
+  buildApiFileTree,
+  toApiFileDirId,
+  type ApiFileRecord,
+  type ApiFileTreeSeed
+} from './tree';
 import {
   buildApiFileParentUpdates,
+  resolveApiDatasetProvider,
   resolveApiFileRecordParent,
   planLegacyApiFileFolders,
   usesDingtalkDataset,
@@ -25,16 +42,102 @@ import {
 import type { ApiFileImportChanges } from './auth';
 import { planApiFileFolders, createApiFileFolders } from './folder';
 import { assertParentPlanAcyclic } from '../../../common/parentFolder/parentPlan';
-import { mongoSessionRun } from '../../../common/mongo/sessionRun';
-import { Types, type ClientSession } from '../../../common/mongo';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { UserError } from '@fastgpt/global/common/error/utils';
 import { lockDatasetCollectionPermissionState } from '../../../support/permission/collection/datasetSwitch';
 import { getLogger, LogCategories } from '../../../common/logger';
-import type { DatasetSchemaType } from '@fastgpt/global/core/dataset/type';
-import { RootCollectionId } from '@fastgpt/global/core/dataset/collection/constants';
+import type { DatasetEntityType } from '@fastgpt/global/core/dataset/type';
+import {
+  isKnownApiFileItem,
+  isPermissionSyncDataset
+} from '@fastgpt/global/core/dataset/apiDataset/utils';
+import { enqueueDatasetPermissionSync } from '../datasetPermissionSync';
 import type { DatasetPermission } from '@fastgpt/global/support/permission/dataset/controller';
 
 const logger = getLogger(LogCategories.MODULE.DATASET);
+const datasetRepo = injectRepo(DatasetRepoToken);
+const datasetCollectionRepo = injectRepo(DatasetCollectionRepoToken);
+
+/**
+ * 递增 API 知识库的同步范围版本，用于在事务内把范围变更与 Pro 自动建档串行化到同一 Dataset 文档。
+ */
+export const bumpApiDatasetSyncScopeVersionInSession = async ({
+  teamId,
+  datasetId,
+  tx
+}: {
+  teamId: string;
+  datasetId: string;
+  tx?: DbSession;
+}) => {
+  await datasetRepo.updateSyncScope({
+    teamId,
+    datasetId,
+    tx
+  });
+};
+
+/**
+ * 在同一事务内关闭 API 知识库整库全量同步。
+ * 统一供 dataset/update（关闭 syncAll）、collection/update（暂停目录）与 collection/delete（删除 API 集合）复用。
+ * 无论 syncAll 原值是否为 true，都递增 syncScopeVersion 以在同一 Dataset 文档上与在途自动建档串行化。
+ */
+export const disableApiDatasetSyncAllInSession = async ({
+  teamId,
+  datasetId,
+  tx,
+  updateDataset = true
+}: {
+  teamId: string;
+  datasetId: string;
+  tx?: DbSession;
+  updateDataset?: boolean;
+}) => {
+  await datasetRepo.updateSyncScope({
+    teamId,
+    datasetId,
+    ...(updateDataset ? { syncAll: false } : {}),
+    tx
+  });
+};
+
+/**
+ * 在同一事务内原子开启 API 知识库整库全量同步：
+ * 1. 置 Dataset.syncAll = true（当调用方已在同一事务中更新 Dataset 时可通过 updateDataset=false 跳过）并递增 syncScopeVersion；
+ * 2. 恢复本知识库内全部已暂停（syncChildren: false）的 API 目录，保证整库同步与局部目录状态一致。
+ * 调用方必须先完成知识库 Manage 权限校验。
+ */
+export const applyApiDatasetSyncAll = async ({
+  teamId,
+  datasetId,
+  tx,
+  updateDataset = true
+}: {
+  teamId: string;
+  datasetId: string;
+  tx?: DbSession;
+  updateDataset?: boolean;
+}) => {
+  const apply = async (writeTx: DbSession) => {
+    await datasetRepo.updateSyncScope({
+      teamId,
+      datasetId,
+      ...(updateDataset ? { syncAll: true } : {}),
+      tx: writeTx
+    });
+    await datasetCollectionRepo.reEnableAllPausedApiFolders({
+      teamId,
+      datasetId,
+      tx: writeTx
+    });
+  };
+
+  if (tx) {
+    await apply(tx);
+  } else {
+    await runInTransaction(apply, { repos: [DatasetRepoToken, DatasetCollectionRepoToken] });
+  }
+};
 
 /**
  * 提交已鉴权的旧目录身份转换；本地 ID、父级和 ACL 不变，元数据使用字段更新保留其他配置。
@@ -44,55 +147,37 @@ export const applyLegacyApiFileFolders = async ({
   teamId,
   datasetId,
   migrations,
-  session
+  tx
 }: {
   teamId: string;
   datasetId: string;
   migrations: LegacyApiFileFolderMigration[];
-  session?: ClientSession;
+  tx?: DbSession;
 }) => {
   if (migrations.length === 0) return;
-  const apply = async (transaction: ClientSession) => {
+  const apply = async (activeTx: DbSession) => {
     // 与本库的目录创建/移动串行提交，避免规划后并发生成相同派生身份。
-    await lockDatasetCollectionPermissionState({ teamId, datasetId, session: transaction });
+    await lockDatasetCollectionPermissionState({ teamId, datasetId, tx: activeTx });
     for (let offset = 0; offset < migrations.length; offset += 1000) {
       const batch = migrations.slice(offset, offset + 1000);
-      const conflicts = await MongoDatasetCollection.find(
-        { teamId, datasetId, apiFileId: { $in: batch.map((item) => item.directoryId) } },
-        '_id'
-      )
-        .session(transaction)
-        .lean();
+      const conflicts = await datasetCollectionRepo.findExistingIdsByApiFileIds({
+        teamId: String(teamId),
+        datasetId: String(datasetId),
+        apiFileIds: batch.map((item) => item.directoryId),
+        tx: activeTx
+      });
       if (conflicts.length) {
         throw new UserError(
           'Legacy API file directory identity has changed',
           '文件位置或权限已变更，请重试'
         );
       }
-      const result = await MongoDatasetCollection.bulkWrite(
-        batch.map((item) => ({
-          updateOne: {
-            filter: {
-              _id: item.collectionId,
-              teamId,
-              datasetId,
-              type: DatasetCollectionTypeEnum.folder,
-              apiFileId: item.sourceId,
-              parentId: item.oldParentId,
-              inheritPermission: item.inheritPermission === false ? false : { $ne: false },
-              'metadata.apiFileSourceId': { $exists: false }
-            },
-            update: {
-              $set: {
-                apiFileId: item.directoryId,
-                'metadata.apiFileSourceId': item.sourceId,
-                'metadata.apiFileLegacyDocument': true
-              }
-            }
-          }
-        })),
-        { session: transaction, ordered: true }
-      );
+      const result = await datasetCollectionRepo.applyLegacyApiFileFolderMigrations({
+        teamId: String(teamId),
+        datasetId: String(datasetId),
+        migrations: batch,
+        tx: activeTx
+      });
       if (result.matchedCount !== batch.length) {
         throw new UserError(
           'Legacy API file folder plan has changed',
@@ -101,7 +186,12 @@ export const applyLegacyApiFileFolders = async ({
       }
     }
   };
-  return session ? apply(session) : mongoSessionRun(apply);
+  return tx
+    ? apply(tx)
+    : runInTransaction(
+        apply,
+        withMongoCommitTimeout([DatasetRepoToken, DatasetCollectionRepoToken])
+      );
 };
 
 /**
@@ -109,7 +199,9 @@ export const applyLegacyApiFileFolders = async ({
  * 内部调用保留权限继承参数；HTTP 入口沿用创建接口约束，由请求 schema 去除该字段。
  */
 export const createApiDatasetCollection = async ({
-  apiFiles,
+  apiFiles = [],
+  syncAll = false,
+  ancestorPaths,
   authorizeChanges,
   customPdfParse,
   modelAuthContext,
@@ -131,23 +223,40 @@ export const createApiDatasetCollection = async ({
     tmbId: string;
     /** 仅供 V1 内部调用指定落位，V2 HTTP 入参不开放此字段。 */
     targetParentId?: CreateApiCollectionV2BodyType['parentId'];
-    dataset: DatasetSchemaType & {
+    dataset: DatasetEntityType & {
       permission: DatasetPermission;
     };
   }): Promise<CreateApiCollectionV2ResponseType> => {
-  const startId =
-    dataset.apiDatasetServer?.apiServer?.basePath ||
-    dataset.apiDatasetServer?.yuqueServer?.basePath ||
-    dataset.apiDatasetServer?.feishuServer?.folderToken ||
-    dataset.apiDatasetServer?.dingtalkServer?.rootNodeId;
+  const effectiveSyncAll = Boolean(syncAll);
+  const sanitizedApiFiles = apiFiles.filter(isKnownApiFileItem);
 
+  if (!effectiveSyncAll && sanitizedApiFiles.length === 0) {
+    return { successCount: 0, failedCount: 0 };
+  }
+
+  const startId = resolveApiDatasetProvider(dataset.apiDatasetServer)?.basePath;
   const request = await getApiDatasetRequest(dataset.apiDatasetServer);
+  const listFilesCache = new Map<string, Promise<APIFileItemType[]>>();
+  /** 单次导入请求内复用同一 parentId 的 listFiles 结果，减少祖先校验与子树展开的重复调用。 */
+  const cachedListFiles = (parentId?: string | null) => {
+    const cacheKey = parentId === null || parentId === undefined ? '__ROOT__' : `id:${parentId}`;
+    let pending = listFilesCache.get(cacheKey);
+    if (!pending) {
+      pending = request.listFiles({ parentId });
+      listFilesCache.set(cacheKey, pending);
+    }
+    return pending;
+  };
+  const cachedRequest = {
+    ...request,
+    listFiles: ({ parentId }: { parentId?: string | null }) => cachedListFiles(parentId)
+  };
 
-  // 1. 本地快照同时用于幂等匹配、旧目录识别与后续移动计划。
-  const localCollections = await MongoDatasetCollection.find(
-    { teamId, datasetId: dataset._id },
-    '_id apiFileId apiFileParentId parentId type inheritPermission metadata'
-  ).lean();
+  // 1. 本地快照同时用于幂等匹配、旧目录识别、恢复同步判定与后续移动计划。
+  const localCollections = await datasetCollectionRepo.listApiCollectionsForImport({
+    teamId: String(teamId),
+    datasetId: String(dataset._id)
+  });
   const localByApiId = new Map(localCollections.map((item) => [item.apiFileId, item]));
   const legacySourceIds = new Set(
     localCollections.flatMap((item) => {
@@ -160,65 +269,151 @@ export const createApiDatasetCollection = async ({
         : [];
     })
   );
-  // V2 根信息来自客户端。兼容旧目录前使用真实详情更新类型和 hasChild，防止旧页面信息漏掉子树。
-  const seeds = await (async () => {
-    if (!usesDingtalkDataset(dataset.apiDatasetServer)) return apiFiles;
-    const verified: typeof apiFiles = [];
-    const details = new Map<string, ReturnType<typeof request.getFileDetail>>();
-    for (const item of apiFiles) {
-      if (
-        item.id === RootCollectionId ||
-        !legacySourceIds.has(item.id) ||
-        localByApiId.get(item.id)?.type === DatasetCollectionTypeEnum.apiFile
-      ) {
-        verified.push(item);
+
+  // 2. 构造建树种子：
+  //    - syncAll=true：直接拉取远端根目录全部节点展开整棵树；
+  //    - 局部导入：若携带 ancestorPaths，则自顶向下调用 listFiles 校验每条祖先链，
+  //      为未显式选中的祖先生成 syncChildren=false 的占位种子，保证本地树镜像远端目录结构。
+  const buildImportSeeds = async (): Promise<{
+    treeSeeds: ApiFileTreeSeed[];
+    explicitSeeds: Array<Pick<APIFileItemType, 'id' | 'type'>>;
+  }> => {
+    if (effectiveSyncAll) {
+      const rootItems = (await cachedListFiles(startId)).filter(isKnownApiFileItem);
+      const rootSeeds: ApiFileTreeSeed[] = rootItems.map((item) => ({
+        ...item,
+        serverParentId: null,
+        syncChildren: true,
+        expandChildren: true,
+        isAutoAncestor: false
+      }));
+      return { treeSeeds: rootSeeds, explicitSeeds: rootItems };
+    }
+
+    // V2 根信息来自客户端。兼容旧目录前使用真实详情更新类型和 hasChild，防止旧页面信息漏掉子树。
+    const verifiedApiFiles = await (async () => {
+      if (!usesDingtalkDataset(dataset.apiDatasetServer)) return sanitizedApiFiles;
+      const verified: typeof sanitizedApiFiles = [];
+      const details = new Map<string, ReturnType<typeof request.getFileDetail>>();
+      for (const item of sanitizedApiFiles) {
+        if (
+          !legacySourceIds.has(item.id) ||
+          localByApiId.get(item.id)?.type === DatasetCollectionTypeEnum.apiFile
+        ) {
+          verified.push(item);
+          continue;
+        }
+        if (!details.has(item.id))
+          details.set(item.id, request.getFileDetail({ apiFileId: item.id }));
+        const detail = await details.get(item.id)!;
+        if (!detail.success)
+          throw new UserError('Legacy API file source verification failed', detail.message);
+        if (
+          !isKnownApiFileItem(detail.data) ||
+          detail.data.id !== item.id ||
+          (item.type === 'file' && detail.data.type !== 'file')
+        ) {
+          throw new UserError(
+            'Legacy API file source type has changed',
+            '文件类型与远端不一致，请刷新后重试'
+          );
+        }
+        verified.push(detail.data);
+      }
+      return verified;
+    })();
+
+    const explicitSelectedIds = new Set(verifiedApiFiles.map((item) => item.id));
+    const autoAncestorSeeds = new Map<string, ApiFileTreeSeed>();
+    const explicitTreeSeeds: ApiFileTreeSeed[] = [];
+
+    for (const item of verifiedApiFiles) {
+      const rawPath = ancestorPaths?.[item.id];
+      const path = rawPath?.filter(Boolean) ?? [];
+      if (path.length === 0) {
+        explicitTreeSeeds.push({
+          ...item,
+          serverParentId: null,
+          syncChildren: true,
+          expandChildren: true,
+          isAutoAncestor: false
+        });
         continue;
       }
-      if (!details.has(item.id))
-        details.set(item.id, request.getFileDetail({ apiFileId: item.id }));
-      const detail = await details.get(item.id)!;
-      if (!detail.success)
-        throw new UserError('Legacy API file source verification failed', detail.message);
-      if (detail.data.id !== item.id || (item.type === 'file' && detail.data.type !== 'file')) {
+
+      // 服务端自顶向下校验祖先链，仅采用 listFiles 返回的远端真实元信息，拒绝伪造路径或名称。
+      let currentParentId: string | null = null;
+      for (const ancestorId of path) {
+        const listParentId = currentParentId === null ? startId : currentParentId;
+        const levelItems = await cachedListFiles(listParentId);
+        const matchedAncestor = levelItems.find(
+          (candidate) => candidate.id === ancestorId && isKnownApiFileItem(candidate)
+        );
+        if (!matchedAncestor) {
+          throw new UserError(
+            `Remote ancestor directory not found: ${ancestorId}`,
+            '远端目录结构已变更，请刷新后重试'
+          );
+        }
+        if (
+          !explicitSelectedIds.has(matchedAncestor.id) &&
+          !autoAncestorSeeds.has(matchedAncestor.id)
+        ) {
+          autoAncestorSeeds.set(matchedAncestor.id, {
+            ...matchedAncestor,
+            serverParentId: currentParentId,
+            syncChildren: false,
+            expandChildren: false,
+            isAutoAncestor: true
+          });
+        }
+        currentParentId = matchedAncestor.id;
+      }
+
+      const leafLevelItems = await cachedListFiles(currentParentId);
+      const matchedItem = leafLevelItems.find(
+        (candidate) => candidate.id === item.id && isKnownApiFileItem(candidate)
+      );
+      if (!matchedItem) {
         throw new UserError(
-          'Legacy API file source type has changed',
-          '文件类型与远端不一致，请刷新后重试'
+          `Remote file not found under ancestor path: ${item.id}`,
+          '远端目录结构已变更，请刷新后重试'
         );
       }
-      verified.push(detail.data);
+      explicitTreeSeeds.push({
+        ...matchedItem,
+        serverParentId: currentParentId,
+        syncChildren: true,
+        expandChildren: true,
+        isAutoAncestor: false
+      });
     }
-    return verified;
-  })();
 
-  // 2. 拉 server 树（父先子后）。拉取失败直接抛出，本轮不写任何数据
+    return {
+      treeSeeds: [...autoAncestorSeeds.values(), ...explicitTreeSeeds],
+      explicitSeeds: explicitTreeSeeds
+    };
+  };
+
+  const { treeSeeds, explicitSeeds } = await buildImportSeeds();
+
+  // 2a. 拉 server 树（父先子后）。拉取失败直接抛出，本轮不写任何数据；导入场景跳过未知高版本节点分支。
   const nodes = await buildApiFileTree({
-    request,
-    seeds: seeds.map((item) => ({
-      ...item,
-      // 根哨兵不是真实 server 节点，展开子级要用知识库根
-      ...(item.id === RootCollectionId ? { listId: startId } : {})
-    }))
+    request: cachedRequest,
+    seeds: treeSeeds,
+    onUnknownNode: 'skip'
   });
 
   // 2b. 摊平成待落库记录：folder 只出目录记录；带子文档的 file 出「同名目录 + 正文」两条，
   //     于是子节点始终挂在一条真实的目录上，不会再出现「父是 file 导致 parentId 无解」
   const remoteRecords = buildApiFileRecords(nodes);
 
-  // 2c. 请求级 inheritPermission 只作用于**显式选中的节点**：它们的后代保持继承态，权限跟随
-  //     选中的祖先（整库导入时只有根哨兵独立，全库继承它）。
-  //     否则 4w 节点各自落独立态，给某个目录授权不会传给其子目录。
-  //     #dir 是选中文件的同名目录，同属该节点，用与建树同一个函数派生，避免后缀口径漂移
+  // 2c. 请求级 inheritPermission 只作用于**显式选中的节点**（全选时作用于远端根下顶层节点）：
+  //     自动补建的祖先目录及其后代保持继承态，已存在节点跳过不改写 inheritPermission。
+  //     #dir 是选中文件的同名目录，同属该节点，用与建树同一个函数派生，避免后缀口径漂移。
   const selectedDirIds = new Set(
-    seeds.flatMap((item) => [item.id, toApiFileDirId(item.id, item.type)])
+    explicitSeeds.flatMap((item) => [item.id, toApiFileDirId(item.id, item.type)])
   );
-  /**
-   * undefined = 保持继承（schema default），交回父级传播。
-   *
-   * 两点易被误判：① 全选时哨兵自身就是一条真实 collection 行（folder 的 dirId 即自身 id，
-   * 故这里命中它），标记落在哨兵上、整棵展开树继承它——不是「落到空处」；② 标记只在**新建**
-   * 记录时写入，已存在节点（existByApiFileId 命中）一律跳过、不改写 inheritPermission，
-   * 与同步路径同口径。故重复导入时该字段无任何效果，这是有意的，不是丢参数。
-   */
   const inheritPermissionOf = (record: ApiFileRecord) =>
     selectedDirIds.has(record.apiFileId) ? requestInheritPermission : undefined;
 
@@ -263,12 +458,13 @@ export const createApiDatasetCollection = async ({
   const parentOptions = {
     idMap,
     targetParentId,
-    rootParentIds: legacyPlan.rootParentIds
+    rootParentIds: legacyPlan.rootParentIds,
+    syncAll: effectiveSyncAll
   };
   /** 只有已落库父目录可用于实际写入，父层失败时保持跳过语义。 */
-  const resolveParentId = (record: ApiFileRecord): Types.ObjectId | null | undefined => {
+  const resolveParentId = (record: ApiFileRecord): string | null | undefined => {
     const { parentId } = resolveApiFileRecordParent({ record, ...parentOptions });
-    return parentId === undefined ? undefined : parentId ? new Types.ObjectId(parentId) : null;
+    return parentId === undefined ? undefined : parentId ? normalizeEntityId(parentId) : null;
   };
   const buildCorrections = (): BulkMoveCollectionParentItem[] =>
     buildApiFileParentUpdates({
@@ -278,7 +474,7 @@ export const createApiDatasetCollection = async ({
     }).map((item) => ({
       ...item,
       datasetId: String(dataset._id),
-      newParentId: item.newParentId ? new Types.ObjectId(item.newParentId) : null
+      newParentId: item.newParentId ? normalizeEntityId(item.newParentId) : null
     }));
 
   // 写入前生成完整计划：鉴权失败或最终父级成环时，不能留下任何目录骨架。
@@ -291,7 +487,8 @@ export const createApiDatasetCollection = async ({
     collections: existCollections,
     idMap: plannedIdMap,
     targetParentId,
-    rootParentIds: legacyPlan.rootParentIds
+    rootParentIds: legacyPlan.rootParentIds,
+    syncAll: effectiveSyncAll
   });
   const newFolders = folderPlan.map(({ record, id }) => ({
     id: String(id),
@@ -300,7 +497,8 @@ export const createApiDatasetCollection = async ({
         record,
         idMap: plannedIdMap,
         targetParentId,
-        rootParentIds: legacyPlan.rootParentIds
+        rootParentIds: legacyPlan.rootParentIds,
+        syncAll: effectiveSyncAll
       }).parentId ?? null
   }));
   const newFolderParents = new Map(newFolders.map((folder) => [folder.id, folder.parentId]));
@@ -324,7 +522,8 @@ export const createApiDatasetCollection = async ({
       record,
       idMap: plannedIdMap,
       targetParentId,
-      rootParentIds: legacyPlan.rootParentIds
+      rootParentIds: legacyPlan.rootParentIds,
+      syncAll: effectiveSyncAll
     }).parentId;
     if (parentId === undefined) continue;
     // 新目录归当前调用者所有，其创建授权来自最近已有父级，不能查询尚未落库的目录。
@@ -332,14 +531,53 @@ export const createApiDatasetCollection = async ({
       parentId = newFolderParents.get(parentId) ?? null;
     creationParentIds.add(parentId);
   }
-  await authorizeChanges?.({
-    creationParentIds: [...creationParentIds],
-    newFolderIds: new Set(newFolderParents.keys()),
-    moves: plannedMoves,
-    ...(legacyPlan.permissionSources.size
-      ? { permissionSourceIds: [...new Set(legacyPlan.permissionSources.values())] }
-      : {})
-  });
+  const hasPausedApiFolder = localCollections.some(
+    (item) =>
+      item.type === DatasetCollectionTypeEnum.folder &&
+      Boolean(item.apiFileId) &&
+      item.syncChildren === false
+  );
+  // 整库同步开启与信息页共用同一口径：需要知识库 Manage 权限，且事务内原子开启 syncAll 并恢复全部暂停目录。
+  const shouldApplyDatasetSyncAll = effectiveSyncAll && (!dataset.syncAll || hasPausedApiFolder);
+  const reEnableSyncFolderIds = effectiveSyncAll
+    ? []
+    : [
+        ...new Set(
+          records.flatMap((record) => {
+            if (record.type !== 'folder' || record.syncChildren === false) return [];
+            const existing = existByApiFileId.get(record.apiFileId);
+            return existing?.type === DatasetCollectionTypeEnum.folder &&
+              existing.syncChildren === false
+              ? [String(existing._id)]
+              : [];
+          })
+        )
+      ];
+
+  // 外部权限同步托管时跳过 collection 级鉴权：ACL 由外部列表整份接管，本地角色不代表访问权，
+  // 而这里的建树/纠偏落位由 server 树推导，不是用户选择的目标。入口已校验 dataset 级写权限，
+  // 仍按本地 collection ACL 鉴权只会把「有知识库写权限」的调用方误拒；但开启整库 syncAll 仍需知识库 Manage 权限。
+  if (isPermissionSyncDataset(dataset.apiDatasetServer)) {
+    if (shouldApplyDatasetSyncAll) {
+      await authorizeChanges?.({
+        creationParentIds: [],
+        newFolderIds: new Set(),
+        moves: [],
+        enableDatasetSyncAll: true
+      });
+    }
+  } else {
+    await authorizeChanges?.({
+      creationParentIds: [...creationParentIds],
+      newFolderIds: new Set(newFolderParents.keys()),
+      moves: plannedMoves,
+      ...(legacyPlan.permissionSources.size
+        ? { permissionSourceIds: [...new Set(legacyPlan.permissionSources.values())] }
+        : {}),
+      ...(reEnableSyncFolderIds.length ? { reEnableSyncFolderIds } : {}),
+      ...(shouldApplyDatasetSyncAll ? { enableDatasetSyncAll: true } : {})
+    });
+  }
 
   await applyLegacyApiFileFolders({
     teamId,
@@ -369,8 +607,13 @@ export const createApiDatasetCollection = async ({
 
   if (corrections.length > 0) {
     // ACL 迁移必须先于 parentId 写入（要读变更前的父级），两者同一事务
-    const correctionResult = await mongoSessionRun((session) =>
-      bulkMoveCollectionsParent({ teamId, items: corrections, session })
+    const correctionResult = await runInTransaction(
+      (tx) => bulkMoveCollectionsParent({ teamId, items: corrections, tx }),
+      withMongoCommitTimeout([
+        DatasetRepoToken,
+        DatasetCollectionRepoToken,
+        ResourcePermissionRepoToken
+      ])
     );
 
     if (correctionResult.failedIds.length) {
@@ -397,7 +640,7 @@ export const createApiDatasetCollection = async ({
   //    目标环境已用 10 万条完整数据验证该路径；保持单事务是明确的原子性取舍，事务生命周期配置
   //    必须与压测环境一致。maxCommitTimeMS 只放宽提交阶段，不替代服务端事务生命周期配置。
   const fileRecords = records.filter((record) => record.type === 'file');
-  const writable: Array<{ record: ApiFileRecord; parentId: Types.ObjectId | null }> = [];
+  const writable: Array<{ record: ApiFileRecord; parentId: string | null }> = [];
 
   for (const record of fileRecords) {
     // 已落库的 file 只参与上面的层级校正，不重复创建
@@ -414,36 +657,47 @@ export const createApiDatasetCollection = async ({
   }
 
   if (writable.length > 0) {
+    // 事务前快照标签入参并据此声明完整 repos，防止外层固定 Mongo 事务在回调内撞方言冲突。
+    const requestedTags = cloneCollectionTagLabels(body.tags);
+    const txRepos = resolveCollectionCreateTxRepos({
+      baseRepos: COLLECTION_ASYNC_STAGING_BASE_TX_REPOS,
+      tagLists: [requestedTags]
+    });
+    let createdCollectionIds: string[] = [];
     try {
-      await mongoSessionRun(
-        async (session) => {
-          await createApiFileCollectionsBatch({
+      const result = await runInTransaction(
+        (tx) =>
+          createApiFileCollectionsBatch({
             dataset,
             files: writable.map(({ record, parentId }) => ({
               name: record.name,
               apiFileId: record.apiFileId,
               // 归一：无 server 父级时不写该字段，与单条路径 createOneCollection 的落库形态一致
               apiFileParentId: record.apiFileParentId ?? undefined,
-              parentId: parentId ? String(parentId) : undefined,
+              parentId: parentId ?? undefined,
               inheritPermission: inheritPermissionOf(record),
               permissionSourceCollectionId: legacyPlan.permissionSources.get(record.apiFileId),
               metadata: { relatedImgId: record.apiFileId }
             })),
             createCollectionParams: {
               ...body,
+              tags: requestedTags,
               teamId,
               tmbId,
               type: DatasetCollectionTypeEnum.apiFile,
               customPdfParse
             },
             modelAuthContext,
-            session
-          });
-        },
+            tx
+          }),
         // 整批（4w 量级）一个事务，默认 60s 提交上限不够
-        { maxCommitTimeMS: API_FILE_FILE_COMMIT_TIMEOUT_MS }
+        {
+          ...withMongoCommitTimeout(txRepos),
+          timeoutMs: API_FILE_FILE_COMMIT_TIMEOUT_MS
+        }
       );
       successCount += writable.length;
+      createdCollectionIds = result.collectionIds;
     } catch (error) {
       // 事务已整体回滚，无部分成功（含配额不足、模型解析失败、事务超时）：整批计入失败。
       // 必须抛出让调用方感知 —— 客户端只在请求 reject 时才把文件标为失败，返回 200 会让
@@ -457,6 +711,38 @@ export const createApiDatasetCollection = async ({
       });
       throw error;
     }
+
+    await enqueueDatasetTrainingBatch({
+      teamId,
+      collectionIds: createdCollectionIds
+    });
+  }
+
+  // 7. 导入完成后落盘同步范围状态：
+  //    - 整库开启：与设置路由共用 applyApiDatasetSyncAll，在同一事务内原子写入 syncAll=true 并恢复全部暂停目录；
+  //    - 局部导入：在同一事务内递增 syncScopeVersion 并恢复本次显式勾选覆盖到的暂停目录。
+  if (shouldApplyDatasetSyncAll && failedCount === 0) {
+    await applyApiDatasetSyncAll({
+      teamId,
+      datasetId: String(dataset._id)
+    });
+  } else if (reEnableSyncFolderIds.length > 0) {
+    await runInTransaction(
+      async (writeTx) => {
+        await datasetRepo.updateSyncScope({
+          teamId,
+          datasetId: String(dataset._id),
+          tx: writeTx
+        });
+        await datasetCollectionRepo.reEnableSyncFolders({
+          teamId,
+          datasetId: String(dataset._id),
+          folderIds: reEnableSyncFolderIds,
+          tx: writeTx
+        });
+      },
+      { repos: [DatasetRepoToken, DatasetCollectionRepoToken] }
+    );
   }
 
   logger.info('Create api file collection completed', {
@@ -468,6 +754,26 @@ export const createApiDatasetCollection = async ({
     successCount,
     failedCount
   });
+
+  // 外部权限同步开启时，只入队本次请求选中的节点作为根；失败只告警，不回滚已提交的导入
+  if (isPermissionSyncDataset(dataset.apiDatasetServer)) {
+    // 根 = 本次请求选中的节点；文件带子文档时子级挂在派生目录（xxx#dir）下，两者都算根
+    const rootApiFileIds = [
+      ...new Set(treeSeeds.flatMap((item) => [item.id, toApiFileDirId(item.id, item.type)]))
+    ];
+    const rootCollectionIds = await datasetCollectionRepo.findExistingIdsByApiFileIds({
+      teamId: String(teamId),
+      datasetId: String(dataset._id),
+      apiFileIds: rootApiFileIds
+    });
+
+    if (rootCollectionIds.length > 0) {
+      await enqueueDatasetPermissionSync({
+        datasetId: String(dataset._id),
+        collectionIds: rootCollectionIds
+      });
+    }
+  }
 
   return { successCount, failedCount };
 };

@@ -1,3 +1,4 @@
+import ScrollList from '@fastgpt/web/components/common/ScrollList';
 import React, { useCallback, useState, useMemo, useRef, useEffect } from 'react';
 import MyModal from '@fastgpt/web/components/v2/common/MyModal';
 import { useTranslation } from 'next-i18next';
@@ -11,13 +12,16 @@ import {
   type NodeTemplateListItemType
 } from '@fastgpt/global/core/workflow/type/node';
 import MyIcon from '@fastgpt/web/components/common/Icon';
+import { isKnownAppType } from '@fastgpt/global/core/app/type';
 import {
   getNewToolPreviewNode,
   getAppToolTemplates,
-  getAppToolPaths
+  getAppToolPaths,
+  getTeamAppTemplatesV2,
+  isUnknownTeamAppTemplate,
+  type TeamAppTemplateListItemType
 } from '@/web/core/app/api/tool';
 import MyBox from '@fastgpt/web/components/common/MyBox';
-import { getTeamAppTemplatesV2 } from '@/web/core/app/api/tool';
 import { type ParentIdType } from '@fastgpt/global/common/parentFolder/type';
 import { getAppFolderPath } from '@/web/core/app/api/app';
 import FolderPath from '@/components/common/folder/Path';
@@ -28,8 +32,10 @@ import { AppContext } from '../../../context';
 import SearchInput from '@fastgpt/web/components/common/Input/SearchInput';
 import { useMemoizedFn } from 'ahooks';
 import MyAvatar from '@fastgpt/web/components/common/Avatar';
-import type { AppFormEditFormType } from '@fastgpt/global/core/app/formEdit/type';
-import type { SelectedToolItemType } from '@fastgpt/global/core/app/formEdit/type';
+import type {
+  AppFormEditFormType,
+  SelectedToolItemType
+} from '@fastgpt/global/core/app/formEdit/type';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import CostTooltip from '@/components/core/app/tool/CostTooltip';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
@@ -38,13 +44,15 @@ import ToolTagFilterBox from '@fastgpt/web/components/core/plugin/tool/TagFilter
 import { getPluginToolTags } from '@/web/core/plugin/toolTag/api';
 import { useRouter } from 'next/router';
 import { AppTypeEnum, AppTypeList } from '@fastgpt/global/core/app/constants';
+import { hasEnabledFileSelect } from '@fastgpt/global/core/app/utils';
 import { validateToolConfiguration } from '@fastgpt/global/core/app/formEdit/utils';
-import { isDebugToolSource, getToolIdentityKey } from '@fastgpt/global/core/app/tool/utils';
+import { isDebugToolSource } from '@fastgpt/global/core/app/tool/utils';
+import { getAgentToolIdentityKey } from '@fastgpt/global/core/workflow/node/agent/promptRef/registry';
 import DebugToolTag from '@fastgpt/web/components/core/plugin/tool/DebugToolTag';
 import SystemToolTag from '@fastgpt/web/components/core/plugin/tool/SystemToolTag';
 import { inheritToolInputConfig } from './utils';
 import { useScrollPagination } from '@fastgpt/web/hooks/useScrollPagination';
-import { useVirtualGridList } from '@fastgpt/web/hooks/useVirtualGridList';
+import { useVirtualGridView } from '@fastgpt/web/hooks/useVirtualView';
 
 type Props = {
   generatedSelectedTools?: SelectedToolItemType[];
@@ -94,7 +102,7 @@ const ToolSelectModal = ({ onClose, ...props }: Props & { onClose: () => void })
   const {
     data: teamTemplates,
     isInitialLoading: isTeamLoading,
-    ScrollData: TeamScrollData
+    scrollProps: teamScrollProps
   } = useScrollPagination(getTeamAppTemplatesV2, {
     params: {
       parentId,
@@ -103,7 +111,6 @@ const ToolSelectModal = ({ onClose, ...props }: Props & { onClose: () => void })
       parentType: parentId ? parentType : undefined,
       excludeAppId: appDetail._id
     },
-    pageSize: 20,
     disabled: !isTeamTemplate,
     refreshDeps: [isTeamTemplate, templateType, parentId, searchKey, appDetail._id]
   });
@@ -126,10 +133,8 @@ const ToolSelectModal = ({ onClose, ...props }: Props & { onClose: () => void })
   );
 
   useEffect(() => {
-    (
-      teamTemplates as (NodeTemplateListItemType & { appType?: AppTypeEnum })[] | undefined
-    )?.forEach(({ id, appType }) => {
-      if (appType) parentTypes.current.set(id, appType);
+    teamTemplates?.forEach(({ id, appType }) => {
+      if (isKnownAppType(appType)) parentTypes.current.set(id, appType);
     });
   }, [teamTemplates]);
 
@@ -137,7 +142,7 @@ const ToolSelectModal = ({ onClose, ...props }: Props & { onClose: () => void })
   const rawTemplates = isTeamTemplate ? teamTemplates : systemTemplates;
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const { gridRef, renderVirtualGridItems } = useVirtualGridList({
+  const { gridRef, renderVirtualGridItems } = useVirtualGridView({
     list: teamTemplates,
     listKey: `${templateType}:${parentId ?? ''}:${searchKey}`,
     scrollContainerRef,
@@ -151,7 +156,6 @@ const ToolSelectModal = ({ onClose, ...props }: Props & { onClose: () => void })
       return rawTemplates;
     }
     return rawTemplates.filter((template) => {
-      // @ts-ignore
       return template.tags?.some((tag) => selectedTagIds.includes(tag));
     });
   }, [rawTemplates, selectedTagIds, templateType]);
@@ -260,7 +264,12 @@ const ToolSelectModal = ({ onClose, ...props }: Props & { onClose: () => void })
       )}
       <MyBox isLoading={isLoading} mt={1} pb={3} flex={'1 0 0'} h={0} minH={0}>
         {isTeamTemplate ? (
-          <TeamScrollData ScrollContainerRef={scrollContainerRef} flex={1} minH={0}>
+          <ScrollList
+            {...teamScrollProps}
+            scrollContainerRef={scrollContainerRef}
+            flex={1}
+            minH={0}
+          >
             <RenderList
               templates={templates}
               type={templateType}
@@ -273,7 +282,7 @@ const ToolSelectModal = ({ onClose, ...props }: Props & { onClose: () => void })
               renderVirtualGridItems={renderVirtualGridItems}
               {...props}
             />
-          </TeamScrollData>
+          </ScrollList>
         ) : (
           <Box overflow={'overlay'} height={'100%'}>
             <RenderList
@@ -310,7 +319,7 @@ const RenderList = React.memo(function RenderList({
   gridRef,
   renderVirtualGridItems
 }: Props & {
-  templates: NodeTemplateListItemType[];
+  templates: TeamAppTemplateListItemType[];
   type: TemplateTypeEnum;
   parentId: ParentIdType;
   searchKey: string;
@@ -319,7 +328,7 @@ const RenderList = React.memo(function RenderList({
   isPaginated?: boolean;
   gridRef?: React.RefObject<HTMLDivElement>;
   renderVirtualGridItems?: (
-    renderItem: (template: NodeTemplateListItemType) => React.ReactNode
+    renderItem: (template: TeamAppTemplateListItemType) => React.ReactNode
   ) => React.ReactNode;
 }) {
   const { i18n } = useTranslation();
@@ -335,7 +344,8 @@ const RenderList = React.memo(function RenderList({
   const isTooltipEnabled = tooltipEnabledScopeKey === listScopeKey;
 
   const { runAsync: onClickAdd, loading: isLoading } = useRequest(
-    async (template: NodeTemplateListItemType) => {
+    async (template: TeamAppTemplateListItemType) => {
+      if (isUnknownTeamAppTemplate(template)) return;
       const res = await getNewToolPreviewNode({
         appId: template.id,
         source: template.source
@@ -343,13 +353,7 @@ const RenderList = React.memo(function RenderList({
       const toolValid = validateToolConfiguration({
         toolTemplate: res,
         isAppTool: true,
-        canUploadFile: !!(
-          fileSelectConfig?.canSelectFile ||
-          fileSelectConfig?.canSelectImg ||
-          fileSelectConfig?.canSelectVideo ||
-          fileSelectConfig?.canSelectAudio ||
-          fileSelectConfig?.canSelectCustomFileExtension
-        )
+        canUploadFile: hasEnabledFileSelect(fileSelectConfig)
       });
       if (!toolValid) {
         return toast({
@@ -360,31 +364,28 @@ const RenderList = React.memo(function RenderList({
 
       // 添加与已生成工具相同的配置
       const generatedTool = generatedSelectedTools.find(
-        (tool) =>
-          getToolIdentityKey(tool.pluginId ?? tool.id, tool.source) ===
-          getToolIdentityKey(res.pluginId, res.source)
+        (tool) => getAgentToolIdentityKey(tool) === getAgentToolIdentityKey(res)
       );
       const tool = inheritToolInputConfig({ tool: res, sourceTool: generatedTool });
       onAddTool(tool);
     }
   );
 
-  const renderTemplate = useMemoizedFn((template: NodeTemplateListItemType) => {
+  const renderTemplate = useMemoizedFn((template: TeamAppTemplateListItemType) => {
     const isSystemTool = type === TemplateTypeEnum.systemTools;
-    const selected = selectedTools.some(
-      (tool) =>
-        getToolIdentityKey(tool.pluginId ?? tool.id, tool.source) ===
-        getToolIdentityKey(template.id, template.source)
-    );
+    const isUnknownAppType = isUnknownTeamAppTemplate(template);
+    const templateKey = getAgentToolIdentityKey(template);
+    const selected = selectedTools.some((tool) => getAgentToolIdentityKey(tool) === templateKey);
     const name = t(selectPluginText(template.name, i18n.language));
-    const intro =
-      t(selectPluginText(template.intro, i18n.language)) || t('common:core.workflow.Not intro');
+    const intro = isUnknownAppType
+      ? t('app:unknown_app_type_tip')
+      : t(selectPluginText(template.intro, i18n.language)) || t('common:core.workflow.Not intro');
     const isDebugTool = isDebugToolSource(template.source);
     const isSystemSource = template.source === 'system';
 
     return (
       <MyTooltip
-        key={getToolIdentityKey(template.id, template.source)}
+        key={templateKey}
         isDisabled={!isTooltipEnabled}
         label={
           <Box py={2} minW={['auto', '250px']}>
@@ -459,6 +460,17 @@ const RenderList = React.memo(function RenderList({
                 variant={'whiteDanger'}
                 icon={<MyIcon name={'delete'} w={'13px'} />}
                 onClick={() => onRemoveTool(template)}
+              />
+            ) : isUnknownAppType ? (
+              <IconButton
+                aria-label={t('common:Add')}
+                size={'xsSquare'}
+                minW={'24px'}
+                w={'24px'}
+                h={'24px'}
+                variant={'whiteBase'}
+                icon={<MyIcon name={'common/addLight'} w={'13px'} />}
+                isDisabled
               />
             ) : template.flowNodeType === 'toolSet' ? (
               <>

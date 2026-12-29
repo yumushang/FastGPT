@@ -1,27 +1,11 @@
-import { describe, it, expect } from 'vitest';
+import { expect, it } from 'vitest';
+import { compileSchedule } from '@fastgpt/service/core/workflow/dispatch/schedule/plan';
+import { WorkflowSchedule } from '@fastgpt/service/core/workflow/dispatch/schedule/signals';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
-import { WorkflowQueue } from '@fastgpt/service/core/workflow/dispatch/index';
-import { createNode, createEdge, setEdgeStatus } from '../../utils';
+import { createNode, createEdge } from '../../utils';
+import { exercise } from './exercise';
 
-describe('场景21: 混合边状态 - 部分 active、部分 waiting、部分 skipped', () => {
-  /**
-   * 工作流结构：
-   *
-   *       ┌──→ A ──┐
-   * start ┤        ├──→ D
-   *       ├──→ B ──┤
-   *       └──→ C ──┘
-   *
-   * 预期分组：
-   * - D: 组1[A→D, B→D, C→D] (并行汇聚，所有边在同一组)
-   *
-   * 测试场景：
-   * 1. A active, B waiting, C skipped → D 应该等待
-   * 2. A active, B active, C skipped → D 应该运行
-   * 3. A skipped, B skipped, C skipped → D 应该跳过
-   * 4. A waiting, B waiting, C waiting → D 应该等待
-   */
-
+it('场景21: 混合边状态 - 部分 active、部分 waiting、部分 skipped', () => {
   const nodes = [
     createNode('start', FlowNodeTypeEnum.workflowStart),
     createNode('A', FlowNodeTypeEnum.chatNode),
@@ -31,87 +15,59 @@ describe('场景21: 混合边状态 - 部分 active、部分 waiting、部分 sk
   ];
 
   const edges = [
-    createEdge('start', 'A'),
-    createEdge('start', 'B'),
-    createEdge('start', 'C'),
-    createEdge('A', 'D'),
-    createEdge('B', 'D'),
-    createEdge('C', 'D')
+    createEdge({ source: 'start', target: 'A' }),
+    createEdge({ source: 'start', target: 'B' }),
+    createEdge({ source: 'start', target: 'C' }),
+    createEdge({ source: 'A', target: 'D' }),
+    createEdge({ source: 'B', target: 'D' }),
+    createEdge({ source: 'C', target: 'D' })
   ];
 
-  const edgeIndex = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
-  const edgeGroupsMap = WorkflowQueue.buildNodeEdgeGroupsMap({
-    runtimeNodes: nodes,
-    edgeIndex
-  });
-
-  it('D 节点应该只有 1 组（并行汇聚）', () => {
-    const groups = edgeGroupsMap.get('D') || [];
-    expect(groups.length).toBe(1);
-  });
-
-  it('A active, B waiting, C skipped → D 应该等待', () => {
-    setEdgeStatus(edges, 'A', 'D', 'active');
-    setEdgeStatus(edges, 'B', 'D', 'waiting');
-    setEdgeStatus(edges, 'C', 'D', 'skipped');
-
-    const statusD = WorkflowQueue.getNodeRunStatus({
-      node: nodes.find((n) => n.nodeId === 'D')!,
-      nodeEdgeGroupsMap: edgeGroupsMap
-    });
-    expect(statusD).toBe('wait');
-  });
-
-  it('A active, B active, C skipped → D 应该运行', () => {
-    setEdgeStatus(edges, 'A', 'D', 'active');
-    setEdgeStatus(edges, 'B', 'D', 'active');
-    setEdgeStatus(edges, 'C', 'D', 'skipped');
-
-    const statusD = WorkflowQueue.getNodeRunStatus({
-      node: nodes.find((n) => n.nodeId === 'D')!,
-      nodeEdgeGroupsMap: edgeGroupsMap
-    });
-    expect(statusD).toBe('run');
-  });
-
-  it('A skipped, B skipped, C skipped → D 应该跳过', () => {
-    setEdgeStatus(edges, 'A', 'D', 'skipped');
-    setEdgeStatus(edges, 'B', 'D', 'skipped');
-    setEdgeStatus(edges, 'C', 'D', 'skipped');
-
-    const statusD = WorkflowQueue.getNodeRunStatus({
-      node: nodes.find((n) => n.nodeId === 'D')!,
-      nodeEdgeGroupsMap: edgeGroupsMap
-    });
-    expect(statusD).toBe('skip');
-  });
-
-  it('A waiting, B waiting, C waiting → D 应该等待', () => {
-    setEdgeStatus(edges, 'A', 'D', 'waiting');
-    setEdgeStatus(edges, 'B', 'D', 'waiting');
-    setEdgeStatus(edges, 'C', 'D', 'waiting');
-
-    const statusD = WorkflowQueue.getNodeRunStatus({
-      node: nodes.find((n) => n.nodeId === 'D')!,
-      nodeEdgeGroupsMap: edgeGroupsMap
-    });
-    expect(statusD).toBe('wait');
-  });
+  exercise({ nodes, edges, routes: { B: ['-'] }, expected: ['A', 'B', 'C', 'D'] });
 });
 
-describe('场景22: 孤立节点和终止节点', () => {
-  /**
-   * 工作流结构：
-   *
-   * start → A → B
-   *
-   * C (孤立节点，没有输入边)
-   *
-   * 测试场景：
-   * 1. B 节点没有输出边（终止节点）
-   * 2. C 节点没有输入边（孤立节点）- 实际上没有输入边的节点会被视为可以运行
-   */
+const signals = ['active', 'skipped', 'failed'];
+const combinations = signals.flatMap((A) =>
+  signals.flatMap((B) => signals.map((C) => ({ A, B, C })))
+);
 
+it.each(combinations)('三路汇合 A=$A B=$B C=$C，任意完成顺序均等待到齐且只结算一次', (inputs) => {
+  const entries = ['A', 'B', 'C'] as const;
+  const values = Object.values(inputs);
+  const expected = values.includes('failed')
+    ? 'failed'
+    : values.every((v) => v === 'skipped')
+      ? 'skip'
+      : 'run';
+  for (const order of ['ABC', 'ACB', 'BAC', 'BCA', 'CAB', 'CBA']) {
+    const nodes = [...entries, 'join'].map((id) => createNode(id, FlowNodeTypeEnum.chatNode));
+    const edges = entries.map((source) => createEdge({ source, target: 'join' }));
+    const schedule = new WorkflowSchedule([...entries], { remainingSteps: 4 }, () => undefined);
+    schedule.start(compileSchedule({ nodes, edges, entries: [...entries] }));
+    const running = new Map(
+      entries.map(() => {
+        const task = schedule.next()!;
+        schedule.claim(task);
+        return [task.cell.id, task] as const;
+      })
+    );
+    for (const id of order) {
+      expect(schedule.next(), order).toBeUndefined();
+      const task = running.get(id)!;
+      const signal = inputs[id as keyof typeof inputs];
+      const skip = signal === 'skipped' ? [task.cell.outputs[0].edge!.sourceHandle] : [];
+      schedule.complete(task, new Set(skip), signal === 'failed');
+    }
+    const join = schedule.next()!;
+    expect(join, order).toMatchObject({ cell: { id: 'join' }, status: expected });
+    schedule.claim(join);
+    schedule.complete(join, new Set(), join.status === 'failed');
+    expect(schedule.next(), order).toBeUndefined();
+    expect(schedule.blocked(), order).toEqual([]);
+  }
+});
+
+it('场景22: 孤立节点和终止节点', () => {
   const nodes = [
     createNode('start', FlowNodeTypeEnum.workflowStart),
     createNode('A', FlowNodeTypeEnum.chatNode),
@@ -119,57 +75,15 @@ describe('场景22: 孤立节点和终止节点', () => {
     createNode('C', FlowNodeTypeEnum.chatNode)
   ];
 
-  const edges = [createEdge('start', 'A'), createEdge('A', 'B')];
+  const edges = [
+    createEdge({ source: 'start', target: 'A' }),
+    createEdge({ source: 'A', target: 'B' })
+  ];
 
-  const edgeIndex = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
-  const edgeGroupsMap = WorkflowQueue.buildNodeEdgeGroupsMap({
-    runtimeNodes: nodes,
-    edgeIndex
-  });
-
-  it('B 节点（终止节点）应该能正常运行', () => {
-    setEdgeStatus(edges, 'A', 'B', 'active');
-
-    const statusB = WorkflowQueue.getNodeRunStatus({
-      node: nodes.find((n) => n.nodeId === 'B')!,
-      nodeEdgeGroupsMap: edgeGroupsMap
-    });
-    expect(statusB).toBe('run');
-  });
-
-  it('C 节点（孤立节点）没有输入边分组，应该返回 run', () => {
-    const groups = edgeGroupsMap.get('C') || [];
-    expect(groups.length).toBe(0);
-
-    const statusC = WorkflowQueue.getNodeRunStatus({
-      node: nodes.find((n) => n.nodeId === 'C')!,
-      nodeEdgeGroupsMap: edgeGroupsMap
-    });
-    // 没有输入边的节点，getNodeRunStatus 会返回 'run'
-    expect(statusC).toBe('run');
-  });
+  exercise({ nodes, edges, routes: {}, expected: ['A', 'B'] });
 });
 
-describe('场景23: userSelect 节点的多选项分支', () => {
-  /**
-   * 工作流结构：
-   *
-   *                ┌──option1──→ A ──┐
-   * start → Select ┤──option2──→ B ──┼──→ End
-   *                └──option3──→ C ──┘
-   *
-   * 预期分组：
-   * - A: 组1[Select→A (option1 handle)]
-   * - B: 组1[Select→B (option2 handle)]
-   * - C: 组1[Select→C (option3 handle)]
-   * - End: 组1[A→End, B→End, C→End] (并行汇聚，所有边在同一组)
-   *
-   * 测试场景：
-   * 1. 选择 option1：A 应该运行，B 和 C 应该跳过
-   * 2. 选择 option2：B 应该运行，A 和 C 应该跳过
-   * 3. 选择 option3：C 应该运行，A 和 B 应该跳过
-   */
-
+it('场景23: userSelect 节点的多选项分支', () => {
   const nodes = [
     createNode('start', FlowNodeTypeEnum.workflowStart),
     createNode('Select', FlowNodeTypeEnum.userSelect),
@@ -180,88 +94,44 @@ describe('场景23: userSelect 节点的多选项分支', () => {
   ];
 
   const edges = [
-    createEdge('start', 'Select'),
-    createEdge('Select', 'A', 'waiting', 'Select-source-option1', 'A-target-left'),
-    createEdge('Select', 'B', 'waiting', 'Select-source-option2', 'B-target-left'),
-    createEdge('Select', 'C', 'waiting', 'Select-source-option3', 'C-target-left'),
-    createEdge('A', 'End'),
-    createEdge('B', 'End'),
-    createEdge('C', 'End')
+    createEdge({ source: 'start', target: 'Select' }),
+    createEdge({
+      source: 'Select',
+      target: 'A',
+      status: 'waiting',
+      sourceHandle: 'Select-source-option1',
+      targetHandle: 'A-target-left'
+    }),
+    createEdge({
+      source: 'Select',
+      target: 'B',
+      status: 'waiting',
+      sourceHandle: 'Select-source-option2',
+      targetHandle: 'B-target-left'
+    }),
+    createEdge({
+      source: 'Select',
+      target: 'C',
+      status: 'waiting',
+      sourceHandle: 'Select-source-option3',
+      targetHandle: 'C-target-left'
+    }),
+    createEdge({ source: 'A', target: 'End' }),
+    createEdge({ source: 'B', target: 'End' }),
+    createEdge({ source: 'C', target: 'End' })
   ];
 
-  const edgeIndex = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
-  const edgeGroupsMap = WorkflowQueue.buildNodeEdgeGroupsMap({
-    runtimeNodes: nodes,
-    edgeIndex
-  });
+  exercise({ nodes, edges, routes: { Select: ['option2'] }, expected: ['Select', 'B', 'End'] });
+});
 
-  it('End 节点应该只有 1 组（并行汇聚）', () => {
-    const groups = edgeGroupsMap.get('End') || [];
-    expect(groups.length).toBe(1);
-  });
-
-  it('选择 option1：A 应该运行，B 和 C 应该跳过', () => {
-    setEdgeStatus(edges, 'Select', 'A', 'active');
-    setEdgeStatus(edges, 'Select', 'B', 'skipped');
-    setEdgeStatus(edges, 'Select', 'C', 'skipped');
-
-    expect(
-      WorkflowQueue.getNodeRunStatus({
-        node: nodes.find((n) => n.nodeId === 'A')!,
-        nodeEdgeGroupsMap: edgeGroupsMap
-      })
-    ).toBe('run');
-    expect(
-      WorkflowQueue.getNodeRunStatus({
-        node: nodes.find((n) => n.nodeId === 'B')!,
-        nodeEdgeGroupsMap: edgeGroupsMap
-      })
-    ).toBe('skip');
-    expect(
-      WorkflowQueue.getNodeRunStatus({
-        node: nodes.find((n) => n.nodeId === 'C')!,
-        nodeEdgeGroupsMap: edgeGroupsMap
-      })
-    ).toBe('skip');
-  });
-
-  it('选择 option2：B 应该运行，A 和 C 应该跳过', () => {
-    setEdgeStatus(edges, 'Select', 'A', 'skipped');
-    setEdgeStatus(edges, 'Select', 'B', 'active');
-    setEdgeStatus(edges, 'Select', 'C', 'skipped');
-
-    expect(
-      WorkflowQueue.getNodeRunStatus({
-        node: nodes.find((n) => n.nodeId === 'A')!,
-        nodeEdgeGroupsMap: edgeGroupsMap
-      })
-    ).toBe('skip');
-    expect(
-      WorkflowQueue.getNodeRunStatus({
-        node: nodes.find((n) => n.nodeId === 'B')!,
-        nodeEdgeGroupsMap: edgeGroupsMap
-      })
-    ).toBe('run');
-    expect(
-      WorkflowQueue.getNodeRunStatus({
-        node: nodes.find((n) => n.nodeId === 'C')!,
-        nodeEdgeGroupsMap: edgeGroupsMap
-      })
-    ).toBe('skip');
-  });
-
-  it('A 执行完成后，End 应该运行', () => {
-    setEdgeStatus(edges, 'Select', 'A', 'active');
-    setEdgeStatus(edges, 'Select', 'B', 'skipped');
-    setEdgeStatus(edges, 'Select', 'C', 'skipped');
-    setEdgeStatus(edges, 'A', 'End', 'active');
-    setEdgeStatus(edges, 'B', 'End', 'skipped');
-    setEdgeStatus(edges, 'C', 'End', 'skipped');
-
-    const statusEnd = WorkflowQueue.getNodeRunStatus({
-      node: nodes.find((n) => n.nodeId === 'End')!,
-      nodeEdgeGroupsMap: edgeGroupsMap
-    });
-    expect(statusEnd).toBe('run');
-  });
+it('长链编译不依赖 JS 递归深度，每个节点独立调度', () => {
+  const nodes = Array.from({ length: 10000 }, (_, i) =>
+    createNode(String(i), FlowNodeTypeEnum.textEditor)
+  );
+  const edges = nodes
+    .slice(1)
+    .map(({ nodeId }, index) => createEdge({ source: nodes[index].nodeId, target: nodeId }));
+  const { root } = compileSchedule({ nodes, edges, entries: ['0'] });
+  expect(root.cells).toHaveLength(nodes.length);
+  expect(root.cells.at(-1)?.id).toBe('9999');
 });

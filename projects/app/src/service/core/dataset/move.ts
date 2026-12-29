@@ -7,24 +7,26 @@ import {
 } from '@fastgpt/global/support/permission/constant';
 import { TeamDatasetCreatePermissionVal } from '@fastgpt/global/support/permission/user/constant';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { authDataset } from '@fastgpt/service/support/permission/dataset/auth';
 import { authUserPer } from '@fastgpt/service/support/permission/user/auth';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
+import { datasetResourceTreePermissionAdapter } from '@fastgpt/service/core/dataset/service';
+import { runInTransaction, withMongoCommitTimeout } from '@fastgpt/dal/db/transaction';
 import { checkMoveFolderDepth } from '@fastgpt/service/common/parentFolder/depth';
 import {
   getFolderAncestorIdsFromParentId,
   rewriteFolderSubtreeAncestorIds
 } from '@fastgpt/service/common/parentFolder/ancestorIds';
-import { parseParentIdInMongo } from '@fastgpt/global/common/parentFolder/utils';
-import {
-  syncChildrenPermission,
-  syncCollaborators
-} from '@fastgpt/service/support/permission/inheritPermission';
+import { syncCollaborators } from '@fastgpt/service/support/permission/inheritPermission';
+import { resourcePermissionService } from '@fastgpt/service/support/permission/resourcePermissionService';
 import { getResourceOwnedClbs } from '@fastgpt/service/support/permission/controller';
 import { shouldInheritResourcePermission } from '@fastgpt/service/support/permission/resourcePermissionPolicy';
 import { syncDatasetToCollections } from '@fastgpt/service/support/permission/collection/controller';
 import { addAuditLog, getI18nDatasetType } from '@fastgpt/service/support/user/audit/util';
+import { buildDatasetAuditResource } from '@fastgpt/global/support/user/audit/type';
 import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
 
@@ -43,6 +45,7 @@ const logDatasetMove = ({
     tmbId,
     teamId,
     event: AuditEventEnum.MOVE_DATASET,
+    resources: [buildDatasetAuditResource(dataset)],
     params: {
       datasetName: dataset.name,
       targetFolderName: targetName,
@@ -102,139 +105,136 @@ export const moveDataset = async ({
     });
   }
 
+  const datasetRepo = injectRepo(DatasetRepoToken);
+  const datasetTeamId = String(dataset.teamId);
   await checkMoveFolderDepth({
     resourceId: id,
     targetParentId: parentId,
-    findResource: (id) =>
-      MongoDataset.findOne({ _id: id, teamId: dataset.teamId }, '_id parentId type').lean(),
-    findChildren: (parentId) =>
-      MongoDataset.find({ parentId, teamId: dataset.teamId }, '_id type').lean(),
+    findResource: (resourceId) =>
+      datasetRepo.findParentLinkById({ id: String(resourceId), teamId: datasetTeamId }),
+    findChildren: (childParentId) =>
+      datasetRepo.listParentLinksByParent({
+        teamId: datasetTeamId,
+        parentId: childParentId ? String(childParentId) : null
+      }),
     isFolderType: (type) => type === DatasetTypeEnum.folder
   });
 
-  await mongoSessionRun(async (session) => {
-    const isPathFolder = dataset.type === DatasetTypeEnum.folder;
-    const ancestorIds = isPathFolder
-      ? await getFolderAncestorIdsFromParentId({
-          parentId: parentId ? String(parentId) : null,
-          findFolder: (parentFolderId) =>
-            MongoDataset.findOne({
-              _id: parentFolderId,
-              teamId: dataset.teamId,
-              type: DatasetTypeEnum.folder
-            })
-              .select('_id parentId')
-              .session(session)
-              .lean()
-        })
-      : undefined;
-    const rewriteDescendantPaths = async () => {
-      if (!isPathFolder || !ancestorIds) return;
-      await rewriteFolderSubtreeAncestorIds({
-        rootId: id,
-        rootAncestorIds: ancestorIds,
-        // 不显式传 maxDepth：路径重写要用实例配置的绝对层级上限，
-        // 不能沿用只读遍历的 defaultSubtreeMaxDepth。
-        findChildFolders: (parentIds) =>
-          MongoDataset.find({
-            teamId: dataset.teamId,
-            parentId: { $in: parentIds },
-            type: DatasetTypeEnum.folder
+  await runInTransaction(
+    async (tx) => {
+      const isPathFolder = dataset.type === DatasetTypeEnum.folder;
+      const ancestorIds = isPathFolder
+        ? await getFolderAncestorIdsFromParentId({
+            parentId: parentId ? String(parentId) : null,
+            findFolder: (parentFolderId) =>
+              datasetRepo.findParentLinkById({
+                id: String(parentFolderId),
+                teamId: datasetTeamId,
+                folderOnly: true,
+                tx
+              })
           })
-            .select('_id parentId')
-            .session(session)
-            .lean(),
-        writeAncestorIds: (updates) =>
-          MongoDataset.bulkWrite(
-            updates.map(({ id: folderId, ancestorIds: childAncestorIds }) => ({
-              updateOne: {
-                filter: { _id: folderId, teamId: dataset.teamId, type: DatasetTypeEnum.folder },
-                update: { $set: { ancestorIds: childAncestorIds } }
-              }
-            })),
-            { session }
-          ).then(() => undefined)
-      });
-    };
+        : undefined;
+      const rewriteDescendantPaths = async () => {
+        if (!isPathFolder || !ancestorIds) return;
+        await rewriteFolderSubtreeAncestorIds({
+          rootId: id,
+          rootAncestorIds: ancestorIds,
+          // 不显式传 maxDepth：路径重写要用实例配置的绝对层级上限，
+          // 不能沿用只读遍历的 defaultSubtreeMaxDepth。
+          findChildFolders: (parentIds) =>
+            datasetRepo.listParentLinksByParent({
+              teamId: datasetTeamId,
+              parentIds: parentIds.map(String),
+              folderOnly: true,
+              tx
+            }),
+          writeAncestorIds: (updates) =>
+            datasetRepo.bulkUpdateFolderAncestorIds({
+              teamId: datasetTeamId,
+              updates,
+              tx
+            })
+        });
+      };
 
-    // 路径和 parentId 在同一事务写入；权限非继承分支也必须更新后代路径。
-    if (!shouldInheritResourcePermission(dataset.inheritPermission)) {
-      await MongoDataset.updateOne(
-        { _id: id },
-        {
-          ...parseParentIdInMongo(parentId),
+      // 路径和 parentId 在同一事务写入；权限非继承分支也必须更新后代路径。
+      if (!shouldInheritResourcePermission(dataset.inheritPermission)) {
+        await datasetRepo.moveById({
+          id: String(id),
+          parentId: parentId ? String(parentId) : null,
           ...(ancestorIds ? { ancestorIds } : {}),
-          updateTime: new Date()
-        },
-        { session }
-      );
-      await rewriteDescendantPaths();
-      return;
-    }
+          updateTime: new Date(),
+          tx
+        });
+        await rewriteDescendantPaths();
+        return;
+      }
 
-    // 继承态，需要改内容，同时更新协作者
-    const [parentClbs, oldParentClbs, oldResourceClbs] = await Promise.all([
-      getResourceOwnedClbs({
+      // 继承态，需要改内容，同时更新协作者（同一事务内必须串行读取）
+      const parentClbs = await getResourceOwnedClbs({
         teamId: dataset.teamId,
         resourceId: parentId,
         resourceType: PerResourceTypeEnum.dataset,
-        session
-      }),
-      dataset.parentId
-        ? getResourceOwnedClbs({
+        tx
+      });
+      const oldParentClbs = dataset.parentId
+        ? await getResourceOwnedClbs({
             teamId: dataset.teamId,
             resourceId: dataset.parentId,
             resourceType: PerResourceTypeEnum.dataset,
-            session
+            tx
           })
-        : Promise.resolve([]),
-      getResourceOwnedClbs({
+        : [];
+      const oldResourceClbs = await getResourceOwnedClbs({
         teamId: dataset.teamId,
         resourceId: id,
         resourceType: PerResourceTypeEnum.dataset,
-        session
-      })
-    ]);
-    const newResourceClbs = await syncCollaborators({
-      teamId: dataset.teamId,
-      resourceId: id,
-      resourceType: PerResourceTypeEnum.dataset,
-      collaborators: parentClbs,
-      oldParentCollaborators: oldParentClbs,
-      session
-    });
+        tx
+      });
+      const newResourceClbs = await syncCollaborators({
+        teamId: dataset.teamId,
+        resourceId: id,
+        resourceType: PerResourceTypeEnum.dataset,
+        collaborators: parentClbs,
+        oldParentCollaborators: oldParentClbs,
+        tx
+      });
 
-    // Dataset ACL 是完整有效快照。先同步 Collection，确保还能读取后代 Dataset 的旧快照。
-    await syncDatasetToCollections({
-      teamId: dataset.teamId,
-      datasetId: String(dataset._id),
-      oldEffectiveClbs: oldResourceClbs,
-      newEffectiveClbs: newResourceClbs,
-      session
-    });
+      // Dataset ACL 是完整有效快照。先同步 Collection，确保还能读取后代 Dataset 的旧快照。
+      await syncDatasetToCollections({
+        teamId: dataset.teamId,
+        datasetId: String(dataset._id),
+        oldEffectiveClbs: oldResourceClbs,
+        newEffectiveClbs: newResourceClbs,
+        tx
+      });
 
-    await syncChildrenPermission({
-      resource: dataset,
-      resourceType: PerResourceTypeEnum.dataset,
-      resourceModel: MongoDataset,
-      folderTypeList: [DatasetTypeEnum.folder],
-      oldParentCollaborators: oldResourceClbs,
-      newParentCollaborators: newResourceClbs,
-      session
-    });
-    await MongoDataset.updateOne(
-      { _id: id },
-      {
-        ...parseParentIdInMongo(parentId),
+      await resourcePermissionService.syncResourceTreePermissions({
+        resource: dataset,
+        resourceType: PerResourceTypeEnum.dataset,
+        resourceTreeAdapter: datasetResourceTreePermissionAdapter,
+        oldParentCollaborators: oldResourceClbs,
+        newParentCollaborators: newResourceClbs,
+        tx
+      });
+      await datasetRepo.moveById({
+        id: String(id),
+        parentId: parentId ? String(parentId) : null,
         ...(ancestorIds ? { ancestorIds } : {}),
         // 移入是授权行为：移入后始终按继承态处理（与上游 dataset 权限逻辑一致）
         inheritPermission: true,
-        updateTime: new Date()
-      },
-      { session }
-    );
-    await rewriteDescendantPaths();
-  });
+        updateTime: new Date(),
+        tx
+      });
+      await rewriteDescendantPaths();
+    },
+    withMongoCommitTimeout([
+      DatasetRepoToken,
+      DatasetCollectionRepoToken,
+      ResourcePermissionRepoToken
+    ])
+  );
 
   logDatasetMove({ tmbId, teamId, dataset, targetName });
 };

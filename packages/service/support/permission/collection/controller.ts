@@ -1,24 +1,22 @@
 import { OwnerRoleVal, PerResourceTypeEnum } from '@fastgpt/global/support/permission/constant';
 import type { CollaboratorItemType } from '@fastgpt/global/support/permission/collaborator';
-import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { DatasetCollectionTypeEnum, DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
 import type { ParentIdType } from '@fastgpt/global/common/parentFolder/type';
-import type { ClientSession } from '../../../common/mongo';
-import { MongoDatasetCollection } from '../../../core/dataset/collection/schema';
-import { MongoDataset } from '../../../core/dataset/schema';
-import { MongoResourcePermission } from '../schema';
+import { lockDatasetCollectionPermissionMeta } from '../../../core/dataset/mongo/datasetTransfer';
+import { datasetCollectionResourceTreePermissionAdapter } from '../../../core/dataset/collection/service';
+import { isPermissionSyncDataset } from '@fastgpt/global/core/dataset/apiDataset/utils';
 import { getCollaboratorId } from '@fastgpt/global/support/permission/utils';
 import {
+  assertCollectionPermissionEditable,
   assertDatasetCollectionPermissionEnabled,
-  getDatasetCollectionPermissionEnabled,
   lockDatasetCollectionPermissionState
 } from './datasetSwitch';
 import type { SyncChildrenPermissionResourceType } from '../inheritPermission';
 import type { DatasetCollectionSchemaType } from '@fastgpt/global/core/dataset/type';
 import {
-  moveResourcePermissions,
-  resumeResourcePermissionInheritance,
-  syncResourceTreePermissions
+  resourcePermissionService,
+  runWithResourcePermissionTx
 } from '../resourcePermissionService';
 import {
   calculateInheritedResourceCollaborators,
@@ -27,10 +25,17 @@ import {
   shouldInheritResourcePermission,
   toInheritedCollaborators
 } from '../resourcePermissionPolicy';
-import {
-  resourcePermissionRepo,
-  type ResourcePermissionPatch
-} from '../repository/resourcePermissionRepo';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import { runInTransaction, withMongoCommitTimeout } from '@fastgpt/dal/db/transaction';
+import { DbConfigurationError } from '@fastgpt/dal/db/errors';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import type {
+  ResourcePermissionDTO,
+  ResourcePermissionPatchWriteInput
+} from '@fastgpt/dal/db/repos/resourcePermission/repo.type';
 
 /**
  * 读取 collection 的父级有效 clbs（跨类型父级解析——collection 适配层的唯一边界）：
@@ -41,18 +46,18 @@ export const resolveCollectionParentClbs = async ({
   teamId,
   datasetId,
   parentId,
-  session
+  tx
 }: {
   teamId: string;
   datasetId: string;
   parentId: ParentIdType;
-  session?: ClientSession;
+  tx?: DbSession;
 }): Promise<CollaboratorItemType[]> => {
-  return resourcePermissionRepo.findByResource({
-    teamId,
+  return injectRepo(ResourcePermissionRepoToken).findByResource({
+    teamId: String(teamId),
     resourceType: parentId ? PerResourceTypeEnum.collection : PerResourceTypeEnum.dataset,
-    resourceId: parentId ? String(parentId) : datasetId,
-    session
+    resourceId: parentId ? String(parentId) : String(datasetId),
+    tx
   });
 };
 
@@ -72,11 +77,11 @@ export type CollectionCreateResourceType = SyncChildrenPermissionResourceType & 
 export async function createCollectionPermission({
   resource,
   tmbId,
-  session
+  tx
 }: {
   resource: CollectionCreateResourceType;
   tmbId: string;
-  session: ClientSession;
+  tx: DbSession;
 }): Promise<void> {
   await createCollectionPermissionsBatch({
     teamId: resource.teamId,
@@ -89,43 +94,7 @@ export async function createCollectionPermission({
         inheritPermission: resource.inheritPermission
       }
     ],
-    session
-  });
-}
-
-/**
- * 重训 / 同步等「删除原集合并以新 _id 重建」场景的权限迁移。
- *
- * 重建会生成新的 collection `_id`，而创建流程只会写入默认快照（继承态 = 父级 + owner，
- * 独立态 = 仅 owner），因此不迁移就会丢掉原集合的权限配置：独立态集合失去全部自定义协作者，
- * 继承态集合失去相对父级独有的授权。
- *
- * 调用方必须在删除原集合前读取快照，并在新集合创建后、同一事务内调用本函数写回：
- * 快照相对新集合依然成立——重建保持了 parentId 与 inheritPermission，父级快照未变。
- *
- * 空快照（关闭态存量数据没有 ACL 行）不写入，保留创建流程写入的默认快照。
- */
-export async function carryOverCollectionPermission({
-  teamId,
-  collectionId,
-  collaborators,
-  session
-}: {
-  teamId: string;
-  /** 重建后的新 collection id。 */
-  collectionId: string;
-  /** 删除原集合前读取的物化快照。 */
-  collaborators: CollaboratorItemType[];
-  session: ClientSession;
-}): Promise<void> {
-  if (collaborators.length === 0) return;
-
-  await resourcePermissionRepo.replaceResource({
-    teamId,
-    resourceType: PerResourceTypeEnum.collection,
-    resourceId: String(collectionId),
-    collaborators,
-    session
+    tx
   });
 }
 
@@ -148,29 +117,32 @@ export type CollectionMoveResourceType = Pick<
 export async function moveCollectionPermission({
   collection,
   targetParentId: rawTargetParentId,
-  session
+  tx
 }: {
   collection: CollectionMoveResourceType;
   /** 目标位置（null 表示 Dataset 根目录）。 */
   targetParentId: ParentIdType;
-  session: ClientSession;
+  tx: DbSession;
 }): Promise<void> {
   const teamId = collection.teamId;
   const targetParentId = rawTargetParentId || null;
 
+  // 单文件移动也必须与启停写同一文档，事务外鉴权不能替代这次复核。
+  const enabled = await lockDatasetCollectionPermissionState({
+    teamId,
+    datasetId: collection.datasetId,
+    tx
+  });
   // 保持独立配置：仅更新 parentId，快照与 inheritPermission=false 保持不变
   if (collection.inheritPermission === false) {
     // 独立态只可能存在于启用态；断言避免关闭态被隐式开启（关闭态无快照，move 结果会失配）
-    await assertDatasetCollectionPermissionEnabled({
-      teamId,
-      datasetId: collection.datasetId,
-      session
+    if (!enabled) throw DatasetErrEnum.collectionPermissionDisabled;
+    await injectRepo(DatasetCollectionRepoToken).setParentAndInheritPermission({
+      id: String(collection._id),
+      parentId: targetParentId ? String(targetParentId) : null,
+      inheritPermission: false,
+      tx
     });
-    await MongoDatasetCollection.updateOne(
-      { _id: collection._id },
-      { $set: { parentId: targetParentId, inheritPermission: false } },
-      { session }
-    );
     return;
   }
 
@@ -179,30 +151,31 @@ export async function moveCollectionPermission({
     teamId,
     datasetId: collection.datasetId,
     parentId: targetParentId,
-    session
+    tx
   });
   const oldParentClbs = await resolveCollectionParentClbs({
     teamId,
     datasetId: collection.datasetId,
     parentId: collection.parentId,
-    session
+    tx
   });
 
-  await moveResourcePermissions({
+  await resourcePermissionService.moveResourcePermissions({
     resource: collection,
     newParentId: targetParentId,
-    resourceModel: MongoDatasetCollection,
+    resourceTreeAdapter: datasetCollectionResourceTreePermissionAdapter,
     resourceType: PerResourceTypeEnum.collection,
     newParentCollaborators: newParentClbs,
     oldParentCollaborators: oldParentClbs,
-    session
+    tx
   });
 
-  await MongoDatasetCollection.updateOne(
-    { _id: collection._id },
-    { $set: { parentId: targetParentId, inheritPermission: true } },
-    { session }
-  );
+  await injectRepo(DatasetCollectionRepoToken).setParentAndInheritPermission({
+    id: String(collection._id),
+    parentId: targetParentId ? String(targetParentId) : null,
+    inheritPermission: true,
+    tx
+  });
 }
 
 /**
@@ -211,31 +184,49 @@ export async function moveCollectionPermission({
  */
 export async function resumeCollectionInheritPermission({
   collection,
-  session
+  tx
 }: {
   collection: Pick<
     DatasetCollectionSchemaType,
     '_id' | 'tmbId' | 'parentId' | 'datasetId' | 'type' | 'teamId'
   >;
-  session?: ClientSession;
+  tx?: DbSession;
 }): Promise<void> {
-  // resume 只对独立态有意义，而独立态只存在于启用态；关闭态直接拒绝，不隐式开启开关。
-  await assertDatasetCollectionPermissionEnabled({
-    teamId: collection.teamId,
-    datasetId: collection.datasetId,
-    session
-  });
+  const fn = async (activeTx: DbSession) => {
+    // 托管守卫必须与写入同事务：路由层无 tx 的检查在并发开启托管后仍会放行。
+    await assertCollectionPermissionEditable({
+      teamId: collection.teamId,
+      datasetId: collection.datasetId,
+      tx: activeTx
+    });
+    // resume 只对独立态有意义，而独立态只存在于启用态；关闭态直接拒绝，不隐式开启开关。
+    await assertDatasetCollectionPermissionEnabled({
+      teamId: collection.teamId,
+      datasetId: collection.datasetId,
+      tx: activeTx
+    });
 
-  return resumeResourcePermissionInheritance({
-    resource: collection,
-    resourceModel: MongoDatasetCollection,
-    resourceType: PerResourceTypeEnum.collection,
-    parentResourceType: collection.parentId
-      ? PerResourceTypeEnum.collection
-      : PerResourceTypeEnum.dataset,
-    parentResourceId: collection.parentId ? String(collection.parentId) : collection.datasetId,
-    session
-  });
+    return resourcePermissionService.resumeResourcePermissionInheritance({
+      resource: collection,
+      resourceTreeAdapter: datasetCollectionResourceTreePermissionAdapter,
+      resourceType: PerResourceTypeEnum.collection,
+      parentResourceType: collection.parentId
+        ? PerResourceTypeEnum.collection
+        : PerResourceTypeEnum.dataset,
+      parentResourceId: collection.parentId ? String(collection.parentId) : collection.datasetId,
+      tx: activeTx
+    });
+  };
+
+  return tx
+    ? fn(tx)
+    : runInTransaction(fn, {
+        ...withMongoCommitTimeout([
+          DatasetRepoToken,
+          DatasetCollectionRepoToken,
+          ResourcePermissionRepoToken
+        ])
+      });
 }
 
 /**
@@ -245,19 +236,20 @@ export async function resumeCollectionInheritPermission({
 export async function deleteCollectionPermissions({
   teamId,
   collectionIds,
-  session
+  tx
 }: {
   teamId: string;
   collectionIds: string[];
-  session: ClientSession;
+  tx: DbSession;
 }): Promise<void> {
   if (collectionIds.length === 0) return;
 
-  await MongoResourcePermission.deleteMany({
+  await injectRepo(ResourcePermissionRepoToken).deleteByResources({
+    teamId: String(teamId),
     resourceType: PerResourceTypeEnum.collection,
-    teamId,
-    resourceId: { $in: collectionIds }
-  }).session(session);
+    resourceIds: collectionIds.map(String),
+    tx
+  });
 }
 
 /** 单个 collection 快照 old→new 的 diff patches（insert/update/delete）。 */
@@ -269,8 +261,8 @@ const buildSnapshotPatches = ({
   resourceId: string;
   oldCollaborators: CollaboratorItemType[];
   newCollaborators: CollaboratorItemType[];
-}): ResourcePermissionPatch[] => {
-  const patches: ResourcePermissionPatch[] = [];
+}): ResourcePermissionPatchWriteInput[] => {
+  const patches: ResourcePermissionPatchWriteInput[] = [];
   const oldMap = new Map(oldCollaborators.map((clb) => [getCollaboratorId(clb), clb]));
   const newMap = new Map(newCollaborators.map((clb) => [getCollaboratorId(clb), clb]));
 
@@ -304,7 +296,7 @@ export const syncRootCollections = async ({
   datasetId,
   oldRootClbs,
   rootClbs,
-  session
+  tx
 }: {
   teamId: string;
   datasetId: string;
@@ -312,7 +304,7 @@ export const syncRootCollections = async ({
   oldRootClbs: CollaboratorItemType[];
   /** Dataset 新有效 clbs（变更后，作为根级 Collection 的父级来源）。 */
   rootClbs: CollaboratorItemType[];
-  session: ClientSession;
+  tx: DbSession;
 }): Promise<void> => {
   // 只处理实际变化的协作者：由父级（dataset 有效 clbs）old/new 对比筛出 affected。
   // 合并计算按 collaborator 独立，无 affected 时子级快照不变，直接短路（零 DB 读）。
@@ -347,12 +339,13 @@ export const syncRootCollections = async ({
     affectedIdSet.has(getCollaboratorId(collaborator))
   );
 
-  const rootChildren = await MongoDatasetCollection.find(
-    { teamId, datasetId, parentId: null, inheritPermission: { $ne: false } },
-    '_id type tmbId'
-  )
-    .lean()
-    .session(session);
+  const rootChildren = await injectRepo(
+    DatasetCollectionRepoToken
+  ).listRootInheritingForPermissionSync({
+    teamId: String(teamId),
+    datasetId: String(datasetId),
+    tx
+  });
   if (rootChildren.length === 0) return;
 
   // 只加载受影响协作者的 ACL 行（无 N+1，也不拉全量快照）
@@ -360,12 +353,12 @@ export const syncRootCollections = async ({
   const affectedCollaboratorIds = affectedCollaborators.map(
     ({ permission: _, ...collaborator }) => collaborator
   );
-  const allClbs = await resourcePermissionRepo.findByResourceIdsAndCollaborators({
-    teamId,
+  const allClbs = await injectRepo(ResourcePermissionRepoToken).findByResourceIdsAndCollaborators({
+    teamId: String(teamId),
     resourceType: PerResourceTypeEnum.collection,
     resourceIds: childIds,
     collaborators: affectedCollaboratorIds,
-    session
+    tx
   });
   const snapshotMap = new Map<string, CollaboratorItemType[]>();
   for (const clb of allClbs) {
@@ -381,7 +374,7 @@ export const syncRootCollections = async ({
     newParentCollaborators: newAffectedRootClbs
   });
 
-  const patches: ResourcePermissionPatch[] = [];
+  const patches: ResourcePermissionPatchWriteInput[] = [];
   const folderChildren: Array<{
     childId: string;
     oldSnapshot: CollaboratorItemType[];
@@ -405,16 +398,22 @@ export const syncRootCollections = async ({
     }
   }
 
-  await resourcePermissionRepo.patchResources({
-    teamId,
-    resourceType: PerResourceTypeEnum.collection,
-    patches,
-    session
-  });
+  if (patches.length > 0) {
+    await runWithResourcePermissionTx({
+      tx,
+      fn: (activeTx) =>
+        injectRepo(ResourcePermissionRepoToken).patchResources({
+          teamId: String(teamId),
+          resourceType: PerResourceTypeEnum.collection,
+          patches,
+          tx: activeTx
+        })
+    });
+  }
 
   // folder 递归：子树复用 syncResourceTreePermissions，其内部对旧快照再做一次 affected 过滤
   for (const { childId, oldSnapshot, newSnapshot } of folderChildren) {
-    await syncResourceTreePermissions({
+    await resourcePermissionService.syncResourceTreePermissions({
       resource: {
         _id: childId,
         type: DatasetCollectionTypeEnum.folder,
@@ -423,11 +422,11 @@ export const syncRootCollections = async ({
         parentId: null,
         inheritPermission: true
       },
-      resourceModel: MongoDatasetCollection,
+      resourceTreeAdapter: datasetCollectionResourceTreePermissionAdapter,
       resourceType: PerResourceTypeEnum.collection,
       oldParentCollaborators: oldSnapshot,
       newParentCollaborators: newSnapshot,
-      session
+      tx
     });
   }
 };
@@ -443,6 +442,9 @@ export const syncRootCollections = async ({
  * collection 权限开关按 dataset 独立判定：folder 类型 dataset 永远不会开启，不能因为被改节点
  * 是 folder 就跳过整棵后代树；关闭态 dataset 自身的 collection 不写快照（读路径已短路）。
  *
+ * 只有非 folder 的托管库（permissionSync）跳过：其 collection ACL 由外部同步整份覆盖。
+ * folder 上的同名开关是存量脏数据，写入侧已拒绝，读侧必须容忍并继续向下传播。
+ *
  * 收集阶段按层查询并剪掉独立权限分支：`inheritPermission=false` 的子树不会受父级 ACL 变化影响，
  * 既不遍历其后代，也不把它们的 ACL 送进批量查询，避免大目录下事务里的串行查询放大。
  */
@@ -451,7 +453,7 @@ export async function syncDatasetToCollections({
   datasetId,
   oldEffectiveClbs,
   newEffectiveClbs,
-  session
+  tx
 }: {
   teamId: string;
   datasetId: string;
@@ -459,31 +461,49 @@ export async function syncDatasetToCollections({
   oldEffectiveClbs: CollaboratorItemType[];
   /** Dataset 新有效 clbs（变更后）。 */
   newEffectiveClbs: CollaboratorItemType[];
-  session: ClientSession;
+  tx?: DbSession;
 }): Promise<void> {
+  // 外部权限同步托管：ACL 由外部列表整份覆盖，级联写入既会被下一轮抹掉，也会与外部意图冲突。
+  // 必须在收集阶段之前退出，避免对开启态的 dataset 产生任何 ACL 写。
+  // folder 永远不是托管库：它只承载子知识库、没有自己的 collection，存量脏数据可能带着开关，
+  // 不能因此剪掉整棵子树。
+  const datasetRepo = injectRepo(DatasetRepoToken);
+  const datasetConfig = await datasetRepo.findTypeAndApiServer({
+    datasetId: String(datasetId),
+    teamId: String(teamId),
+    tx
+  });
+  if (
+    datasetConfig?.type !== DatasetTypeEnum.folder &&
+    isPermissionSyncDataset(datasetConfig?.apiDatasetServer)
+  ) {
+    return;
+  }
+
   // 按层收集继承态后代 dataset。独立权限分支在收集阶段剪掉：父级 ACL 变化不会传播进去，
   // 其整棵子树无需同步。不能用 collectionPermissionEnabled 剪枝——关闭态 folder 下可能有开启态知识库。
-  const datasetNodes = new Map<string, { collectionPermissionEnabled?: boolean }>();
+  const descendantIds: string[] = [];
   // 父子邻接表：同步阶段按层下推，避免对每个节点全量扫描后代列表。
   const childIdsByParentId = new Map<string, string[]>();
   let pendingParentIds = [datasetId];
   while (pendingParentIds.length > 0) {
-    const children = await MongoDataset.find(
-      { teamId, parentId: { $in: pendingParentIds } },
-      '_id parentId inheritPermission collectionPermissionEnabled'
-    )
-      .lean()
-      .session(session);
-    const inheritingChildren = children.filter((child) =>
-      shouldInheritResourcePermission(child.inheritPermission)
+    const children = await datasetRepo.listCollectionPermissionStatesByParents({
+      teamId: String(teamId),
+      parentIds: pendingParentIds.map(String),
+      tx
+    });
+    const inheritingChildren = children.filter(
+      (child) =>
+        shouldInheritResourcePermission(child.inheritPermission) &&
+        // 托管库的 collection ACL 由外部同步整份覆盖，其子树一并跳过，避免本地级联覆盖外部意图。
+        // folder 不是托管库（存量脏数据除外），必须继续向下遍历。
+        (child.type === DatasetTypeEnum.folder || !isPermissionSyncDataset(child.apiDatasetServer))
     );
 
     for (const child of inheritingChildren) {
       const childId = String(child._id);
       const parentId = String(child.parentId);
-      datasetNodes.set(childId, {
-        collectionPermissionEnabled: child.collectionPermissionEnabled
-      });
+      descendantIds.push(childId);
       const siblings = childIdsByParentId.get(parentId) ?? [];
       siblings.push(childId);
       childIdsByParentId.set(parentId, siblings);
@@ -492,17 +512,20 @@ export async function syncDatasetToCollections({
     pendingParentIds = inheritingChildren.map((child) => String(child._id));
   }
 
-  // 批量加载后代 dataset 物化快照（无 N+1）
-  const descendantIds = Array.from(datasetNodes.keys());
-  const [allClbs, rootCollectionPermissionEnabled] = await Promise.all([
-    resourcePermissionRepo.findByResourceIds({
-      teamId,
-      resourceType: PerResourceTypeEnum.dataset,
-      resourceIds: descendantIds,
-      session
-    }),
-    getDatasetCollectionPermissionEnabled({ teamId, datasetId, session })
-  ]);
+  // 批量加载后代 dataset 物化快照（无 N+1；同一事务内必须串行读取）
+  // 关闭态子库也必须参与写冲突，否则子库可能在快照读取后完成开启，文件会漏掉本次授权。
+  const states = await lockDatasetCollectionPermissionMeta({
+    teamId,
+    datasetIds: [datasetId, ...descendantIds],
+    tx
+  });
+  if (tx && !states.has(datasetId)) throw DatasetErrEnum.unExist;
+  const allClbs = await injectRepo(ResourcePermissionRepoToken).findByResourceIds({
+    teamId: String(teamId),
+    resourceType: PerResourceTypeEnum.dataset,
+    resourceIds: descendantIds,
+    tx
+  });
   const ownClbsMap = new Map<string, CollaboratorItemType[]>();
   for (const clb of allClbs) {
     const id = String(clb.resourceId);
@@ -510,12 +533,6 @@ export async function syncDatasetToCollections({
     arr.push(clb);
     ownClbsMap.set(id, arr);
   }
-  const collectionPermissionEnabledByDatasetId = new Map<string, boolean>();
-  for (const [id, node] of datasetNodes) {
-    collectionPermissionEnabledByDatasetId.set(id, node.collectionPermissionEnabled === true);
-  }
-  collectionPermissionEnabledByDatasetId.set(datasetId, rootCollectionPermissionEnabled);
-
   // BFS 自顶向下：seed 用 root dataset 的旧/新有效 clbs，逐 dataset 重新物化根级 collection
   const syncQueue: Array<{
     currentId: string;
@@ -530,13 +547,16 @@ export async function syncDatasetToCollections({
     visited.add(currentId);
 
     // 关闭态 dataset 不写 collection 快照，但必须继续向下遍历：关闭态 folder 下可以有启用态知识库
-    if (collectionPermissionEnabledByDatasetId.get(currentId) === true) {
+    if (states.get(currentId)?.collectionPermissionEnabled) {
+      if (!tx) {
+        throw new DbConfigurationError('syncDatasetToCollections requires active tx');
+      }
       await syncRootCollections({
         teamId,
         datasetId: currentId,
         oldRootClbs: oldClbs,
         rootClbs: newClbs,
-        session
+        tx
       });
     }
 
@@ -557,7 +577,7 @@ export async function syncDatasetToCollections({
 }
 
 /** 批量 ACL 写入的分片大小：4w 行整批 deleteMany + insertMany 的载荷与内存都不可接受 */
-const COLLECTION_PERMISSION_WRITE_CHUNK_SIZE = 1000;
+export const COLLECTION_PERMISSION_WRITE_CHUNK_SIZE = 1000;
 
 const chunked = <T>(items: T[], size: number): T[][] => {
   const result: T[][] = [];
@@ -566,9 +586,7 @@ const chunked = <T>(items: T[], size: number): T[][] => {
 };
 
 /** 批量读到的 ACL 行：每个协作者一行，行内直接带 resourceId */
-type ResourcePermissionRow = Awaited<
-  ReturnType<typeof resourcePermissionRepo.findByResourceIds>
->[number];
+type ResourcePermissionRow = ResourcePermissionDTO;
 
 /** 按 resourceId 归并 ACL 行（批量读的通用后处理）。 */
 const indexByResourceId = (rows: ResourcePermissionRow[]) => {
@@ -605,11 +623,11 @@ export type CollectionPermissionCreateItem = {
 export async function createCollectionPermissionsBatch({
   teamId,
   resources,
-  session
+  tx
 }: {
   teamId: string;
   resources: CollectionPermissionCreateItem[];
-  session: ClientSession;
+  tx: DbSession;
 }): Promise<void> {
   if (resources.length === 0) return;
 
@@ -621,7 +639,12 @@ export async function createCollectionPermissionsBatch({
   }
 
   for (const [datasetId, items] of byDataset) {
-    const enabled = await lockDatasetCollectionPermissionState({ teamId, datasetId, session });
+    const enabled = await lockDatasetCollectionPermissionState({
+      teamId,
+      datasetId,
+      tx,
+      creating: true
+    });
     if (!enabled) {
       if (items.some((item) => item.inheritPermission === false))
         throw DatasetErrEnum.collectionPermissionDisabled;
@@ -641,12 +664,13 @@ export async function createCollectionPermissionsBatch({
       ])
     );
     const parentRows: ResourcePermissionRow[] = [];
+    const resourcePermissionRepo = injectRepo(ResourcePermissionRepoToken);
     for (const resourceIds of chunked(parentIds, COLLECTION_PERMISSION_WRITE_CHUNK_SIZE)) {
       const rows = await resourcePermissionRepo.findByResourceIds({
-        teamId,
+        teamId: String(teamId),
         resourceType: PerResourceTypeEnum.collection,
         resourceIds,
-        session
+        tx
       });
       // 父级协作者总数可能远大于父节点数，不能将无界查询结果展开为 push 的函数参数。
       for (const row of rows) parentRows.push(row);
@@ -654,54 +678,60 @@ export async function createCollectionPermissionsBatch({
     // 独立态不继承任何父级；非根节点也不需要读取 dataset 快照。
     const datasetClbs = inheritingItems.some((item) => !item.parentId)
       ? await resourcePermissionRepo.findByResource({
-          teamId,
+          teamId: String(teamId),
           resourceType: PerResourceTypeEnum.dataset,
-          resourceId: datasetId,
-          session
+          resourceId: String(datasetId),
+          tx
         })
       : [];
     const parentClbsById = indexByResourceId(parentRows);
     const collaboratorsByKey = new Map<string, CollaboratorItemType[]>();
     const snapshots = items.map((item) => {
+      const normalizedCollectionId = String(item.collectionId);
+      const normalizedTmbId = String(item.tmbId);
+      const normalizedPermissionSourceId =
+        item.permissionSourceCollectionId !== undefined
+          ? String(item.permissionSourceCollectionId)
+          : undefined;
       // 同父级、同 owner 的新节点快照相同，计算一次即可；不同 owner 不得混用。
       const key = JSON.stringify([
         item.inheritPermission !== false,
-        item.parentId ?? null,
-        item.tmbId,
-        item.permissionSourceCollectionId
+        item.parentId ? String(item.parentId) : null,
+        normalizedTmbId,
+        normalizedPermissionSourceId
       ]);
       if (!collaboratorsByKey.has(key)) {
         collaboratorsByKey.set(
           key,
-          item.permissionSourceCollectionId
+          normalizedPermissionSourceId
             ? [
-                ...(parentClbsById.get(item.permissionSourceCollectionId) ?? []).filter(
-                  (row) => String(row.tmbId ?? '') !== item.tmbId
+                ...(parentClbsById.get(normalizedPermissionSourceId) ?? []).filter(
+                  (row) => String(row.tmbId ?? '') !== normalizedTmbId
                 ),
-                { tmbId: item.tmbId, permission: OwnerRoleVal }
+                { tmbId: normalizedTmbId, permission: OwnerRoleVal }
               ]
             : item.inheritPermission === false
-              ? [{ tmbId: item.tmbId, permission: OwnerRoleVal }]
+              ? [{ tmbId: normalizedTmbId, permission: OwnerRoleVal }]
               : mergeResourceCollaborators({
                   parentCollaborators: item.parentId
                     ? (parentClbsById.get(String(item.parentId)) ?? [])
                     : datasetClbs,
-                  childCollaborators: [{ tmbId: item.tmbId, permission: OwnerRoleVal }]
+                  childCollaborators: [{ tmbId: normalizedTmbId, permission: OwnerRoleVal }]
                 })
         );
       }
       return {
-        resourceId: item.collectionId,
+        resourceId: normalizedCollectionId,
         collaborators: collaboratorsByKey.get(key)!
       };
     });
 
     for (const chunk of chunked(snapshots, COLLECTION_PERMISSION_WRITE_CHUNK_SIZE)) {
       await resourcePermissionRepo.insertResources({
-        teamId,
+        teamId: String(teamId),
         resourceType: PerResourceTypeEnum.collection,
         resources: chunk,
-        session
+        tx
       });
     }
   }
@@ -736,15 +766,15 @@ export async function syncMovedCollectionPermissionDescendants({
   teamId,
   folders,
   movedCollectionIds,
-  session
+  tx
 }: {
   teamId: string;
   folders: CollectionPermissionMovedFolder[];
   movedCollectionIds: Set<string>;
-  session: ClientSession;
+  tx: DbSession;
 }): Promise<void> {
   for (const folder of folders) {
-    await syncResourceTreePermissions({
+    await resourcePermissionService.syncResourceTreePermissions({
       resource: {
         _id: folder.collectionId,
         type: DatasetCollectionTypeEnum.folder,
@@ -752,12 +782,12 @@ export async function syncMovedCollectionPermissionDescendants({
         parentId: null,
         inheritPermission: true
       },
-      resourceModel: MongoDatasetCollection,
+      resourceTreeAdapter: datasetCollectionResourceTreePermissionAdapter,
       resourceType: PerResourceTypeEnum.collection,
       oldParentCollaborators: folder.oldSnapshot,
       newParentCollaborators: folder.newSnapshot,
       stopResourceIds: movedCollectionIds,
-      session
+      tx
     });
   }
 }
@@ -777,11 +807,11 @@ export async function syncMovedCollectionPermissionDescendants({
 export async function moveCollectionPermissionsBatch({
   teamId,
   items,
-  session
+  tx
 }: {
   teamId: string;
   items: CollectionPermissionMoveItem[];
-  session: ClientSession;
+  tx: DbSession;
 }): Promise<CollectionPermissionMovedFolder[]> {
   if (items.length === 0) return [];
 
@@ -795,7 +825,7 @@ export async function moveCollectionPermissionsBatch({
   }
 
   for (const [datasetId, datasetItems] of byDataset) {
-    const enabled = await lockDatasetCollectionPermissionState({ teamId, datasetId, session });
+    const enabled = await lockDatasetCollectionPermissionState({ teamId, datasetId, tx });
     if (!enabled) continue;
 
     const moving = datasetItems.filter((item) => item.inheritPermission !== false);
@@ -809,20 +839,20 @@ export async function moveCollectionPermissionsBatch({
           .map(String)
       )
     );
-    const [collectionRows, datasetClbs] = await Promise.all([
-      resourcePermissionRepo.findByResourceIds({
-        teamId,
-        resourceType: PerResourceTypeEnum.collection,
-        resourceIds: snapshotIds,
-        session
-      }),
-      resourcePermissionRepo.findByResource({
-        teamId,
-        resourceType: PerResourceTypeEnum.dataset,
-        resourceId: datasetId,
-        session
-      })
-    ]);
+    // 同一事务会话内必须串行读取，避免同会话并发触发驱动状态机竞态
+    const resourcePermissionRepo = injectRepo(ResourcePermissionRepoToken);
+    const collectionRows = await resourcePermissionRepo.findByResourceIds({
+      teamId: String(teamId),
+      resourceType: PerResourceTypeEnum.collection,
+      resourceIds: snapshotIds,
+      tx
+    });
+    const datasetClbs = await resourcePermissionRepo.findByResource({
+      teamId: String(teamId),
+      resourceType: PerResourceTypeEnum.dataset,
+      resourceId: String(datasetId),
+      tx
+    });
     // 统一保留所有节点的旧快照；中间节点剥离旧继承时也需要移动祖先和外部父级的旧 ACL。
     const snapshotById = indexByResourceId(collectionRows);
     const oldParentClbsOf = (parentId: ParentIdType) =>
@@ -854,12 +884,12 @@ export async function moveCollectionPermissionsBatch({
     const loadedExternalIds = new Set<string>();
     while (currExtIds.length > 0) {
       for (const id of currExtIds) loadedExternalIds.add(id);
-      const docs = await MongoDatasetCollection.find(
-        { teamId, datasetId, _id: { $in: currExtIds } },
-        '_id parentId inheritPermission'
-      )
-        .session(session)
-        .lean();
+      const docs = await injectRepo(DatasetCollectionRepoToken).listTreeNodesByIds({
+        teamId: String(teamId),
+        datasetId: String(datasetId),
+        ids: currExtIds,
+        tx
+      });
       const nextIds = new Set<string>();
       for (const doc of docs) {
         const id = String(doc._id);
@@ -883,10 +913,10 @@ export async function moveCollectionPermissionsBatch({
     );
     if (externalSnapshotIds.length > 0) {
       const externalRows = await resourcePermissionRepo.findByResourceIds({
-        teamId,
+        teamId: String(teamId),
         resourceType: PerResourceTypeEnum.collection,
         resourceIds: externalSnapshotIds,
-        session
+        tx
       });
       for (const [id, collaborators] of indexByResourceId(externalRows)) {
         snapshotById.set(id, collaborators);
@@ -984,8 +1014,9 @@ export async function moveCollectionPermissionsBatch({
         childCollaborators: oldSnapshot
       });
       // 写入 map 的时机很关键：后续子节点会把它作为「新父级」快照，而非读数据库中的旧值。
-      newSnapshotsById.set(item.collectionId, newSnapshot);
-      snapshots.push({ resourceId: item.collectionId, collaborators: newSnapshot });
+      const normalizedCollectionId = String(item.collectionId);
+      newSnapshotsById.set(normalizedCollectionId, newSnapshot);
+      snapshots.push({ resourceId: normalizedCollectionId, collaborators: newSnapshot });
 
       // folder 自身快照没变 ⇒ 其有效 clbs 不变 ⇒ 子树无需递归。
       // 快照为空也要递归：关闭态下建的 collection 没有 ACL 行，首次校正才把它们补齐。
@@ -1003,11 +1034,15 @@ export async function moveCollectionPermissionsBatch({
     }
 
     for (const chunk of chunked(snapshots, COLLECTION_PERMISSION_WRITE_CHUNK_SIZE)) {
-      await resourcePermissionRepo.replaceResources({
-        teamId,
-        resourceType: PerResourceTypeEnum.collection,
-        resources: chunk,
-        session
+      await runWithResourcePermissionTx({
+        tx,
+        fn: (activeTx) =>
+          resourcePermissionRepo.replaceResources({
+            teamId: String(teamId),
+            resourceType: PerResourceTypeEnum.collection,
+            resources: chunk,
+            tx: activeTx
+          })
       });
     }
   }

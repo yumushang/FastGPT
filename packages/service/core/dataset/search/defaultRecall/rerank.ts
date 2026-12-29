@@ -2,19 +2,25 @@ import { SearchScoreTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import type { RerankModelDataType } from '@fastgpt/global/core/ai/model/schema';
 import type { SearchDataResponseItemType } from '@fastgpt/global/core/dataset/type';
 import { normalizeRerankCandidateNum } from '@fastgpt/global/core/dataset/search/utils';
+import { formatMediaChunkContextText } from '@fastgpt/global/core/dataset/utils';
 import { concatWeightedRecallLists, removeDuplicateSearchResults } from './result';
 import { rerankDatasetWithSynonyms } from '../../synonym/rerank';
+import { trackDatasetRerankPerf } from '../../../../common/opsPerf/datasetSearch';
 
 const datasetDataReRank = async ({
   rerankModel,
   data,
   query,
-  teamId
+  teamId,
+  onSynonymRerankResult,
+  stopSignal
 }: {
   rerankModel?: RerankModelDataType;
   data: SearchDataResponseItemType[];
   query: string;
   teamId: string;
+  onSynonymRerankResult?: (result: { triggered: boolean; failed: boolean }) => void;
+  stopSignal?: AbortSignal;
 }): Promise<{
   results: SearchDataResponseItemType[];
   inputTokens: number;
@@ -23,11 +29,13 @@ const datasetDataReRank = async ({
     model: rerankModel,
     teamId,
     query,
+    stopSignal,
     documents: data.map((item) => ({
       id: item.id,
       datasetId: String(item.datasetId),
-      text: `${item.q}\n${item.a}`.trim()
-    }))
+      text: `${formatMediaChunkContextText({ q: item.q, metadata: item.metadata })}\n${item.a}`.trim()
+    })),
+    onSynonymRerankResult
   });
 
   if (results.length === 0) {
@@ -64,7 +72,9 @@ export const reRankSearchResults = async ({
   query,
   rerankWeight,
   rerankCandidateNum,
-  teamId
+  teamId,
+  throwOnError = false,
+  stopSignal
 }: {
   usingReRank: boolean;
   textRecallResults: SearchDataResponseItemType[];
@@ -73,12 +83,15 @@ export const reRankSearchResults = async ({
   rerankWeight: number;
   rerankCandidateNum?: number;
   teamId: string;
+  /** 跨 Embedding 联合检索强制重排：有文本候选时重排异常必须向上传播，禁止静默降级为未重排结果。 */
+  throwOnError?: boolean;
+  stopSignal?: AbortSignal;
 }): Promise<{
   results: SearchDataResponseItemType[];
   inputTokens: number;
   usingReRank: boolean;
 }> => {
-  if (!usingReRank || !query || textRecallResults.length === 0) {
+  if (!usingReRank || !query || textRecallResults.length === 0 || stopSignal?.aborted) {
     return {
       results: textRecallResults,
       inputTokens: 0,
@@ -86,42 +99,73 @@ export const reRankSearchResults = async ({
     };
   }
 
-  try {
-    // mixed 模式先完成 embedding/fullText 的 RRF 融合，再在这里按融合顺序截断；
-    // 不能按单路 recall limit 截断，否则会丢掉另一路的互补候选。
-    const candidates = removeDuplicateSearchResults(textRecallResults).slice(
-      0,
-      normalizeRerankCandidateNum(rerankCandidateNum)
-    );
-    const { results: reRankResults, inputTokens } = await datasetDataReRank({
+  // mixed 模式先完成 embedding/fullText 的 RRF 融合，再在这里按融合顺序截断；
+  // 不能按单路 recall limit 截断，否则会丢掉另一路的互补候选。
+  const candidates = removeDuplicateSearchResults(textRecallResults).slice(
+    0,
+    normalizeRerankCandidateNum(rerankCandidateNum)
+  );
+  return trackDatasetRerankPerf(
+    {
       teamId,
-      rerankModel,
-      query,
-      data: candidates
-    });
+      model: rerankModel,
+      candidateCount: candidates.length
+    },
+    async ({ onSynonymRerankResult, recordResult, recordFallback }) => {
+      try {
+        const { results: reRankResults, inputTokens } = await datasetDataReRank({
+          teamId,
+          rerankModel,
+          query,
+          data: candidates,
+          onSynonymRerankResult,
+          stopSignal
+        });
+        recordResult({ inputTokens });
 
-    if (rerankWeight === 1) {
-      return {
-        results: reRankResults,
-        inputTokens,
-        usingReRank: true
-      };
+        if (stopSignal?.aborted) {
+          return {
+            results: textRecallResults,
+            inputTokens,
+            usingReRank: false
+          };
+        }
+
+        if (rerankWeight === 1) {
+          return {
+            results: reRankResults,
+            inputTokens,
+            usingReRank: true
+          };
+        }
+
+        // 只融合送入重排的候选：超出部分没有重排分，会被按重排分过滤的阈值直接放行。
+        return {
+          results: concatWeightedRecallLists([
+            { weight: 1 - rerankWeight, list: candidates },
+            { weight: rerankWeight, list: reRankResults }
+          ]),
+          inputTokens,
+          usingReRank: true
+        };
+      } catch (error) {
+        if (stopSignal?.aborted) {
+          return {
+            results: textRecallResults,
+            inputTokens: 0,
+            usingReRank: false
+          };
+        }
+        if (throwOnError) {
+          throw error;
+        }
+        recordFallback();
+        return {
+          results: textRecallResults,
+          inputTokens: 0,
+          usingReRank: false
+        };
+      }
     }
-
-    // 只融合送入重排的候选：超出部分没有重排分，会被按重排分过滤的阈值直接放行。
-    return {
-      results: concatWeightedRecallLists([
-        { weight: 1 - rerankWeight, list: candidates },
-        { weight: rerankWeight, list: reRankResults }
-      ]),
-      inputTokens,
-      usingReRank: true
-    };
-  } catch {
-    return {
-      results: textRecallResults,
-      inputTokens: 0,
-      usingReRank: false
-    };
-  }
+  );
 };

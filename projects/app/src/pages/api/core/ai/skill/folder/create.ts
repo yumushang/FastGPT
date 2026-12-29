@@ -4,12 +4,14 @@ import {
   PerResourceTypeEnum,
   WritePermissionVal
 } from '@fastgpt/global/support/permission/constant';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import { AgentSkillRepoToken } from '@fastgpt/dal/db/repos/agentSkill/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import {
   createSkillFolder,
   updateParentFoldersUpdateTime
 } from '@fastgpt/service/core/ai/skill/manage';
-import { authSkill } from '@fastgpt/service/support/permission/skill/auth';
+import { authSkillNode } from '@fastgpt/service/support/permission/skill/auth';
 import { authUserPer } from '@fastgpt/service/support/permission/user/auth';
 import { createResourceDefaultCollaborators } from '@fastgpt/service/support/permission/controller';
 import type { ApiRequestProps } from '@fastgpt/next/type';
@@ -18,7 +20,9 @@ import {
   type CreateSkillFolderBody
 } from '@fastgpt/global/core/ai/skill/api';
 import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
+import { buildSkillAuditResource } from '@fastgpt/global/support/user/audit/type';
 import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
+import { AgentSkillTypeEnum } from '@fastgpt/global/core/ai/skill/constants';
 import { TeamSkillCreatePermissionVal } from '@fastgpt/global/support/permission/user/constant';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 
@@ -34,7 +38,7 @@ async function handler(req: ApiRequestProps<CreateSkillFolderBody>) {
 
   // If parentId is provided, verify write permission on the parent; otherwise check team permission
   const { teamId, tmbId } = parentId
-    ? await authSkill({
+    ? await authSkillNode({
         req,
         skillId: parentId,
         per: WritePermissionVal,
@@ -49,29 +53,32 @@ async function handler(req: ApiRequestProps<CreateSkillFolderBody>) {
       });
 
   // Create the folder within a transaction and copy collaborators from parent
-  const folderId = await mongoSessionRun(async (session) => {
-    const folder = await createSkillFolder(
-      {
-        name,
-        description,
-        parentId,
-        teamId,
+  const folderId = await runInTransaction(
+    async (tx) => {
+      const folder = await createSkillFolder(
+        {
+          name,
+          description,
+          parentId,
+          teamId,
+          tmbId,
+          inheritPermission
+        },
+        tx
+      );
+
+      // Create default collaborators (copy from parent if exists)
+      await createResourceDefaultCollaborators({
         tmbId,
-        inheritPermission
-      },
-      session
-    );
+        tx,
+        resource: folder,
+        resourceType: PerResourceTypeEnum.agentSkill
+      });
 
-    // Create default collaborators (copy from parent if exists)
-    await createResourceDefaultCollaborators({
-      tmbId,
-      session,
-      resource: folder,
-      resourceType: PerResourceTypeEnum.agentSkill
-    });
-
-    return folder._id.toString();
-  });
+      return folder._id.toString();
+    },
+    { repos: [AgentSkillRepoToken, ResourcePermissionRepoToken] }
+  );
 
   updateParentFoldersUpdateTime({ parentId });
 
@@ -81,6 +88,13 @@ async function handler(req: ApiRequestProps<CreateSkillFolderBody>) {
       tmbId,
       teamId,
       event: AuditEventEnum.CREATE_SKILL_FOLDER,
+      resources: [
+        buildSkillAuditResource({
+          _id: folderId,
+          name,
+          type: AgentSkillTypeEnum.folder
+        })
+      ],
       params: {
         folderName: name
       }

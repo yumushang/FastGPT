@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { UNKNOWN_ENUM_VALUE } from '../../../../common/zod/enum';
+import { ModelScopeEnum, ModelTypeEnum } from '../../../../core/ai/constants';
 import { AIModelDocumentDataSchema } from '../../../../core/ai/model/schema';
 import {
   ModelReferenceSchema,
+  ModelTemplateReferenceSchema,
+  ImportFromChannelBodySchema,
+  ImportFromChannelResponseSchema,
   CreateModelBodySchema,
   CreateModelsFromTemplatesBodySchema,
   DeleteModelsBodySchema,
@@ -10,10 +15,15 @@ import {
   UpdateModelOrderBodySchema,
   UpdateModelStatusBodySchema,
   ImportedSystemModelSchema,
-  MyLLMModelItemSchema
+  MyLLMModelItemSchema,
+  PreviewImportFromChannelQuerySchema,
+  PreviewImportFromChannelResponseSchema
 } from '../../../../openapi/core/ai/model/api';
 import { AIModelPath } from '../../../../openapi/core/ai/model';
-import { GetModelSummariesResponseSchema } from '../../../../openapi/core/ai/model/summary';
+import {
+  GetModelSummariesResponseSchema,
+  ModelSummarySchema
+} from '../../../../openapi/core/ai/model/summary';
 import { GetAffectedModelsQuerySchema } from '../../../../openapi/core/ai/model/channel/api';
 import { openAPIDocument } from '../../../../openapi/provider/devapi';
 import { DevApiTagsMap } from '../../../../openapi/tag';
@@ -81,6 +91,106 @@ describe('admin system model API schemas', () => {
     expect(pricing).toContain('unitPrice');
   });
 
+  it.each([
+    { path: '/core/ai/model/create', method: 'post' as const },
+    { path: '/core/ai/model/update', method: 'put' as const }
+  ])('documents both TTS price modes in $path', ({ path, method }) => {
+    const body = openAPIDocument.paths?.[path]?.[method]?.requestBody as any;
+    const models = body?.content['application/json'].schema.properties.modelData.oneOf as any[];
+    const tts = models.find(
+      (model) =>
+        model.properties.type.const === 'tts' || model.properties.type.enum?.includes('tts')
+    );
+    const pricing = JSON.stringify(tts?.properties.pricing);
+    expect(pricing).toContain('characters');
+    expect(pricing).toContain('tokens');
+    expect(pricing).toContain('unitPrice');
+    expect(pricing).toContain('inputPrice');
+    expect(pricing).toContain('outputPrice');
+  });
+
+  it('requires explicit TTS pricing type on create/update/import APIs while accepting legacy unitPrice on historical JSON import', () => {
+    const modelId = '68ad85a7463006c963799a05';
+    const baseModel = {
+      scope: 'system' as const,
+      type: 'tts' as const,
+      provider: 'OpenAI',
+      model: 'tts-1',
+      name: 'TTS-1',
+      config: { voices: [{ label: 'Alloy', value: 'alloy' }] }
+    };
+
+    // 常规创建/更新/渠道导入接口与 STT 一致，要求显式声明计价类型。
+    expect(() =>
+      CreateModelBodySchema.parse({
+        channelType: 'system',
+        modelData: { ...baseModel, pricing: { unitPrice: 15 } }
+      })
+    ).toThrow();
+    expect(() =>
+      UpdateModelBodySchema.parse({
+        modelId,
+        channelType: 'system',
+        modelData: { ...baseModel, pricing: { unitPrice: 15 } }
+      })
+    ).toThrow();
+    expect(() =>
+      ImportFromChannelBodySchema.parse({
+        channelId: 1,
+        channelType: 'system',
+        models: [{ ...baseModel, pricing: { unitPrice: 15 } }]
+      })
+    ).toThrow();
+
+    expect(
+      CreateModelBodySchema.parse({
+        channelType: 'system',
+        modelData: { ...baseModel, pricing: { type: 'characters', unitPrice: 15 } }
+      }).modelData.pricing
+    ).toEqual({ type: 'characters', unitPrice: 15 });
+
+    // 历史系统模型 JSON 导入兼容 4.17.6 未带 type 的纯 unitPrice 配置，剥离无关扩展字段并归一化为 characters。
+    for (const legacyPricing of [{ unitPrice: 15 }, { unitPrice: 15, extraLegacyField: 'drop' }]) {
+      expect(
+        ImportedSystemModelSchema.parse({
+          ...baseModel,
+          modelId,
+          pricing: legacyPricing
+        }).pricing
+      ).toEqual({ type: 'characters', unitPrice: 15 });
+    }
+    expect(
+      ImportedSystemModelSchema.parse({
+        ...baseModel,
+        modelId,
+        pricing: {}
+      }).pricing
+    ).toEqual({ type: 'characters' });
+    expect(
+      ImportedSystemModelSchema.parse({
+        ...baseModel,
+        modelId,
+        pricing: { type: 'tokens', inputPrice: 1.5, outputPrice: 12, extraField: 'drop' }
+      }).pricing
+    ).toEqual({ type: 'tokens', inputPrice: 1.5, outputPrice: 12 });
+
+    for (const invalidPricing of [
+      { inputPrice: 10 },
+      { outputPrice: 20 },
+      { unitPrice: 15, inputPrice: 10 },
+      { tiers: [{ inputPrice: 1, outputPrice: 2 }] },
+      { type: 'duration', unitPrice: 15 }
+    ]) {
+      expect(() =>
+        ImportedSystemModelSchema.parse({
+          ...baseModel,
+          modelId,
+          pricing: invalidPricing
+        })
+      ).toThrow();
+    }
+  });
+
   it('validates unique model IDs for batch status and delete operations', () => {
     const modelIds = ['68ad85a7463006c963799a05', '68ad85a7463006c963799a06'];
 
@@ -98,6 +208,76 @@ describe('admin system model API schemas', () => {
     expect(() =>
       DeleteModelsBodySchema.parse({ modelIds: [modelIds[0], modelIds[0]], channelType: 'system' })
     ).toThrow('modelIds must be unique');
+  });
+
+  it('parses channel imports with the shared model creation contract', () => {
+    const modelData = {
+      type: 'llm',
+      provider: 'openai',
+      model: 'openai/gpt-5.4',
+      name: 'GPT-5.4',
+      scope: 'system',
+      config: { maxContext: 128000, maxResponse: 16000, quoteMaxToken: 120000 }
+    };
+
+    const body = ImportFromChannelBodySchema.parse({
+      channelId: 1,
+      channelType: 'system',
+      models: [{ ...modelData, isActive: false, sortOrder: 10 }, modelData]
+    });
+
+    expect(body.models).toEqual([
+      CreateModelBodySchema.parse({
+        modelData: { ...modelData, isActive: false, sortOrder: 10 },
+        channelType: 'system'
+      }).modelData,
+      modelData
+    ]);
+    expect(body.models[0]).not.toHaveProperty('sortOrder');
+  });
+
+  it('requires channelType to preview and apply a channel import', () => {
+    const preview = PreviewImportFromChannelQuerySchema.safeParse({ channelId: 1 });
+    const apply = ImportFromChannelBodySchema.safeParse({ channelId: 1, models: [] });
+    const scopeIssue = expect.objectContaining({ path: ['channelType'] });
+
+    expect(preview.error?.issues).toEqual([scopeIssue]);
+    expect(apply.error?.issues).toEqual([scopeIssue]);
+  });
+
+  it('accepts 100 channel import models and rejects 101', () => {
+    const models = Array.from({ length: 101 }, (_, index) => ({
+      type: 'llm',
+      provider: 'openai',
+      model: `openai/model-${index}`,
+      name: `Model ${index}`,
+      scope: 'team',
+      config: { maxContext: 128000, maxResponse: 16000, quoteMaxToken: 120000 }
+    }));
+    const scope = { channelId: 1, channelType: 'team' };
+
+    expect(
+      ImportFromChannelBodySchema.parse({ ...scope, models: models.slice(0, 100) }).models
+    ).toHaveLength(100);
+    expect(ImportFromChannelBodySchema.safeParse({ ...scope, models }).error?.issues).toEqual([
+      expect.objectContaining({ code: 'too_big', path: ['models'], maximum: 100 })
+    ]);
+  });
+
+  it('rejects associating an existing model through channel import', () => {
+    expect(() =>
+      ImportFromChannelBodySchema.parse({
+        channelId: 1,
+        channelType: 'system',
+        operations: [
+          {
+            action: 'associate',
+            providerModelSlug: 'openai/gpt-5.4',
+            modelId: '68ad85a7463006c963799a05'
+          }
+        ]
+      })
+    ).toThrow();
   });
 
   it('enforces the batch model ID boundaries', () => {
@@ -320,6 +500,114 @@ describe('admin system model API schemas', () => {
     }
   });
 
+  it('preserves the created model ID when the channel binding fails', () => {
+    const results = [
+      {
+        status: 'failed',
+        modelId: '68ad85a7463006c963799a05',
+        model: 'provider/model',
+        error: 'binding failed'
+      },
+      { status: 'failed', model: 'provider/other-model', error: 'modelAlreadyExists' }
+    ];
+    expect(ImportFromChannelResponseSchema.parse({ results }).results).toEqual(results);
+  });
+
+  it('accepts template and blank channel import drafts', () => {
+    const blankModelData = {
+      type: 'llm' as const,
+      model: 'openai/gpt-4o',
+      name: 'GPT-4o',
+      config: { maxContext: 32000 }
+    };
+    const result = PreviewImportFromChannelResponseSchema.parse({
+      items: [
+        {
+          providerModelSlug: 'openai/gpt-4o',
+          contextLength: 64000,
+          maxCompletionTokens: 8000,
+          candidate: {
+            category: 'template',
+            template: { type: 'llm', model: 'gpt-4o' },
+            modelData: {
+              type: 'llm',
+              provider: 'openai',
+              model: 'gpt-4o',
+              name: 'GPT-4o',
+              scope: 'system',
+              config: { maxContext: 64000, maxResponse: 8000, quoteMaxToken: 12000 }
+            },
+            blankModelData
+          }
+        },
+        {
+          providerModelSlug: 'unknown/embedding',
+          contextLength: 32000,
+          candidate: {
+            category: 'blank',
+            modelData: { model: 'unknown/embedding', name: 'Unknown embedding model' }
+          }
+        }
+      ]
+    });
+
+    expect(result.items[0]).toMatchObject({ contextLength: 64000, maxCompletionTokens: 8000 });
+    expect(result.items[0].candidate).toMatchObject({
+      category: 'template',
+      template: { type: 'llm', model: 'gpt-4o' },
+      blankModelData
+    });
+    expect(result.items[1]).toMatchObject({
+      contextLength: 32000,
+      candidate: { category: 'blank' }
+    });
+    expect(result.items[1].candidate).not.toHaveProperty('contextLength');
+  });
+
+  it('requires a candidate for each upstream model', () => {
+    expect(() =>
+      PreviewImportFromChannelResponseSchema.parse({
+        items: [{ providerModelSlug: 'unknown/model', candidates: [] }]
+      })
+    ).toThrow();
+  });
+
+  it('rejects existing local-model candidates from channel preview', () => {
+    expect(() =>
+      PreviewImportFromChannelResponseSchema.parse({
+        items: [
+          {
+            providerModelSlug: 'vendor/model',
+            candidate: { category: 'existing', modelId: '68ad85a7463006c963799a05' }
+          }
+        ]
+      })
+    ).toThrow();
+  });
+
+  it('accepts zero and rejects negative or fractional context lengths', () => {
+    const baseItem = { category: 'blank' };
+    expect(
+      PreviewImportFromChannelResponseSchema.parse({
+        items: [{ providerModelSlug: 'unknown/model', contextLength: 0, candidate: baseItem }]
+      }).items[0]
+    ).toMatchObject({ contextLength: 0 });
+
+    for (const contextLength of [-1, 32000.5]) {
+      expect(() =>
+        PreviewImportFromChannelResponseSchema.parse({
+          items: [
+            {
+              providerModelSlug: 'unknown/model',
+              contextLength,
+              candidate: baseItem
+            }
+          ]
+        })
+      ).toThrow();
+    }
+  });
+
   it('keeps type-specific config fields without strict-mode import failures', () => {
     const parsed = ImportedSystemModelSchema.parse({
       modelId: '68ad85a7463006c963799a05',
@@ -376,5 +664,66 @@ describe('admin system model API schemas', () => {
     expect(() =>
       GetAffectedModelsQuerySchema.parse({ ids: 'invalid', channelType: 'system' })
     ).toThrow();
+  });
+
+  it('handles read fallbacks and write strictness for model scope, template type, and model summary enums', () => {
+    const baseItem = {
+      modelId: '68ad85a7463006c963799a05',
+      model: 'gpt-5',
+      name: 'GPT-5',
+      provider: 'OpenAI',
+      type: ModelTypeEnum.llm,
+      config: { maxContext: 16000, maxResponse: 8000, quoteMaxToken: 12000 }
+    };
+
+    expect(MyLLMModelItemSchema.parse({ ...baseItem, scope: ModelScopeEnum.system }).scope).toBe(
+      ModelScopeEnum.system
+    );
+    expect(MyLLMModelItemSchema.parse({ ...baseItem, scope: ModelScopeEnum.team }).scope).toBe(
+      ModelScopeEnum.team
+    );
+    expect(MyLLMModelItemSchema.parse({ ...baseItem, scope: 'future_scope' }).scope).toBe(
+      UNKNOWN_ENUM_VALUE
+    );
+
+    expect(
+      ModelTemplateReferenceSchema.parse({ type: ModelTypeEnum.embedding, model: 'text-emb-3' })
+    ).toEqual({
+      type: ModelTypeEnum.embedding,
+      model: 'text-emb-3'
+    });
+    expect(
+      ModelTemplateReferenceSchema.safeParse({ type: 'future_type', model: 'text-emb-3' }).success
+    ).toBe(false);
+
+    expect(
+      ModelSummarySchema.parse({
+        modelId: baseItem.modelId,
+        type: ModelTypeEnum.llm,
+        name: 'GPT-5',
+        status: 'active'
+      })
+    ).toMatchObject({ type: ModelTypeEnum.llm, status: 'active' });
+    expect(
+      ModelSummarySchema.parse({
+        modelId: baseItem.modelId,
+        type: 'future_type',
+        name: 'Future Model',
+        status: 'disabled'
+      })
+    ).toMatchObject({ type: undefined, status: 'disabled' });
+    expect(
+      ModelSummarySchema.parse({
+        modelId: baseItem.modelId,
+        status: 'deleted'
+      })
+    ).toEqual({ modelId: baseItem.modelId, status: 'deleted' });
+    expect(
+      ModelSummarySchema.safeParse({
+        modelId: baseItem.modelId,
+        name: 'Bad Status',
+        status: 'future_status'
+      }).success
+    ).toBe(false);
   });
 });

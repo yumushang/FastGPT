@@ -1,7 +1,4 @@
-import {
-  getTemplateMarketItemList,
-  getTemplateMarketItemDetail
-} from '@/web/core/app/api/template';
+import { getTemplateMarketItemList } from '@/web/core/app/api/template';
 import {
   Box,
   Flex,
@@ -11,22 +8,25 @@ import {
   SkeletonCircle,
   useBreakpointValue
 } from '@chakra-ui/react';
-import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import type { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import { isKnownAppType } from '@fastgpt/global/core/app/type';
 import Avatar from '@fastgpt/web/components/common/Avatar';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { useTranslation } from 'next-i18next';
 import { useRouter } from 'next/router';
-import { postCreateApp } from '@/web/core/app/api';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import { useLocalStorageState } from 'ahooks';
 import { useState } from 'react';
 import { getWebReqUrl } from '@fastgpt/web/common/system/utils';
-import { form2AppWorkflow } from '@/pageComponents/app/detail/Edit/SimpleApp/utils';
-import { webPushTrack } from '@/web/common/middle/tracks/utils';
 import { appTypeTagMap } from '../constant';
-import type { AppFormEditFormType } from '@fastgpt/global/core/app/formEdit/type';
-import { getAppDetailRoute, isWorkflowAppType } from '@/web/core/app/utils';
+import { createAppFromTemplate } from './utils/createAppFromTemplate';
+import {
+  getAppDetailRoute,
+  getSafeExperienceUrl,
+  isWorkflowAppType,
+  openExperienceUrl
+} from '@/web/core/app/utils';
 
 const TemplateCreatePanel = ({ type }: { type: AppTypeEnum | 'all' }) => {
   const { t } = useTranslation();
@@ -73,33 +73,7 @@ const TemplateCreatePanel = ({ type }: { type: AppTypeEnum | 'all' }) => {
   const { runAsync: handleCreateFromTemplate } = useRequest(
     async (templateId: string) => {
       setCreatingTemplateId(templateId);
-      const templateDetail = await getTemplateMarketItemDetail(templateId);
-
-      if (templateDetail.type === AppTypeEnum.simple) {
-        const completeWorkflow = form2AppWorkflow(
-          templateDetail.workflow as unknown as AppFormEditFormType,
-          t
-        );
-        templateDetail.workflow = completeWorkflow;
-      }
-
-      const appType = templateDetail.type as AppTypeEnum;
-      const appId = await postCreateApp({
-        avatar: templateDetail.avatar,
-        name: templateDetail.name,
-        type: appType,
-        nodes: templateDetail.workflow.nodes || [],
-        edges: templateDetail.workflow.edges || [],
-        chatConfig: templateDetail.workflow.chatConfig || {},
-        templateId: templateDetail.templateId
-      });
-
-      webPushTrack.useAppTemplate({
-        id: appId,
-        name: templateDetail.name
-      });
-
-      return { appId, appType };
+      return createAppFromTemplate({ templateId, t });
     },
     {
       onSuccess: ({ appId, appType }) => {
@@ -208,6 +182,44 @@ const TemplateCreatePanel = ({ type }: { type: AppTypeEnum | 'all' }) => {
                 </Box>
               ))
             : templateData?.list.map((item, index) => {
+                const canUseTemplate = isKnownAppType(item.type);
+                const templateIcon = isKnownAppType(item.type)
+                  ? appTypeTagMap[item.type]?.icon
+                  : 'common/info';
+                const experienceUrl = getSafeExperienceUrl(item.experienceUrl);
+                const onCreate = () => {
+                  if (!canUseTemplate) return;
+                  if (!creatingTemplateId) {
+                    handleCreateFromTemplate(item.templateId);
+                  }
+                };
+                const cardRevealStyles = {
+                  boxShadow:
+                    '0 1px 2px 0 rgba(19, 51, 107, 0.10), 0 0 1px 0 rgba(19, 51, 107, 0.15)',
+                  '& .template-content': { filter: 'blur(5px)' },
+                  '& .hover-text': { opacity: 1, pointerEvents: 'auto' }
+                };
+                const actionBtnProps = {
+                  as: 'button' as const,
+                  type: 'button' as const,
+                  fontSize: '14px',
+                  fontWeight: 'medium',
+                  color: 'primary.700',
+                  bg: 'transparent',
+                  rounded: 'sm',
+                  px: 5,
+                  py: 2.5,
+                  whiteSpace: 'nowrap' as const,
+                  cursor: 'pointer',
+                  _hover: { bg: 'myGray.05' },
+                  _focusVisible: {
+                    bg: 'myGray.05',
+                    outline: '2px solid',
+                    outlineColor: 'primary.500',
+                    outlineOffset: '1px'
+                  }
+                };
+
                 return (
                   <MyBox
                     key={index}
@@ -217,29 +229,17 @@ const TemplateCreatePanel = ({ type }: { type: AppTypeEnum | 'all' }) => {
                     border={'1px solid'}
                     borderColor={'myGray.200'}
                     boxShadow={'none'}
-                    cursor={'pointer'}
+                    cursor={experienceUrl || !canUseTemplate ? 'default' : 'pointer'}
                     position={'relative'}
                     overflow={'hidden'}
                     bgImage={item.isPromoted ? "url('/imgs/app/templateCreateBg.svg')" : 'none'}
                     bgSize={'105% auto'}
                     bgPosition={'top'}
                     bgRepeat={'no-repeat'}
-                    _hover={{
-                      boxShadow:
-                        '0 1px 2px 0 rgba(19, 51, 107, 0.10), 0 0 1px 0 rgba(19, 51, 107, 0.15)',
-                      '& .template-content': {
-                        filter: 'blur(5px)'
-                      },
-                      '& .hover-text': {
-                        opacity: 1
-                      }
-                    }}
+                    _hover={cardRevealStyles}
+                    sx={{ '&:has(:focus-visible)': cardRevealStyles }}
                     isLoading={creatingTemplateId === item.templateId}
-                    onClick={() => {
-                      if (!creatingTemplateId) {
-                        handleCreateFromTemplate(item.templateId);
-                      }
-                    }}
+                    onClick={experienceUrl || !canUseTemplate ? undefined : onCreate}
                     display={'flex'}
                     gap={2}
                     alignItems={'center'}
@@ -284,14 +284,9 @@ const TemplateCreatePanel = ({ type }: { type: AppTypeEnum | 'all' }) => {
                               </Box>
                             )}
                           </Flex>
-                          <MyIcon
-                            name={
-                              appTypeTagMap[item.type as keyof typeof appTypeTagMap]?.icon as any
-                            }
-                            w={4}
-                            color={'myGray.900'}
-                            flexShrink={0}
-                          />
+                          {templateIcon && (
+                            <MyIcon name={templateIcon} w={4} color={'myGray.900'} flexShrink={0} />
+                          )}
                         </Flex>
                         <Box
                           fontSize={item.isPromoted ? '16px' : '14px'}
@@ -314,24 +309,35 @@ const TemplateCreatePanel = ({ type }: { type: AppTypeEnum | 'all' }) => {
                       bottom={0}
                       alignItems={'center'}
                       justifyContent={'center'}
+                      gap={2}
                       opacity={0}
+                      pointerEvents={'none'}
                       bg={' linear-gradient(180deg, rgba(255, 255, 255, 0.00) 0%, #FFF 100%)'}
                       transition={'opacity 0.1s ease-in-out'}
-                      cursor={'pointer'}
+                      cursor={experienceUrl ? 'default' : 'pointer'}
                     >
-                      <Flex
-                        fontSize={'14px'}
-                        fontWeight={'medium'}
-                        color={'primary.700'}
-                        rounded={'sm'}
-                        px={5}
-                        py={2.5}
-                        _hover={{
-                          bg: 'rgba(17, 24, 36, 0.05)'
-                        }}
-                      >
-                        {t('app:templateMarket.Use')}
-                      </Flex>
+                      {experienceUrl && (
+                        <Flex
+                          {...actionBtnProps}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openExperienceUrl(experienceUrl);
+                          }}
+                        >
+                          {t('app:templateMarket.online_preview')}
+                        </Flex>
+                      )}
+                      {canUseTemplate && (
+                        <Flex
+                          {...actionBtnProps}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCreate();
+                          }}
+                        >
+                          {t('app:templateMarket.Use')}
+                        </Flex>
+                      )}
                     </Flex>
                   </MyBox>
                 );

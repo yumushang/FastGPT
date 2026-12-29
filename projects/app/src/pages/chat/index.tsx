@@ -1,4 +1,6 @@
+import { SESSION_ACCESS_COOKIE_NAME } from '@fastgpt/global/support/user/session/constants';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import dynamic from 'next/dynamic';
 import NextHead from '@/components/common/NextHead';
 import { Box, Flex } from '@chakra-ui/react';
 import { useChatStore } from '@/web/core/chat/context/useChatStore';
@@ -12,7 +14,6 @@ import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import { GetChatTypeEnum, ChatSourceEnum } from '@fastgpt/global/core/chat/constants';
 import ChatItemContextProvider, { ChatItemContext } from '@/web/core/chat/context/chatItemContext';
 import ChatRecordContextProvider from '@/web/core/chat/context/chatRecordContext';
-import ChatQuoteList from '@/pageComponents/chat/ChatQuoteList';
 import LoginModal from '@/pageComponents/login/LoginModal';
 import { useSystemStore } from '@/web/common/system/useSystemStore';
 import ChatSetting from '@/pageComponents/chat/ChatSetting';
@@ -21,9 +22,9 @@ import HomeChatWindow from '@/pageComponents/chat/ChatWindow/HomeChatWindow';
 import { ChatPageContext, ChatPageContextProvider } from '@/web/core/chat/context/chatPageContext';
 import ChatAllApp from '@/pageComponents/chat/ChatAllApp';
 import { useUserStore } from '@/web/support/user/useUserStore';
-import { MongoOutLink } from '@fastgpt/service/support/outLink/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { OutLinkRepoToken } from '@fastgpt/dal/db/repos/outLink/repo';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
-import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
 import type { LoginSuccessResponseType } from '@fastgpt/global/openapi/support/user/account/login/api';
 import type { GetPaginationRecordsBodyType } from '@fastgpt/global/openapi/core/chat/record/api';
 import { AUTH_ERROR_EVENT_NAME } from '@/web/common/api/request';
@@ -31,6 +32,10 @@ import { clearToken } from '@/web/support/user/auth';
 import { resetUserModelCatalogAfterLogin } from '@/web/core/ai/model/useUserModelStore';
 
 const logger = getLogger(LogCategories.MODULE.CHAT.ITEM);
+
+const ChatQuoteList = dynamic(() => import('@/pageComponents/chat/ChatQuoteList'), {
+  ssr: false
+});
 
 const Chat = () => {
   const { isPc } = useSystem();
@@ -299,21 +304,17 @@ export default Render;
 
 export async function getServerSideProps(context: any) {
   const appId = context?.query?.appId || '';
-  const shouldInitUserInfo = !!context.req?.cookies?.fastgpt_token;
+  // Access Cookie 的 Max-Age 与 Refresh 对齐；即使 Access 已过 15 分钟，仍触发 SSR 初始化并由 RT 静默续约。
+  const cookies = context.req?.cookies;
+  const shouldInitUserInfo = Boolean(cookies?.[SESSION_ACCESS_COOKIE_NAME]);
 
   const chatQuoteReaderConfig = await (async () => {
     try {
       if (!appId) return null;
 
-      const config = await MongoOutLink.findOne(
-        {
-          appId,
-          type: PublishChannelEnum.playground
-        },
-        'showRunningStatus showSkillReferences showCite showFullText canDownloadSource showWholeResponse'
-      ).lean();
-
-      return config;
+      return await injectRepo(OutLinkRepoToken).findPlaygroundConfig({
+        appId
+      });
     } catch (error) {
       logger.error('getServerSideProps failed', { error, appId });
       return null;
@@ -330,16 +331,11 @@ export async function getServerSideProps(context: any) {
       showFullText: chatQuoteReaderConfig?.showFullText ?? true,
       canDownloadSource: chatQuoteReaderConfig?.canDownloadSource ?? true,
       showWholeResponse: chatQuoteReaderConfig?.showWholeResponse ?? true,
-      // Layout 的强制成员名弹窗也会在聊天页打开，SSR 必须一并注入其翻译资源。
-      ...(await serviceSideProps(context, [
-        'file',
-        'app',
-        'chat',
-        'workflow',
-        'login',
-        'user',
-        'account_team'
-      ]))
+      // 聊天页 SSR 需预加载 Layout 中强制成员名和充值弹窗的翻译。
+      ...(await serviceSideProps({
+        content: context,
+        ns: ['file', 'app', 'chat', 'workflow', 'login', 'user', 'account_team', 'account_info']
+      }))
     }
   };
 }

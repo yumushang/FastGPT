@@ -10,7 +10,7 @@
   "department_invalid": "所选部门已失效",
   "group_invalid": "所选群组已失效",
   "permission_changed": "权限已更新，使用记录范围已调整",
-  "no_matching_members": "未找到符合条件的成员，",
+  "no_matching_records": "未找到符合条件的使用记录，",
   "clear_filters": "清空筛选项",
   "open_department": "查看 {{name}} 的下级部门",
   "export_dashboard_confirm_tip": "确认导出当前筛选范围内的使用记录？",
@@ -47,6 +47,7 @@
   "input_token_length": "输入 tokens",
   "llm_paragraph": "模型分段",
   "mcp": "MCP 调用",
+  "mcp_publish": "MCP 发布",
   "member": "成员",
   "module_name": "模块名",
   "no_usage_records": "暂无使用记录",
@@ -56,6 +57,7 @@
   "pages": "页数",
   "pdf_enhanced_parse": "PDF 增强解析",
   "pdf_parse": "PDF 解析",
+  "plugin": "插件调用",
   "points": "积分",
   "project_name": "项目名",
   "qa": "问答对提取",
@@ -72,5 +74,9 @@
   "model_unavailable": "模型已下架",
   "user_type": "类型",
   "wecom": "企业微信",
-  "wechat": "微信个人号"
+  "wechat": "微信个人号",
+  "cache_read_token_length": "缓存读取 Tokens",
+  "cache_creation_token_length": "缓存创建 Tokens",
+  "audio_parse": "音频解析",
+  "video_parse": "视频解析"
 }

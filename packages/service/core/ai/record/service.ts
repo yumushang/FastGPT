@@ -1,66 +1,100 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { isDbTransactionOutcomeUnknownError } from '@fastgpt/dal/db/errors';
+import { LLMRequestRecordRepoToken } from '@fastgpt/dal/db/repos/llmRequestRecord/repo';
+import type {
+  CreateLLMRequestRecordWriteInput,
+  LLMRequestRecordDTO,
+  LLMRequestRecordRepository
+} from '@fastgpt/dal/db/repos/llmRequestRecord/repo.type';
+import type { DbLogger, DbSession } from '@fastgpt/dal/db/types';
 import { getLogger, LogCategories } from '../../../common/logger';
-import { getSystemInstanceConfig } from '../../../common/system/systemInstanceConfig/runtime';
-import { configureLLMRequestRecordTTLIndex, MongoLLMRequestRecord } from './schema';
 
-const logger = getLogger(LogCategories.MODULE.AI);
+export type LLMRequestRecordLogger = Pick<DbLogger, 'error'>;
 
-/**
- * 启动与配置 reload 时校准日志 TTL，作用于集合内全部新旧记录。
- * 仅调整 FastGPT 原有 createdAt_1 TTL 索引：缺失时补建，值变化时使用 collMod，
- * 不删除或重建已有索引，也不改动同名但 key 不符或非 TTL 的客户索引。
- * 失败只记录业务应用错误并返回 false；下一次 reload 会重新读库校准，配置保存结果不受影响。
- */
-export const refreshLLMRequestRecordTTL = async (): Promise<boolean> => {
-  try {
-    const expireAfterSeconds =
-      getSystemInstanceConfig().performance.tracking.retentionHours * 60 * 60;
-    if (
-      !Number.isSafeInteger(expireAfterSeconds) ||
-      expireAfterSeconds <= 0 ||
-      expireAfterSeconds > 2_147_483_647
-    ) {
-      throw new Error('LLM request record retention exceeds the supported TTL range');
-    }
-
-    configureLLMRequestRecordTTLIndex(expireAfterSeconds);
-    const model = MongoLLMRequestRecord;
-    const indexes = await model.collection.indexes().catch((error: unknown) => {
-      // 首次启动还没有日志集合时，交给 createIndex 同时建立集合和 TTL 索引。
-      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 26) {
-        return [];
-      }
-      throw error;
-    });
-    const current = indexes.find((index) => index.name === 'createdAt_1');
-
-    if (!current) {
-      await model.collection.createIndex(
-        { createdAt: 1 },
-        { name: 'createdAt_1', expireAfterSeconds }
-      );
-      return true;
-    }
-
-    if (
-      Object.keys(current.key).length !== 1 ||
-      current.key.createdAt !== 1 ||
-      typeof current.expireAfterSeconds !== 'number'
-    ) {
-      throw new Error('LLM request record createdAt_1 is not the expected TTL index');
-    }
-    if (current.expireAfterSeconds === expireAfterSeconds) return true;
-
-    const database = model.db.db;
-    if (!database) throw new Error('LLM request record database is not connected');
-
-    // 使用日志 Model 所属数据库，兼容 MONGODB_LOG_URI 与主库分离的部署。
-    await database.command({
-      collMod: model.collection.collectionName,
-      index: { name: current.name, expireAfterSeconds }
-    });
-    return true;
-  } catch (error) {
-    logger.error('Failed to apply LLM request record TTL', { error });
-    return false;
-  }
+export type LLMRequestRecordServiceDeps = {
+  llmRequestRecordRepo?: LLMRequestRecordRepository;
+  logger?: LLMRequestRecordLogger;
 };
+
+/** LLM 请求追踪记录领域服务，通过构造函数注入仓储与结构化日志依赖。 */
+export class LLMRequestRecordService {
+  private readonly llmRequestRecordRepo: LLMRequestRecordRepository;
+  private readonly logger: LLMRequestRecordLogger;
+
+  constructor(deps: LLMRequestRecordServiceDeps = {}) {
+    this.llmRequestRecordRepo = deps.llmRequestRecordRepo ?? injectRepo(LLMRequestRecordRepoToken);
+    this.logger = deps.logger ?? getLogger(LogCategories.MODULE.AI);
+  }
+
+  /**
+   * 静默保存 LLM 请求追踪记录（不阻塞业务主流程）。
+   *
+   * 在同一错误边界内覆盖快照准备（清洗与保留时长读取）与仓储写入：
+   * 捕获普通异常并记录结构化日志；
+   * 若捕获 `DbTransactionOutcomeUnknownError` 则按规范向上传播，绝不吞掉提交结果未知异常。
+   */
+  async saveRecord({
+    requestId,
+    prepareData,
+    tx
+  }: {
+    requestId: string;
+    prepareData: () => CreateLLMRequestRecordWriteInput;
+    tx?: DbSession;
+  }): Promise<void> {
+    try {
+      const data = prepareData();
+      await this.llmRequestRecordRepo.create({ data, tx });
+    } catch (error) {
+      this.logger.error('Failed to save LLM request record', {
+        requestId,
+        error
+      });
+      if (isDbTransactionOutcomeUnknownError(error)) {
+        throw error;
+      }
+    }
+  }
+
+  /** 按团队与 `requestId` 查询单条 LLM 请求追踪记录。 */
+  async getRecord({
+    requestId,
+    teamId,
+    tx,
+    useReadReplica
+  }: {
+    requestId: string;
+    teamId: string;
+    tx?: DbSession;
+    useReadReplica?: boolean;
+  }): Promise<LLMRequestRecordDTO | null> {
+    return this.llmRequestRecordRepo.findByTeamAndRequestId({
+      teamId,
+      requestId,
+      tx,
+      useReadReplica
+    });
+  }
+
+  /** 按团队与 `requestIds` 批量查询 LLM 请求追踪记录。 */
+  async getRecords({
+    requestIds,
+    teamId,
+    tx,
+    useReadReplica
+  }: {
+    requestIds: readonly string[];
+    teamId: string;
+    tx?: DbSession;
+    useReadReplica?: boolean;
+  }): Promise<LLMRequestRecordDTO[]> {
+    return this.llmRequestRecordRepo.findByTeamAndRequestIds({
+      teamId,
+      requestIds,
+      tx,
+      useReadReplica
+    });
+  }
+}
+
+export const llmRequestRecordService = new LLMRequestRecordService();

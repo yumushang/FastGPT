@@ -3,11 +3,13 @@ import { VersionListItemSchema } from '../../../../core/app/version/type';
 import { ObjectIdSchema } from '../../../../common/type/mongo';
 import { createPaginationSchema } from '../../../api';
 import {
+  OpenAPIStoreNodeItemReadSchema,
   OpenAPIStoreNodeItemTypeSchema,
   PersistedOpenAPIStoreNodeItemTypeSchema
 } from '../../workflow/node';
 import { AppResourcesSchema } from '../../../../core/app/type';
 import { StoreEdgeItemTypeSchema } from '../../../../core/workflow/type/edge';
+import { WorkflowReferenceSnapshotsSchema } from '../../../../core/workflow/type/io';
 import { AppChatConfigInputSchema, OpenAPIAppChatConfigSchema } from '../common/api';
 import { BoolSchema, NumSchema } from '../../../../common/zod';
 import {
@@ -26,7 +28,7 @@ export const PublishAppQuerySchema = z.object({
 });
 export type PublishAppQueryType = z.infer<typeof PublishAppQuerySchema>;
 
-const AppVersionNodesSchema = z.array(OpenAPIStoreNodeItemTypeSchema).meta({
+const AppVersionNodesSchema = z.array(OpenAPIStoreNodeItemReadSchema).meta({
   description: '版本内保存的应用节点配置'
 });
 
@@ -40,13 +42,17 @@ const AppVersionChatConfigSchema = OpenAPIAppChatConfigSchema.default({}).meta({
 const AppVersionChatConfigInputSchema = AppChatConfigInputSchema.default({}).meta({
   description: '本次写入的应用对话配置'
 });
-
 const PublishAppBodyCommonShape = {
   edges: AppVersionEdgesSchema.optional().meta({
     description: '本次保存的应用连线配置；未传时按空连线保存'
   }),
   chatConfig: AppVersionChatConfigInputSchema.optional().meta({
     description: '本次保存的应用对话配置'
+  }),
+  referenceSnapshots: WorkflowReferenceSnapshotsSchema.optional().meta({
+    example: [],
+    description:
+      '本次保存的已删除引用来源历史展示元数据，只保留仍被引用且来源不可解析的快照。未传时从当前草稿继承，传入空数组时清空'
   }),
   isPublish: BoolSchema.optional().meta({
     example: true,
@@ -59,7 +65,17 @@ const PublishAppBodyCommonShape = {
   }),
   autoSave: BoolSchema.optional().meta({
     example: false,
-    description: '是否为编辑器自动保存；自动保存会覆盖当前自动保存记录'
+    description:
+      '自动保存会覆盖当前自动保存记录，即使同时传入 isPublish 也只保存草稿。手动和自动保存草稿会清理悬空连线，拒绝空白或重复的节点 ID 和循环父级关系'
+  }),
+  returnWorkflow: BoolSchema.optional().meta({
+    example: true,
+    description: '是否返回本次保存后的工作流快照，用于建立同步基线；默认不返回'
+  }),
+  sourceVersionId: ObjectIdSchema.optional().meta({
+    example: '68ad85a7463006c963799a05',
+    description:
+      '编辑器本次载入的来源版本 ID；用于跨版本保护未登记语音配置，避免草稿与正式版串味或覆盖'
   })
 };
 
@@ -124,6 +140,10 @@ const AppVersionResourcesSchema = AppResourcesSchema.meta({
   description: '该版本引用的资源集合'
 });
 
+const AppVersionReferenceSnapshotsSchema = WorkflowReferenceSnapshotsSchema.default([]).meta({
+  description: '该版本内已删除引用来源的历史展示元数据'
+});
+
 const OpenAPIVersionListItemSchema = VersionListItemSchema.extend({
   _id: ObjectIdSchema.meta({
     description: '版本记录 ID'
@@ -185,9 +205,33 @@ export type PublishAppBodyType = Omit<z.input<typeof PublishAppBodySchema>, 'nod
  * Tags: ['版本管理']
  * ============================================================================ */
 
-export const PublishAppResponseSchema = z.undefined().meta({
-  description: '保存成功'
-});
+export const PublishAppResponseSchema = z
+  .object({
+    versionId: ObjectIdSchema.optional().meta({
+      description: '本次实际保存或发布生成的版本 ID'
+    }),
+    workflow: z
+      .object({
+        versionId: ObjectIdSchema.optional().meta({
+          description: '本次实际保存生成的版本 ID'
+        }),
+        nodes: AppVersionNodesSchema,
+        edges: AppVersionEdgesSchema,
+        chatConfig: AppVersionChatConfigSchema,
+        referenceSnapshots: WorkflowReferenceSnapshotsSchema.optional().meta({
+          description: '该版本内已删除引用来源的历史展示元数据'
+        })
+      })
+      .optional()
+      .meta({
+        description:
+          'returnWorkflow 为 true 时返回本次实际保存的工作流，已完成迁移、模型归一化和详情补全'
+      })
+  })
+  .optional()
+  .meta({
+    description: '返回本次保存生成的版本 ID；returnWorkflow 为 true 时同时返回本次保存的工作流快照'
+  });
 export type PublishAppResponseType = z.infer<typeof PublishAppResponseSchema>;
 
 /* ============================================================================
@@ -269,6 +313,7 @@ export const GetAppVersionDetailResponseSchema = z.object({
     example: '正式发布版',
     description: '版本名称'
   }),
+  referenceSnapshots: AppVersionReferenceSnapshotsSchema,
   resources: AppVersionResourcesSchema
 });
 
@@ -307,6 +352,7 @@ export const GetLatestAppVersionResponseSchema = z.object({
   }),
   edges: AppVersionEdgesSchema,
   chatConfig: AppVersionChatConfigSchema,
+  referenceSnapshots: AppVersionReferenceSnapshotsSchema,
   resources: AppVersionResourcesSchema
 });
 

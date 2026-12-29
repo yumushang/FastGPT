@@ -7,6 +7,7 @@ import type {
   ChatCompletionTool
 } from '@fastgpt/global/core/ai/llm/type';
 import { describe, expect, it } from 'vitest';
+import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
 
 describe('parsePromptToolCall function tests', () => {
   describe('Basic scenarios', () => {
@@ -160,14 +161,13 @@ describe('parsePromptToolCall function tests', () => {
       expect(result.streamAnswer).toEqual('Tool call error: 1: {"name": "tool"');
     });
 
-    it('should handle empty JSON object with 1: (creates tool call with undefined properties)', () => {
+    it('should return error message for a 1: object without a tool name', () => {
       const input = '1: {}';
       const result = parsePromptToolCall(input);
 
-      // Empty object {} doesn't have name property, so it parses but creates invalid tool call
-      expect(result.answer).toBe('');
-      expect(result.toolCalls).toHaveLength(1);
-      expect(result.toolCalls![0].function.name).toBeUndefined();
+      expect(result.answer).toEqual('Tool call error: 1: {}');
+      expect(result.streamAnswer).toEqual('Tool call error: 1: {}');
+      expect(result.toolCalls).toBeUndefined();
     });
 
     it('should handle empty string input', () => {
@@ -390,13 +390,15 @@ describe('parsePromptToolCall function tests', () => {
       });
     });
 
-    it('should prioritize English colon over Chinese colon - but not when beyond position limit', () => {
-      const input = '0： Chinese 0: English colon';
-      const result = parsePromptToolCall(input);
-
-      // The English '0:' is at position 11, beyond the limit, so returns original string
-      expect(result).toEqual({
-        answer: '0： Chinese 0: English colon'
+    it('should pick the earliest 0:/0： prefix so later 0: in answer body does not shadow leading 0：', () => {
+      expect(parsePromptToolCall('0： Chinese 0: English colon')).toEqual({
+        answer: 'Chinese 0: English colon'
+      });
+      expect(parsePromptToolCall('0： 20:00 开会')).toEqual({
+        answer: '20:00 开会'
+      });
+      expect(parsePromptToolCall('0： 11:30 开始，20:00 结束')).toEqual({
+        answer: '11:30 开始，20:00 结束'
       });
     });
 
@@ -407,6 +409,51 @@ describe('parsePromptToolCall function tests', () => {
       expect(result).toEqual({
         answer: 'Line with proper prefix'
       });
+    });
+
+    it('should keep 0: and - 0: answers when body contains 1:', () => {
+      expect(parsePromptToolCall('0: 11:30 开会')).toEqual({
+        answer: '11:30 开会'
+      });
+      expect(parsePromptToolCall('- 0: 11:30 开会')).toEqual({
+        answer: '11:30 开会'
+      });
+    });
+
+    it('should keep an unprefixed answer when 1: only appears beyond the protocol header', () => {
+      expect(parsePromptToolCall('The meeting starts at 11:30')).toEqual({
+        answer: 'The meeting starts at 11:30'
+      });
+      expect(parsePromptToolCall('今天的会议安排在 21：00，请准时参加')).toEqual({
+        answer: '今天的会议安排在 21：00，请准时参加'
+      });
+      expect(parsePromptToolCall('Long prefix 0: starts at 11:30')).toEqual({
+        answer: 'Long prefix 0: starts at 11:30'
+      });
+      expect(parsePromptToolCall('The meeting starts at 11:30, config: {"room": "A"}')).toEqual({
+        answer: 'The meeting starts at 11:30, config: {"room": "A"}'
+      });
+    });
+
+    it('should keep an unprefixed JSON answer whose 1: sits inside the object', () => {
+      const schedule = '{"name":"周会","time":"11:30"}';
+      expect(parsePromptToolCall(schedule)).toEqual({ answer: schedule });
+
+      const list = '[{"name":"standup","time":"11:30"}]';
+      expect(parsePromptToolCall(list)).toEqual({ answer: list });
+
+      const prose = 'Schedule: {"name":"周会"} starts at 11:30';
+      expect(parsePromptToolCall(prose)).toEqual({ answer: prose });
+    });
+
+    it('should read the tool call from the text after a 1: beyond the protocol header', () => {
+      const result = parsePromptToolCall(
+        'Note {"name":"draft"} then 1: {"name": "tool1", "arguments": {"a": 1}}'
+      );
+
+      expect(result.answer).toBe('');
+      expect(result.toolCalls).toHaveLength(1);
+      expect(result.toolCalls![0].function).toEqual({ name: 'tool1', arguments: '{"a":1}' });
     });
 
     it('should handle simple 1: tool call that works', () => {
@@ -611,34 +658,33 @@ describe('promptToolCallMessageRewrite function tests', () => {
       expect(result[2].content).toBeNull();
     });
 
-    it('should handle assistant message with multiple tool calls (only first one used)', () => {
+    it('pairs parallel prompt calls with their results by ID in call order', () => {
+      const first = { name: 'tool1', arguments: '{}' };
+      const second = { name: 'tool2', arguments: '{}' };
       const messages: ChatCompletionMessageParam[] = [
         { role: 'user', content: 'Hello' },
         {
           role: 'assistant',
-          content: null,
+          reasoning_content: 'Planning both calls.',
           tool_calls: [
-            {
-              id: 'call_1',
-              type: 'function',
-              function: { name: 'tool1', arguments: '{"param": "value1"}' }
-            },
-            {
-              id: 'call_2',
-              type: 'function',
-              function: { name: 'tool2', arguments: '{"param": "value2"}' }
-            }
+            { id: 'call_1', type: 'function', function: first },
+            { id: 'call_2', type: 'function', function: second }
           ]
-        }
+        },
+        { role: 'tool', tool_call_id: 'call_2', content: 'Result 2' },
+        { role: 'tool', tool_call_id: 'call_1', content: 'Result 1' }
       ];
-      const tools: ChatCompletionTool[] = [];
 
-      const result = promptToolCallMessageRewrite(messages, tools);
-
-      expect(result[2].content).toBe(
-        '1: {"name":"tool1","arguments":"{\\"param\\": \\"value1\\"}"}'
-      );
-      expect(result[2]).not.toHaveProperty('tool_calls');
+      expect(promptToolCallMessageRewrite(messages, []).slice(2)).toEqual([
+        {
+          role: 'assistant',
+          content: `1: ${JSON.stringify(first)}`,
+          reasoning_content: 'Planning both calls.'
+        },
+        { role: 'user', content: '<ToolResponse>\nResult 1\n</ToolResponse>' },
+        { role: 'assistant', content: `1: ${JSON.stringify(second)}`, reasoning_content: '' },
+        { role: 'user', content: '<ToolResponse>\nResult 2\n</ToolResponse>' }
+      ]);
     });
   });
 
@@ -701,6 +747,94 @@ describe('promptToolCallMessageRewrite function tests', () => {
       expect(result[2].role).toBe('user');
       expect(result[2].content).toBe(
         '<ToolResponse>\n{"result":"success","data":[1,2,3]}\n</ToolResponse>'
+      );
+    });
+
+    it('should handle tool message with null content without throwing', () => {
+      const toolMsg: ChatCompletionMessageParam = {
+        role: 'tool',
+        tool_call_id: 'call_123',
+        content: ''
+      };
+      Reflect.set(toolMsg, 'content', null);
+      const messages: ChatCompletionMessageParam[] = [{ role: 'user', content: 'Test' }, toolMsg];
+      const tools: ChatCompletionTool[] = [];
+
+      const result = promptToolCallMessageRewrite(messages, tools);
+
+      expect(result[2].role).toBe('user');
+      expect(result[2].content).toBe('<ToolResponse>\n\n</ToolResponse>');
+    });
+
+    it('should preserve image-only tool content as placeholder text', () => {
+      const messages: ChatCompletionMessageParam[] = [
+        { role: 'user', content: 'Test' },
+        {
+          role: 'tool',
+          tool_call_id: 'call_123',
+          content: [{ type: 'image_url', image_url: { url: 'https://files.example.com/plot.png' } }]
+        }
+      ];
+      const tools: ChatCompletionTool[] = [];
+
+      const result = promptToolCallMessageRewrite(messages, tools);
+
+      expect(result[2].role).toBe('user');
+      expect(result[2].content).toBe(
+        '<ToolResponse>\n[Image: https://files.example.com/plot.png]\n</ToolResponse>'
+      );
+    });
+
+    it('should mask sandbox preview urls in tool image placeholders', () => {
+      const proxy = getTestInstanceConfig().subservice.agentSandbox.proxy;
+      const original = proxy.previewUrl;
+      proxy.previewUrl = 'https://sandbox-preview.example.com';
+      try {
+        const messages: ChatCompletionMessageParam[] = [
+          { role: 'user', content: 'Test' },
+          {
+            role: 'tool',
+            tool_call_id: 'call_123',
+            content: [
+              {
+                type: 'image_url',
+                image_url: {
+                  url: 'https://sandbox-preview.example.com/preview/sandbox-1/session-1/a.png'
+                }
+              }
+            ]
+          }
+        ];
+        const tools: ChatCompletionTool[] = [];
+
+        const result = promptToolCallMessageRewrite(messages, tools);
+
+        expect(result[2].content).toBe(
+          '<ToolResponse>\n[Image: sandbox preview file]\n</ToolResponse>'
+        );
+      } finally {
+        proxy.previewUrl = original;
+      }
+    });
+
+    it('should join text and image parts in tool content', () => {
+      const messages: ChatCompletionMessageParam[] = [
+        { role: 'user', content: 'Test' },
+        {
+          role: 'tool',
+          tool_call_id: 'call_123',
+          content: [
+            { type: 'text', text: 'Generated plot:' },
+            { type: 'image_url', image_url: { url: 'https://files.example.com/plot.png' } }
+          ]
+        }
+      ];
+      const tools: ChatCompletionTool[] = [];
+
+      const result = promptToolCallMessageRewrite(messages, tools);
+
+      expect(result[2].content).toBe(
+        '<ToolResponse>\nGenerated plot:\n[Image: https://files.example.com/plot.png]\n</ToolResponse>'
       );
     });
   });

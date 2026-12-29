@@ -1,6 +1,6 @@
-import { createWorkflowToolInteractive } from '../../agentLoopCore/adapter/interactive/child';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import { SubAppIds } from '@fastgpt/global/core/workflow/node/agent/constants';
+import { getChatItemTextContent } from '@fastgpt/global/core/chat/utils';
 import type { AgentLoopDatasetSearchExecutor } from '../../../../../ai/llm/agentLoop/interface';
 import type { AgentLoopCoreToolRunResult } from '../../agentLoopCore/interface';
 import {
@@ -11,8 +11,13 @@ import { dispatchAgentDatasetSearch } from '../sub/dataset';
 import { dispatchWorkflowReadFiles } from '../../readFiles';
 import { getAgentDatasetParams, getExecuteTool } from '../sub/utils';
 import type { WorkflowAgentToolProvider, WorkflowAgentToolProviderContext } from './type';
-import type { WorkflowInteractiveResponseType } from '@fastgpt/global/core/workflow/template/system/interactive/type';
-import { getWorkflowFileMaxAmount } from '../../../../utils/context';
+import type { PendingInterruptEntry } from '@fastgpt/global/core/workflow/checkpoint/type';
+import {
+  getWorkflowContext,
+  isWorkflowStopping,
+  runWithContext,
+  WorkflowContext
+} from '../../../context';
 
 /**
  * 创建 Workflow Agent 节点的工具 provider。
@@ -28,10 +33,22 @@ export const createWorkflowAgentToolProvider = ({
 }: {
   context: WorkflowAgentToolProviderContext;
   executeToolFactory?: typeof getExecuteTool;
-  onToolResult?: (result: AgentLoopCoreToolRunResult<WorkflowInteractiveResponseType>) => void;
+  onToolResult?: (result: AgentLoopCoreToolRunResult<PendingInterruptEntry[]>) => void;
 }): WorkflowAgentToolProvider => {
   const executeTool = executeToolFactory(context);
+  // 工具可能在创建 provider 的 ALS 回调结束后才执行，显式绑定当时的完整作用域。
+  const workflowContext = getWorkflowContext();
   const datasetParams = getAgentDatasetParams(context.params);
+  // 用户原始问题（文本部分）。Agent 生成的检索词往往已把别名改写成标准词
+  // （例：问题「枕瓜排骨汤」→ 检索词「冬瓜排骨汤的做法」），同义词映射装饰需要
+  // 原始问题才能把「问题原词 → 标准词」对齐到命中分块。
+  // 来源取节点输入 userChatInput（ask 恢复时它仍是原始问题，context.query 则是
+  // 用户对交互的回答），并并入当前 query 文本覆盖聊天入口的整条消息；两者相同则去重。
+  const userRawQuery = [context.params.userChatInput, getChatItemTextContent(context.query)]
+    .map((text) => text?.trim())
+    .filter((text): text is string => !!text)
+    .filter((text, index, list) => list.indexOf(text) === index)
+    .join('\n');
   const datasetSearchExecutor: AgentLoopDatasetSearchExecutor | undefined = datasetParams?.datasets
     ?.length
     ? async ({ call }) => {
@@ -42,8 +59,11 @@ export const createWorkflowAgentToolProvider = ({
           appTeamId: context.runningAppInfo?.teamId,
           teamId: context.runningUserInfo.teamId,
           tmbId: context.runningUserInfo.tmbId,
+          ...(context.runningUserInfo.isAnonymousVisitor ? { isAnonymousVisitor: true } : {}),
           llmModel: context.modelData,
-          userKey: context.externalProvider.openaiAccount
+          userKey: context.externalProvider.openaiAccount,
+          userQuery: userRawQuery,
+          stopSignal: workflowContext.stopSignal
         });
         onToolResult?.({ response: result.response, nodeSummary: result.nodeSummary });
         const usages = result.usages ?? [];
@@ -63,19 +83,54 @@ export const createWorkflowAgentToolProvider = ({
         });
       }
     : undefined;
-  const readFileMaxFileAmount = getWorkflowFileMaxAmount();
+  const readFileMaxFileAmount = workflowContext.fileContext.limits.maxFileAmount;
   const readFileExecutor = createAgentLoopCoreReadFileExecutor({
     enabled: true,
-    execute: async ({ files }) =>
+    execute: async ({ files, attachedMediaUrls }) =>
       dispatchWorkflowReadFiles({
         files,
         teamId: context.runningUserInfo.teamId,
         tmbId: context.runningUserInfo.tmbId,
         customPdfParse: context.chatConfig?.fileSelectConfig?.customPdfParse,
         usageId: context.usageId,
-        maxFileAmount: readFileMaxFileAmount
+        maxFileAmount: readFileMaxFileAmount,
+        attachedMediaUrls,
+        signal: workflowContext.stopSignal
       })
   });
+
+  const runExecuteToolWithCurrentScope = async (
+    params: Parameters<typeof executeTool>[0] & { isInteractiveResume?: boolean }
+  ): Promise<AgentLoopCoreToolRunResult<PendingInterruptEntry[]>> => {
+    const { isInteractiveResume = false, ...executeParams } = params;
+    const currentChildTracker = WorkflowContext.getStore()?.childSchedulerTracker;
+    const toolCheckpointContext = workflowContext.checkpointContext?.forkScope(
+      executeParams.callId,
+      {
+        bypass: !isInteractiveResume
+      }
+    );
+    const executionContext = workflowContext.getChildContext({
+      ...(currentChildTracker ? { childSchedulerTracker: currentChildTracker } : {}),
+      checkpointContext: toolCheckpointContext
+    });
+    const result = await runWithContext(executionContext, () => executeTool(executeParams));
+    const pendingInterrupts = result.interactive?.length
+      ? result.interactive.map((entry) => ({
+          ...entry,
+          parentToolCallId: executeParams.callId
+        }))
+      : undefined;
+
+    if (!pendingInterrupts && !isWorkflowStopping(workflowContext)) {
+      toolCheckpointContext?.clearScope();
+    }
+
+    return {
+      ...result,
+      interactive: pendingInterrupts
+    };
+  };
 
   return {
     buildRuntimeTools: () => context.completionTools,
@@ -90,40 +145,20 @@ export const createWorkflowAgentToolProvider = ({
         rawData: subApp
       };
     },
-    executeTool: async ({
-      call
-    }): Promise<AgentLoopCoreToolRunResult<WorkflowInteractiveResponseType>> => {
-      const result = await executeTool({
-        callId: call.id,
-        toolId: call.function.name,
-        args: call.function.arguments ?? ''
-      });
-      return {
-        ...result,
-        interactive: createWorkflowToolInteractive({
-          interactive: result.interactive,
-          toolCallId: call.id
-        })
-      };
-    },
-    executeInteractiveTool: async ({
-      call,
-      childrenResponse
-    }): Promise<AgentLoopCoreToolRunResult<WorkflowInteractiveResponseType>> => {
-      const result = await executeTool({
+    executeTool: ({ call }) =>
+      runExecuteToolWithCurrentScope({
         callId: call.id,
         toolId: call.function.name,
         args: call.function.arguments ?? '',
-        lastInteractive: childrenResponse
-      });
-      return {
-        ...result,
-        interactive: createWorkflowToolInteractive({
-          interactive: result.interactive,
-          toolCallId: call.id
-        })
-      };
-    },
+        isInteractiveResume: false
+      }),
+    executeInteractiveTool: ({ call, toolCallId }) =>
+      runExecuteToolWithCurrentScope({
+        callId: toolCallId,
+        toolId: call.function.name,
+        args: call.function.arguments ?? '',
+        isInteractiveResume: true
+      }),
     readFileExecutor,
     readFileMaxFileAmount,
     datasetSearchExecutor,

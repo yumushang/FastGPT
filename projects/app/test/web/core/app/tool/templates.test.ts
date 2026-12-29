@@ -1,3 +1,7 @@
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { JSDOM } from 'jsdom';
+import { useScrollPagination } from '@fastgpt/web/hooks/useScrollPagination';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -9,6 +13,9 @@ const mocks = vi.hoisted(() => ({
   getMyAppsV2: vi.fn(),
   post: vi.fn()
 }));
+
+vi.mock('next-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock('@fastgpt/web/hooks/useToast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 
 vi.mock('@/web/common/api/request', () => ({
   GET: mocks.GET,
@@ -164,13 +171,19 @@ describe('getTeamAppTemplates', () => {
       flowNodeType: FlowNodeTypeEnum.tool,
       isTool: true
     });
-    expect(mocks.GET).toHaveBeenNthCalledWith(1, '/core/app/tool/getToolSetChildren', {
-      appId: 'mcp-set',
-      searchKey: undefined
+    expect(mocks.GET).toHaveBeenNthCalledWith(1, {
+      url: '/core/app/tool/getToolSetChildren',
+      params: {
+        appId: 'mcp-set',
+        searchKey: undefined
+      }
     });
-    expect(mocks.GET).toHaveBeenNthCalledWith(2, '/core/app/tool/getToolSetChildren', {
-      appId: 'http-set',
-      searchKey: undefined
+    expect(mocks.GET).toHaveBeenNthCalledWith(2, {
+      url: '/core/app/tool/getToolSetChildren',
+      params: {
+        appId: 'http-set',
+        searchKey: undefined
+      }
     });
     expect(mocks.getAppDetailById).not.toHaveBeenCalled();
     expect(mocks.getAllApps).not.toHaveBeenCalled();
@@ -213,9 +226,12 @@ describe('getTeamAppTemplates', () => {
     mocks.GET.mockResolvedValueOnce({ type: AppTypeEnum.mcpToolSet, tools: [] });
     await getTeamAppTemplates({ parentId: parent.id, parentType: parent.appType });
     expect(mocks.getAllApps).toHaveBeenCalledTimes(1);
-    expect(mocks.GET).toHaveBeenCalledExactlyOnceWith('/core/app/tool/getToolSetChildren', {
-      appId: 'mcp-set',
-      searchKey: undefined
+    expect(mocks.GET).toHaveBeenCalledExactlyOnceWith({
+      url: '/core/app/tool/getToolSetChildren',
+      params: {
+        appId: 'mcp-set',
+        searchKey: undefined
+      }
     });
     expect(mocks.getAppDetailById).not.toHaveBeenCalled();
   });
@@ -294,6 +310,48 @@ describe('getTeamAppTemplates', () => {
     });
   });
 
+  it.each([AppTypeEnum.folder, AppTypeEnum.mcpToolSet])(
+    'stops a stale %s lookup before the second request',
+    async (type) => {
+      const dom = new JSDOM('<div id="root"></div>');
+      vi.stubGlobal('window', dom.window);
+      vi.stubGlobal('document', dom.window.document);
+      vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+      const root = createRoot(document.getElementById('root')!);
+      const detail = Promise.withResolvers<{ type: AppTypeEnum }>();
+      const row = { _id: 'new', type: AppTypeEnum.workflowTool, name: 'New tool' };
+      const current = Promise.withResolvers<{ list: (typeof row)[]; total: number }>();
+      mocks.getAppDetailById.mockReturnValueOnce(detail.promise);
+      mocks.getMyAppsV2.mockReturnValueOnce(current.promise);
+      function Folder({ parentId }: { parentId?: string }) {
+        const { isLoading, data } = useScrollPagination(getTeamAppTemplatesV2, {
+          params: { parentId }
+        });
+        return React.createElement(
+          'span',
+          null,
+          isLoading ? 'loading' : data.map((item) => item.id).join(',')
+        );
+      }
+      try {
+        await act(async () => root.render(React.createElement(Folder, { parentId: 'old' })));
+        const controller = mocks.getAppDetailById.mock.lastCall?.[1]?.cancelToken;
+        await act(async () => root.render(React.createElement(Folder, {})));
+        await act(async () => detail.resolve({ type }));
+        expect(mocks.post).not.toHaveBeenCalled();
+        expect(mocks.getMyAppsV2).toHaveBeenCalledOnce();
+        expect(controller?.signal.aborted).toBe(true);
+        expect(document.body.textContent).toBe('loading');
+        await act(async () => current.resolve({ list: [row], total: 1 }));
+        expect(document.body.textContent).toBe(row._id);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+        vi.unstubAllGlobals();
+      }
+    }
+  );
+
   it('loads paginated tools from an MCP or HTTP toolset', async () => {
     mocks.getAppDetailById.mockResolvedValueOnce({
       type: AppTypeEnum.mcpToolSet,
@@ -326,16 +384,16 @@ describe('getTeamAppTemplates', () => {
       cancelToken
     );
 
-    expect(mocks.post).toHaveBeenCalledWith(
-      '/core/app/toolSet/listV2',
-      {
+    expect(mocks.post).toHaveBeenCalledWith({
+      url: '/core/app/toolSet/listV2',
+      data: {
         parentId: 'mcp-set',
         searchKey: 'search',
         offset: 10,
         pageSize: 10
       },
-      { cancelToken }
-    );
+      config: { cancelToken }
+    });
     expect(result).toMatchObject({ total: 1, list: [{ id: 'mcp-set/search', isTool: true }] });
   });
 
@@ -402,7 +460,30 @@ describe('getNewToolPreviewNode', () => {
       source: 'system',
       getLatestVersion
     };
-    expect(mocks.GET).toHaveBeenCalledWith('/core/app/tool/getPreviewNode', expectedQuery);
+    expect(mocks.GET).toHaveBeenCalledWith({
+      url: '/core/app/tool/getPreviewNode',
+      params: expectedQuery
+    });
+  });
+
+  it('uses the returned tool type for a V2 child lookup containing hyphens', async () => {
+    const appId = '507f1f77bcf86cd799439011/get-weather';
+    const preview = {
+      pluginId: `mcp-${appId}`,
+      version: 'child-version',
+      inputs: [],
+      outputs: []
+    };
+    mocks.GET.mockResolvedValueOnce(preview);
+
+    await expect(getNewToolPreviewNode({ appId })).resolves.toBe(preview);
+    expect(mocks.GET).toHaveBeenCalledExactlyOnceWith({
+      url: '/core/app/tool/getPreviewNode',
+      params: {
+        appId,
+        getLatestVersion: true
+      }
+    });
   });
 });
 
@@ -416,7 +497,10 @@ describe('getClientToolPreviewNode', () => {
     async (versionId) => {
       const data = { appId: '507f1f77bcf86cd799439011', versionId };
       await getClientToolPreviewNode(data);
-      expect(mocks.GET).toHaveBeenCalledWith('/core/app/tool/getPreviewNode', data);
+      expect(mocks.GET).toHaveBeenCalledWith({
+        url: '/core/app/tool/getPreviewNode',
+        params: data
+      });
     }
   );
 });

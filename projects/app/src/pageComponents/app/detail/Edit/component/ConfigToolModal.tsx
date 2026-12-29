@@ -1,6 +1,6 @@
 import { Button, Flex, FormControl, FormErrorMessage, ModalBody, Box } from '@chakra-ui/react';
 import MyModal from '@fastgpt/web/components/common/MyModal';
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 
 import { childAppSystemKey } from '../FormComponent/ToolSelector/ToolSelectModal';
@@ -12,6 +12,7 @@ import {
   useForm,
   useWatch
 } from 'react-hook-form';
+import { mapSelectedDatasetsToIds } from '@fastgpt/global/common/workflow/input';
 import {
   FlowNodeInputTypeEnum,
   FlowNodeOutputTypeEnum,
@@ -25,10 +26,22 @@ import { nodeInputTypeToInputType } from '@/components/core/app/formRender/utils
 import QuestionTip from '@fastgpt/web/components/common/MyTooltip/QuestionTip';
 import FormLabel from '@fastgpt/web/components/common/MyBox/FormLabel';
 import {
+  parseToolParamsFormValue,
   SecretInputForm,
   type ToolParamsFormType
 } from '@/pageComponents/app/tool/SecretInputModal';
 import { SystemToolSecretInputTypeEnum } from '@fastgpt/global/core/app/tool/systemTool/constants';
+import {
+  createUnconfiguredSystemToolInputConfig,
+  isUnconfiguredSystemToolInputConfig
+} from '@fastgpt/global/core/app/tool/systemTool/secret';
+import {
+  getAgentToolSource,
+  getSystemToolSecretToolId,
+  isDebugToolSource,
+  isTeamPluginSource,
+  splitCombineToolId
+} from '@fastgpt/global/core/app/tool/utils';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import type { FlowNodeTemplateType } from '@fastgpt/global/core/workflow/type/node';
 import {
@@ -55,7 +68,6 @@ import { getAppVersionList } from '@/web/core/app/api/version';
 import { getTeamToolVersions } from '@/web/core/plugin/team/api';
 import type { SystemToolVersionType } from '@fastgpt/global/core/app/tool/systemTool/type/base';
 import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
-import { isDebugToolSource, splitCombineToolId } from '@fastgpt/global/core/app/tool/utils';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import type { SelectedToolItemType } from '@fastgpt/global/core/app/formEdit/type';
 import { getNodeToolSetList } from '../../WorkflowComponents/Flow/nodes/components/ToolSetList';
@@ -68,19 +80,88 @@ const inputTypeFormKey = (key: string) => `__input_type__${key}`;
 // developerInputType 即全局的 manualRenderType：Agent 配置里“手动输入”实际使用的那个控件。
 const developerInputTypeFormKey = (key: string) => `__developer_input_type__${key}`;
 
-/** 工具配置中的 JSON Editor 保留编辑文本，校验时解析，运行边界再转换为原生 JSON 值。 */
-const parseConfigInputValue = ({
+/** 工具配置中的 JSON Editor 和数字输入框在空白时按未配置处理；JSON Editor 保留编辑文本，校验和提交时解析。 */
+export const parseConfigInputValue = ({
   inputType,
   value
 }: {
   inputType?: FlowNodeInputTypeEnum;
   value: unknown;
-}) =>
-  inputType === FlowNodeInputTypeEnum.JSONEditor
-    ? typeof value === 'string' && value.trim() === ''
+}) => {
+  if (inputType === FlowNodeInputTypeEnum.JSONEditor) {
+    return typeof value === 'string' && value.trim() === ''
       ? { success: true as const, value: undefined }
-      : parseJsonEditorValue(value)
-    : { success: true as const, value };
+      : parseJsonEditorValue(value);
+  }
+  if (
+    inputType === FlowNodeInputTypeEnum.numberInput &&
+    typeof value === 'string' &&
+    value.trim() === ''
+  ) {
+    return { success: true as const, value: undefined };
+  }
+
+  if (inputType === FlowNodeInputTypeEnum.selectDataset && Array.isArray(value)) {
+    if (value.length === 0) {
+      return { success: true as const, value: undefined };
+    }
+    return {
+      success: true as const,
+      value: mapSelectedDatasetsToIds(value)
+    };
+  }
+
+  return { success: true as const, value };
+};
+
+/** 校验工具配置表单项；空白 JSON Editor 或清空后的数字输入框在非必填时按未配置放行。 */
+export const validateConfigInputValue = ({
+  input,
+  inputType,
+  value,
+  jsonParseErrorText
+}: {
+  input: FlowNodeTemplateType['inputs'][number];
+  inputType?: FlowNodeInputTypeEnum;
+  value: unknown;
+  jsonParseErrorText: string;
+}) => {
+  if (input.required && !isToolInputValueConfigured({ input, value })) return false;
+
+  const configuredValue = value ?? input.defaultValue;
+  if (configuredValue === undefined) return true;
+
+  const parsedValue = parseConfigInputValue({ inputType, value: configuredValue });
+  if (!parsedValue.success) return jsonParseErrorText;
+  if (parsedValue.value === undefined) return !input.required;
+
+  const validationResult = validateToolInputValue({
+    schema: input.customJsonSchema,
+    value: parsedValue.value
+  });
+  return validationResult.success || validationResult.errors.join('; ');
+};
+
+/** 归一化工具配置提交值；空白数字输入与空白 JSON Editor 统一存为 undefined。 */
+export const resolveConfigInputSubmitValue = ({
+  inputType,
+  formValue,
+  fallbackValue
+}: {
+  inputType?: FlowNodeInputTypeEnum;
+  formValue: unknown;
+  fallbackValue: unknown;
+}) => {
+  if (inputType === FlowNodeInputTypeEnum.agentGenerated) return undefined;
+
+  const configuredValue = formValue ?? fallbackValue;
+  const parsedValue = parseConfigInputValue({
+    inputType,
+    value: configuredValue
+  });
+  // 编辑文本持久化以兼容历史配置；空白输入统一表示未配置。
+  return parsedValue.success && parsedValue.value === undefined ? undefined : configuredValue;
+};
 
 type ToolSetListItemType = {
   name: string;
@@ -191,12 +272,20 @@ const getConfigFormValues = (tool: FlowNodeTemplateType) =>
         : undefined;
       const inputValue = input.value ?? input.defaultValue;
       const jsonEditorInputValue = input.value !== undefined ? input.value : input.defaultValue;
+      const parsedSecretValue =
+        input.key === NodeInputKeyEnum.systemInputConfig
+          ? parseToolParamsFormValue(inputValue, input.inputList)
+          : undefined;
       acc[input.key] =
         input.key === NodeInputKeyEnum.systemInputConfig
-          ? getSecretInputFormValue({
-              value: inputValue as ToolParamsFormType | undefined,
-              hasSystemSecret: tool.hasSystemSecret === true
-            })
+          ? isUnconfiguredSystemToolInputConfig(inputValue)
+            ? createUnconfiguredSystemToolInputConfig()
+            : parsedSecretValue !== undefined
+              ? getSecretInputFormValue({
+                  value: parsedSecretValue,
+                  hasSystemSecret: tool.hasSystemSecret === true
+                })
+              : undefined
           : developerInputType === FlowNodeInputTypeEnum.JSONEditor
             ? formatJsonEditorValue(jsonEditorInputValue)
             : inputValue;
@@ -302,13 +391,18 @@ const getSecretInputInitialExpanded = ({
 
 const isSecretInputConfigValid = ({
   input,
-  value
+  value,
+  hasSystemSecret
 }: {
   input: FlowNodeTemplateType['inputs'][number];
   value?: ToolParamsFormType;
+  hasSystemSecret: boolean;
 }) => {
   if (!value) return false;
-  if (value.type !== SystemToolSecretInputTypeEnum.manual) return true;
+  if (value.type === SystemToolSecretInputTypeEnum.system) return hasSystemSecret;
+  if (value.type === SystemToolSecretInputTypeEnum.team) {
+    return typeof value.secretId === 'string' && value.secretId.trim().length > 0;
+  }
 
   return (input.inputList || []).every((item) => {
     if (!item.required) return true;
@@ -364,7 +458,7 @@ const ToolHeaderCard = ({
                 lineHeight={'20px'}
                 className="textEllipsis"
               >
-                {t(tool.name as any)}
+                {t(tool.name)}
               </Box>
               {!!(tool?.courseUrl || tool?.readmeUrl || tool?.userGuide) && (
                 <UseGuideModal
@@ -397,7 +491,7 @@ const ToolHeaderCard = ({
         </Flex>
         {tool.intro && (
           <Box color={'myGray.500'} fontSize={'14px'} lineHeight={'20px'} className="textEllipsis">
-            {t(tool.intro as any)}
+            {t(tool.intro)}
           </Box>
         )}
       </Flex>
@@ -455,22 +549,13 @@ const ConfigValueInput = ({
       control={control}
       name={input.key}
       rules={{
-        validate: (value) => {
-          if (input.required && !isToolInputValueConfigured({ input, value })) return false;
-
-          const configuredValue = value ?? input.defaultValue;
-          if (configuredValue === undefined) return true;
-
-          const parsedValue = parseConfigInputValue({ inputType, value: configuredValue });
-          if (!parsedValue.success) return t('common:json_parse_error');
-          if (parsedValue.value === undefined) return !input.required;
-
-          const validationResult = validateToolInputValue({
-            schema: input.customJsonSchema,
-            value: parsedValue.value
-          });
-          return validationResult.success || validationResult.errors.join('; ');
-        }
+        validate: (value) =>
+          validateConfigInputValue({
+            input,
+            inputType,
+            value,
+            jsonParseErrorText: t('common:json_parse_error')
+          })
       }}
       render={({ field: { onChange, value }, fieldState: { error } }) => {
         return (
@@ -501,28 +586,50 @@ const SecretInputControl = ({
   control: Control<Record<string, any>>;
   configTool: FlowNodeTemplateType;
 }) => {
-  const hasSystemSecret = configTool.hasSystemSecret === true;
-  const initialValue = input.value as ToolParamsFormType | undefined;
+  const appId = useContextSelector(AppContext, (v) => v?.appId) || undefined;
+  const hasSystemSecret =
+    !isTeamPluginSource(getAgentToolSource(configTool)) && configTool.hasSystemSecret === true;
+  const initialValue = parseToolParamsFormValue(input.value, input.inputList);
   const [isExpanded, setIsExpanded] = useState(() =>
     getSecretInputInitialExpanded({ value: initialValue, hasSystemSecret })
   );
+  const teamSecretValidRef = useRef(true);
+  const handleTeamSecretValidityChange = useCallback((valid: boolean) => {
+    teamSecretValidRef.current = valid;
+  }, []);
 
   return (
     <Controller
       control={control}
       name={input.key}
       rules={{
-        validate: (value) =>
-          isSecretInputConfigValid({
+        validate: (value) => {
+          // 显式未激活态允许用户仅修改普通参数并保存，不强迫启用或自动切换密钥。
+          if (isUnconfiguredSystemToolInputConfig(value)) {
+            return true;
+          }
+          const val = parseToolParamsFormValue(value, input.inputList);
+          if (val?.type === SystemToolSecretInputTypeEnum.team && !teamSecretValidRef.current) {
+            return false;
+          }
+          return isSecretInputConfigValid({
             input,
-            value: value as ToolParamsFormType | undefined
-          })
+            value: val,
+            hasSystemSecret
+          });
+        }
       }}
       render={({ field: { onChange, value } }) => {
-        const val = value as ToolParamsFormType | undefined;
+        const val = isUnconfiguredSystemToolInputConfig(value)
+          ? value
+          : parseToolParamsFormValue(value, input.inputList);
+        const secretToolId = getSystemToolSecretToolId(configTool);
+        const secretSource = getAgentToolSource(configTool);
 
         return (
           <SecretInputForm
+            key={`${secretToolId || ''}:${secretSource || ''}:${configTool?.version || ''}`}
+            appId={appId}
             isFolder={configTool?.isFolder}
             inputConfig={{
               ...input,
@@ -532,12 +639,14 @@ const SecretInputControl = ({
             secretCost={configTool?.systemKeyCost}
             courseUrl={configTool?.courseUrl}
             readmeUrl={configTool?.readmeUrl}
-            parentId={configTool?.pluginId}
-            source={configTool?.source}
+            parentId={secretToolId}
+            source={secretSource}
+            version={configTool?.version}
             showTitle={false}
             showExpandControl
             isExpanded={isExpanded}
             onChange={onChange}
+            onTeamSecretValidityChange={handleTeamSecretValidityChange}
             onToggleExpand={setIsExpanded}
             onTypeChange={(type) => {
               setIsExpanded(type === SystemToolSecretInputTypeEnum.manual);
@@ -571,9 +680,9 @@ const ConfigInputRow = ({
       <Flex alignItems={'center'} minH={'32px'} gap={2}>
         <Flex alignItems={'center'} minW={0}>
           <FormLabel required={input.required} color={'myGray.600'}>
-            {t(input.label as any)}
+            {t(input.label)}
           </FormLabel>
-          {input.description && <QuestionTip ml={1} label={t(input.description as any)} />}
+          {input.description && <QuestionTip ml={1} label={t(input.description)} />}
         </Flex>
 
         {selectableRenderTypeList.length > 1 && (
@@ -607,13 +716,13 @@ const ConfigOutputRow = ({ output }: { output: FlowNodeTemplateType['outputs'][n
     <Flex alignItems={'center'} minH={'32px'} gap={2}>
       <Flex alignItems={'center'}>
         <FormLabel required={output.required} color={'myGray.600'}>
-          {t(output.label as any)}
+          {t(output.label)}
         </FormLabel>
-        {output.description && <QuestionTip ml={1} label={t(output.description as any)} />}
+        {output.description && <QuestionTip ml={1} label={t(output.description)} />}
       </Flex>
       {!!valueTypeText && (
         <MyTag colorSchema="gray" type="borderFill">
-          {t(valueTypeText as any)}
+          {t(valueTypeText)}
         </MyTag>
       )}
     </Flex>
@@ -946,20 +1055,11 @@ const ConfigToolModal = ({
         return stripToolInputDefaultMode({
           ...input,
           ...inputTypeState,
-          value:
-            inputTypeState.selectedType === FlowNodeInputTypeEnum.agentGenerated
-              ? undefined
-              : (() => {
-                  const configuredValue = data[input.key] ?? input.value;
-                  const parsedValue = parseConfigInputValue({
-                    inputType: inputTypeState.selectedType,
-                    value: configuredValue
-                  });
-                  // 编辑文本持久化以兼容历史配置；空白输入统一表示未配置。
-                  return parsedValue.success && parsedValue.value === undefined
-                    ? undefined
-                    : configuredValue;
-                })()
+          value: resolveConfigInputSubmitValue({
+            inputType: inputTypeState.selectedType,
+            formValue: data[input.key],
+            fallbackValue: input.value
+          })
         });
       })
     };
@@ -972,6 +1072,7 @@ const ConfigToolModal = ({
     <MyModal
       isOpen
       isCentered
+      closeOnOverlayClick={false}
       showCloseButton={false}
       overflow={'hidden'}
       w={['90vw', '560px']}

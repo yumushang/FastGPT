@@ -1,26 +1,33 @@
+import { maskSecretValue } from '../utils/maskSecretValue';
 import { chatValue2RuntimePrompt } from '@fastgpt/global/core/chat/adapt';
 import type { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import type { DispatchNodeResultType, ModuleDispatchProps } from '../../types/runtime';
-import type { UserInputFormItemType } from '@fastgpt/global/core/workflow/template/system/interactive/type';
-import { isReferenceOptionFormItem } from '@fastgpt/global/core/workflow/template/system/interactive/constants';
+import {
+  UserInputFormItemSchema,
+  type FormInputConfigItemType,
+  type UserInputFormItemType
+} from '@fastgpt/global/core/workflow/template/system/interactive/type';
+import {
+  isReferenceOptionFormItem,
+  normalizeUserInputFormItem
+} from '@fastgpt/global/core/workflow/template/system/interactive/constants';
 import { FlowNodeInputTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
-import { anyValueDecrypt } from '../../../../common/secret/utils';
+import { decryptSecretValue } from '../../../../common/secret/utils';
 import { getLogger, LogCategories } from '../../../../common/logger';
-import { createChatFilePreviewUrlGetter } from '../../../../common/s3/sources/chat';
 import {
   normalizeChatFileStoreValues,
   type ChatFileValueInput
 } from '../../../chat/fileStoreValue';
-import { getWorkflowFileContext, getWorkflowFileRegistrar } from '../../utils/context';
 import { checkOutputTextModeration } from '../../../plugin/moderation/output';
 import { getNodeErrResponse } from '../utils';
 import { getDispatchModerationContext } from '../utils/runtime';
 import { MODERATION_BLOCKED_ERROR_MESSAGE } from '@fastgpt/global/core/plugin/moderation/constants';
-import type { WorkflowFileRegistrar } from '../../utils/fileContext';
+import { getWorkflowContext, isWorkflowStopping } from '../context';
+import type { WorkflowFileRegister } from '../context/file';
 import { getModuleFileAmountLimit } from '@fastgpt/global/core/workflow/fileLimit';
-import { resolveDynamicOptionStrings } from './dynamicOptions';
+import { createDynamicOptionResolver } from './dynamicOptions';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
 
 const logger = getLogger(LogCategories.MODULE.WORKFLOW.INTERACTIVE);
@@ -28,7 +35,7 @@ const DEFAULT_FORM_FILE_INPUT_MAX_FILES = 5;
 
 type Props = ModuleDispatchProps<{
   [NodeInputKeyEnum.description]: string;
-  [NodeInputKeyEnum.userInputForms]: UserInputFormItemType[];
+  [NodeInputKeyEnum.userInputForms]: FormInputConfigItemType[];
 }>;
 type FormInputValueMap = Record<string, unknown>;
 type FormInputResponse = DispatchNodeResultType<{
@@ -39,45 +46,31 @@ type FormInputResponse = DispatchNodeResultType<{
 const isFileSelectObject = (value: unknown): value is { key?: unknown; url?: unknown } =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 
+/** 交互恢复的文件统一经过 Context 登记，不在节点内绕过根 scope 鉴权直接生成签名。 */
 const formatFileSelectRuntimeValue = async ({
   value,
   maxFiles,
-  getPreviewUrl,
-  fileRegistrar
+  registerFile
 }: {
   value: unknown;
   maxFiles?: number;
-  getPreviewUrl: (key: string) => Promise<string>;
-  fileRegistrar?: WorkflowFileRegistrar;
+  registerFile: WorkflowFileRegister;
 }) => {
   if (!Array.isArray(value)) return value;
 
   const urls = await Promise.all(
     value.slice(0, Math.max(maxFiles ?? DEFAULT_FORM_FILE_INPUT_MAX_FILES, 0)).map(async (file) => {
-      if (fileRegistrar) {
-        const storeValue = normalizeChatFileStoreValues([
-          typeof file === 'string'
-            ? { url: file }
-            : isFileSelectObject(file)
-              ? (file as ChatFileValueInput)
-              : {}
-        ])[0];
-        if (!storeValue) return;
+      const storeValue = normalizeChatFileStoreValues([
+        typeof file === 'string'
+          ? { url: file }
+          : isFileSelectObject(file)
+            ? (file as ChatFileValueInput)
+            : {}
+      ])[0];
+      if (!storeValue) return;
 
-        const ref = await fileRegistrar.registerInputFile({
-          file: storeValue,
-          source: 'interactive'
-        });
-        return ref?.modelUrl;
-      }
-
-      if (typeof file === 'string') return file;
-      if (!isFileSelectObject(file)) return;
-
-      if (typeof file.url === 'string' && file.url) return file.url;
-      if (typeof file.key !== 'string' || !file.key) return;
-
-      return getPreviewUrl(file.key);
+      const ref = await registerFile({ file: storeValue, source: 'interactive' });
+      return ref?.modelUrl;
     })
   );
 
@@ -90,36 +83,29 @@ const formatFileSelectRuntimeValue = async ({
  */
 export const dispatchFormInput = async (props: Props): Promise<FormInputResponse> => {
   const {
-    histories,
     node,
-    runtimeNodesMap,
-    variableState,
     params: { description, userInputForms },
-    query,
-    lastInteractive
+    query
   } = props;
-  const { isEntry } = node;
 
-  // Interactive node is not the entry node, return interactive result
-  if (!isEntry || lastInteractive?.type !== 'userInput') {
-    let runtimeVariables: Record<string, unknown> | undefined;
-    const getRuntimeVariables = () => {
-      runtimeVariables ??= variableState?.toRuntimeRecord?.() ?? {};
-      return runtimeVariables;
-    };
+  // 严格一次性消费当前作用域的表单输入中断；首次进入、循环回连或后续迭代均返回 undefined 并正常暂停。
+  const consumedInterrupt = getWorkflowContext().checkpointContext?.consumeLeafInterrupt(
+    'userInput',
+    node.nodeId
+  );
+  if (!consumedInterrupt) {
+    const resolveOptions = createDynamicOptionResolver(props);
 
     const resolvedInputForms: UserInputFormItemType[] = [];
-    for (const item of userInputForms) {
+    for (const rawItem of userInputForms) {
+      const item = normalizeUserInputFormItem(rawItem);
       if (!isReferenceOptionFormItem(item)) {
-        resolvedInputForms.push(item);
+        // 运行期写入交互卡片前经客户端 Schema 解析，自动剥离编辑器专用的 valueType / listInputType / listReference / customPdfParse。
+        resolvedInputForms.push(UserInputFormItemSchema.parse(item));
         continue;
       }
 
-      const list = resolveDynamicOptionStrings({
-        value: item.listReference,
-        runtimeNodesMap,
-        variables: getRuntimeVariables()
-      }).map((value) => ({
+      const list = resolveOptions(item.listReference).map((value) => ({
         label: value,
         value
       }));
@@ -133,21 +119,29 @@ export const dispatchFormInput = async (props: Props): Promise<FormInputResponse
         };
       }
 
-      resolvedInputForms.push({
-        ...item,
-        defaultValue: undefined,
-        list
-      });
+      resolvedInputForms.push(
+        UserInputFormItemSchema.parse({
+          ...item,
+          defaultValue: undefined,
+          list
+        })
+      );
     }
     // 锚点 3：输出检查 - 动态表单说明与选项/默认值审查
+    const workflowContext = getWorkflowContext();
+    const { stopSignal } = workflowContext;
     const moderationContext = getDispatchModerationContext(props);
 
     if (description) {
       const checkDesc = await checkOutputTextModeration({
         text: description,
         targetField: 'formInput.description',
-        context: moderationContext
+        context: moderationContext,
+        signal: stopSignal
       });
+      if (checkDesc.aborted || isWorkflowStopping(workflowContext)) {
+        return {};
+      }
       if (!checkDesc.isPass) {
         return getNodeErrResponse({
           error: checkDesc.blockErrorMessage || MODERATION_BLOCKED_ERROR_MESSAGE
@@ -181,8 +175,12 @@ export const dispatchFormInput = async (props: Props): Promise<FormInputResponse
             const checkItem = await checkOutputTextModeration({
               text: candidate.value,
               targetField: candidate.field,
-              context: moderationContext
+              context: moderationContext,
+              signal: stopSignal
             });
+            if (checkItem.aborted || isWorkflowStopping(workflowContext)) {
+              return {};
+            }
             if (!checkItem.isPass) {
               return getNodeErrResponse({
                 error: checkItem.blockErrorMessage || MODERATION_BLOCKED_ERROR_MESSAGE
@@ -204,29 +202,57 @@ export const dispatchFormInput = async (props: Props): Promise<FormInputResponse
     };
   }
 
-  node.isEntry = false;
-
-  const { text } = chatValue2RuntimePrompt(query);
   const rawUserInputVal: FormInputValueMap = (() => {
+    const answerPayload = consumedInterrupt.answerPayload;
+    if (answerPayload !== undefined) {
+      if (
+        typeof answerPayload === 'object' &&
+        answerPayload !== null &&
+        !Array.isArray(answerPayload)
+      ) {
+        return answerPayload;
+      }
+      if (typeof answerPayload === 'string') {
+        try {
+          const parsed: unknown = JSON.parse(answerPayload);
+          return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+            ? (parsed as FormInputValueMap)
+            : {};
+        } catch (error) {
+          logger.warn('Failed to parse form input answer payload JSON', { error });
+          return {};
+        }
+      }
+      return {};
+    }
+
+    // 结构化多中断与热唤醒路径严禁回退读取共享 query，防止缺失载荷时误读兄弟分支答卷。
+    if (consumedInterrupt.isStructuredAnswer) {
+      return {};
+    }
+
+    // 兼容旧单卡入口：无独立 answerPayload 时回退从共享 query 解析 JSON。
+    const { text } = chatValue2RuntimePrompt(query);
     try {
-      return JSON.parse(text);
+      const parsed: unknown = JSON.parse(text);
+      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as FormInputValueMap)
+        : {};
     } catch (error) {
       logger.warn('Failed to parse form input JSON', { error });
       return {};
     }
   })();
 
-  const getPreviewUrl = createChatFilePreviewUrlGetter({ expiredHours: 1 });
-  const userMaxFileAmount =
-    getWorkflowFileContext()?.limits.maxFileAmount ?? DEFAULT_FORM_FILE_INPUT_MAX_FILES;
-  const fileRegistrar = getWorkflowFileRegistrar();
+  const { fileContext } = getWorkflowContext();
+  const userMaxFileAmount = fileContext.limits.maxFileAmount;
   const inputConfigMap = new Map(userInputForms.map((form) => [form.key, form]));
   const userInputEntries = await Promise.all(
     Object.entries(rawUserInputVal).map(async ([key, value]) => {
       const inputConfig = inputConfigMap.get(key);
 
       if (inputConfig?.type === FlowNodeInputTypeEnum.password) {
-        return [key, anyValueDecrypt(value)] as const;
+        return [key, decryptSecretValue(value)] as const;
       }
       if (inputConfig?.type === FlowNodeInputTypeEnum.fileSelect) {
         return [
@@ -238,8 +264,7 @@ export const dispatchFormInput = async (props: Props): Promise<FormInputResponse
               moduleMaxFileAmount: inputConfig.maxFiles,
               defaultModuleMaxFileAmount: DEFAULT_FORM_FILE_INPUT_MAX_FILES
             }),
-            getPreviewUrl,
-            fileRegistrar
+            registerFile: fileContext.register.bind(fileContext)
           })
         ] as const;
       }
@@ -253,10 +278,16 @@ export const dispatchFormInput = async (props: Props): Promise<FormInputResponse
       ...userInputVal,
       [NodeOutputKeyEnum.formInputResult]: userInputVal
     },
-    [DispatchNodeResponseKeyEnum.rewriteHistories]: histories.slice(0, -2), // Removes the current session record as the history of subsequent nodes
     [DispatchNodeResponseKeyEnum.toolResponse]: userInputVal,
     [DispatchNodeResponseKeyEnum.nodeResponse]: {
-      formInputResult: userInputVal
+      formInputResult: Object.fromEntries(
+        userInputEntries.map(([key, value]) => [
+          key,
+          inputConfigMap.get(key)?.type === FlowNodeInputTypeEnum.password
+            ? maskSecretValue(value)
+            : value
+        ])
+      )
     }
   };
 };

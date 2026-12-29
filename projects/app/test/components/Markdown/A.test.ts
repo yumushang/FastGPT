@@ -1,9 +1,18 @@
-import React from 'react';
+import React, { Suspense, act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const mocks = vi.hoisted(() => ({
+  isPc: true,
+  getQuoteData: vi.fn()
+}));
 
 import A from '@/components/Markdown/components/A';
+import Markdown from '@/components/Markdown';
 import { CachedMarkdown } from '@/components/Markdown/stream/CachedMarkdown';
+import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
 
 vi.mock('next-i18next', () => ({
   useTranslation: () => ({
@@ -11,7 +20,31 @@ vi.mock('next-i18next', () => ({
   })
 }));
 
+vi.mock('@fastgpt/web/components/common/Icon', () => ({
+  default: ({ name }: { name?: string }) =>
+    React.createElement('span', { 'data-testid': 'my-icon', 'data-icon-name': name })
+}));
+
+vi.mock('next/dynamic', async () => {
+  const { lazy } = await import('react');
+  return { default: (loader: Parameters<typeof lazy>[0]) => lazy(loader) };
+});
+
+vi.mock('@fastgpt/web/hooks/useSystem', () => ({
+  useSystem: () => ({ isPc: mocks.isPc })
+}));
+
+vi.mock('@/web/core/dataset/api/data', () => ({
+  getQuoteData: mocks.getQuoteData
+}));
+
 describe('Markdown A component', () => {
+  afterEach(() => {
+    mocks.isPc = true;
+    vi.clearAllMocks();
+    vi.unstubAllGlobals();
+  });
+
   it('should render safe link as anchor tag', () => {
     const html = renderToStaticMarkup(
       React.createElement(A, { href: 'https://fastgpt.io' } as any, 'FastGPT')
@@ -99,5 +132,185 @@ describe('Markdown A component', () => {
     );
     expect(html).toContain('<a');
     expect(html).toContain('href="https://www.baidu.com/s?wd=%D6%D0%CE%C4&amp;ie=gbk"');
+  });
+
+  it('renders inline citation button case-insensitively and blocks uncited IDs', async () => {
+    const lowerId = '507f1f77bcf86cd799439011';
+    const upperId = lowerId.toUpperCase();
+    const uncitedId = '507f1f77bcf86cd799439099';
+
+    // 直接渲染 A 与经 CachedMarkdown 渲染，覆盖大写/混合大小写 ID 与未引用 ID 过滤。
+    const directUpperProps: Parameters<typeof A>[0] = {
+      href: 'CITE',
+      allowedCitationIds: new Set([lowerId]),
+      showAnimation: false,
+      children: upperId
+    };
+    const directUpperHtml = renderToStaticMarkup(React.createElement(A, directUpperProps));
+    expect(directUpperHtml).toContain('aria-label="common:chat.quote_detail_title"');
+    const directUncitedProps: Parameters<typeof A>[0] = {
+      href: 'CITE',
+      allowedCitationIds: new Set([lowerId]),
+      showAnimation: false,
+      children: uncitedId
+    };
+    const directUncitedHtml = renderToStaticMarkup(React.createElement(A, directUncitedProps));
+    expect(directUncitedHtml).toBe('');
+
+    const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://fastgpt.test/chat' });
+    vi.stubGlobal('React', React);
+    vi.stubGlobal('window', dom.window);
+    vi.stubGlobal('document', dom.window.document);
+    vi.stubGlobal('navigator', dom.window.navigator);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const renderMarkdown = async (source: string, allowedCitationIds: Set<string>) => {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            Suspense,
+            { fallback: 'loading' },
+            React.createElement(Markdown, { source, allowedCitationIds })
+          )
+        );
+      });
+      await act(async () => vi.dynamicImportSettled());
+    };
+
+    await renderMarkdown(
+      `正文[${upperId}](CITE) 与 [507f1f77BCF86cd799439011](QUOTE) 忽略[${uncitedId}](CITE)`,
+      new Set([lowerId])
+    );
+    expect(
+      container.querySelectorAll('button[aria-label="common:chat.quote_detail_title"]')
+    ).toHaveLength(2);
+
+    // 外部直接传大写白名单时，Markdown 会先归一化并在正文小写标记时放行。
+    await renderMarkdown(`正文[${lowerId}](CITE)`, new Set([upperId]));
+    expect(
+      container.querySelectorAll('button[aria-label="common:chat.quote_detail_title"]')
+    ).toHaveLength(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    dom.window.close();
+  });
+
+  it('forwards canonical lowercase quoteId when clicking an uppercase inline citation button', async () => {
+    const lowerId = '507f1f77bcf86cd799439011';
+    const upperId = lowerId.toUpperCase();
+    const onOpenCiteModal = vi.fn();
+    mocks.isPc = false;
+
+    const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://fastgpt.test/chat' });
+    vi.stubGlobal('React', React);
+    vi.stubGlobal('window', dom.window);
+    vi.stubGlobal('document', dom.window.document);
+    vi.stubGlobal('navigator', dom.window.navigator);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Suspense,
+          { fallback: 'loading' },
+          React.createElement(Markdown, {
+            source: `参考[${upperId}](CITE)`,
+            allowedCitationIds: new Set([lowerId]),
+            onOpenCiteModal
+          })
+        )
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+
+    const button = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="common:chat.quote_detail_title"]'
+    );
+    expect(button).not.toBeNull();
+    await act(async () => {
+      button?.click();
+    });
+
+    expect(onOpenCiteModal).toHaveBeenCalledWith({
+      quoteId: lowerId,
+      singleQuote: true
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+    dom.window.close();
+  });
+
+  it('renders common/linkBlue icon in CiteLink popover when link collection source fields are stripped', async () => {
+    const quoteId = '507f1f77bcf86cd799439011';
+    mocks.isPc = true;
+    mocks.getQuoteData.mockResolvedValueOnce({
+      q: 'Cited paragraph',
+      a: '',
+      collection: {
+        _id: '68ad85a7463006c963799a06',
+        datasetId: '68ad85a7463006c963799a09',
+        name: 'Product Overview',
+        type: DatasetCollectionTypeEnum.link
+      }
+    });
+
+    const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://fastgpt.test/chat' });
+    vi.stubGlobal('React', React);
+    vi.stubGlobal('window', dom.window);
+    vi.stubGlobal('document', dom.window.document);
+    vi.stubGlobal('navigator', dom.window.navigator);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            Suspense,
+            { fallback: 'loading' },
+            React.createElement(Markdown, {
+              source: `参考[${quoteId}](CITE)`,
+              allowedCitationIds: new Set([quoteId])
+            })
+          )
+        );
+      });
+      await act(async () => vi.dynamicImportSettled());
+
+      const button = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="common:chat.quote_detail_title"]'
+      );
+      expect(button).not.toBeNull();
+
+      await act(async () => {
+        button?.dispatchEvent(new dom.window.MouseEvent('mouseover', { bubbles: true }));
+        button?.dispatchEvent(new dom.window.MouseEvent('mouseenter', { bubbles: false }));
+      });
+
+      await vi.waitFor(() => {
+        expect(mocks.getQuoteData).toHaveBeenCalledWith({ id: quoteId });
+        expect(container.querySelector('[data-icon-name="common/linkBlue"]')).not.toBeNull();
+      });
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      dom.window.close();
+    }
   });
 });

@@ -1,24 +1,26 @@
 import { authDatasetCollection } from '@fastgpt/service/support/permission/dataset/auth';
-import { MongoDatasetData } from '@fastgpt/service/core/dataset/data/schema';
-import { replaceRegChars } from '@fastgpt/global/common/string/tools';
+import { getPublicDatasetDataIndexStatus } from '@fastgpt/global/core/dataset/data/utils';
 import { batchRun } from '@fastgpt/global/common/system/utils';
 import { NextAPI } from '@/service/middleware/entry';
 import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import type { ApiRequestProps } from '@fastgpt/next/type';
 import { parsePaginationRequest } from '@fastgpt/service/common/api/pagination';
+import { hasLegacyMongoSource } from '@fastgpt/service/common/db/dialect';
 import { MongoDatasetImageSchema } from '@fastgpt/service/core/dataset/image/schema';
 import { readFromSecondary } from '@fastgpt/service/common/mongo/utils';
 import { getS3DatasetSource } from '@fastgpt/service/common/s3/sources/dataset';
-import { addHours } from 'date-fns';
 import { isS3ObjectKey } from '@fastgpt/service/common/s3/utils';
 import { replaceS3KeysToPreviewUrls } from '@fastgpt/service/common/s3/utils/preview';
 import {
+  DatasetDataListPageSizeLimit,
   GetDatasetDataListBodySchema,
   GetDatasetDataListResponseSchema,
   type GetDatasetDataListResponse
 } from '@fastgpt/global/openapi/core/dataset/data/api';
 import { S3Buckets } from '@fastgpt/service/common/s3/config/constants';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import { createS3DownloadAccessUrl } from '@fastgpt/service/common/s3/accessLink';
 import {
   createDatasetFileS3KeyFilter,
@@ -30,9 +32,7 @@ async function handler(req: ApiRequestProps): Promise<GetDatasetDataListResponse
     req,
     bodySchema: GetDatasetDataListBodySchema
   }).body;
-  const { offset, pageSize: rawPageSize } = parsePaginationRequest(req);
-
-  const pageSize = Math.min(rawPageSize, 30);
+  const { offset, pageSize } = parsePaginationRequest(req, DatasetDataListPageSizeLimit);
 
   const { teamId, collection } = await authDatasetCollection({
     req,
@@ -42,38 +42,23 @@ async function handler(req: ApiRequestProps): Promise<GetDatasetDataListResponse
     per: ReadPermissionVal
   });
 
-  const queryReg = new RegExp(`${replaceRegChars(searchText)}`, 'i');
-  const match = {
-    teamId,
-    datasetId: collection.datasetId,
-    collectionId,
-    ...(searchText.trim()
-      ? {
-          $or: [{ q: queryReg }, { a: queryReg }]
-        }
-      : {})
-  };
-
-  const [list, total] = await Promise.all([
-    MongoDatasetData.find(
-      match,
-      '_id datasetId collectionId q a chunkIndex imageId indexStatus indexErrorMsg'
-    )
-      .sort({ chunkIndex: 1, _id: -1 })
-      .skip(offset)
-      .limit(pageSize)
-      .lean(),
-    MongoDatasetData.countDocuments(match)
-  ]);
+  const { list, total } = await injectRepo(DatasetDataRepoToken).listPage({
+    teamId: String(teamId),
+    datasetId: String(collection.datasetId),
+    collectionId: String(collectionId),
+    searchText,
+    offset,
+    limit: pageSize
+  });
 
   const previewTexts = list.flatMap(({ q, a }) => (a ? [q, a] : [q]));
-  const previewTextsWithUrls = await replaceS3KeysToPreviewUrls(
-    previewTexts,
-    addHours(new Date(), 1),
-    {
+  const previewTextsWithUrls = await replaceS3KeysToPreviewUrls({
+    documentQuoteTexts: previewTexts,
+    expiry: { ttlMs: 60 * 60 * 1000 },
+    options: {
       filter: createDatasetFileS3KeyFilter(collection.datasetId)
     }
-  );
+  });
   let previewTextIndex = 0;
   list.forEach((item) => {
     item.q = previewTextsWithUrls[previewTextIndex++] ?? item.q;
@@ -86,33 +71,36 @@ async function handler(req: ApiRequestProps): Promise<GetDatasetDataListResponse
   const imageSizeMap = new Map<string, number>();
 
   if (imageIds.length > 0) {
-    const imageInfos = await MongoDatasetImageSchema.find(
-      { _id: { $in: imageIds.filter((id) => !isS3ObjectKey(id, 'dataset')) } },
-      '_id length',
-      {
-        ...readFromSecondary
-      }
-    ).lean();
+    // 无伴生历史 Mongo 数据源（纯 OceanBase 模式）时跳过旧版 GridFS 图片体积查询；混合模式照常回源，S3 图片元信息始终回填。
+    if (hasLegacyMongoSource()) {
+      const imageInfos = await MongoDatasetImageSchema.find(
+        { _id: { $in: imageIds.filter((id) => !isS3ObjectKey(id, 'dataset')) } },
+        '_id length',
+        {
+          ...readFromSecondary
+        }
+      ).lean();
 
-    imageInfos.forEach((item) => {
-      imageSizeMap.set(String(item._id), item.length);
-    });
+      imageInfos.forEach((item) => {
+        imageSizeMap.set(String(item._id), item.length);
+      });
+    }
 
     const s3ImageIds = imageIds.filter(
       (id) =>
         isS3ObjectKey(id, 'dataset') &&
         isAuthorizedDatasetFileS3Key({ key: id, datasetId: collection.datasetId })
     );
-    await batchRun(
-      s3ImageIds,
-      async (id) => {
+    await batchRun({
+      arr: s3ImageIds,
+      fn: async (id) => {
         const metadata = await getS3DatasetSource().getFileMetadata(id);
         if (metadata?.contentLength) {
           imageSizeMap.set(id, metadata.contentLength);
         }
       },
-      5
-    );
+      batchSize: 5
+    });
   }
 
   const formatList = await Promise.all(
@@ -125,12 +113,16 @@ async function handler(req: ApiRequestProps): Promise<GetDatasetDataListResponse
           ? await createS3DownloadAccessUrl({
               objectKey: item.imageId,
               bucketName: S3Buckets.private,
-              expiredTime: addHours(new Date(), 1)
+              ttlMs: 60 * 60 * 1000
             })
           : undefined;
 
       return {
         ...item,
+        // 历史数据没有 createTime 字段，用 ObjectId 的生成时间兜底，避免要求用户先做数据迁移。
+        createTime:
+          item.createTime ?? new Date(Number.parseInt(String(item._id).slice(0, 8), 16) * 1000),
+        indexStatus: getPublicDatasetDataIndexStatus(item),
         imageSize,
         imagePreviewUrl
       };

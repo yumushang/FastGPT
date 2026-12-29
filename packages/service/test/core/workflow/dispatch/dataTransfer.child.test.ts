@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   NodeInputKeyEnum,
   NodeOutputKeyEnum,
+  VARIABLE_NODE_ID,
   WorkflowIOValueTypeEnum
 } from '@fastgpt/global/core/workflow/constants';
 import {
@@ -13,15 +14,15 @@ import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/
 import type { RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import { UserConfigError } from '@fastgpt/global/common/error/utils';
 import { codeSandbox } from '@fastgpt/service/thirdProvider/codeSandbox';
+import { callbackMap } from '@fastgpt/service/core/workflow/dispatch/constants';
+import { dispatchLoopStart } from '@fastgpt/service/core/workflow/dispatch/loop/runLoopStart';
+import { dispatchUpdateVariable } from '@fastgpt/service/core/workflow/dispatch/tools/runUpdateVar';
+import { createTestVariableContext } from './context/fixtures';
 import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 import { SystemToolRepo } from '@fastgpt/service/core/app/tool/systemTool/systemTool.repo';
 import * as workflowMetrics from '@fastgpt/service/core/workflow/metrics';
 import * as mcp from '@fastgpt/service/core/app/mcp';
-import {
-  internalRuntimeNodeRunnerKey,
-  internalRuntimeNodeType
-} from '@fastgpt/service/core/workflow/dispatch/internal/runtimeNode';
 import { findFailedResponseNode } from '@fastgpt/global/core/chat/utils';
 import {
   graphNode,
@@ -43,14 +44,16 @@ vi.mock('@fastgpt/service/support/user/team/utils', async (importOriginal) => ({
 
 /** 资源加载边界返回固定工作流，内部实际执行 runWorkflow 和所有节点。 */
 const childResource = ({
+  appId = 'childapp',
   nodes,
   edges
 }: {
+  appId?: string;
   nodes: RuntimeNodeItemType[];
   edges: RuntimeEdgeItemType[];
 }) => ({
   appData: {
-    _id: 'childapp',
+    _id: appId,
     name: 'Child App',
     avatar: '',
     teamId: '654a4107c32f3bf5f998452f',
@@ -349,15 +352,162 @@ describe('child workflow data transfer without mocking runWorkflow', () => {
       expect(warn).not.toHaveBeenCalledWith('Workflow node returned error', expect.anything());
 
       const pluginIndex = stepObservation.mock.calls.findIndex(
-        ([attributes]) => attributes.nodeType === FlowNodeTypeEnum.pluginModule
+        ([{ attributes }]) => attributes.nodeType === FlowNodeTypeEnum.pluginModule
       );
       const observedResult = await stepObservation.mock.results[pluginIndex].value;
       expect(observedResult.result.responseData).toBeUndefined();
-      expect(stepObservation.mock.calls[pluginIndex][2]?.getStatus?.(observedResult)).toBe(
+      expect(stepObservation.mock.calls[pluginIndex][0]?.options?.getStatus?.(observedResult)).toBe(
         failed ? 'error' : 'ok'
       );
     }
   );
+
+  it('四路旧循环各自执行并按分片顺序汇总一次', async () => {
+    const slices = [['T1', 'T5'], ['T2'], ['T3'], ['T4']];
+    const branches = slices.map((items, index) => {
+      const id = `loop-${index}`;
+      const start = `start-${index}`;
+      const end = `end-${index}`;
+      return {
+        id,
+        nodes: [
+          graphNode({
+            id,
+            type: FlowNodeTypeEnum.loop,
+            params: {
+              [NodeInputKeyEnum.nestedInputArray]: items,
+              [NodeInputKeyEnum.childrenNodeIdList]: [start, end]
+            },
+            outputs: [NodeOutputKeyEnum.nestedArrayResult]
+          }),
+          graphNode({
+            id: start,
+            type: FlowNodeTypeEnum.nestedStart,
+            params: { [NodeInputKeyEnum.nestedStartInput]: undefined },
+            outputs: [NodeOutputKeyEnum.nestedStartInput]
+          }),
+          graphNode({
+            id: end,
+            type: FlowNodeTypeEnum.nestedEnd,
+            inputs: [
+              graphReference({
+                key: NodeInputKeyEnum.nestedEndInput,
+                from: [start, NodeOutputKeyEnum.nestedStartInput]
+              })
+            ]
+          })
+        ],
+        edges: [
+          graphEdge({ source: 'split', target: id }),
+          graphEdge({ source: start, target: end }),
+          graphEdge({ source: id, target: 'join' })
+        ]
+      };
+    });
+    const join = graphNode({
+      id: 'join',
+      type: FlowNodeTypeEnum.toolParams,
+      inputs: branches.map(({ id }) =>
+        graphReference({ key: id, from: [id, NodeOutputKeyEnum.nestedArrayResult] })
+      ),
+      outputs: branches.map(({ id }) => id)
+    });
+    const { responses } = await runGraph({
+      nodes: [
+        graphNode({ id: 'split', type: FlowNodeTypeEnum.toolParams, isEntry: true }),
+        ...branches.flatMap(({ nodes }) => nodes),
+        join
+      ],
+      edges: branches.flatMap(({ edges }) => edges)
+    });
+
+    expect(responses.filter(({ nodeId }) => nodeId === 'join')).toHaveLength(1);
+    expect(Object.values(graphValues(join))).toEqual(slices);
+    for (const [index, items] of slices.entries()) {
+      expect(
+        responses.filter(({ nodeId }) => nodeId === `start-${index}`).map((r) => r.loopInputValue)
+      ).toEqual(items);
+    }
+  });
+
+  it('旧循环下一轮同时读取兄弟分支已更新的外部输出和全局变量', async () => {
+    // 让唯一的写入发生在首轮快照之后、第二轮开始之前。
+    const started = Promise.withResolvers<void>();
+    const updated = Promise.withResolvers<void>();
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.nestedStart).mockImplementationOnce(async (props) => {
+      started.resolve();
+      await updated.promise;
+      return dispatchLoopStart(props);
+    });
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.variableUpdate).mockImplementationOnce(async (props) => {
+      await started.promise;
+      const result = await dispatchUpdateVariable(props);
+      updated.resolve();
+      return result;
+    });
+
+    const source = graphNode({
+      id: 'source',
+      type: FlowNodeTypeEnum.toolParams,
+      isEntry: true,
+      params: { n: 0 },
+      outputs: ['n']
+    });
+    const update = graphNode({
+      id: 'update',
+      type: FlowNodeTypeEnum.variableUpdate,
+      params: {
+        updateList: [
+          { variable: ['source', 'n'], value: ['', 7], valueType: 'number', renderType: 'input' },
+          {
+            variable: [VARIABLE_NODE_ID, 'done'],
+            value: ['', true],
+            valueType: 'boolean',
+            renderType: 'input'
+          }
+        ]
+      }
+    });
+    const loop = graphNode({
+      id: 'loop',
+      type: FlowNodeTypeEnum.loop,
+      params: {
+        [NodeInputKeyEnum.nestedInputArray]: ['first', 'second'],
+        [NodeInputKeyEnum.childrenNodeIdList]: ['start', 'end']
+      },
+      outputs: [NodeOutputKeyEnum.nestedArrayResult]
+    });
+    const start = graphNode({ id: 'start', type: FlowNodeTypeEnum.nestedStart });
+    const end = graphNode({
+      id: 'end',
+      type: FlowNodeTypeEnum.nestedEnd,
+      inputs: [
+        graphReference({
+          key: NodeInputKeyEnum.nestedEndInput,
+          from: [
+            ['source', 'n'],
+            [VARIABLE_NODE_ID, 'done']
+          ],
+          valueType: WorkflowIOValueTypeEnum.arrayAny
+        })
+      ]
+    });
+    await runGraph({
+      nodes: [source, loop, update, start, end],
+      edges: [
+        graphEdge({ source: 'source', target: 'loop' }),
+        graphEdge({ source: 'source', target: 'update' }),
+        graphEdge({ source: 'start', target: 'end' })
+      ],
+      overrides: { variableContext: createTestVariableContext({ done: false }) }
+    });
+
+    expect(graphValues(source).n).toBe(7);
+    expect(graphValues(loop)[NodeOutputKeyEnum.nestedArrayResult]).toEqual([
+      [0, false],
+      [7, true]
+    ]);
+  });
 
   it('stops a loop on a child business failure while preserving partial outputs for the catch branch', async () => {
     const loadCommercial = mockCommercialWorkflow();
@@ -428,10 +578,12 @@ describe('child workflow data transfer without mocking runWorkflow', () => {
     ]);
     expect(Object.hasOwn(result, 'rawError')).toBe(false);
     const index = stepObservation.mock.calls.findIndex(
-      ([attributes]) => attributes.nodeType === FlowNodeTypeEnum.loopRun
+      ([{ attributes }]) => attributes.nodeType === FlowNodeTypeEnum.loopRun
     );
     const observedResult = await stepObservation.mock.results[index].value;
-    expect(stepObservation.mock.calls[index][2]?.getStatus?.(observedResult)).toBe('error');
+    expect(stepObservation.mock.calls[index][0]?.options?.getStatus?.(observedResult)).toBe(
+      'error'
+    );
   });
 
   it.each([FlowNodeTypeEnum.appModule, FlowNodeTypeEnum.pluginModule])(
@@ -618,149 +770,67 @@ describe('child workflow data transfer without mocking runWorkflow', () => {
     }
   );
 
-  it('propagates a failed grandchild through an app and plugin to the outer catch branch', async () => {
-    const failure = new Error('grandchild sandbox failed');
-    vi.spyOn(codeSandbox, 'runCode').mockRejectedValueOnce(failure);
-    const start = graphNode({ id: 'childstart', type: FlowNodeTypeEnum.workflowStart });
-    const plugin = graphNode({
-      id: 'childplugin',
-      type: FlowNodeTypeEnum.pluginModule,
-      pluginId: 'grandchild',
-      outputs: [NodeOutputKeyEnum.errorText]
-    });
-    const input = graphNode({ id: 'plugininput', type: FlowNodeTypeEnum.pluginInput });
-    const code = graphNode({
-      id: 'grandchildcode',
-      type: FlowNodeTypeEnum.code,
-      params: { codeType: 'javascript', code: 'fixture' },
-      outputs: [NodeOutputKeyEnum.errorText]
-    });
-    loadChild.mockImplementation(async ({ appId }) =>
-      childResource(
-        appId === 'childapp'
-          ? {
-              nodes: [start, plugin],
-              edges: [graphEdge({ source: 'childstart', target: 'childplugin' })]
-            }
-          : {
-              nodes: [input, code],
-              edges: [graphEdge({ source: 'plugininput', target: 'grandchildcode' })]
-            }
-      )
-    );
-    const source = graphNode({
-      id: 'source',
-      type: FlowNodeTypeEnum.appModule,
-      pluginId: 'childapp',
-      params: { userChatInput: 'hello' },
-      outputs: [NodeOutputKeyEnum.errorText],
-      isEntry: true,
-      catchError: true
-    });
-    const caught = graphNode({
-      id: 'caught',
-      type: FlowNodeTypeEnum.toolParams,
-      inputs: [graphReference({ key: 'message', from: ['source', NodeOutputKeyEnum.errorText] })],
-      outputs: ['message']
-    });
-    const { result, responses } = await runGraph({
-      nodes: [source, caught],
-      edges: [graphEdge({ source: 'source', target: 'caught', error: true })]
-    });
-
-    expect(graphValues(caught).message).toBe(failure.message);
-    expect(responses.find((response) => response.nodeId === 'childplugin')?.errorText).toBe(
-      failure.message
-    );
-    expect(result.workflowRuntimeSummary.errorCount).toBe(0);
-    expect(Object.hasOwn(result, 'rawError')).toBe(false);
-  });
-
-  it.each(['loopRun', 'parallelRun', 'loop'] as const)(
-    'propagates hasAgentSandbox from a nested child app through %s container',
-    async (containerKind) => {
-      loadChild.mockResolvedValue(
-        childResource({
-          nodes: [
-            graphNode({ id: 'childstart', type: FlowNodeTypeEnum.workflowStart }),
-            graphNode({
-              id: 'childagent',
-              type: internalRuntimeNodeType as FlowNodeTypeEnum,
-              params: {
-                [internalRuntimeNodeRunnerKey]: (props: any) => {
-                  props.nodeSummary.mergeNodeSummary({ hasAgentSandbox: true });
-                  return { data: { [NodeOutputKeyEnum.answerText]: 'sandbox-ok' } };
-                }
-              },
-              outputs: [NodeOutputKeyEnum.answerText]
-            })
-          ],
-          edges: [graphEdge({ source: 'childstart', target: 'childagent' })]
-        })
+  it.each([false, true])(
+    'propagates a failed grandchild through an app and plugin with outer catchError=%s',
+    async (catchError) => {
+      const failure = new Error('grandchild sandbox failed');
+      vi.spyOn(codeSandbox, 'runCode').mockRejectedValueOnce(failure);
+      const start = graphNode({ id: 'childstart', type: FlowNodeTypeEnum.workflowStart });
+      const plugin = graphNode({
+        id: 'childplugin',
+        type: FlowNodeTypeEnum.pluginModule,
+        pluginId: 'grandchild',
+        outputs: [NodeOutputKeyEnum.errorText]
+      });
+      const input = graphNode({ id: 'plugininput', type: FlowNodeTypeEnum.pluginInput });
+      const code = graphNode({
+        id: 'grandchildcode',
+        type: FlowNodeTypeEnum.code,
+        params: { codeType: 'javascript', code: 'fixture' },
+        outputs: [NodeOutputKeyEnum.errorText]
+      });
+      loadChild.mockImplementation(async ({ appId }) =>
+        childResource(
+          appId === 'childapp'
+            ? {
+                appId,
+                nodes: [start, plugin],
+                edges: [graphEdge({ source: 'childstart', target: 'childplugin' })]
+              }
+            : {
+                appId,
+                nodes: [input, code],
+                edges: [graphEdge({ source: 'plugininput', target: 'grandchildcode' })]
+              }
+        )
       );
-
-      const innerApp = graphNode({
-        id: 'innerapp',
+      const source = graphNode({
+        id: 'source',
         type: FlowNodeTypeEnum.appModule,
         pluginId: 'childapp',
-        params: { userChatInput: 'run sandbox' },
-        outputs: [NodeOutputKeyEnum.answerText]
-      });
-      const isLoopRun = containerKind === 'loopRun';
-      const startNode = graphNode({
-        id: 'start',
-        type: isLoopRun ? FlowNodeTypeEnum.loopRunStart : FlowNodeTypeEnum.nestedStart,
-        params: isLoopRun
-          ? {
-              loopRunMode: LoopRunModeEnum.array,
-              [NodeInputKeyEnum.nestedStartInput]: undefined,
-              [NodeInputKeyEnum.nestedStartIndex]: 0
-            }
-          : undefined,
-        outputs: [isLoopRun ? NodeOutputKeyEnum.currentItem : NodeInputKeyEnum.nestedStartInput]
-      });
-      const endNode = graphNode({
-        id: 'end',
-        type: FlowNodeTypeEnum.nestedEnd,
-        inputs: [
-          graphReference({
-            key: NodeInputKeyEnum.nestedEndInput,
-            from: ['innerapp', NodeOutputKeyEnum.answerText]
-          })
-        ]
-      });
-      const container = graphNode({
-        id: 'container',
-        type: isLoopRun
-          ? FlowNodeTypeEnum.loopRun
-          : containerKind === 'parallelRun'
-            ? FlowNodeTypeEnum.parallelRun
-            : FlowNodeTypeEnum.loop,
+        params: { userChatInput: 'hello' },
+        outputs: [NodeOutputKeyEnum.errorText],
         isEntry: true,
-        params: isLoopRun
-          ? {
-              [NodeInputKeyEnum.loopRunMode]: LoopRunModeEnum.array,
-              [NodeInputKeyEnum.loopRunInputArray]: ['item-1'],
-              [NodeInputKeyEnum.childrenNodeIdList]: ['start', 'innerapp']
-            }
-          : {
-              [NodeInputKeyEnum.nestedInputArray]: ['item-1'],
-              [NodeInputKeyEnum.childrenNodeIdList]: ['start', 'innerapp', 'end']
-            }
+        catchError
+      });
+      const caught = graphNode({
+        id: 'caught',
+        type: FlowNodeTypeEnum.toolParams,
+        inputs: [graphReference({ key: 'message', from: ['source', NodeOutputKeyEnum.errorText] })],
+        outputs: ['message']
+      });
+      const { result, responses } = await runGraph({
+        nodes: [source, caught],
+        edges: [graphEdge({ source: 'source', target: 'caught', error: true })]
       });
 
-      const { result } = await runGraph({
-        nodes: isLoopRun
-          ? [container, startNode, innerApp]
-          : [container, startNode, innerApp, endNode],
-        edges: isLoopRun
-          ? [graphEdge({ source: 'start', target: 'innerapp' })]
-          : [
-              graphEdge({ source: 'start', target: 'innerapp' }),
-              graphEdge({ source: 'innerapp', target: 'end' })
-            ]
-      });
-      expect(result.workflowRuntimeSummary.hasAgentSandbox).toBe(true);
+      expect(graphValues(caught).message).toBe(catchError ? failure.message : undefined);
+      expect(responses.find((response) => response.nodeId === 'childplugin')?.errorText).toBe(
+        failure.message
+      );
+      expect(result.workflowRuntimeSummary.errorCount).toBe(catchError ? 0 : 1);
+      expect(findFailedResponseNode(responses)?.nodeId).toBe(catchError ? undefined : 'source');
+      expect(Object.hasOwn(result, 'rawError')).toBe(false);
     }
   );
 });

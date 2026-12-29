@@ -5,17 +5,26 @@ import type {
   NodeTemplateContext,
   NodeTemplateListItemType
 } from '@fastgpt/global/core/workflow/type/node';
+import { isTemplateAddable } from '@fastgpt/global/common/workflow/editor/utils';
 import { isTemplateVisible } from '@fastgpt/global/core/workflow/template/context';
-import { getTeamAppTemplatesV2, getAppToolTemplates } from '@/web/core/app/api/tool';
+import { isKnownAppType } from '@fastgpt/global/core/app/type';
+import {
+  getTeamAppTemplatesV2,
+  getAppToolTemplates,
+  type TeamAppTemplateListItemType
+} from '@/web/core/app/api/tool';
 import { TemplateTypeEnum } from './header';
 import { useContextSelector } from 'use-context-selector';
-import { WorkflowBufferDataContext } from '../../../context/workflowInitContext';
 import type { ParentIdType } from '@fastgpt/global/common/parentFolder/type';
 import { AppContext } from '@/pageComponents/app/detail/context';
 import { getPluginToolTags } from '@/web/core/plugin/toolTag/api';
 import { AppTypeEnum, AppTypeList } from '@fastgpt/global/core/app/constants';
 import { NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import {
+  appSystemModuleTemplates,
+  pluginSystemModuleTemplates
+} from '@fastgpt/global/core/workflow/template/constants';
 import { useScrollPagination } from '@fastgpt/web/hooks/useScrollPagination';
 
 export const useNodeTemplates = (context: NodeTemplateContext | null = null) => {
@@ -33,10 +42,11 @@ export const useNodeTemplates = (context: NodeTemplateContext | null = null) => 
   const [parentType, setParentType] = useState<AppTypeEnum>();
 
   const appId = useContextSelector(AppContext, (v) => v.appDetail._id);
-  const { basicNodeTemplates, getNodeList, nodeAmount } = useContextSelector(
-    WorkflowBufferDataContext,
-    (v) => v
-  );
+  const appType = useContextSelector(AppContext, (v) => v.appDetail.type);
+  // 基础模板目录按 host 区分：工具（Plugin host）与工作流（Workflow host）各用自己的系统模板常量，
+  // 不再从数据层 Context 透传。
+  const basicNodeTemplates =
+    appType === AppTypeEnum.workflowTool ? pluginSystemModuleTemplates : appSystemModuleTemplates;
 
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const { data: toolTags = [] } = useRequest(getPluginToolTags, {
@@ -58,7 +68,7 @@ export const useNodeTemplates = (context: NodeTemplateContext | null = null) => 
   const {
     data: teamTemplates,
     isInitialLoading: teamTemplatesIsLoading,
-    ScrollData: TeamScrollData
+    scrollProps: teamScrollProps
   } = useScrollPagination(getTeamAppTemplatesV2, {
     params: {
       parentId,
@@ -67,16 +77,13 @@ export const useNodeTemplates = (context: NodeTemplateContext | null = null) => 
       parentType: templateType === TemplateTypeEnum.myTools && parentId ? parentType : undefined,
       excludeAppId: appId
     },
-    pageSize: 20,
     disabled: !isTeamTemplate,
     refreshDeps: [isTeamTemplate, templateType, parentId, searchKey, appId]
   });
 
   useEffect(() => {
-    (
-      teamTemplates as (NodeTemplateListItemType & { appType?: AppTypeEnum })[] | undefined
-    )?.forEach(({ id, appType }) => {
-      if (appType) parentTypes.current.set(id, appType);
+    teamTemplates?.forEach(({ id, appType }) => {
+      if (isKnownAppType(appType)) parentTypes.current.set(id, appType);
     });
   }, [teamTemplates]);
 
@@ -86,6 +93,9 @@ export const useNodeTemplates = (context: NodeTemplateContext | null = null) => 
         return basicNodeTemplates
           .filter((item) => {
             if (item.flowNodeType === FlowNodeTypeEnum.queryExtension) return false;
+            // unique 模板只按作用域提供（容器内不给「流程开始」这类根级系统节点），
+            // 模板标记只是目录输入，runtime 仍是唯一性的最终拒绝方。
+            if (!isTemplateAddable(item, context)) return false;
             if (item.flowNodeType === FlowNodeTypeEnum.code && !codeSandboxEnabled) return false;
             // 工具集只在侧栏和工具调用节点的工具选择器中展示。
             if (
@@ -94,15 +104,6 @@ export const useNodeTemplates = (context: NodeTemplateContext | null = null) => 
               context?.handleId !== NodeOutputKeyEnum.selectedTools
             ) {
               return false;
-            }
-            // unique node filter
-            if (item.unique) {
-              const nodeExist = getNodeList().some(
-                (node) => node.flowNodeType === item.flowNodeType
-              );
-              if (nodeExist) {
-                return false;
-              }
             }
             return isTemplateVisible(item, context);
           })
@@ -120,7 +121,7 @@ export const useNodeTemplates = (context: NodeTemplateContext | null = null) => 
     {
       manual: false,
       throttleWait: 100,
-      refreshDeps: [basicNodeTemplates, nodeAmount, templateType, context, codeSandboxEnabled]
+      refreshDeps: [basicNodeTemplates, templateType, context, codeSandboxEnabled]
     }
   );
 
@@ -147,9 +148,9 @@ export const useNodeTemplates = (context: NodeTemplateContext | null = null) => 
         tags
       }),
     {
-      onSuccess(list: (NodeTemplateListItemType & { appType?: AppTypeEnum })[] | undefined) {
+      onSuccess(list: TeamAppTemplateListItemType[] | undefined) {
         list?.forEach(({ id, appType }) => {
-          if (appType) parentTypes.current.set(id, appType);
+          if (isKnownAppType(appType)) parentTypes.current.set(id, appType);
         });
       }
     }
@@ -244,7 +245,7 @@ export const useNodeTemplates = (context: NodeTemplateContext | null = null) => 
     parentSource,
     templatesIsLoading: isTeamTemplate ? teamTemplatesIsLoading : templatesIsLoading,
     templates,
-    TeamScrollData: isTeamTemplate ? TeamScrollData : undefined,
+    teamScrollProps: isTeamTemplate ? teamScrollProps : undefined,
     onUpdateParentId,
     onUpdateTemplateType,
     searchKey,

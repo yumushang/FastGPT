@@ -5,7 +5,6 @@ import { hashStr } from '@fastgpt/global/common/string/tools';
 import type { FastGPTSemType } from '@fastgpt/global/support/marketing/type';
 import {
   AccountContactUsernameSchema,
-  VerificationTtlSeconds,
   type AccountContactChannel,
   type VerificationMaterial
 } from '@fastgpt/global/support/user/account/verification/type';
@@ -29,7 +28,7 @@ import {
   VerificationMaterialError
 } from '../../../../tmpData/verification';
 import { maskAccount } from '../../utils';
-import type { ClientSession } from '../../../../../common/mongo';
+import type { DbSession, DialectAwareRepoToken } from '@fastgpt/dal/db/types';
 import { withUserLock } from '../../../lock';
 
 export type LoginChallengeMaterial = VerificationMaterial<'loginChallenge'>;
@@ -41,12 +40,12 @@ type CreateLoginChallengeParams = {
   target: string;
   language: LoginChallengeMaterial['language'];
   fastgpt_sem?: FastGPTSemType;
-  session?: ClientSession;
+  tx?: DbSession;
 };
 
 type LoginVerificationHandler<T> = (params: {
   challenge: LoginChallengeMaterial;
-  session: ClientSession;
+  tx: DbSession;
 }) => Promise<T>;
 
 const LOGIN_CHALLENGE_TTL_PRESET = 'medium' as const;
@@ -64,9 +63,9 @@ export const isLoginVerificationEnabled = async () => {
   if (!FastGPTProUrl) return false;
 
   try {
-    const config = await GET<LoginVerificationConfigResponseType>(
-      '/support/user/account/login/verification/config'
-    );
+    const config = await GET<LoginVerificationConfigResponseType>({
+      url: '/support/user/account/session/login/verification/config'
+    });
     return LoginVerificationConfigResponseSchema.parse(config).enabled;
   } catch {
     // 网络异常可能包含服务间令牌，响应校验异常也可能包含服务端数据；禁止交给公共登录日志。
@@ -87,10 +86,10 @@ export const resolveLoginVerification = async ({
 }: {
   username: string;
 }): Promise<LoginVerificationResolveResponseType> => {
-  const result = await POST<LoginVerificationResolveResponseType>(
-    '/support/user/account/login/verification/resolve',
-    { username }
-  );
+  const result = await POST<LoginVerificationResolveResponseType>({
+    url: '/support/user/account/session/login/verification/resolve',
+    data: { username }
+  });
 
   return LoginVerificationResolveResponseSchema.parse(result);
 };
@@ -106,14 +105,11 @@ export const createLoginChallenge = async ({
   target,
   language,
   fastgpt_sem,
-  session
+  tx
 }: CreateLoginChallengeParams): Promise<LoginVerificationRequiredResponseType> => {
   for (let attempt = 0; attempt < MAX_CHALLENGE_CREATION_ATTEMPTS; attempt += 1) {
     const challenge = randomBytes(32).toString('base64url');
     const challengeHash = hashStr(challenge);
-    const expiredAt = new Date(
-      Date.now() + VerificationTtlSeconds[LOGIN_CHALLENGE_TTL_PRESET] * 1000
-    );
     const created = await verification.createIfInactive({
       scene: 'login',
       type: 'loginChallenge',
@@ -128,7 +124,7 @@ export const createLoginChallenge = async ({
         fastgpt_sem
       },
       ttlPreset: LOGIN_CHALLENGE_TTL_PRESET,
-      session
+      tx
     });
 
     if (created) {
@@ -139,7 +135,7 @@ export const createLoginChallenge = async ({
         channel,
         // 脱敏值由主服务基于 Challenge 材料里的 target 现算，只用于前端展示，不能作为验证依据
         maskedTarget: maskAccount(target),
-        expiredAt: expiredAt.toISOString()
+        expiredAt: created.expireAt.toISOString()
       };
     }
   }
@@ -150,17 +146,17 @@ export const createLoginChallenge = async ({
 /** 读取有效登录 Challenge，并统一把过期、串用和重复消费映射为验证码错误。 */
 export const getLoginChallenge = async ({
   challenge,
-  session
+  tx
 }: {
   challenge: string;
-  session?: ClientSession;
+  tx?: DbSession;
 }) => {
   const challengeHash = hashStr(challenge);
   const material = await verification.get({
     scene: 'login',
     type: 'loginChallenge',
     key: challengeHash,
-    session
+    tx
   });
 
   if (!material) {
@@ -178,10 +174,10 @@ export const createLoginVerificationCaptcha = async ({
 }): Promise<LoginVerificationCaptchaResponseType> => {
   await assertLoginVerificationEnabled();
   const { challengeHash } = await getLoginChallenge({ challenge });
-  const result = await POST<LoginVerificationCaptchaResponseType>(
-    '/support/user/account/login/verification/captcha',
-    { challengeHash }
-  );
+  const result = await POST<LoginVerificationCaptchaResponseType>({
+    url: '/support/user/account/session/login/verification/captcha',
+    data: { challengeHash }
+  });
 
   return LoginVerificationCaptchaResponseSchema.parse(result);
 };
@@ -196,26 +192,36 @@ export const sendLoginVerificationCode = async ({
 }): Promise<LoginVerificationSendCodeResponseType> => {
   await assertLoginVerificationEnabled();
   const { challengeHash, material } = await getLoginChallenge({ challenge });
-  const result = await POST<LoginVerificationSendCodeResponseType>(
-    '/support/user/account/login/verification/sendCode',
-    {
+  const result = await POST<LoginVerificationSendCodeResponseType>({
+    url: '/support/user/account/session/login/verification/sendCode',
+    data: {
       challengeHash,
       target: material.target,
       channel: material.channel,
       captcha,
       lang: material.language
     }
-  );
+  });
 
   return LoginVerificationSendCodeResponseSchema.parse(result);
 };
 
 /**
- * 在同一 Mongo 事务中消费登录 Challenge 和 Pro 创建的邮箱或短信验证码。
+ * 在同一事务中消费登录 Challenge 和 Pro 创建的邮箱或短信验证码。
+ * 事务方言由 TmpData 与调用方传入的 repos 共同推导。
  * 验证码错误、Challenge 过期或并发重复提交均不会消费任何一份有效材料。
  */
 export const consumeLoginVerification = async <T>(
-  { challenge, code }: { challenge: string; code: string },
+  {
+    challenge,
+    code,
+    repos
+  }: {
+    challenge: string;
+    code: string;
+    /** 声明业务回调实际通过 `tx` 访问的仓储 Token，确保混合模式在回调前拒绝。 */
+    repos?: readonly DialectAwareRepoToken[];
+  },
   handler: LoginVerificationHandler<T>
 ): Promise<T> => {
   await assertLoginVerificationEnabled();
@@ -241,11 +247,16 @@ export const consumeLoginVerification = async <T>(
             match: { code: code.toLowerCase() }
           }
         ],
-        async ({ materials, session }) =>
-          handler({
+        async ({ materials, tx }) => {
+          if (!tx) {
+            throw new Error('Login verification transaction missing DbSession');
+          }
+          return handler({
             challenge: materials[0],
-            session
-          })
+            tx
+          });
+        },
+        repos ? { repos } : undefined
       )
     );
   } catch (error) {

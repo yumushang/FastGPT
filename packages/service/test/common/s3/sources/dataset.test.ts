@@ -10,9 +10,6 @@ const { S3_MULTIPART_UPLOAD_THRESHOLD_BYTES } = await vi.importActual<
 const { S3DatasetSource } = await vi.importActual<
   typeof import('@fastgpt/service/common/s3/sources/dataset')
 >('@fastgpt/service/common/s3/sources/dataset');
-const { MongoS3TTL } = await vi.importActual<
-  typeof import('@fastgpt/service/common/s3/models/ttl')
->('@fastgpt/service/common/s3/models/ttl');
 
 const datasetId = '507f1f77bcf86cd799439011';
 
@@ -125,6 +122,32 @@ describe('S3DatasetSource FileSource lifecycle', () => {
     );
   });
 
+  it('createGetDatasetFileURL 为无后缀但有明确 MIME 的对象补充短链扩展名', async () => {
+    const source = Object.create(S3DatasetSource.prototype) as InstanceType<typeof S3DatasetSource>;
+    const createExternalUrl = vi.fn().mockResolvedValue({ url: 'https://files.test/signed' });
+    const getFileMetadata = vi.fn().mockResolvedValue({
+      filename: 'cover',
+      contentType: 'image/png',
+      contentLength: 10
+    });
+    Object.assign(source, { createExternalUrl, getFileMetadata });
+
+    await source.createGetDatasetFileURL({
+      key: `dataset/${datasetId}/opaque-image`,
+      datasetId,
+      expiredHours: 1,
+      external: true
+    });
+
+    expect(createExternalUrl).toHaveBeenCalledWith(
+      expect.objectContaining({
+        key: `dataset/${datasetId}/opaque-image`,
+        filename: 'cover',
+        fallbackExtension: 'png'
+      })
+    );
+  });
+
   it('HEAD 后返回可信 S3 source，直到物化时才打开对象流', async () => {
     const source = Object.create(S3DatasetSource.prototype) as InstanceType<typeof S3DatasetSource>;
     const key = `dataset/${datasetId}/file.pdf`;
@@ -168,40 +191,5 @@ describe('S3DatasetSource FileSource lifecycle', () => {
         datasetId
       })
     ).rejects.toThrow('metadata');
-  });
-
-  it('失败对象先物理删除，确认成功后再移除保护 TTL', async () => {
-    const source = Object.create(S3DatasetSource.prototype) as InstanceType<typeof S3DatasetSource>;
-    const removeObject = vi.fn().mockResolvedValue(undefined);
-    Object.assign(source, { removeObject });
-    Object.defineProperty(source, 'bucketName', { value: 'private' });
-    const deleteTtl = vi.spyOn(MongoS3TTL, 'deleteOne').mockResolvedValue({} as any);
-
-    await source.cleanupPendingDatasetFile('dataset/id/file.csv');
-
-    expect(removeObject).toHaveBeenCalledWith('dataset/id/file.csv');
-    expect(deleteTtl).toHaveBeenCalledWith({
-      minioKey: 'dataset/id/file.csv',
-      bucketName: 'private'
-    });
-    expect(removeObject.mock.invocationCallOrder[0]).toBeLessThan(
-      deleteTtl.mock.invocationCallOrder[0]
-    );
-    deleteTtl.mockRestore();
-  });
-
-  it('物理删除失败时保留 TTL', async () => {
-    const source = Object.create(S3DatasetSource.prototype) as InstanceType<typeof S3DatasetSource>;
-    Object.assign(source, {
-      removeObject: vi.fn().mockRejectedValue(new Error('delete failed'))
-    });
-    Object.defineProperty(source, 'bucketName', { value: 'private' });
-    const deleteTtl = vi.spyOn(MongoS3TTL, 'deleteOne').mockResolvedValue({} as any);
-
-    await expect(source.cleanupPendingDatasetFile('dataset/id/file.csv')).rejects.toThrow(
-      'delete failed'
-    );
-    expect(deleteTtl).not.toHaveBeenCalled();
-    deleteTtl.mockRestore();
   });
 });

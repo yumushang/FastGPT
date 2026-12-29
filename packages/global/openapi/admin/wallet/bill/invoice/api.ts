@@ -1,8 +1,8 @@
 import z from 'zod';
 import { ObjectIdSchema } from '../../../../../common/type/mongo';
-import { IntSchema, NumSchema } from '../../../../../common/zod';
-import { InvoiceStatusEnum } from '../../../../../support/wallet/bill/invoice/constants';
-import { PaginationPageSizeSchema, PaginationResponseSchema } from '../../../../api';
+import { NumSchema, optionalEmptyToUndefined } from '../../../../../common/zod';
+import { InvoiceStatusReadSchema } from '../../../../../support/wallet/bill/invoice/type';
+import { OffsetPaginationParamsSchema, OffsetPaginationResponseSchema } from '../../../../api';
 
 export const InvoiceItemSchema = z.object({
   _id: ObjectIdSchema.meta({ description: '发票ID' }),
@@ -17,7 +17,7 @@ export const InvoiceItemSchema = z.object({
   contactPhone: z.string().optional().meta({ description: '联系电话' }),
   emailAddress: z.string().meta({ description: '邮箱地址' }),
   amount: NumSchema.meta({ description: '开票金额' }),
-  status: z.nativeEnum(InvoiceStatusEnum).meta({
+  status: InvoiceStatusReadSchema.meta({
     description: '发票状态：1-申请中，2-已完成'
   }),
   billIdList: z.array(z.string()).optional().meta({ description: '关联订单ID列表' }),
@@ -26,12 +26,17 @@ export const InvoiceItemSchema = z.object({
 });
 export type InvoiceItemType = z.infer<typeof InvoiceItemSchema>;
 
-export const InvoiceListBodySchema = z.object({
-  pageNum: IntSchema.positive().optional().default(1).meta({ description: '页码' }),
-  pageSize: PaginationPageSizeSchema,
-  search: z.string().optional().meta({ description: '搜索关键词（团队名称）' })
+export const InvoiceListBodySchema = OffsetPaginationParamsSchema.extend({
+  username: z
+    .string()
+    .trim()
+    .max(100)
+    .optional()
+    .meta({ description: '团队所有者用户名（模糊匹配）' }),
+  teamName: z.string().trim().max(100).optional().meta({ description: '团队名称（模糊匹配）' }),
+  teamId: optionalEmptyToUndefined(ObjectIdSchema).meta({ description: '团队ID（精确匹配）' })
 });
-export const InvoiceListResponseSchema = PaginationResponseSchema(InvoiceItemSchema);
+export const InvoiceListResponseSchema = OffsetPaginationResponseSchema(InvoiceItemSchema);
 export type InvoiceListBodyType = z.infer<typeof InvoiceListBodySchema>;
 export type InvoiceListResponseType = z.infer<typeof InvoiceListResponseSchema>;
 

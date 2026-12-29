@@ -12,6 +12,7 @@ import {
 } from '@chakra-ui/react';
 import { useQuery } from '@tanstack/react-query';
 import { SystemMigrationStatusEnum } from '@fastgpt/global/migration/constants';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import type {
   SystemMigrationListItem,
   SystemMigrationProgressListItem
@@ -22,6 +23,8 @@ import MyIcon from '@fastgpt/web/components/common/Icon';
 import MyModalV2 from '@fastgpt/web/components/v2/common/MyModal';
 import JsonEditor from '@fastgpt/web/components/common/Textarea/JsonEditor';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
+import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
+import { DATASET_STORAGE_MIGRATION_ID } from '@/migration/tasks/4190/20261213_reconcile_dataset_storage/constants';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import { ToastHandledError } from '@fastgpt/global/common/error/utils';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
@@ -35,6 +38,7 @@ import {
   getSystemMigrationErrorText,
   getSystemMigrationDisplayStatus,
   getSystemMigrationProgressPercent,
+  sortSystemMigrationsForDisplay,
   type SystemMigrationDisplayStatus
 } from '@/web/common/system/migrations/utils';
 
@@ -77,6 +81,12 @@ const statusVisual: Record<
     color: 'green.700',
     background: 'green.50',
     border: 'green.200'
+  },
+  [UNKNOWN_ENUM_VALUE]: {
+    labelKey: i18nT('common:UnKnow'),
+    color: 'myGray.600',
+    background: 'myGray.100',
+    border: 'myGray.250'
   }
 };
 
@@ -108,7 +118,7 @@ const MigrationProgressStage = ({
     >
       <Flex alignItems={'center'} justifyContent={'space-between'} gap={3}>
         <Box minW={0} fontSize={'sm'} color={'myGray.700'}>
-          {t(progress.labelKey as any, progress.params as any)}
+          {t(progress.labelKey, progress.params)}
         </Box>
         <Flex flexShrink={0} alignItems={'center'} gap={2}>
           {progress.current !== undefined && (
@@ -131,7 +141,7 @@ const MigrationProgressStage = ({
             borderColor={visual.border}
             textTransform={'none'}
           >
-            {t(visual.labelKey as any)}
+            {t(visual.labelKey)}
           </Badge>
         </Flex>
       </Flex>
@@ -185,16 +195,16 @@ const MigrationCard = ({
     migration: SystemMigrationListItem,
     progress: SystemMigrationProgressListItem
   ) => void;
-  onRetry: (migrationId: string) => void;
+  onRetry: () => void;
   retrying: boolean;
-  onStart: (migrationId: string) => void;
+  onStart: () => void;
   starting: boolean;
 }) => {
   const { t } = useSafeTranslation();
   const displayStatus = getSystemMigrationDisplayStatus({ migration, serverTime });
   const visual = statusVisual[displayStatus];
   const resultText = migration.result
-    ? t(migration.result.key as any, {
+    ? t(migration.result.key, {
         // 旧版本已成功的迁移结果没有该参数，避免页面直接显示未替换的占位符
         skippedConfigCount: 0,
         ...(migration.result.params as any)
@@ -224,7 +234,7 @@ const MigrationCard = ({
         <Box minW={0}>
           <Flex alignItems={'center'} gap={2} flexWrap={'wrap'}>
             <Box fontWeight={'semibold'} color={'myGray.900'}>
-              {t(migration.nameKey as any)}
+              {t(migration.nameKey)}
             </Box>
             <Badge
               px={2}
@@ -236,7 +246,7 @@ const MigrationCard = ({
               borderColor={visual.border}
               textTransform={'none'}
             >
-              {t(visual.labelKey as any)}
+              {t(visual.labelKey)}
             </Badge>
             {migration.independent && (
               <Badge
@@ -257,7 +267,7 @@ const MigrationCard = ({
             )}
           </Flex>
           <Box mt={2} fontSize={'sm'} color={'myGray.500'} lineHeight={1.7}>
-            {t(migration.descriptionKey as any)}
+            {t(migration.descriptionKey)}
           </Box>
         </Box>
         {migration.status === SystemMigrationStatusEnum.waiting && (
@@ -266,7 +276,7 @@ const MigrationCard = ({
             size={'sm'}
             variant={'primary'}
             isLoading={starting}
-            onClick={() => onStart(migration.id)}
+            onClick={onStart}
           >
             {t('system_migration:start_migration')}
           </Button>
@@ -277,7 +287,7 @@ const MigrationCard = ({
             size={'sm'}
             variant={'primary'}
             isLoading={retrying}
-            onClick={() => onRetry(migration.id)}
+            onClick={onRetry}
           >
             {t('system_migration:retry_migration')}
           </Button>
@@ -428,7 +438,7 @@ const FailedRecordsModal = ({
     ['systemMigrationFailedRecords', migration.id, progress.key],
     () => getSystemMigrationFailedRecords({ migrationId: migration.id, stageKey: progress.key })
   );
-  const stageLabel = t(progress.labelKey as any, progress.params as any);
+  const stageLabel = t(progress.labelKey, progress.params);
 
   return (
     <MyModalV2
@@ -511,6 +521,21 @@ const SystemMigrationsPage = () => {
       onSuccess: () => void refetch()
     }
   );
+  const { openConfirm, ConfirmModal } = useConfirm({ type: 'delete' });
+  // 文件补删不可自动回滚，首次启动和从断点重试都要提醒管理员确认存储归属及备份。
+  const runMigration = (migration: SystemMigrationListItem, action: 'start' | 'retry') => {
+    const run = () =>
+      action === 'start' ? startMigration(migration.id) : retryMigration(migration.id);
+    if (migration.id !== DATASET_STORAGE_MIGRATION_ID) return void run();
+    openConfirm({
+      customContent: t(migration.descriptionKey),
+      confirmText:
+        action === 'start'
+          ? t('system_migration:start_migration')
+          : t('system_migration:retry_migration'),
+      onConfirm: run
+    })();
+  };
   const [failedRecordsTarget, setFailedRecordsTarget] = useState<{
     migration: SystemMigrationListItem;
     progress: SystemMigrationProgressListItem;
@@ -527,10 +552,16 @@ const SystemMigrationsPage = () => {
       migrations.filter((item) => item.status === SystemMigrationStatusEnum.failed).length
     ];
   }, [data?.migrations]);
-  // 仅倒序展示副本；普通队列按注册表顺序执行，独立任务不受展示顺序影响。
+  // 按「异常 → 待执行 → 执行中 → 等待中 → 已完成」排序，同状态保留注册表默认顺序。
   const displayMigrations = useMemo(
-    () => [...(data?.migrations ?? [])].reverse(),
-    [data?.migrations]
+    () =>
+      data
+        ? sortSystemMigrationsForDisplay({
+            migrations: data.migrations,
+            serverTime: data.serverTime
+          })
+        : [],
+    [data]
   );
 
   return (
@@ -655,9 +686,9 @@ const SystemMigrationsPage = () => {
                     onViewFailedRecords={(migration, progress) =>
                       setFailedRecordsTarget({ migration, progress })
                     }
-                    onRetry={(migrationId) => void retryMigration(migrationId)}
+                    onRetry={() => runMigration(migration, 'retry')}
                     retrying={isRetrying}
-                    onStart={(migrationId) => void startMigration(migrationId)}
+                    onStart={() => runMigration(migration, 'start')}
                     starting={isStarting}
                   />
                 ))
@@ -694,6 +725,7 @@ const SystemMigrationsPage = () => {
           )}
         </Box>
       </Flex>
+      <ConfirmModal />
       {failedRecordsTarget && (
         <FailedRecordsModal
           migration={failedRecordsTarget.migration}

@@ -1,19 +1,28 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AppRepository } from '@fastgpt/dal/db/repos/app/repo.type';
+import { WorkflowIOValueTypeEnum } from '@fastgpt/global/core/workflow/constants';
+import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
 import {
   FlowNodeInputTypeEnum,
   FlowNodeTypeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
 
 const mocks = vi.hoisted(() => ({
-  findAppById: vi.fn(),
+  findAppById: vi.fn<AppRepository['findById']>(),
   getAppLatestVersion: vi.fn()
 }));
 
-vi.mock('@fastgpt/service/core/app/schema', () => ({
-  MongoApp: {
-    findById: mocks.findAppById
-  }
-}));
+vi.mock('@fastgpt/dal/db/container', async () => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    vi.importActual<typeof import('@fastgpt/dal/db/container')>('@fastgpt/dal/db/container')
+  ]);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'AppRepository',
+    overrides: { findById: mocks.findAppById }
+  });
+});
 
 vi.mock('@fastgpt/service/core/app/version/controller', () => ({
   getAppLatestVersion: mocks.getAppLatestVersion
@@ -25,10 +34,6 @@ import {
 } from '@fastgpt/service/core/app/tool/workflowTool/utils';
 import { validateSystemToolWorkflowAssociation } from '@fastgpt/service/core/app/tool/workflowTool/service';
 
-const createAppQuery = (app: Record<string, unknown> | null) => ({
-  lean: vi.fn().mockResolvedValue(app)
-});
-
 const createNodes = (renderTypeList: FlowNodeInputTypeEnum[]) => [
   {
     flowNodeType: FlowNodeTypeEnum.pluginInput,
@@ -39,14 +44,12 @@ const createNodes = (renderTypeList: FlowNodeInputTypeEnum[]) => [
 describe('validateSystemToolWorkflowAssociation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.findAppById.mockReturnValue(createAppQuery({ _id: 'app-id' }));
-    mocks.getAppLatestVersion.mockResolvedValue({
-      nodes: createNodes([FlowNodeInputTypeEnum.input])
-    });
+    mocks.findAppById.mockResolvedValue({ _id: 'app-id' } as any);
   });
 
   it('allows supported inputs and internal variables', async () => {
     mocks.getAppLatestVersion.mockResolvedValueOnce({
+      versionId: 'published-version',
       nodes: [
         {
           flowNodeType: FlowNodeTypeEnum.pluginInput,
@@ -72,6 +75,7 @@ describe('validateSystemToolWorkflowAssociation', () => {
     FlowNodeInputTypeEnum.addInputParam
   ])('rejects unsupported input type %s', async (renderType) => {
     mocks.getAppLatestVersion.mockResolvedValueOnce({
+      versionId: 'published-version',
       nodes: createNodes([renderType])
     });
 
@@ -80,8 +84,19 @@ describe('validateSystemToolWorkflowAssociation', () => {
     );
   });
 
+  it('does not allow a legacy workflow without a published version to be newly linked', async () => {
+    mocks.getAppLatestVersion.mockResolvedValueOnce({
+      nodes: createNodes([FlowNodeInputTypeEnum.input])
+    });
+
+    await expect(validateSystemToolWorkflowAssociation('app-id')).rejects.toMatchObject({
+      name: 'UserConfigError',
+      message: 'app:custom_plugin_associated_plugin_unpublished'
+    });
+  });
+
   it('rejects a missing workflow app', async () => {
-    mocks.findAppById.mockReturnValueOnce(createAppQuery(null));
+    mocks.findAppById.mockResolvedValueOnce(null);
 
     await expect(validateSystemToolWorkflowAssociation('missing-app')).rejects.toThrow(
       'Workflow app not found'
@@ -91,34 +106,68 @@ describe('validateSystemToolWorkflowAssociation', () => {
 });
 
 describe('workflow tool internal inputs', () => {
-  it('keeps internal defaults and excludes them from external variables and query content', () => {
-    const nodes = [
+  it('decodes legacy form values and keeps internal inputs out of the query', () => {
+    const nodes: RuntimeNodeItemType[] = [
       {
+        nodeId: 'tool-input',
+        name: 'Tool inputs',
         flowNodeType: FlowNodeTypeEnum.pluginInput,
         inputs: [
           {
             key: 'internal',
+            label: 'Internal',
             defaultValue: 'internal default',
             renderTypeList: [FlowNodeInputTypeEnum.hidden]
           },
           {
             key: 'query',
+            label: 'Query',
             value: 'old query',
             renderTypeList: [FlowNodeInputTypeEnum.input]
+          },
+          {
+            key: 'pin',
+            label: 'PIN',
+            renderTypeList: [FlowNodeInputTypeEnum.password]
+          },
+          {
+            key: 'legacyJson',
+            label: 'Legacy JSON',
+            valueType: WorkflowIOValueTypeEnum.any,
+            renderTypeList: [FlowNodeInputTypeEnum.JSONEditor]
+          },
+          {
+            key: 'legacyNull',
+            label: 'Legacy null',
+            valueType: WorkflowIOValueTypeEnum.any,
+            renderTypeList: [FlowNodeInputTypeEnum.JSONEditor],
+            value: null,
+            defaultValue: 'configured default'
           }
-        ]
+        ],
+        outputs: []
       }
-    ] as any;
+    ];
 
-    const runtimeNodes = updateWorkflowToolInputByVariables(nodes, {
-      internal: 'external value',
-      query: 'new query'
+    const runtimeNodes = updateWorkflowToolInputByVariables({
+      nodes,
+      variables: {
+        internal: 'external value',
+        query: 'new query',
+        pin: '123456',
+        legacyJson: 'false',
+        legacyNull: 'null'
+      },
+      inputFormat: 'legacyForm'
     });
     const runtimeInput = runtimeNodes[0].inputs;
 
     expect(runtimeInput).toEqual([
       expect.objectContaining({ key: 'internal', value: 'internal default' }),
-      expect.objectContaining({ key: 'query', value: 'new query' })
+      expect.objectContaining({ key: 'query', value: 'new query' }),
+      expect.objectContaining({ key: 'pin', value: '123456' }),
+      expect.objectContaining({ key: 'legacyJson', value: false }),
+      expect.objectContaining({ key: 'legacyNull', value: 'configured default' })
     ]);
 
     const query = serverGetWorkflowToolRunUserQuery({

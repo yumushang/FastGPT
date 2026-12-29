@@ -1,6 +1,5 @@
 import { availableParallelism, totalmem } from 'node:os';
 import { memoize } from 'lodash-es';
-import { formatFileSize } from '@fastgpt/global/common/file/tools';
 
 export type SystemCpuInfo = {
   availableCpuCount: number;
@@ -18,23 +17,15 @@ export type SystemResourceInfo = {
   memory: SystemMemoryInfo;
 };
 
-export type ReadableSystemResourceInfo = {
-  cpu: {
-    available: number;
-  };
-  memory: {
-    limit: string;
-    available: string;
-  };
-};
-
 /**
  * 获取当前进程可用的 CPU 信息。
  *
  * 优先使用 `availableParallelism()`，其能够识别容器/cgroup CPU 配额及 CPU 亲和性，
  * 获取到的结果通过 `memoize` 在进程生命周期内缓存，避免高频任务调度时重复调用系统 API。
  */
-export const getSystemCpuInfo = memoize((): SystemCpuInfo => {
+export const getSystemCpuInfo: (() => SystemCpuInfo) & {
+  cache: { clear?: () => void };
+} = memoize((): SystemCpuInfo => {
   const cpuCount = (() => {
     try {
       const val = availableParallelism();
@@ -63,8 +54,12 @@ export const getSystemMemoryInfo = (): SystemMemoryInfo => {
       ? detectedTotalMemoryBytes
       : 0;
   const detectedConstrainedMemoryBytes = process.constrainedMemory();
+  // Linux cgroup v2 未配置内存配额（memory.max = max）时，Node.js 的 process.constrainedMemory()
+  // 会返回 UINT64_MAX（~1.84e19）；高于宿主机物理总内存的读数视为无有效容器约束，回退到总内存。
   const constrainedMemoryBytes =
-    Number.isFinite(detectedConstrainedMemoryBytes) && detectedConstrainedMemoryBytes > 0
+    Number.isFinite(detectedConstrainedMemoryBytes) &&
+    detectedConstrainedMemoryBytes > 0 &&
+    (totalMemoryBytes <= 0 || detectedConstrainedMemoryBytes <= totalMemoryBytes)
       ? detectedConstrainedMemoryBytes
       : totalMemoryBytes;
   const detectedAvailableMemoryBytes = process.availableMemory();
@@ -84,18 +79,3 @@ export const getSystemResourceInfo = (): SystemResourceInfo => ({
   cpu: getSystemCpuInfo(),
   memory: getSystemMemoryInfo()
 });
-
-/** 获取适合启动日志展示的系统资源快照，不改变调度使用的原始字节值。 */
-export const getReadableSystemResourceInfo = (): ReadableSystemResourceInfo => {
-  const { cpu, memory } = getSystemResourceInfo();
-
-  return {
-    cpu: {
-      available: cpu.availableCpuCount
-    },
-    memory: {
-      limit: formatFileSize(memory.constrainedMemoryBytes),
-      available: formatFileSize(memory.availableMemoryBytes)
-    }
-  };
-};

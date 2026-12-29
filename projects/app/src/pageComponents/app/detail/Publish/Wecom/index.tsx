@@ -1,4 +1,6 @@
+import CreateButton from '../components/CreateButton';
 import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
+import UserBox from '@fastgpt/web/components/common/UserBox';
 import React, { useMemo, useState } from 'react';
 import {
   Flex,
@@ -28,6 +30,7 @@ import dynamic from 'next/dynamic';
 import MyMenu from '@fastgpt/web/components/common/MyMenu';
 import EmptyTip from '@fastgpt/web/components/common/EmptyTip';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
+import { formatOutLinkUsagePoints } from '../utils';
 import { getDocPath } from '@/web/common/system/doc';
 import { listCustomDomain } from '@/web/support/customDomain/api';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
@@ -129,30 +132,22 @@ const Wecom = ({
               {t('publish:custom_domain_management')}
             </Button>
           )}
-          <Button
-            variant={'primary'}
-            colorScheme={'blue'}
-            size={['sm', 'md']}
-            leftIcon={<MyIcon name={'common/addLight'} w="1.25rem" color="white" />}
-            {...(shareChatList.length >= 10
-              ? {
-                  isDisabled: true,
-                  title: t('common:core.app.share.Amount limit tip')
-                }
-              : {})}
+          <CreateButton
+            count={shareChatList.length}
             onClick={() => {
-              setEditWecomData(defaultOutLinkForm as any); // HACK
+              setEditWecomData(defaultOutLinkForm);
               setIsEdit(false);
             }}
           >
             {t('common:add_new')}
-          </Button>
+          </CreateButton>
         </Flex>
       </Flex>
       <FixedTableContainer mt={3} flex={'1 1 0'} h={0} maxH="none">
         <Table variant={'simple'} w={'100%'} fontSize={'sm'}>
           <Thead>
             <Tr>
+              <Th>{t('app:list_filter.creator')}</Th>
               <Th>{t('common:Name')} </Th>
               <Th> {t('common:support.outlink.Usage points')} </Th>
               {feConfigs?.isPlus && <Th>{t('common:expired_time')} </Th>}
@@ -163,16 +158,15 @@ const Wecom = ({
           <Tbody>
             {shareChatList.map((item) => (
               <Tr key={item._id}>
+                <Td>{item.sourceMember ? <UserBox sourceMember={item.sourceMember} /> : '-'}</Td>
                 <Td>{item.name} </Td>
                 <Td>
-                  {Math.round(item.usagePoints)}
-                  {feConfigs?.isPlus
-                    ? `${
-                        item.limit?.maxUsagePoints && item.limit.maxUsagePoints > -1
-                          ? ` / ${item.limit.maxUsagePoints}`
-                          : ` / ${t('common:Unlimited')}`
-                      }`
-                    : ''}
+                  {formatOutLinkUsagePoints({
+                    usagePoints: item.usagePoints,
+                    maxUsagePoints: item.limit?.maxUsagePoints,
+                    isPlus: feConfigs?.isPlus,
+                    unlimitedLabel: t('common:Unlimited')
+                  })}
                 </Td>
                 {feConfigs?.isPlus && (
                   <Td>

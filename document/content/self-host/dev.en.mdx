@@ -1,6 +1,6 @@
 ---
 title: Local Development Setup
-description: "Set up a local FastGPT development and debugging environment with Node.js, pnpm, database dependencies, environment variables, and plugin services."
+description: 'Set up a local FastGPT development and debugging environment with Node.js, pnpm, database dependencies, environment variables, and plugin services.'
 ---
 
 import { Alert } from '@/components/docs/Alert';
@@ -45,8 +45,9 @@ docker compose up -d
 ```
 
 <Alert context="warning">
-  1. If you cannot pull images, use the China mirror file `docker-compose.cn.yml`: `docker compose -f docker-compose.cn.yml up -d`.
-  2. For MongoDB, add the `directConnection=true` parameter to your connection string to connect to the replica set.
+  1. If you cannot pull images, use the China mirror file `docker-compose.cn.yml`: `docker compose
+  -f docker-compose.cn.yml up -d`. 2. For MongoDB, add the `directConnection=true` parameter to your
+  connection string to connect to the replica set.
 </Alert>
 
 ### 4. Initial Configuration
@@ -168,26 +169,33 @@ Having trouble? Join the Lark group to connect with developers and users.
 
 ### Next.js
 
-FastGPT uses Next.js page routing. To separate frontend and backend code, directories are split into global, service, and web subdirectories for shared, backend-only, and frontend-only code respectively.
+The main FastGPT app uses the Next.js Pages Router. API routes live in `projects/app/src/pages/api/`.
 
 ### Monorepo
 
 FastGPT uses pnpm workspace for its monorepo structure, with two main parts:
 
-- projects/ - Application projects: `app` is the FastGPT main project, alongside services such as code-sandbox, agent-sandbox, agent-sandbox-proxy, volume-manager, mcp_server, and marketplace
+- projects/ - Application projects: `app` is the FastGPT main project, alongside services such as `code-sandbox`, `mcp_server`, and `marketplace` (commercial services and Agent Sandbox components—`agent-sandbox`, `agent-sandbox-proxy`, `fastgpt-ide-agent`, and `volume-manager`—reside in the `pro/` submodule)
 - packages/ - Submodules
   - global - Shared code: functions, type declarations, and constants usable on both frontend and backend
-  - service - Server-side code
+  - service - Server-side business rules and orchestration
+  - dal - Data access layer for database repositories and Redis
   - web - Frontend code
-  - dal, next, workflow-cli, workflow-core - Other shared subpackages
+  - next, workflow-cli, workflow-core - Other shared subpackages
 
-### Domain-Driven Design (DDD)
+<span id="domain-driven-design-ddd" />
 
-FastGPT's code modules follow DDD principles, divided into these domains:
+### Server-side layers and code organization
 
-- core - Core features (Dataset, workflow, app, conversation)
-- support - Supporting features (user system, billing, authentication, etc.)
-- common - Base features (log management, file I/O, etc.)
+The FastGPT backend uses a layered architecture. As in Onion Architecture, dependency inversion keeps business rules separate from database implementations. Services access data through the public repository contracts in `packages/dal`. The DAL handles database-specific operations.
+
+The API layer checks permissions and validates input. For operations on a single business object, the API calls its service directly. When an operation spans multiple objects, the orchestration layer coordinates their services and injects the functions each service needs from the others.
+
+Both `packages/global` and `packages/service` group code by function.
+
+- `core` covers core features such as Datasets, Workflows, Apps, and Chat.
+- `support` covers user management, billing, and permissions.
+- `common` provides shared utilities for logging and file I/O.
 
 <details>
 <summary>Code Structure Details</summary>
@@ -206,16 +214,13 @@ FastGPT's code modules follow DDD principles, divided into these domains:
 │   ├── web                      // Frontend subpackage
 │   ├── workflow-cli
 │   └── workflow-core
+├── pro                          // Commercial services and Agent Sandbox components (agent-sandbox, agent-sandbox-proxy, fastgpt-ide-agent, volume-manager, etc.)
 ├── projects
 │   ├── app                      // FastGPT main project
-│   ├── agent-sandbox            // Agent sandbox image
-│   ├── agent-sandbox-proxy      // Agent sandbox proxy
 │   ├── code-sandbox             // Code run sandbox
-│   ├── fastgpt-ide-agent
 │   ├── marketplace              // Plugin marketplace
-│   ├── mcp_server               // MCP Server
-│   └── volume-manager           // OpenSandbox volume manager
-├── sdk                          // SDKs such as otel, sandbox-adapter, and storage
+│   └── mcp_server               // MCP Server
+├── sdk                          // SDKs such as client, durable-saga, go, java, logger, openapi-codegen, otel, python, and storage
 ├── scripts                      // Automation scripts
 │   ├── icon                     // Icon scripts: pnpm initIcon (write SVG to code), pnpm previewIcon (preview icons)
 │   └── postinstall.sh           // ChakraUI custom theme TS type initialization

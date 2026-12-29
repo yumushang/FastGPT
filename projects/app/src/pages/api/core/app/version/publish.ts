@@ -1,40 +1,70 @@
-import { type PostPublishAppProps } from '@/global/core/app/api';
 import { NextAPI } from '@/service/middleware/entry';
+import { computeCurrentAppModelIssues } from '@/service/core/ai/model/references/issueWrites';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
+import { UserConfigError } from '@fastgpt/global/common/error/utils';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import { getNextTimeByCronStringAndTimezone } from '@fastgpt/global/common/string/time';
-import { migrateWorkflowToCurrent } from '@fastgpt/global/core/workflow/migration';
-import { formatModels } from '@fastgpt/global/common/workflow/model';
+import {
+  assertWorkflowDocumentStructure,
+  getWorkflowDraftEdges
+} from '@fastgpt/global/common/workflow/connection';
+import { compactWorkflowReferenceSnapshots } from '@fastgpt/global/common/workflow/editor/runtime/documentRules';
+import { migrateWorkflowToCurrent } from '@fastgpt/global/common/workflow/migration';
+import { formatModels } from '@fastgpt/global/common/workflow/model/format';
 import {
   PublishAppBodySchema,
+  type PublishAppBodyType,
   PublishAppQuerySchema,
   PublishAppResponseSchema,
   PublishHttpToolSetAppBodySchema,
-  PublishMcpToolSetAppBodySchema
+  PublishMcpToolSetAppBodySchema,
+  type PublishAppResponseType
 } from '@fastgpt/global/openapi/core/app/version/api';
 import { WritePermissionVal } from '@fastgpt/global/support/permission/constant';
 import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AgentSkillRepoToken } from '@fastgpt/dal/db/repos/agentSkill/repo';
+import { AIModelRepoToken } from '@fastgpt/dal/db/repos/aiModel/repo';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { AppVersionRepoToken } from '@fastgpt/dal/db/repos/appVersion/repo';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { type ApiRequestProps } from '@fastgpt/next/type';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
+import { runInTransaction, withMongoCommitTimeout } from '@fastgpt/dal/db/transaction';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { getTeamModelHandle } from '@fastgpt/service/core/ai/model/catalog/service';
+import { createReferenceModelLookup } from '@fastgpt/service/core/ai/model/issue';
 import {
   beforeUpdateAppFormat,
   updateParentFoldersUpdateTime
 } from '@fastgpt/service/core/app/controller';
 import { assertAppDatasetIndexModelsAvailable } from '@fastgpt/service/core/dataset/model';
-import { extractAppResources } from '@fastgpt/service/core/app/resource/utils';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoAppVersion } from '@fastgpt/service/core/app/version/schema';
+import {
+  getAppDraftVersion,
+  normalizeAppVersionWorkflow,
+  normalizeAppWorkflowForWrite,
+  resolveChatConfigTtsForSave,
+  type AppVersionWorkflowInput
+} from '@fastgpt/service/core/app/version/controller';
 import { authApp } from '@fastgpt/service/support/permission/app/auth';
 import { getAuthorizedModelIds } from '@fastgpt/service/support/permission/model/auth';
-import { resolveAppResourcesByPermission } from '@fastgpt/service/core/app/resource/service';
+import {
+  inspectAppResourcesWithToolModels,
+  resolveAppResourcesByPermission
+} from '@fastgpt/service/core/app/resource/service';
 import { addAuditLog, getI18nAppType } from '@fastgpt/service/support/user/audit/util';
-import { normalizeAppWorkflow } from '@fastgpt/service/core/app/version/controller';
+import { buildAppAuditResource } from '@fastgpt/global/support/user/audit/type';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import { getLocale } from '@fastgpt/service/common/middle/i18n';
+import { rewriteAppWorkflowToDetail } from '@fastgpt/service/core/app/utils';
+import { prepareWorkflowPublication } from '@/global/core/workflow/publish';
+import {
+  assertNodesTeamSecretAccess,
+  type TeamSecretInspectableNode
+} from '@fastgpt/service/core/plugin/secret/nodeGuard';
 
 /** 保存或发布应用版本，资源归属和模型目录以目标应用团队为边界，ACL 保留实际操作者身份。 */
-async function handler(req: ApiRequestProps<PostPublishAppProps>) {
+async function handler(req: ApiRequestProps<PublishAppBodyType>): Promise<PublishAppResponseType> {
   const {
     query: { appId }
   } = parseApiInput({
@@ -50,7 +80,17 @@ async function handler(req: ApiRequestProps<PostPublishAppProps>) {
   });
 
   const {
-    body: { nodes = [], edges = [], chatConfig, isPublish, versionName, autoSave }
+    body: {
+      nodes = [],
+      edges = [],
+      chatConfig,
+      referenceSnapshots,
+      isPublish: requestedPublish,
+      versionName,
+      autoSave,
+      returnWorkflow,
+      sourceVersionId
+    }
   } = parseApiInput({
     req,
     bodySchema: (() => {
@@ -62,12 +102,14 @@ async function handler(req: ApiRequestProps<PostPublishAppProps>) {
 
   // Root 可管理其他团队的应用；登录团队不能替代应用团队决定资源归属、默认模型和审计范围。
   const teamId = String(app.teamId);
-  const normalizedWorkflow = (() => {
-    if (app.type === AppTypeEnum.mcpToolSet || app.type === AppTypeEnum.httpToolSet) {
-      return normalizeAppWorkflow({ nodes, edges, chatConfig }, app.type);
-    }
-    return migrateWorkflowToCurrent({ nodes, edges, chatConfig });
-  })();
+  const normalizedWorkflow =
+    app.type === AppTypeEnum.mcpToolSet || app.type === AppTypeEnum.httpToolSet
+      ? normalizeAppWorkflowForWrite({ nodes, edges, chatConfig, referenceSnapshots }, app.type)
+      : migrateWorkflowToCurrent({ nodes, edges, chatConfig, referenceSnapshots });
+  // 自动保存优先于发布标记。编辑中的图可能暂时不完整，只有正式发布才要求可执行。
+  const isPublish = !autoSave && !!requestedPublish;
+  if (isPublish) assertWorkflowDocumentStructure(normalizedWorkflow);
+  else normalizedWorkflow.edges = getWorkflowDraftEdges(normalizedWorkflow);
   const modelHandle = await getTeamModelHandle({ teamId });
   const authorizedIds = await getAuthorizedModelIds({
     actor: { teamId, tmbId, isRoot },
@@ -82,52 +124,133 @@ async function handler(req: ApiRequestProps<PostPublishAppProps>) {
   });
   await beforeUpdateAppFormat({
     nodes: normalizedWorkflow.nodes,
-    teamId
+    teamId,
+    tmbId
   });
-  const extracted = extractAppResources({
+  const {
+    resources: extracted,
+    unresolvedToolCandidates,
+    autoRerankModelId
+  } = await inspectAppResourcesWithToolModels({
     nodes: normalizedWorkflow.nodes,
-    chatConfig: normalizedWorkflow.chatConfig
+    chatConfig: normalizedWorkflow.chatConfig,
+    teamId,
+    tmbId,
+    modelHandle,
+    // 草稿自动保存与非发布保存不阻断已下架普通工具或短暂不可用的插件详情；正式发布必须强校验以保留原发布版本。
+    onToolDetailError: isPublish ? 'throw' : 'ignore',
+    normalizeToolModelConfig: true,
+    // 正式发布时静态绑定跨 Embedding 知识库且未显式开启重排的节点/工具必须具备全局默认重排模型。
+    requireAutoRerank: !autoSave && !!isPublish
   });
+
+  // App / AppVersion / Dataset（引用技能时含 AgentSkill）及正式发布声明的 AIModel 仓储均已适配 OceanBase；
+  // 通过 withMongoCommitTimeout 统一生成事务选项（Mongo 保留 commit 超时，OceanBase 省略）。
+  const hasSkillReference = extracted.some((resource) => resource.type === 'skill');
+  const saveTxRepos = hasSkillReference
+    ? [AppRepoToken, AppVersionRepoToken, DatasetRepoToken, AgentSkillRepoToken]
+    : [AppRepoToken, AppVersionRepoToken, DatasetRepoToken];
+
+  /** 事务重试时读取同一草稿供快照继承和资源鉴权；显式空数组仍表示清除快照。 */
+  const resolveSaveMetadata = async (tx: DbSession) => {
+    const draftVersion = await getAppDraftVersion(appId, tx);
+    await assertNodesTeamSecretAccess({
+      nodes: normalizedWorkflow.nodes,
+      previousNodes: draftVersion?.nodes as TeamSecretInspectableNode[] | undefined,
+      teamId,
+      tmbId
+    });
+    // 与保存共用同一份快照。旧客户端省略快照时，不能把已删除的 ID 误绑到同名新输出。
+    const snapshots =
+      referenceSnapshots === undefined
+        ? (draftVersion?.referenceSnapshots ?? [])
+        : normalizedWorkflow.referenceSnapshots;
+    // 旧引用转换只作用于本次尝试的节点副本，事务重试仍从原请求解析。
+    const workflow = {
+      ...normalizedWorkflow,
+      nodes: isPublish ? structuredClone(normalizedWorkflow.nodes) : normalizedWorkflow.nodes,
+      referenceSnapshots: snapshots
+    };
+    if (isPublish) {
+      const error = prepareWorkflowPublication(workflow, app.type);
+      if (error) throw new UserConfigError(error);
+    }
+    const compactedSnapshots = compactWorkflowReferenceSnapshots(workflow);
+    const resources = await resolveAppResourcesByPermission({
+      appId,
+      extracted,
+      unresolvedToolCandidates,
+      autoRerankModelId,
+      tmbId,
+      teamId,
+      isRoot,
+      blockOnUnauthorized: isPublish,
+      modelHandle,
+      tx,
+      draftVersion
+    });
+    const chatConfigToPersist = await resolveChatConfigTtsForSave({
+      appId,
+      publishedVersionId: app.publishedVersionId,
+      sourceVersionId,
+      draftVersion,
+      nextChatConfig: normalizedWorkflow.chatConfig,
+      tx
+    });
+    return {
+      nodes: workflow.nodes,
+      referenceSnapshots: compactedSnapshots,
+      resources,
+      chatConfig: chatConfigToPersist
+    };
+  };
+
+  /** 从本次写入的快照构造回执，始终返回最新 versionId 供客户端推进来源基线；仅在 returnWorkflow 时补全工作流详情。 */
+  const createSaveResponse = async (
+    savedVersion: AppVersionWorkflowInput | undefined
+  ): Promise<PublishAppResponseType> => {
+    if (!savedVersion) return;
+    const versionId = String(savedVersion._id);
+    if (!returnWorkflow) {
+      return PublishAppResponseSchema.parse({ versionId });
+    }
+
+    const workflow = normalizeAppVersionWorkflow(savedVersion, app.type);
+    await rewriteAppWorkflowToDetail({
+      nodes: workflow.nodes,
+      teamId,
+      viewerTmbId: tmbId,
+      ownerTmbId: String(app.tmbId),
+      isRoot,
+      lang: getLocale(req),
+      resources: workflow.resources
+    });
+    return PublishAppResponseSchema.parse({ versionId, workflow });
+  };
+
   if (autoSave) {
-    await mongoSessionRun(async (session) => {
-      // baseline 必须在事务内读取，事务重试时才能按最新草稿重新计算资源快照。
-      const resources = await resolveAppResourcesByPermission({
-        appId,
-        extracted,
-        tmbId,
-        teamId,
-        isRoot,
-        blockOnUnauthorized: false,
-        modelHandle,
-        session
-      });
-      await MongoAppVersion.findOneAndUpdate(
-        {
-          appId,
-          isAutoSave: true
-        },
-        {
+    const savedVersion = await runInTransaction(async (tx) => {
+      const metadata = await resolveSaveMetadata(tx);
+      const version = await injectRepo(AppVersionRepoToken).upsertAutoSave({
+        data: {
           tmbId,
           appId,
-          isAutoSave: true,
-          nodes: normalizedWorkflow.nodes,
           edges: normalizedWorkflow.edges,
-          chatConfig: normalizedWorkflow.chatConfig,
           versionName: i18nT('app:auto_save'),
           time: new Date(),
-          resources
+          ...metadata
         },
+        tx
+      });
 
-        { session, upsert: true, new: true }
-      );
-
-      const updateResult = await MongoApp.updateOne(
-        { _id: appId },
-        { $set: { updateTime: new Date() } },
-        { session }
-      );
-      if (updateResult.matchedCount !== 1) throw AppErrEnum.unExist;
-    });
+      const updated = await injectRepo(AppRepoToken).touchUpdateTimeById({
+        id: appId,
+        updateTime: new Date(),
+        tx
+      });
+      if (!updated) throw AppErrEnum.unExist;
+      return version;
+    }, withMongoCommitTimeout(saveTxRepos));
 
     updateParentFoldersUpdateTime({
       parentId: app.parentId
@@ -136,86 +259,78 @@ async function handler(req: ApiRequestProps<PostPublishAppProps>) {
     addAuditLog({
       tmbId,
       teamId,
-      event: AuditEventEnum.UPDATE_PUBLISH_APP,
+      event: AuditEventEnum.SAVE_APP,
+      resources: [buildAppAuditResource(app)],
       params: {
         appName: app.name,
-        operationName: i18nT('account_team:update'),
-        appId,
+        appId: String(app._id),
         appType: getI18nAppType(app.type)
       }
     });
 
-    return PublishAppResponseSchema.parse(undefined);
+    return createSaveResponse(savedVersion);
   }
 
-  await mongoSessionRun(async (session) => {
-    // baseline 必须在事务内读取，事务重试时才能按最新草稿重新计算资源快照。
-    const resources = await resolveAppResourcesByPermission({
-      appId,
-      extracted,
-      tmbId,
-      teamId,
-      isRoot,
-      blockOnUnauthorized: !!isPublish,
-      modelHandle,
-      session
-    });
-    if (isPublish) {
-      await assertAppDatasetIndexModelsAvailable({
-        resources,
-        teamId,
-        modelHandle,
-        authorizedIds,
-        session
-      });
-    }
+  const savedVersion = await runInTransaction(
+    async (tx) => {
+      const metadata = await resolveSaveMetadata(tx);
+      if (isPublish) {
+        await assertAppDatasetIndexModelsAvailable({
+          resources: metadata.resources,
+          teamId,
+          modelHandle,
+          authorizedIds,
+          tx
+        });
+      }
 
-    // create version histories
-    const [{ _id }] = await MongoAppVersion.create(
-      [
-        {
+      // create version histories
+      const version = await injectRepo(AppVersionRepoToken).create({
+        data: {
           appId,
-          nodes: normalizedWorkflow.nodes,
           edges: normalizedWorkflow.edges,
-          chatConfig: normalizedWorkflow.chatConfig,
           isPublish,
           versionName,
           tmbId,
-          resources
-        }
-      ],
-      { session, ordered: true }
-    );
+          ...metadata
+        },
+        tx
+      });
 
-    // update app
-    const setUpdate = {
-      updateTime: new Date(),
-      version: 'v2',
-      ...(isPublish && { publishedVersionId: _id }),
-      ...(isPublish && normalizedWorkflow.chatConfig.scheduledTriggerConfig?.cronString
-        ? {
-            scheduledTriggerConfig: normalizedWorkflow.chatConfig.scheduledTriggerConfig,
-            scheduledTriggerNextTime: getNextTimeByCronStringAndTimezone(
-              normalizedWorkflow.chatConfig.scheduledTriggerConfig
-            )
-          }
-        : {}),
-      'pluginData.nodeVersion': _id
-    };
-    const updateResult = await MongoApp.updateOne(
-      { _id: appId },
-      {
-        $set: setUpdate,
-        ...(isPublish && !normalizedWorkflow.chatConfig.scheduledTriggerConfig?.cronString
-          ? { $unset: { scheduledTriggerConfig: '', scheduledTriggerNextTime: '' } }
-          : {})
-      },
-      {
-        session
-      }
-    );
-    if (updateResult.matchedCount !== 1) throw AppErrEnum.unExist;
-  });
+      // update app
+      const scheduledConfig = normalizedWorkflow.chatConfig.scheduledTriggerConfig;
+      const hasScheduledTrigger = Boolean(isPublish && scheduledConfig?.cronString);
+      const modelIssues = isPublish
+        ? await computeCurrentAppModelIssues({
+            teamId,
+            resources: metadata.resources,
+            lookup: createReferenceModelLookup(modelHandle.getAllModels()),
+            tx
+          })
+        : undefined;
+      const updated = await injectRepo(AppRepoToken).updatePublishedVersionOnPublish({
+        modelIssues,
+        id: appId,
+        updateTime: new Date(),
+        version: 'v2',
+        ...(isPublish ? { publishedVersionId: version._id } : {}),
+        ...(hasScheduledTrigger && scheduledConfig
+          ? {
+              scheduledTriggerConfig: scheduledConfig,
+              scheduledTriggerNextTime: getNextTimeByCronStringAndTimezone(scheduledConfig)
+            }
+          : {}),
+        ...(isPublish && !scheduledConfig?.cronString ? { clearScheduledTrigger: true } : {}),
+        nodeVersionId: version._id,
+        tx
+      });
+      if (!updated) throw AppErrEnum.unExist;
+      return version;
+    },
+    // isPublish 会在事务内调用 computeCurrentAppModelIssues → AIModelRepoToken.listDeletedSummaries，
+    // 必须静态声明 AIModelRepoToken，防止后续 Dataset/AgentSkill 切入 OB 后在事务中途撞方言不匹配（DAL I3）。
+    withMongoCommitTimeout(isPublish ? [...saveTxRepos, AIModelRepoToken] : saveTxRepos)
+  );
 
   updateParentFoldersUpdateTime({
     parentId: app.parentId
@@ -225,19 +340,17 @@ async function handler(req: ApiRequestProps<PostPublishAppProps>) {
     addAuditLog({
       tmbId,
       teamId,
-      event: AuditEventEnum.UPDATE_PUBLISH_APP,
+      event: isPublish ? AuditEventEnum.PUBLISH_APP : AuditEventEnum.SAVE_APP,
+      resources: [buildAppAuditResource(app)],
       params: {
         appName: app.name,
-        operationName: isPublish
-          ? i18nT('account_team:save_and_publish')
-          : i18nT('account_team:update'),
-        appId,
+        appId: String(app._id),
         appType: getI18nAppType(app.type)
       }
     });
   })();
 
-  return PublishAppResponseSchema.parse(undefined);
+  return createSaveResponse(savedVersion);
 }
 
 export default NextAPI(handler);

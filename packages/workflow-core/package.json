@@ -48,6 +48,10 @@
       "types": "./dist/domain/defaults.d.ts",
       "import": "./dist/domain/defaults.js"
     },
+    "./editor/runtime": {
+      "types": "./dist/editor/runtime.d.ts",
+      "import": "./dist/editor/runtime.js"
+    },
     "./edge/compiler": {
       "types": "./dist/edge/compiler.d.ts",
       "import": "./dist/edge/compiler.js"
@@ -63,6 +67,10 @@
     "./node/removal": {
       "types": "./dist/node/removal.d.ts",
       "import": "./dist/node/removal.js"
+    },
+    "./reference/codec": {
+      "types": "./dist/reference/codec.d.ts",
+      "import": "./dist/reference/codec.js"
     },
     "./reference/query": {
       "types": "./dist/reference/query.d.ts",
@@ -100,6 +108,14 @@
       "types": "./dist/store/decompile.d.ts",
       "import": "./dist/store/decompile.js"
     },
+    "./template/bundle": {
+      "types": "./dist/template/bundle.d.ts",
+      "import": "./dist/template/bundle.js"
+    },
+    "./template/i18n": {
+      "types": "./dist/template/i18n.d.ts",
+      "import": "./dist/template/i18n.js"
+    },
     "./template/descriptor": {
       "types": "./dist/template/descriptor.d.ts",
       "import": "./dist/template/descriptor.js"
@@ -127,6 +143,18 @@
     "./validation": {
       "types": "./dist/validation.d.ts",
       "import": "./dist/validation.js"
+    },
+    "./validation/document": {
+      "types": "./dist/validation/document.d.ts",
+      "import": "./dist/validation/document.js"
+    },
+    "./validation/issues": {
+      "types": "./dist/validation/issues.d.ts",
+      "import": "./dist/validation/issues.js"
+    },
+    "./validation/resource": {
+      "types": "./dist/validation/resource.d.ts",
+      "import": "./dist/validation/resource.js"
     },
     "./validation/model": {
       "types": "./dist/validation/model.d.ts",

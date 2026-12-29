@@ -3,9 +3,11 @@ import { AppChatLogSchema } from '@fastgpt/global/core/app/logs/type';
 import { ChatLogItemSchema } from '@fastgpt/global/openapi/core/app/log/api';
 import { ChatPublishSourceResponseSchema } from '@fastgpt/global/core/chat/publishSource/type';
 import {
+  ChatHistoryItemResSchema,
   ChatSchema,
   ToolModuleResponseItemSchema,
   UserChatItemFileItemSchema,
+  UserChatItemReadSchema,
   UserChatItemValueItemSchema,
   UserChatItemSchema,
   SystemChatItemValueItemSchema,
@@ -16,12 +18,32 @@ import {
   ToolCiteLinksSchema,
   RuntimeUserPromptSchema
 } from '@fastgpt/global/core/chat/type';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
+import { DatasetSearchModeEnum } from '@fastgpt/global/core/dataset/constants';
+import { DatasetSearchModeWriteSchema } from '@fastgpt/global/core/dataset/type';
+import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import {
+  AgentPlanNodeStatusReadSchema,
+  AgentPlanNodeStatusWriteSchema,
+  DispatchHistoryPreviewItemReadSchema,
+  DispatchHistoryPreviewItemWriteSchema,
+  DispatchHistoryPreviewListReadSchema
+} from '@fastgpt/global/core/workflow/runtime/type';
+import { FlowNodeTypeWriteSchema } from '@fastgpt/global/core/workflow/type/node';
+import { GetRecordsV2ResponseSchema } from '@fastgpt/global/openapi/core/chat/record/api';
+import { WorkflowDebugBodySchema } from '@fastgpt/global/openapi/core/workflow/api';
 import {
   ChatRoleEnum,
   ChatFileTypeEnum,
   ChatGenerateStatusEnum,
   ChatSourceEnum
 } from '@fastgpt/global/core/chat/constants';
+import {
+  ChatFileTypeWriteSchema,
+  ChatGenerateStatusReadSchema,
+  ChatSourceReadSchema,
+  ChatSourceWriteSchema
+} from '@fastgpt/global/core/chat/schema';
 
 describe('ChatSchema', () => {
   const chatId = 'chat-1';
@@ -78,8 +100,11 @@ describe('ChatSchema', () => {
   });
 
   it('日常会话、统计桶和日志响应统一兼容无效来源，保留有效来源及渠道信息', () => {
-    for (const schema of [ChatSchema, AppChatLogSchema, ChatLogItemSchema]) {
-      const sources = schema.pick({ source: true, publishSource: true });
+    for (const sources of [
+      ChatSchema.pick({ source: true, publishSource: true }),
+      AppChatLogSchema.pick({ source: true, publishSource: true }),
+      ChatLogItemSchema.pick({ source: true, publishSource: true })
+    ]) {
       for (const value of ['历史渠道名', null, '', 0, false, {}]) {
         expect(sources.parse({ source: value, publishSource: { type: value } })).toEqual({
           source: ChatSourceEnum.unknown,
@@ -184,12 +209,80 @@ describe('UserChatItemFileItemSchema', () => {
     expect(result.success).toBe(true);
   });
 
-  it('should reject invalid file type', () => {
-    const result = UserChatItemFileItemSchema.safeParse({
-      type: 'invalid',
-      url: 'http://example.com/test.png'
+  it('keeps write/debug file types strict while falling back unknown file types on chat record read', () => {
+    // 写路径与工作流调试入参必须拒绝缺失或未知附件类型
+    expect(
+      UserChatItemFileItemSchema.safeParse({
+        type: 'future_attachment',
+        url: 'http://example.com/test.png'
+      }).success
+    ).toBe(false);
+    expect(
+      UserChatItemFileItemSchema.safeParse({
+        url: 'http://example.com/test.png'
+      }).success
+    ).toBe(false);
+    expect(
+      WorkflowDebugBodySchema.safeParse({
+        appId: '68ad85a7463006c963799a05',
+        query: [{ file: { type: 'future_attachment', url: 'http://example.com/test.png' } }]
+      }).success
+    ).toBe(false);
+    expect(
+      WorkflowDebugBodySchema.safeParse({
+        appId: '68ad85a7463006c963799a05',
+        history: [
+          {
+            obj: ChatRoleEnum.Human,
+            value: [{ file: { url: 'http://example.com/test.png' } }]
+          }
+        ]
+      }).success
+    ).toBe(false);
+
+    // 聊天记录读边界允许未知附件类型回退为 unknown
+    const readItem = UserChatItemReadSchema.parse({
+      obj: ChatRoleEnum.Human,
+      value: [{ file: { type: 'future_attachment', url: 'http://example.com/test.png' } }]
     });
-    expect(result.success).toBe(false);
+    expect(readItem.value[0]?.file?.type).toBe(ChatFileTypeEnum.unknown);
+
+    const recordsRes = GetRecordsV2ResponseSchema.parse({
+      list: [
+        {
+          dataId: 'd1',
+          obj: ChatRoleEnum.Human,
+          value: [{ file: { type: 'future_attachment', url: 'http://example.com/test.png' } }]
+        }
+      ],
+      total: 1,
+      hasMorePrev: false,
+      hasMoreNext: false,
+      prevCursor: null,
+      nextCursor: null
+    });
+    const first = recordsRes.list[0];
+    expect(first?.obj === ChatRoleEnum.Human ? first.value[0]?.file?.type : undefined).toBe(
+      ChatFileTypeEnum.unknown
+    );
+    expect(ChatFileTypeWriteSchema.safeParse('future_attachment').success).toBe(false);
+    expect(ChatFileTypeWriteSchema.parse(ChatFileTypeEnum.image)).toBe(ChatFileTypeEnum.image);
+  });
+
+  it('normalizes numeric ChatGenerateStatusReadSchema to done while preserving undefined when optional', () => {
+    expect(ChatGenerateStatusReadSchema.parse(ChatGenerateStatusEnum.generating)).toBe(
+      ChatGenerateStatusEnum.generating
+    );
+    expect(ChatGenerateStatusReadSchema.parse(ChatGenerateStatusEnum.done)).toBe(
+      ChatGenerateStatusEnum.done
+    );
+    for (const invalid of [2, -1, 99, 'generating', 'unknown', null]) {
+      expect(ChatGenerateStatusReadSchema.parse(invalid)).toBe(ChatGenerateStatusEnum.done);
+    }
+    expect(ChatGenerateStatusReadSchema.optional().parse(undefined)).toBeUndefined();
+    expect(ChatGenerateStatusReadSchema.optional().parse(2)).toBe(ChatGenerateStatusEnum.done);
+    expect(ChatSourceWriteSchema.safeParse('future_channel').success).toBe(false);
+    expect(ChatSourceReadSchema.unwrap().options).toContain(ChatSourceEnum.unknown);
   });
 
   it('should reject missing url', () => {
@@ -495,5 +588,101 @@ describe('RuntimeUserPromptSchema', () => {
       files: []
     });
     expect(result.success).toBe(false);
+  });
+});
+
+describe('ChatHistoryItemResSchema and runtime enum boundaries', () => {
+  const baseNodeResponse = {
+    nodeId: 'node-1',
+    id: 'res-1',
+    moduleType: FlowNodeTypeEnum.datasetSearchNode,
+    moduleName: 'Dataset Search'
+  };
+
+  it('keeps moduleType strict while degrading read-side runtime enums and rejecting invalid writes on the same inputs', () => {
+    // moduleType 在 ChatHistoryItemResSchema 上保持严格 FlowNodeTypeWriteSchema，不遮蔽 DAL 读侧 .catch(undefined)。
+    const invalidModuleType = ChatHistoryItemResSchema.safeParse({
+      ...baseNodeResponse,
+      moduleType: 'removedLegacyNodeType'
+    });
+    expect(invalidModuleType.success).toBe(false);
+    if (!invalidModuleType.success) {
+      expect(invalidModuleType.error.issues[0]?.path).toEqual(['moduleType']);
+    }
+    expect(FlowNodeTypeWriteSchema.safeParse('removedLegacyNodeType').success).toBe(false);
+
+    // 省略可选枚举时不得虚构 unknown。
+    const minimal = ChatHistoryItemResSchema.parse(baseNodeResponse);
+    expect(Object.hasOwn(minimal, 'agentPlanStatus')).toBe(false);
+    expect(Object.hasOwn(minimal, 'searchMode')).toBe(false);
+    expect(Object.hasOwn(minimal, 'historyPreview')).toBe(false);
+
+    // 同输入读宽写严对照：agentPlanStatus、historyPreview[].obj、searchMode。
+    const unknownAgentPlanStatus = 'pause_plan';
+    const unknownHistoryRole = 'Tool';
+    const unknownSearchMode = 'futureHybridRecall';
+
+    const parsedRead = ChatHistoryItemResSchema.parse({
+      ...baseNodeResponse,
+      agentPlanStatus: unknownAgentPlanStatus,
+      searchMode: unknownSearchMode,
+      historyPreview: [
+        { obj: ChatRoleEnum.Human, value: 'hi' },
+        { obj: unknownHistoryRole, value: 'tool output' }
+      ]
+    });
+    expect(parsedRead.agentPlanStatus).toBeUndefined();
+    expect(parsedRead.searchMode).toBe(UNKNOWN_ENUM_VALUE);
+    expect(parsedRead.historyPreview).toEqual([
+      { obj: ChatRoleEnum.Human, value: 'hi' },
+      { obj: UNKNOWN_ENUM_VALUE, value: 'tool output' }
+    ]);
+
+    expect(AgentPlanNodeStatusReadSchema.parse(unknownAgentPlanStatus)).toBeUndefined();
+    expect(AgentPlanNodeStatusWriteSchema.safeParse(unknownAgentPlanStatus).success).toBe(false);
+    expect(AgentPlanNodeStatusWriteSchema.parse('set_plan')).toBe('set_plan');
+
+    expect(
+      DispatchHistoryPreviewItemReadSchema.parse({ obj: unknownHistoryRole, value: 'tool output' })
+    ).toEqual({ obj: UNKNOWN_ENUM_VALUE, value: 'tool output' });
+    for (const rejectedRole of ['', null, undefined, 123]) {
+      expect(
+        DispatchHistoryPreviewItemReadSchema.safeParse({ obj: rejectedRole, value: 'x' }).success
+      ).toBe(false);
+    }
+    expect(
+      DispatchHistoryPreviewItemWriteSchema.safeParse({ obj: unknownHistoryRole, value: 'x' })
+        .success
+    ).toBe(false);
+    expect(
+      DispatchHistoryPreviewItemWriteSchema.safeParse({ obj: UNKNOWN_ENUM_VALUE, value: 'x' })
+        .success
+    ).toBe(false);
+    expect(
+      DispatchHistoryPreviewItemWriteSchema.parse({ obj: ChatRoleEnum.AI, value: 'ok' })
+    ).toEqual({ obj: ChatRoleEnum.AI, value: 'ok' });
+
+    expect(
+      DispatchHistoryPreviewListReadSchema.parse([
+        null,
+        { obj: '', value: 'bad' },
+        { obj: 'FutureRole', value: 'hi' },
+        { obj: ChatRoleEnum.Human, value: '提问' },
+        'corrupt',
+        { obj: ChatRoleEnum.Human, value: 123 }
+      ])
+    ).toEqual([
+      { obj: UNKNOWN_ENUM_VALUE, value: 'hi' },
+      { obj: ChatRoleEnum.Human, value: '提问' }
+    ]);
+    expect(DispatchHistoryPreviewListReadSchema.parse(null)).toBeUndefined();
+    expect(DispatchHistoryPreviewListReadSchema.parse(undefined)).toBeUndefined();
+    expect(DispatchHistoryPreviewListReadSchema.parse('not-an-array')).toBeUndefined();
+
+    expect(DatasetSearchModeWriteSchema.safeParse(unknownSearchMode).success).toBe(false);
+    expect(DatasetSearchModeWriteSchema.safeParse(UNKNOWN_ENUM_VALUE).success).toBe(false);
+    expect(DatasetSearchModeWriteSchema.parse(DatasetSearchModeEnum.mixedRecall)).toBe(
+      DatasetSearchModeEnum.mixedRecall
+    );
   });
 });

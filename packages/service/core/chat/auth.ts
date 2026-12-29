@@ -1,3 +1,6 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { ChatRepoToken } from '@fastgpt/dal/db/repos/chat/repo';
+import type { ChatAuthCheckDTO, ChatInitDetailDTO } from '@fastgpt/dal/db/repos/chat/repo.type';
 import { parseHeaderCert } from '../../support/permission/auth/common';
 import type { ChatPublishSourceType } from '@fastgpt/global/core/chat/publishSource/type';
 import { assertChatPublishSource } from './publishSource/utils';
@@ -15,10 +18,8 @@ import {
 import type { ChatSchemaType } from '@fastgpt/global/core/chat/type';
 import type { AuthModeType } from '../../support/permission/type';
 import { authApp, authAppByTmbId } from '../../support/permission/app/auth';
-import { resolveChatProxyMember } from './identity';
+import { assertChatCustomUid, resolveChatProxyMember } from './identity';
 import { authSkill } from '../../support/permission/skill/auth';
-import { MongoChat } from './chatSchema';
-import { buildChatSourceQuery } from './source';
 import { authOutLink } from '../../support/permission/publish/authChat';
 import { ApiKeyTypeEnum } from '@fastgpt/global/support/openapi/constants';
 import type { ChatAuthProxy, OutLinkChatAuthProps } from '@fastgpt/global/support/permission/chat';
@@ -50,8 +51,8 @@ type AuthChatTargetCrudResult = {
   userId?: string;
   teamId: string;
   tmbId: string;
-  uid: string;
-  chat?: ChatSchemaType;
+  uid?: string;
+  chat?: ChatInitDetailDTO;
   /** 登录成员的访问范围；外链按已验证的 uid 和发布配置限制访问。 */
   scope?: ChatAccessScope;
   publishSource?: ChatPublishSourceType;
@@ -62,17 +63,92 @@ type AuthChatTargetCrudResult = {
   isProxy?: boolean;
 } & (typeof chatSourceResponseOptions)[ChatSourceTypeEnum];
 
+/** 判断会话是否属于编辑器未发布调试（chatTest）会话（兼容 publishSource 与旧 source 字段）。 */
+export const isTestChatRecord = (
+  chat?: Pick<ChatAuthCheckDTO, 'publishSource' | 'source'> | null
+): boolean =>
+  Boolean(
+    chat &&
+    (chat.publishSource?.type === ChatSourceEnum.test || chat.source === ChatSourceEnum.test)
+  );
+
+/**
+ * 校验未发布调试会话（chatTest）的写操作权限：
+ * 与 `/api/core/chat/chatTest` 保持一致，仅允许直接登录态（非 API Key / 非 authProxy）且具备应用写权限的成员。
+ */
+export const assertTestChatWriteAccess = ({
+  isTestChat,
+  authType,
+  isProxy,
+  canWrite
+}: {
+  isTestChat: boolean;
+  authType?: string;
+  isProxy?: boolean;
+  canWrite: boolean;
+}): void => {
+  if (!isTestChat) return;
+  if (authType !== AuthUserTypeEnum.token || isProxy || !canWrite) {
+    throw ChatErrEnum.unAuthChat;
+  }
+};
+
+/**
+ * 校验交互写入口（interrupt/submit、interrupt/cancel、v2/chat/stop）的会话操作归属：
+ * 1. 未发布调试会话（chatTest）仅允许直接登录态且具备写权限的成员；
+ * 2. 登录成员与个人 API Key 不得仅凭只读日志权限（ReadChatLog）跨人代写他人会话（isRoot 除外）；
+ * 3. App API Key 仅允许操作 `api` 渠道会话，严禁跨渠道操作 `online`/`share`/`feishu` 等非 `api` 会话。
+ */
+export const assertChatInterruptWriteAccess = ({
+  chat,
+  isTestChat,
+  authType,
+  apiKeyType,
+  tmbId,
+  isRoot,
+  isProxy,
+  canWrite
+}: {
+  chat?: Pick<ChatAuthCheckDTO, 'tmbId' | 'publishSource' | 'source'> | null;
+  isTestChat?: boolean;
+  authType?: string;
+  apiKeyType?: ApiKeyTypeEnum;
+  tmbId: string;
+  isRoot?: boolean;
+  isProxy?: boolean;
+  canWrite: boolean;
+}): void => {
+  assertTestChatWriteAccess({
+    isTestChat: Boolean(isTestChat || isTestChatRecord(chat)),
+    authType,
+    isProxy,
+    canWrite
+  });
+  if (!chat) return;
+  if (authType === AuthUserTypeEnum.outLink) return;
+  if (apiKeyType === ApiKeyTypeEnum.app) {
+    const effectiveSource = chat.publishSource?.type ?? chat.source;
+    if (effectiveSource && effectiveSource !== ChatSourceEnum.api) {
+      throw ChatErrEnum.unAuthChat;
+    }
+    return;
+  }
+  if ((!isRoot || isProxy) && (!chat.tmbId || String(chat.tmbId) !== String(tmbId))) {
+    throw ChatErrEnum.unAuthChat;
+  }
+};
+
 /** 校验实际记录的归属；先查记录再检查，避免把无权访问的 chatId 当成新会话。 */
 export const assertChatAccess = ({
   chat,
   scope
 }: {
-  chat: Pick<ChatSchemaType, 'teamId' | 'tmbId' | 'outLinkUid'>;
+  chat: Pick<ChatSchemaType, 'teamId' | 'outLinkUid'> & { tmbId?: string };
   scope: ChatAccessScope;
 }): void => {
   if (
     String(chat.teamId) !== String(scope.teamId) ||
-    (scope.tmbId !== undefined && String(chat.tmbId) !== String(scope.tmbId)) ||
+    (scope.tmbId !== undefined && (!chat.tmbId || String(chat.tmbId) !== String(scope.tmbId))) ||
     (scope.outLinkUid !== undefined && chat.outLinkUid !== scope.outLinkUid)
   ) {
     throw ChatErrEnum.unAuthChat;
@@ -83,7 +159,7 @@ export const assertChatAccess = ({
  * Chat 唯一业务鉴权入口，统一登录用户、API Key 和外链身份，供主站及 Pro 复用。
  * Builder 固定要求写权限且会话限本人；App/Helper 按日志权限决定跨成员访问，Skill 保留团队级访问。
  * 返回 App/Skill 元数据、可信身份、会话、访问范围和展示权限，调用方无需选择另一个入口。
- * customUid 进一步限制 API 会话使用者；该模式缺失父会话默认拒绝，仅创建前入口显式放行。
+ * 仅应用 Key 能用 customUid 限制会话使用者；该模式缺失父会话默认拒绝，仅创建前入口显式放行。
  * 未传 customUid 保留缺失会话的兼容语义，需要已有会话的操作仍应检查返回的 chat。
  */
 export const authChatTargetCrud = async ({
@@ -100,10 +176,11 @@ export const authChatTargetCrud = async ({
   /** 资源 ID 已由权限或外链配置确认后再读取会话，空结果保留新会话语义。 */
   const loadChat = async (resolvedSourceId: string) =>
     chatId
-      ? ((await MongoChat.findOne({
-          ...buildChatSourceQuery({ sourceType, sourceId: resolvedSourceId }),
+      ? ((await injectRepo(ChatRepoToken).findInitDetailBySourceChatId({
+          sourceType,
+          sourceId: resolvedSourceId,
           chatId
-        }).lean()) ?? undefined)
+        })) ?? undefined)
       : undefined;
 
   // 使用者范围仅用于 API Key 的普通 App；不能在外链或辅助来源中被静默忽略。
@@ -202,8 +279,7 @@ export const authChatTargetCrud = async ({
   if (resource.apiKeyType === ApiKeyTypeEnum.app && sourceType !== ChatSourceTypeEnum.app)
     throw ChatErrEnum.unAuthChat;
 
-  if (customUid !== undefined && resource.authType !== AuthUserTypeEnum.apikey)
-    throw ChatErrEnum.unAuthChat;
+  assertChatCustomUid({ customUid, authType: resource.authType, apiKeyType: resource.apiKeyType });
 
   const memberOnly =
     sourceType === ChatSourceTypeEnum.workflowBuilder ||

@@ -1,10 +1,12 @@
-import { MongoChatItem } from '@fastgpt/service/core/chat/chatItemSchema';
 import { authChatTargetCrud } from '@fastgpt/service/core/chat/auth';
 import { NextAPI } from '@/service/middleware/entry';
 import { type ApiRequestProps } from '@fastgpt/next/type';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AppChatLogRepoToken } from '@fastgpt/dal/db/repos/appChatLog/repo';
+import { ChatRepoToken } from '@fastgpt/dal/db/repos/chat/repo';
+import { ChatItemRepoToken } from '@fastgpt/dal/db/repos/chatItem/repo';
 import { updateChatFeedbackCount } from '@fastgpt/service/core/chat/controller';
-import { MongoAppChatLog } from '@fastgpt/service/core/app/logs/chatLogsSchema';
 import { ChatRoleEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import {
@@ -12,7 +14,6 @@ import {
   UpdateUserFeedbackResponseSchema,
   type UpdateUserFeedbackResponseType
 } from '@fastgpt/global/openapi/core/chat/feedback/api';
-import { buildChatSourceQuery } from '@fastgpt/service/core/chat/source';
 
 async function handler(req: ApiRequestProps): Promise<UpdateUserFeedbackResponseType> {
   const {
@@ -42,91 +43,70 @@ async function handler(req: ApiRequestProps): Promise<UpdateUserFeedbackResponse
     outLinkAuthData
   });
   const resolvedSourceId = authRes.sourceId;
-  const chatSourceQuery = buildChatSourceQuery({ sourceType, sourceId: resolvedSourceId });
+  const chatRepo = injectRepo(ChatRepoToken);
+  const chatItemRepo = injectRepo(ChatItemRepoToken);
 
-  const chatItem = await MongoChatItem.findOne({
-    ...chatSourceQuery,
-    chatId,
-    dataId,
-    obj: ChatRoleEnum.AI
-  });
-  if (!chatItem) {
-    return Promise.reject('Chat item not found');
-  }
+  await runInTransaction(
+    async (tx) => {
+      // 统一按「父会话行锁 → 读旧反馈 → 更新消息 → 聚合统计 → 回写标记」串行化同会话并发反馈。
+      await chatRepo.lockForFeedbackUpdate({
+        sourceType,
+        sourceId: resolvedSourceId,
+        chatId,
+        tx
+      });
 
-  await mongoSessionRun(async (session) => {
-    // Update ChatItem feedback
-    const unsetFields: Record<string, ''> = {
-      ...(userBadFeedback === undefined && { userBadFeedback: '' }),
-      ...(userGoodFeedback === undefined && { userGoodFeedback: '' })
-    };
-    const setFields = {
-      ...(userBadFeedback !== undefined && { userBadFeedback }),
-      ...(userGoodFeedback !== undefined && { userGoodFeedback })
-    };
+      // 发生写冲突时必须从新事务重新读取，不能重复使用请求开始时的点赞状态。
+      const chatItem = await chatItemRepo.findAiUserFeedbackByDataId({
+        sourceType,
+        sourceId: resolvedSourceId,
+        chatId,
+        dataId,
+        tx
+      });
+      if (!chatItem) {
+        return Promise.reject('Chat item not found');
+      }
 
-    const updateQuery: { $unset?: typeof unsetFields; $set?: typeof setFields } = {};
-    if (Object.keys(unsetFields).length > 0) {
-      updateQuery.$unset = unsetFields;
-    }
-    if (Object.keys(setFields).length > 0) {
-      updateQuery.$set = setFields;
-    }
+      // Update ChatItem feedback
+      await chatItemRepo.updateUserFeedback({
+        sourceType,
+        sourceId: resolvedSourceId,
+        chatId,
+        dataId,
+        userGoodFeedback,
+        userBadFeedback,
+        tx
+      });
 
-    if (Object.keys(updateQuery).length > 0) {
-      await MongoChatItem.updateOne(
-        { ...chatSourceQuery, chatId, dataId, obj: ChatRoleEnum.AI },
-        updateQuery,
-        { session }
-      );
-    }
+      // Update Chat table feedback statistics (redundant fields for performance)
+      await updateChatFeedbackCount({
+        sourceType,
+        sourceId: resolvedSourceId,
+        chatId,
+        tx
+      });
 
-    // Update Chat table feedback statistics (redundant fields for performance)
-    await updateChatFeedbackCount({
-      sourceType,
-      sourceId: resolvedSourceId,
-      chatId,
-      session
-    });
-
-    // Update ChatLog table statistics (data analytics table)
-    if (sourceType === ChatSourceTypeEnum.app && chatItem.obj === ChatRoleEnum.AI) {
-      const goodFeedbackDelta = (() => {
-        if (!userGoodFeedback && chatItem.userGoodFeedback) {
-          return -1;
-        } else if (userGoodFeedback && !chatItem.userGoodFeedback) {
-          return 1;
-        }
-        return 0;
-      })();
-
-      const badFeedbackDelta = (() => {
-        if (!userBadFeedback && chatItem.userBadFeedback) {
-          return -1;
-        } else if (userBadFeedback && !chatItem.userBadFeedback) {
-          return 1;
-        }
-        return 0;
-      })();
-
-      await MongoAppChatLog.findOneAndUpdate(
-        {
-          teamId: authRes.teamId,
-          appId: resolvedSourceId,
-          chatId
-        },
-        {
-          $inc: {
-            goodFeedbackCount: goodFeedbackDelta,
-            badFeedbackCount: badFeedbackDelta
-          }
-        },
-        {
-          sort: { createTime: -1 }
-        }
-      );
-    }
-  });
+      // 日志是独立数据源。只有成功提交的那一轮才派发一次实际变化量。
+      if (sourceType === ChatSourceTypeEnum.app && chatItem.obj === ChatRoleEnum.AI) {
+        const goodFeedbackDelta = Number(!!userGoodFeedback) - Number(!!chatItem.userGoodFeedback);
+        const badFeedbackDelta = Number(!!userBadFeedback) - Number(!!chatItem.userBadFeedback);
+        if (goodFeedbackDelta === 0 && badFeedbackDelta === 0) return;
+        tx.afterCommit(async () => {
+          await injectRepo(AppChatLogRepoToken).incrementLatestFeedback({
+            data: {
+              teamId: String(authRes.teamId),
+              appId: String(resolvedSourceId),
+              chatId,
+              goodFeedbackDelta,
+              badFeedbackDelta
+            }
+          });
+        });
+      }
+    },
+    { repos: [ChatItemRepoToken, ChatRepoToken] }
+  );
 
   return UpdateUserFeedbackResponseSchema.parse(undefined);
 }

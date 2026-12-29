@@ -1,10 +1,24 @@
 import { z } from 'zod';
+import { SessionLifecycleSchema } from '../../../../../support/user/session/type';
 import { ObjectIdSchema } from '../../../../../common/type/mongo';
 import { ApiKeyTypeEnum } from '../../../../../support/openapi/constants';
 import { ApiKeyTypeSchema } from '../../../../../support/openapi/schema';
 import { AuthUserTypeEnum } from '../../../../../support/permission/constant';
 import { TeamPermissionSummarySchema } from '../../../../../support/permission/user/controller';
 import { TeamMemberRoleEnum } from '../../../../../support/user/team/constant';
+import { strictEnum } from '../../../../../common/zod/enum';
+
+const WhoamiTeamRoleReadSchema = z
+  .preprocess(
+    (value) => (value === TeamMemberRoleEnum.owner ? TeamMemberRoleEnum.owner : null),
+    strictEnum(TeamMemberRoleEnum, {
+      reason: 'whoami 仅公开历史 owner 角色，非 owner 与未知值在读边界统一 fail-closed 归一为 null'
+    }).nullable()
+  )
+  .meta({
+    example: TeamMemberRoleEnum.owner,
+    description: '团队成员角色（历史兼容字段，owner 表示所有者，其他与未知值为 null）'
+  });
 
 /* ============================================================================
  * API: 获取当前鉴权凭据主体信息
@@ -47,21 +61,14 @@ export const WhoamiTeamSchema = z.object({
     example: '68ad85a7463006c963799a07',
     description: '团队成员 ID'
   }),
-  role: z.enum(TeamMemberRoleEnum).nullable().meta({
-    example: TeamMemberRoleEnum.owner,
-    description: '团队成员角色（历史兼容字段，owner 表示所有者，其他为 null）'
-  })
+  role: WhoamiTeamRoleReadSchema
 });
 export type WhoamiTeamType = z.infer<typeof WhoamiTeamSchema>;
 
-export const WhoamiSessionSchema = z.object({
-  createdAt: z.number().int().nonnegative().meta({
-    example: 1762752000000,
-    description: '会话创建时间戳（毫秒）'
-  }),
+export const WhoamiSessionSchema = SessionLifecycleSchema.extend({
   expiresAt: z.number().int().nonnegative().meta({
     example: 1763356800000,
-    description: '会话过期时间戳（毫秒，基于 7 天 TTL 计算）'
+    description: '当前会话可续约截止时间（毫秒）'
   })
 });
 export type WhoamiSessionType = z.infer<typeof WhoamiSessionSchema>;

@@ -1,10 +1,13 @@
+import { SessionLifecycleSchema } from '../../../../../support/user/session/type';
 import { z } from 'zod';
 import { OAuthEnum } from '../../../../../support/user/constant';
 import { LanguageSchema } from '../../../../../common/i18n/type';
+import { strictEnum } from '../../../../../common/zod/enum';
 import { UserSchema } from '../../../../../support/user/type';
 import { TeamTmbItemSchema } from '../../../../../support/user/team/type';
 import {
   AccountLoginUsernameSchema,
+  AccountContactChannelReadSchema,
   AccountContactChannelSchema,
   AccountContactUsernameSchema,
   AccountKindSchema,
@@ -42,9 +45,14 @@ export const LoginSuccessResponseSchema = z.object({
     description: '用户详情'
   }),
   token: z.string().meta({
-    example: 'eyJhbGciOiJIUzI1NiIs...',
-    description: '登录令牌'
-  })
+    example: 'at.68ad85a7463006c963799a05:device.1.1.exampleAccessTokenSecretValue12345678901',
+    description: '短期 Access Token'
+  }),
+  session: SessionLifecycleSchema,
+  refreshToken: z
+    .string()
+    .optional()
+    .meta({ description: '仅显式 Header 传输的原生客户端获得；浏览器仅通过 HttpOnly Cookie 接收' })
 });
 export type LoginSuccessResponseType = z.infer<typeof LoginSuccessResponseSchema>;
 
@@ -56,7 +64,7 @@ export const LoginVerificationRequiredResponseSchema = z
       example: 'login-challenge-token'
     }),
     method: z.literal('code').meta({ description: '二次验证方式', example: 'code' }),
-    channel: AccountContactChannelSchema,
+    channel: AccountContactChannelReadSchema,
     maskedTarget: z.string().meta({
       description: '验证码接收目标的脱敏值',
       example: 'us***@example.com'
@@ -79,10 +87,10 @@ export type LoginByPasswordResponseType = z.infer<typeof LoginByPasswordResponse
 
 /* ============================================================================
  * API: 登录二次验证内部协议
- * Routes: GET /api/support/user/account/login/verification/config
- *         POST /api/support/user/account/login/verification/resolve
- *         POST /api/support/user/account/login/verification/captcha
- *         POST /api/support/user/account/login/verification/sendCode
+ * Routes: GET /api/support/user/account/session/login/verification/config
+ *         POST /api/support/user/account/session/login/verification/resolve
+ *         POST /api/support/user/account/session/login/verification/captcha
+ *         POST /api/support/user/account/session/login/verification/sendCode
  * Description: FastGPT app 与 Pro 之间的登录二次验证能力协议，仅供服务端调用。
  * Tags: ['User Login', 'Account Verification']
  * ============================================================================ */
@@ -129,7 +137,10 @@ export const LoginVerificationResolveResponseSchema = z.discriminatedUnion('stat
       status: z.literal('unsupported').meta({
         description: '账号当前不具备登录二次验证能力，主服务回退密码登录'
       }),
-      accountKind: AccountKindSchema.meta({ description: '账号类型识别结果', example: 'email' }),
+      accountKind: AccountKindSchema.meta({
+        description: '账号类型识别结果',
+        example: 'email'
+      }),
       unsupportedReason: AccountVerificationUnsupportedReasonSchema.meta({
         description: '不支持二次验证的原因',
         example: 'no_available_verification_method'
@@ -237,7 +248,7 @@ export type WxLoginResultResponseType = z.infer<typeof WxLoginResultResponseSche
 
 /* ============================================================================
  * API: 获取预登录验证码
- * Route: GET /api/support/user/account/preLogin
+ * Route: GET /api/support/user/account/session/preLogin
  * Method: GET
  * Description: 获取密码登录所需的验证码，30 秒内有效；同一用户名重新获取会覆盖旧验证码
  * Tags: ['User Login']
@@ -266,7 +277,7 @@ export type PreLoginResponseType = z.infer<typeof PreLoginResponseSchema>;
 
 /* ============================================================================
  * API: 用户密码登录
- * Route: POST /api/support/user/account/loginByPassword
+ * Route: POST /api/support/user/account/session/loginByPassword
  * Method: POST
  * Description: 使用预登录验证码和经一次 SHA-256 哈希的原始密码登录
  * Tags: ['User Login']
@@ -300,8 +311,38 @@ export const LoginByPasswordBodySchema = PublicAuthTrackRegisterParamsSchema.ext
 export type LoginByPasswordBodyType = z.infer<typeof LoginByPasswordBodySchema>;
 
 /* ============================================================================
+ * API: 用户验证码登录
+ * Route: POST /api/proApi/support/user/account/session/login/code
+ * Method: POST
+ * Description: 使用邮箱或手机号验证码登录，未注册用户自动创建空密码账号
+ * Tags: ['User Login']
+ * ============================================================================ */
+export const LoginByCodeBodySchema = PublicAuthTrackRegisterParamsSchema.extend({
+  username: AccountContactUsernameSchema.meta({
+    example: 'user@example.com',
+    description: '用户名（邮箱或手机号）'
+  }),
+  code: ShortAuthStringSchema.meta({
+    example: '123456',
+    description: '邮箱或手机登录验证码'
+  }),
+  language: LanguageSchema.optional().default('zh-CN').meta({
+    example: 'zh-CN',
+    description: '用户语言偏好'
+  })
+}).meta({
+  example: {
+    username: 'user@example.com',
+    code: '123456',
+    language: 'zh-CN'
+  }
+});
+export type LoginByCodeBodyType = z.infer<typeof LoginByCodeBodySchema>;
+export type LoginByCodeRequestBodyType = z.input<typeof LoginByCodeBodySchema>;
+
+/* ============================================================================
  * API: 获取企业微信登录跳转地址
- * Route: POST /api/proApi/support/user/account/login/wecom/getRedirectUrl
+ * Route: POST /api/proApi/support/user/account/session/login/wecom/getRedirectUrl
  * Method: POST
  * Description: 根据登录回调地址和当前终端环境生成企业微信 OAuth 跳转地址。
  * Tags: ['用户账号', 'Write']
@@ -358,7 +399,9 @@ export type SsoGetAuthorizationURLResponseType = z.infer<
 
 // ===== OAuth Login =====
 export const OauthLoginBodySchema = PublicAuthTrackRegisterParamsSchema.extend({
-  type: z.enum(OAuthEnum).meta({ description: 'OAuth 登录类型' }),
+  type: strictEnum(OAuthEnum, {
+    reason: 'OAuth 登录写路径 provider 类型强校验，未知值直接拒绝'
+  }).meta({ description: 'OAuth 登录类型' }),
   callbackUrl: ExternalAuthStringSchema.meta({ description: '回调 URL' }),
   props: z
     .record(ExternalAuthStringSchema, ExternalAuthStringSchema)

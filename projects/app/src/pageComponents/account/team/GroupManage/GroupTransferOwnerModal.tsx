@@ -1,15 +1,15 @@
+import ScrollList from '@fastgpt/web/components/common/ScrollList';
 import { putGroupChangeOwner } from '@/web/support/user/team/group/api';
 import { Box, Flex, HStack, Input, Button, useDisclosure, Checkbox } from '@chakra-ui/react';
-import { type TeamMemberItemType } from '@fastgpt/global/support/user/team/type';
 import Avatar from '@fastgpt/web/components/common/Avatar';
 import MyModal from '@fastgpt/web/components/v2/common/MyModal';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import React, { useState } from 'react';
 import { type MemberGroupListItemType } from '@fastgpt/global/support/permission/memberGroup/type';
+import { TeamMemberStatusEnum } from '@fastgpt/global/support/user/team/constant';
 import { type Omit } from '@fastgpt/web/components/common/DndDrag';
-import { getTeamMembers } from '@/web/support/user/team/api';
-import { type PaginationResponse } from '@fastgpt/global/openapi/api';
+import { getTeamMembers, type TeamMemberReadItemType } from '@/web/support/user/team/api';
 import { useScrollPagination } from '@fastgpt/web/hooks/useScrollPagination';
 
 export function ChangeOwnerModal({
@@ -25,18 +25,17 @@ export function ChangeOwnerModal({
 
   const [searchKey, setSearchKey] = React.useState('');
 
-  const { data: members = [], ScrollData: MemberScrollData } = useScrollPagination<
-    any,
-    PaginationResponse<TeamMemberItemType<{ withGroupRole: true }>>
-  >(getTeamMembers, {
-    pageSize: 20,
-    params: {
-      searchKey
-    },
-    refreshDeps: [searchKey],
-    debounceWait: 200,
-    throttleWait: 500
-  });
+  const { data: members = [], scrollProps: memberScrollProps } = useScrollPagination(
+    getTeamMembers,
+    {
+      params: {
+        status: TeamMemberStatusEnum.active,
+        searchKey
+      },
+      debounceWait: 200
+    }
+  );
+  const activeMembers = members.filter((item) => item.status === TeamMemberStatusEnum.active);
 
   const {
     isOpen: isOpenMemberListMenu,
@@ -45,7 +44,7 @@ export function ChangeOwnerModal({
   } = useDisclosure();
 
   const [selectedMember, setSelectedMember] = useState<Omit<
-    TeamMemberItemType,
+    TeamMemberReadItemType,
     'permission' | 'teamId'
   > | null>(null);
 
@@ -115,7 +114,7 @@ export function ChangeOwnerModal({
             {...(selectedMember && { pl: '10' })}
           />
         </Flex>
-        {isOpenMemberListMenu && members.length > 0 && (
+        {isOpenMemberListMenu && activeMembers.length > 0 && (
           <Flex
             mt={2}
             w={'100%'}
@@ -129,8 +128,8 @@ export function ChangeOwnerModal({
             maxH={'300px'}
             overflow={'auto'}
           >
-            <MemberScrollData>
-              {members.map((item) => (
+            <ScrollList {...memberScrollProps}>
+              {activeMembers.map((item) => (
                 <Box
                   key={item.tmbId}
                   p="2"
@@ -150,7 +149,7 @@ export function ChangeOwnerModal({
                   </Flex>
                 </Box>
               ))}
-            </MemberScrollData>
+            </ScrollList>
           </Flex>
         )}
 

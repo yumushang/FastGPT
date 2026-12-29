@@ -3,6 +3,7 @@ import type { NodeTemplateAutomationMeta } from './type';
 import { NodeInputKeyEnum, WorkflowIOValueTypeEnum } from '../constants';
 import { FlowNodeInputTypeEnum, FlowNodeTypeEnum } from '../node/constant';
 import { VariableConditionEnum } from './system/ifElse/constant';
+import { AiChatQuoteSettingsSchema } from './system/aiChat/type';
 import { StoredSelectedDatasetSchema } from '../type/io';
 import z from 'zod';
 
@@ -81,6 +82,9 @@ const automationMetaMap: Record<string, NodeTemplateAutomationMeta> = {
   },
   'builtin:ai-chat': {
     inputs: {
+      [NodeInputKeyEnum.aiChatQuoteSettings]: {
+        valueSchema: z.toJSONSchema(AiChatQuoteSettingsSchema, { io: 'input' })
+      },
       [NodeInputKeyEnum.aiModelId]: {
         ...remoteModelInput,
         agentHint: i18nT('workflow:cli.input.ai_model')
@@ -353,7 +357,7 @@ const automationMetaMap: Record<string, NodeTemplateAutomationMeta> = {
         configurable: true,
         inputModes: ['literal'],
         agentHint:
-          'Variable updates. renderType determines whether value is literal or a node reference.',
+          'Variable updates. renderType determines whether value is literal or a node reference. In input mode, blank text writes an empty string. Use numberOperator clear for null or arrayMode clear for [].',
         valueSchema: {
           type: 'array',
           minItems: 1,
@@ -382,7 +386,7 @@ const automationMetaMap: Record<string, NodeTemplateAutomationMeta> = {
                 type: 'string',
                 enum: [FlowNodeInputTypeEnum.input, FlowNodeInputTypeEnum.reference]
               },
-              numberOperator: { type: 'string', enum: ['+', '-', '*', '/', '='] },
+              numberOperator: { type: 'string', enum: ['+', '-', '*', '/', '=', 'clear'] },
               booleanMode: { type: 'string', enum: ['true', 'false', 'negate'] },
               arrayMode: { type: 'string', enum: ['append', 'clear', 'equal'] }
             }

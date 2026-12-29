@@ -1,6 +1,6 @@
 import React, { useCallback, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Handle, Position, useStoreApi, useUpdateNodeInternals } from 'reactflow';
+import { Handle, Position, useStoreApi, useUpdateNodeInternals } from '@xyflow/react';
 import { getHandleId } from '@fastgpt/global/common/workflow/reference';
 
 type DraggingHandle = {
@@ -27,7 +27,7 @@ export const useNodeHandleDrag = (nodeId: string) => {
       const nodeElement = Array.from(
         domNode?.querySelectorAll<HTMLElement>('.react-flow__node') ?? []
       ).find((element) => element.dataset.id === nodeId);
-      const handleId = getHandleId(nodeId, 'source', draggableId);
+      const handleId = getHandleId({ nodeId, type: 'source', key: draggableId });
       const handle = Array.from(
         nodeElement?.querySelectorAll<HTMLElement>('.react-flow__handle.source') ?? []
       ).find((element) => element.dataset.handleid === handleId);

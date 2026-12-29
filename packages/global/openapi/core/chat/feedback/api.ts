@@ -1,4 +1,6 @@
 import { ChatIdSchema } from '../../../../core/chat/schema';
+import { EntityIdSchema } from '../../../../common/string/entityId';
+import { strictEnum } from '../../../../common/zod/enum';
 import z from 'zod';
 import { createOutLinkChatTargetInputSchema, transformChatAuthTargetInput } from '../api';
 
@@ -47,6 +49,10 @@ export const AdminUpdateFeedbackBodyRawSchema = createOutLinkChatTargetInputSche
   datasetId: z.string().min(1).meta({
     example: 'dataset123',
     description: '数据集 ID'
+  }),
+  collectionId: EntityIdSchema.optional().meta({
+    example: '68ad85a7463006c963799a05',
+    description: '集合 ID'
   }),
   feedbackDataId: z.string().min(1).meta({
     example: 'feedback123',
@@ -114,7 +120,9 @@ export const GetFeedbackRecordIdsBodyRawSchema = createOutLinkChatTargetInputSch
     example: 'chat123',
     description: '对话 ID'
   }),
-  feedbackType: z.enum(['has_feedback', 'good', 'bad']).meta({
+  feedbackType: strictEnum(['has_feedback', 'good', 'bad'], {
+    reason: '反馈记录查询筛选条件不可静默降级，非法值会绕过筛选返回全量消息，必须返回 400'
+  }).meta({
     example: 'has_feedback',
     description: '反馈类型：has_feedback-所有反馈, good-好评, bad-差评'
   }),

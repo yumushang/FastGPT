@@ -1,32 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
-import type {
-  ChatCompletionChunk,
-  ChatCompletionTool,
-  CompletionFinishReason,
-  CompletionUsage,
-  StreamResponseType
-} from '@fastgpt/global/core/ai/llm/type';
+import type { CompletionUsage } from 'openai/resources';
+import type { ChatCompletionTool, CompletionFinishReason } from '@fastgpt/global/core/ai/llm/type';
 import { SseResponseEventEnum } from '@fastgpt/global/core/workflow/runtime/constants';
-import { createStreamResponse } from '@fastgpt/service/core/ai/llm/request/response/stream';
+import {
+  createStreamResponse,
+  type LLMStreamChunk,
+  type LLMStreamResponse
+} from '@fastgpt/service/core/ai/llm/request/response/stream';
 import { createAgentLoopCoreEventStream } from '@fastgpt/service/core/workflow/dispatch/ai/agentLoopCore/adapter/eventStream/createEventStream';
 
 type StreamParams = Parameters<typeof createStreamResponse>[0];
-type SDKDelta = ChatCompletionChunk['choices'][number]['delta'];
-type ToolDelta = Omit<NonNullable<SDKDelta['tool_calls']>[number], 'index' | 'id'> & {
-  index?: number | null;
-  id?: string | null;
-};
-type Delta = Omit<SDKDelta, 'tool_calls'> & {
-  reasoning_content?: string;
-  tool_calls?: ToolDelta[];
-};
-// 兼容供应商可能省略 choices、delta、index 的传输边界，不放宽生产类型。
-type Chunk = {
-  choices?: { delta?: Delta; finish_reason?: CompletionFinishReason }[];
-  usage?: CompletionUsage;
-  error?: unknown;
-};
+type Delta = NonNullable<NonNullable<LLMStreamChunk['choices']>[number]['delta']>;
+type Chunk = LLMStreamChunk;
 
 const usage: CompletionUsage = { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 };
 const tool = (name: string): ChatCompletionTool => ({
@@ -56,16 +42,16 @@ const createStream = (
   chunks: Chunk[],
   { error, withController = true }: { error?: unknown; withController?: boolean } = {}
 ) => {
-  const abort = vi.fn();
-  async function* generate() {
+  const controller = new AbortController();
+  const abort = vi.spyOn(controller, 'abort');
+  async function* generate(): AsyncGenerator<LLMStreamChunk, void, unknown> {
     for (const part of chunks) yield part;
     if (error !== undefined) throw error;
   }
-  // SDK Stream 还带 HTTP 专用方法，测试只实现本函数实际消费的异步迭代和 controller。
-  const response = Object.assign(
+  const response: LLMStreamResponse = Object.assign(
     generate(),
-    withController ? { controller: { abort } } : {}
-  ) as unknown as StreamResponseType;
+    withController ? { controller } : {}
+  );
   return { response, abort };
 };
 const createCallbacks = () => ({
@@ -105,15 +91,39 @@ describe('createStreamResponse', () => {
     });
 
     expect(result).toMatchObject({
-      answerText: 'Hello world',
+      answerText: ' Hello world',
       reasoningText: 'Thinking...',
       finish_reason: 'stop',
       usage,
       error: undefined
     });
-    expect(callbacks.onStreaming.mock.calls).toEqual([[{ text: 'Hello' }], [{ text: ' world' }]]);
+    expect(callbacks.onStreaming.mock.calls).toEqual([[{ text: ' Hello' }], [{ text: ' world' }]]);
     expect(callbacks.onReasoning).toHaveBeenCalledExactlyOnceWith({ text: 'Thinking...' });
     expect(callbacks.onToolCall).not.toHaveBeenCalled();
+  });
+
+  it('should stream leading newline and full-width indentation verbatim after reasoning', async () => {
+    const callbacks = createCallbacks();
+    const { response } = createStream([
+      chunk({ reasoning_content: '思考中' }),
+      chunk({ content: '\n' }),
+      chunk({ content: '\u3000\u3000' }),
+      chunk({ content: '第一段' }),
+      chunk({ content: '\n\n\u3000\u3000第二段' }, 'stop')
+    ]);
+    const result = await createStreamResponse({
+      body: createBody(),
+      response,
+      ...callbacks
+    });
+
+    expect(result.answerText).toBe('\n\u3000\u3000第一段\n\n\u3000\u3000第二段');
+    expect(callbacks.onStreaming.mock.calls).toEqual([
+      [{ text: '\n' }],
+      [{ text: '\u3000\u3000' }],
+      [{ text: '第一段' }],
+      [{ text: '\n\n\u3000\u3000第二段' }]
+    ]);
   });
 
   it.each([true, false])('should respect model reasoning=%s for think tags', async (reasoning) => {
@@ -127,7 +137,7 @@ describe('createStreamResponse', () => {
       chunk({ content: ' answer' }, 'stop')
     ]);
     const result = await createStreamResponse({ body, response, ...callbacks });
-    const answer = reasoning ? 'answer' : '<think>thinking</think> answer';
+    const answer = reasoning ? ' answer' : '<think>thinking</think> answer';
 
     expect(result.answerText).toBe(answer);
     expect(result.reasoningText).toBe(reasoning ? 'thinking' : '');
@@ -170,8 +180,11 @@ describe('createStreamResponse', () => {
   it.each(modes)('should filter citation-only deltas in $mode', async ({ body, prefix }) => {
     const callbacks = createCallbacks();
     const { response } = createStream([
-      chunk({ content: `${prefix}visible` }),
-      chunk({ content: '[0123456789abcdef01234567](CITE)' }),
+      chunk({ content: `${prefix}visible`, reasoning_content: 'thinking[012345' }),
+      chunk({
+        content: '[0123456789abcdef01234567](CITE)',
+        reasoning_content: '6789abcdef01234567](CITE)'
+      }),
       chunk({}, 'stop')
     ]);
     const result = await createStreamResponse({
@@ -181,6 +194,8 @@ describe('createStreamResponse', () => {
     });
     expect(textOf(callbacks.onStreaming)).toBe('visible');
     expect(result.answerText).toContain('visible');
+    expect(textOf(callbacks.onReasoning)).toBe('thinking');
+    expect(result.reasoningText).toBe('thinking');
     expect(result.finish_reason).toBe('stop');
   });
 
@@ -710,6 +725,11 @@ describe('createStreamResponse', () => {
     it.each([
       { label: 'split ASCII prefix', parts: ['0', ':', ' hello', ' world'], callbacks: true },
       { label: 'split full-width prefix', parts: ['0', '：', ' hello', ' world'], callbacks: true },
+      {
+        label: 'bulleted example prefix',
+        parts: ['-', ' ', '0', ':', ' hello', ' world'],
+        callbacks: true
+      },
       { label: 'missing prefix', parts: ['hello', ' world'], callbacks: true },
       { label: 'missing prefix without callbacks', parts: ['hello', ' world'], callbacks: false }
     ])('should stream an answer with $label', async ({ parts, callbacks: observe }) => {
@@ -730,6 +750,61 @@ describe('createStreamResponse', () => {
       });
       if (observe) expect(textOf(callbacks.onStreaming)).toBe('hello world');
     });
+
+    it.each([
+      {
+        label: 'ASCII prefix followed by 1: timestamp chunk',
+        parts: ['0: ', '11:30', ' 开会'],
+        expected: '11:30 开会'
+      },
+      {
+        label: 'ASCII prefix split inside 1: timestamp',
+        parts: ['0: 11', ':30', ' 开会'],
+        expected: '11:30 开会'
+      },
+      {
+        label: 'bulleted ASCII prefix followed by 1: timestamp chunk',
+        parts: ['- 0: ', '11:30', ' 开会'],
+        expected: '11:30 开会'
+      },
+      {
+        label: 'full-width prefix followed by ASCII 20:00 chunk',
+        parts: ['0： ', '20:00', ' 开会'],
+        expected: '20:00 开会'
+      },
+      {
+        label: 'full-width prefix split inside ASCII 20:00',
+        parts: ['0： ', '20', ':00', ' 开会'],
+        expected: '20:00 开会'
+      },
+      {
+        label: 'full-width prefix with both 11:30 and 20:00 in body',
+        parts: ['0： ', '11:30 开始，', '20:00 结束'],
+        expected: '11:30 开始，20:00 结束'
+      }
+    ])(
+      'should keep declared 0:/0： answer intact when body contains colons ($label)',
+      async ({ parts, expected }) => {
+        const callbacks = createCallbacks();
+        const { response } = createStream([
+          ...parts.map((content) => chunk({ content })),
+          chunk({}, 'stop')
+        ]);
+        const result = await createStreamResponse({
+          body: promptBody,
+          response,
+          ...callbacks
+        });
+
+        expect(result).toMatchObject({
+          answerText: expected,
+          toolCalls: undefined,
+          finish_reason: 'stop'
+        });
+        expect(textOf(callbacks.onStreaming)).toBe(expected);
+        expect(callbacks.onToolCall).not.toHaveBeenCalled();
+      }
+    );
 
     it.each([
       { prefix: '1:', callbacks: true },
@@ -761,6 +836,113 @@ describe('createStreamResponse', () => {
           expect(callbacks.onToolCall).toHaveBeenCalledExactlyOnceWith({
             call: result.toolCalls?.[0]
           });
+      }
+    );
+
+    it.each([
+      {
+        label: 'reasoning_content with separator newlines',
+        chunks: [
+          chunk({ reasoning_content: '思考中' }),
+          chunk({ content: '\n\n' }),
+          chunk({ content: '1' }),
+          chunk({ content: ':' }),
+          chunk({ content: '{"name":"search","arguments":{"q":"fastgpt"}}' }),
+          chunk({}, 'stop')
+        ]
+      },
+      {
+        label: 'think tag with separator newlines',
+        chunks: [
+          chunk({ content: '<think>' }),
+          chunk({ content: '思考中' }),
+          chunk({ content: '</think>\n\n' }),
+          chunk({ content: '1' }),
+          chunk({ content: '：' }),
+          chunk({ content: '{"name":"search","arguments":{"q":"fastgpt"}}' }),
+          chunk({}, 'stop')
+        ]
+      },
+      {
+        label: 'bulleted prompt example prefix after reasoning',
+        chunks: [
+          chunk({ reasoning_content: '思考中' }),
+          chunk({ content: '\n' }),
+          chunk({ content: '-' }),
+          chunk({ content: ' ' }),
+          chunk({ content: '1' }),
+          chunk({ content: ':' }),
+          chunk({ content: ' {"name":"search","arguments":{"q":"fastgpt"}}' }),
+          chunk({}, 'stop')
+        ]
+      }
+    ])(
+      'should suppress split tool protocol after $label without streaming answer text',
+      async ({ chunks }) => {
+        const callbacks = createCallbacks();
+        const body = createBody({
+          tools: [tool('search')],
+          toolCallMode: 'prompt'
+        });
+        body.model.config.reasoning = true;
+        const { response } = createStream(chunks);
+
+        const result = await createStreamResponse({
+          body,
+          response,
+          ...callbacks
+        });
+
+        expect(result.reasoningText).toBe('思考中');
+        expect(result.answerText).toBe('');
+        expect(result.toolCalls).toEqual([
+          {
+            id: expect.any(String),
+            type: 'function',
+            function: { name: 'search', arguments: '{"q":"fastgpt"}' }
+          }
+        ]);
+        expect(callbacks.onStreaming).not.toHaveBeenCalled();
+        expect(callbacks.onToolCall).toHaveBeenCalledExactlyOnceWith({
+          call: result.toolCalls?.[0]
+        });
+      }
+    );
+
+    it.each([
+      {
+        label: '1: in the first chunk',
+        parts: ['The meeting starts at 11:30', ' today'],
+        streamed: ['The meeting starts at 11:30', ' today']
+      },
+      {
+        label: '1: in a later chunk',
+        parts: ['The meeting ', 'starts at 11', ':30 today'],
+        streamed: ['The meeting ', 'starts at 11', ':30 today']
+      },
+      {
+        label: '1: inside a JSON object that has a name',
+        parts: ['{"name":"周会",', '"time":"11:30"}'],
+        streamed: ['{"name":"周会",', '"time":"11:30"}']
+      },
+      {
+        label: '1: right after the header window',
+        parts: ['Open 1', '1:30 today'],
+        streamed: ['Open 11:30 today']
+      }
+    ])(
+      'should stream an unprefixed answer once when the body contains $label',
+      async ({ parts, streamed }) => {
+        const callbacks = createCallbacks();
+        const { response } = createStream([
+          ...parts.map((content) => chunk({ content })),
+          chunk({}, 'stop')
+        ]);
+        const result = await createStreamResponse({ body: promptBody, response, ...callbacks });
+
+        expect(result.answerText).toBe(parts.join(''));
+        expect(result.toolCalls).toBeUndefined();
+        expect(callbacks.onStreaming.mock.calls.map(([event]) => event.text)).toEqual(streamed);
       }
     );
 
@@ -841,6 +1023,39 @@ describe('createStreamResponse', () => {
       }
     );
 
+    it('should mark finish_reason as close when abort lands right before EOF', async () => {
+      const callbacks = createCallbacks();
+      let stopping = false;
+      callbacks.onToolCall.mockImplementation(() => {
+        stopping = true;
+      });
+      const { response, abort } = createStream([
+        {
+          ...chunk({
+            tool_calls: [
+              { index: 0, id: 'call_1', function: { name: 'search', arguments: '{"q":' } }
+            ]
+          }),
+          usage
+        }
+      ]);
+      const result = await createStreamResponse({
+        body: nativeBody,
+        response,
+        isAborted: () => stopping,
+        ...callbacks
+      });
+
+      expect(result.toolCalls).toEqual([
+        { id: 'call_1', type: 'function', function: { name: 'search', arguments: '{"q":' } }
+      ]);
+      expect(result.finish_reason).toBe('close');
+      expect(result.usage).toEqual(usage);
+      expect(abort).toHaveBeenCalledTimes(1);
+      expect(callbacks.onToolCall).toHaveBeenCalledTimes(1);
+      expect(callbacks.onToolParam).not.toHaveBeenCalled();
+    });
+
     it.each(
       modes.flatMap((mode) => [
         { ...mode, stage: 'before the first chunk', withController: false, stopImmediately: true },
@@ -881,6 +1096,288 @@ describe('createStreamResponse', () => {
       }
     );
 
+    describe('settles parser buffers on every stream end', () => {
+      const withReasoning = (body: StreamParams['body']): StreamParams['body'] => ({
+        ...body,
+        model: { ...body.model, config: { ...body.model.config, reasoning: true } }
+      });
+      const endings = [
+        { ending: 'finish_reason', finishReason: 'stop' },
+        { ending: 'EOF without finish_reason', finishReason: null },
+        { ending: 'isAborted stop', finishReason: 'close' },
+        { ending: 'AbortSignal while waiting for the next chunk', finishReason: 'close' }
+      ] as const;
+      const run = async (
+        body: StreamParams['body'],
+        first: Chunk | Chunk[],
+        ending: (typeof endings)[number]['ending'],
+        bodyOverrides: Partial<StreamParams['body']> = {}
+      ) => {
+        const callbacks = createCallbacks();
+        const abortController = new AbortController();
+        let stopping = false;
+        async function* generate(): AsyncGenerator<LLMStreamChunk, void, unknown> {
+          for (const part of [first].flat()) yield part;
+          if (ending === 'finish_reason') yield chunk({}, 'stop');
+          if (ending === 'isAborted stop') {
+            stopping = true;
+            yield chunk({ content: 'must not be read' }, 'stop');
+          }
+          if (ending === 'AbortSignal while waiting for the next chunk') {
+            abortController.abort(new Error('Chat stopped'));
+            throw new Error('request aborted');
+          }
+        }
+        const result = await createStreamResponse({
+          body: withReasoning({ ...body, ...bodyOverrides }),
+          response: generate(),
+          isAborted: () => stopping,
+          signal: abortController.signal,
+          ...callbacks
+        });
+        return { result, callbacks };
+      };
+
+      it.each(modes.flatMap((mode) => endings.map((end) => ({ ...mode, ...end }))))(
+        'should deliver a trailing "<" of reasoning in $mode on $ending',
+        async ({ body, ending, finishReason }) => {
+          const { result, callbacks } = await run(body, chunk({ content: '<think>a<' }), ending);
+
+          expect(result).toMatchObject({
+            reasoningText: 'a<',
+            answerText: '',
+            finish_reason: finishReason,
+            error: undefined
+          });
+          expect(textOf(callbacks.onReasoning)).toBe('a<');
+          expect(callbacks.onStreaming).not.toHaveBeenCalled();
+        }
+      );
+
+      it.each(modes.flatMap((mode) => endings.map((end) => ({ ...mode, ...end }))))(
+        'should deliver an answer shorter than <think> in $mode on $ending',
+        async ({ body, prefix, ending, finishReason }) => {
+          const { result, callbacks } = await run(body, chunk({ content: `${prefix}OK` }), ending);
+
+          expect(result).toMatchObject({
+            reasoningText: '',
+            answerText: 'OK',
+            finish_reason: finishReason,
+            error: undefined
+          });
+          expect(textOf(callbacks.onStreaming)).toBe('OK');
+        }
+      );
+
+      it.each(
+        modes.flatMap((mode) =>
+          endings.flatMap((end) =>
+            (
+              [
+                {
+                  split: 'split before link',
+                  chunks: [
+                    chunk({ content: `${mode.prefix}Read the ` }),
+                    chunk({ content: '[docs](https://example.com)' })
+                  ]
+                },
+                {
+                  split: 'prefix and link in one chunk',
+                  chunks: [chunk({ content: `${mode.prefix}Read the [docs](https://example.com)` })]
+                },
+                {
+                  split: 'split right after opening bracket',
+                  chunks: [
+                    chunk({ content: `${mode.prefix}Read the [` }),
+                    chunk({ content: 'docs](https://example.com)' })
+                  ]
+                }
+              ] as const
+            ).map((variant) => ({ ...mode, ...end, ...variant }))
+          )
+        )
+      )(
+        'should deliver a plain Markdown link once ($split) in $mode on $ending',
+        async ({ body, chunks, ending, finishReason }) => {
+          const { result, callbacks } = await run(body, [...chunks], ending, {
+            retainDatasetCite: false
+          });
+
+          expect(result).toMatchObject({
+            answerText: 'Read the [docs](https://example.com)',
+            finish_reason: finishReason,
+            error: undefined
+          });
+          expect(textOf(callbacks.onStreaming)).toBe('Read the [docs](https://example.com)');
+        }
+      );
+
+      it.each(
+        modes.flatMap((mode) =>
+          endings.flatMap((end) =>
+            (
+              [
+                {
+                  split: 'split before cite',
+                  chunks: [
+                    chunk({ content: `${mode.prefix}Read the ` }),
+                    chunk({ content: '[0123456789abcdef01234567](CITE)' })
+                  ],
+                  expectedStream: 'Read the '
+                },
+                {
+                  split: 'prefix and cite in one chunk',
+                  chunks: [
+                    chunk({
+                      content: `${mode.prefix}Read the [0123456789abcdef01234567](CITE) end`
+                    })
+                  ],
+                  expectedStream: 'Read the  end'
+                },
+                {
+                  split: 'mixed Chinese brackets before split cite',
+                  chunks: [
+                    chunk({ content: `${mode.prefix}【资料】[` }),
+                    chunk({ content: '0123456789abcdef01234567](C' }),
+                    chunk({ content: 'ITE) end' })
+                  ],
+                  expectedStream: '【资料】 end'
+                }
+              ] as const
+            ).map((variant) => ({ ...mode, ...end, ...variant }))
+          )
+        )
+      )(
+        'should still filter a dataset cite ($split) in $mode on $ending',
+        async ({ body, chunks, expectedStream, ending, finishReason }) => {
+          const { result, callbacks } = await run(body, [...chunks], ending, {
+            retainDatasetCite: false
+          });
+
+          expect(result).toMatchObject({ finish_reason: finishReason, error: undefined });
+          expect(textOf(callbacks.onStreaming)).toBe(expectedStream);
+        }
+      );
+
+      it.each([
+        {
+          label: 'split before 1: tool call',
+          chunks: [
+            chunk({ content: 'Pre ' }),
+            chunk({ content: '1: {"name":"search","arguments":{"q":"fastgpt"}}' })
+          ]
+        },
+        {
+          label: 'single chunk 1: tool call',
+          chunks: [chunk({ content: 'Pre 1: {"name":"search","arguments":{"q":"fastgpt"}}' })]
+        }
+      ])(
+        'should keep prompt tool call out of streaming text when short prefix arrives first ($label)',
+        async ({ chunks }) => {
+          const promptMode = modes.find((m) => m.mode === 'prompt')!;
+          const { result, callbacks } = await run(promptMode.body, chunks, 'finish_reason');
+
+          expect(callbacks.onStreaming).not.toHaveBeenCalled();
+          expect(callbacks.onToolCall).toHaveBeenCalledTimes(1);
+          expect(result).toMatchObject({
+            answerText: '',
+            finish_reason: 'stop',
+            error: undefined
+          });
+          expect(result.toolCalls).toHaveLength(1);
+        }
+      );
+
+      it.each([
+        {
+          label: 'split before 0: answer',
+          chunks: [chunk({ content: 'Pre ' }), chunk({ content: '0: hello' })]
+        },
+        {
+          label: 'single chunk 0: answer',
+          chunks: [chunk({ content: 'Pre 0: hello' })]
+        }
+      ])('should strip short prefix before 0: answer consistently ($label)', async ({ chunks }) => {
+        const promptMode = modes.find((m) => m.mode === 'prompt')!;
+        const { result, callbacks } = await run(promptMode.body, chunks, 'finish_reason');
+
+        expect(textOf(callbacks.onStreaming)).toBe('hello');
+        expect(result).toMatchObject({
+          answerText: 'hello',
+          finish_reason: 'stop',
+          error: undefined
+        });
+        expect(result.toolCalls).toBeUndefined();
+      });
+
+      it('should report close when the stop signal flips inside the end-of-stream callback', async () => {
+        const callbacks = createCallbacks();
+        let stopping = false;
+        callbacks.onReasoning.mockImplementation(({ text }) => {
+          if (text === '<') stopping = true;
+        });
+        const { response } = createStream([chunk({ content: '<think>a<' })]);
+        const result = await createStreamResponse({
+          body: withReasoning(createBody()),
+          response,
+          isAborted: () => stopping,
+          ...callbacks
+        });
+
+        expect(result).toMatchObject({ reasoningText: 'a<', finish_reason: 'close' });
+        expect(textOf(callbacks.onReasoning)).toBe('a<');
+      });
+
+      it('should keep the settled tail in the result without more callbacks after an error', async () => {
+        const callbacks = createCallbacks();
+        const error = new Error('upstream disconnected');
+        const { response } = createStream([chunk({ content: '<think>a<' })], { error });
+        const result = await createStreamResponse({
+          body: withReasoning(createBody()),
+          response,
+          ...callbacks
+        });
+
+        expect(result.error).toBe(error);
+        expect(result.reasoningText).toBe('a<');
+        expect(textOf(callbacks.onReasoning)).toBe('a');
+      });
+    });
+
+    it('preserves reasoning and partial text when AbortSignal aborts mid-stream', async () => {
+      const callbacks = createCallbacks();
+      const abortController = new AbortController();
+      callbacks.onStreaming.mockImplementation(({ text }) => {
+        if (text === 'hello') {
+          abortController.abort(new Error('Chat stopped'));
+        }
+      });
+      const { response, abort } = createStream(
+        [
+          chunk({ reasoning_content: 'step 1' }),
+          chunk({ content: 'hello' }),
+          chunk({ content: ' world' }),
+          chunk({}, 'stop')
+        ],
+        { withController: true, error: new Error('must not read past signal abort') }
+      );
+
+      const result = await createStreamResponse({
+        body: createBody(),
+        response,
+        signal: abortController.signal,
+        ...callbacks
+      });
+
+      expect(result).toMatchObject({
+        reasoningText: 'step 1',
+        answerText: 'hello',
+        finish_reason: 'close',
+        error: undefined
+      });
+      expect(abort).toHaveBeenCalledTimes(1);
+    });
+
     it.each(
       modes.flatMap((mode) => [
         { ...mode, wrapped: false },
@@ -912,5 +1409,48 @@ describe('createStreamResponse', () => {
         expect(abort).not.toHaveBeenCalled();
       }
     );
+
+    it('strips split, first-chunk, and unclosed <video>/<audio> media citation tags in prompt tool mode when retainDatasetCite is false', async () => {
+      const promptBody = createBody({
+        tools: [tool('search')],
+        toolCallMode: 'prompt',
+        retainDatasetCite: false
+      });
+
+      // 1) 首片即为 <video data-cite-ids="..."> 且跨片拆分标签名、属性与结束标签
+      const splitCallbacks = createCallbacks();
+      const splitStream = createStream([
+        chunk({ content: '0:<vi' }),
+        chunk({ content: 'deo data-cite-ids="680000000000000000000001">' }),
+        chunk({ content: '</vid' }),
+        chunk({ content: 'eo>\n结论如下' }),
+        chunk({}, 'stop')
+      ]);
+      const splitResult = await createStreamResponse({
+        body: promptBody,
+        response: splitStream.response,
+        ...splitCallbacks
+      });
+      expect(splitResult.error).toBeUndefined();
+      expect(textOf(splitCallbacks.onStreaming)).toBe('结论如下');
+      expect(textOf(splitCallbacks.onStreaming)).not.toContain('data-cite-ids');
+      expect(textOf(splitCallbacks.onStreaming)).not.toContain('680000000000000000000001');
+
+      // 2) 正文中段出现跨片 <audio data-cite-ids=...> 且流在中途未闭合时结束
+      const truncatedCallbacks = createCallbacks();
+      const truncatedStream = createStream([
+        chunk({ content: '0:前文说明\n<au' }),
+        chunk({ content: 'dio data-cite-ids="680000000000000000000002' })
+      ]);
+      const truncatedResult = await createStreamResponse({
+        body: promptBody,
+        response: truncatedStream.response,
+        ...truncatedCallbacks
+      });
+      expect(truncatedResult.error).toBeUndefined();
+      expect(textOf(truncatedCallbacks.onStreaming)).toBe('前文说明\n');
+      expect(textOf(truncatedCallbacks.onStreaming)).not.toContain('data-cite-ids');
+      expect(textOf(truncatedCallbacks.onStreaming)).not.toContain('680000000000000000000002');
+    });
   });
 });

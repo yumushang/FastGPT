@@ -1,32 +1,117 @@
-import {
-  createDefaultInstanceConfig,
-  getTestInstanceConfig
-} from '@test/utils/instanceConfigSnapshot';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import {
-  checkTeamAIPoints,
-  checkTeamMemberLimit,
-  checkTeamAppTypeLimit,
-  checkTeamDatasetFolderLimit,
-  checkDatasetIndexLimit,
-  checkTeamDatasetLimit,
-  checkTeamDatasetSyncPermission,
-  checkTeamSandboxPermission
-} from '@fastgpt/service/support/permission/teamLimit';
-import * as walletUtils from '@fastgpt/service/support/wallet/sub/utils';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { MongoTeamMember } from '@fastgpt/service/support/user/team/teamMemberSchema';
-import * as vectorController from '@fastgpt/service/common/vectorDB/controller';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
+import { TeamSubscriptionRepoToken } from '@fastgpt/dal/db/repos/teamSubscription/repo';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import type { AppRepository } from '@fastgpt/dal/db/repos/app/repo.type';
+import type { DatasetRepository } from '@fastgpt/dal/db/repos/dataset/repo.type';
+import type { TeamRepository } from '@fastgpt/dal/db/repos/team/repo.type';
+import type { TeamMemberRepository } from '@fastgpt/dal/db/repos/teamMember/repo.type';
+import type { UserRepository } from '@fastgpt/dal/db/repos/user/repo.type';
+import { resetDalRepoOverrides } from '@fastgpt/service/test/utils/dalRepoMock';
+import { ModelErrEnum } from '@fastgpt/global/common/error/code/model';
 import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
 import { SystemErrEnum } from '@fastgpt/global/common/error/code/system';
-import { AppTypeList } from '@fastgpt/global/core/app/constants';
-import { TeamMemberStatusEnum } from '@fastgpt/global/support/user/team/constant';
+import { AppTypeEnum, AppTypeList } from '@fastgpt/global/core/app/constants';
+import { effectiveTeamMemberStatuses } from '@fastgpt/global/support/user/team/constant';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
-import { StandardSubLevelEnum } from '@fastgpt/global/support/wallet/sub/constants';
+import {
+  StandardSubLevelEnum,
+  SubModeEnum,
+  SubTypeEnum
+} from '@fastgpt/global/support/wallet/sub/constants';
+import type {
+  TeamPlanStandardType,
+  TeamPlanStatusType,
+  TeamStandardSubPlanItemType
+} from '@fastgpt/global/support/wallet/sub/type';
+
+const {
+  appRepoOverrides,
+  datasetRepoOverrides,
+  teamMemberRepoOverrides,
+  teamRepoOverrides,
+  userRepoOverrides
+} = vi.hoisted(() => ({
+  appRepoOverrides: {} as Partial<AppRepository>,
+  datasetRepoOverrides: {} as Partial<DatasetRepository>,
+  teamMemberRepoOverrides: {} as Partial<TeamMemberRepository>,
+  teamRepoOverrides: {} as Partial<TeamRepository>,
+  userRepoOverrides: {} as Partial<UserRepository>
+}));
+
+vi.mock('@fastgpt/dal/db/container', async () => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    vi.importActual<typeof import('@fastgpt/dal/db/container')>('@fastgpt/dal/db/container')
+  ]);
+  const withApp = createDalRepoContainerMock({
+    actual,
+    tokenName: 'AppRepository',
+    overrides: appRepoOverrides
+  });
+  const withDataset = createDalRepoContainerMock({
+    actual: withApp,
+    tokenName: 'DatasetRepository',
+    overrides: datasetRepoOverrides
+  });
+  const withTeamMember = createDalRepoContainerMock({
+    actual: withDataset,
+    tokenName: 'TeamMemberRepository',
+    overrides: teamMemberRepoOverrides
+  });
+  const withTeam = createDalRepoContainerMock({
+    actual: withTeamMember,
+    tokenName: 'TeamRepository',
+    overrides: teamRepoOverrides
+  });
+  return createDalRepoContainerMock({
+    actual: withTeam,
+    tokenName: 'UserRepository',
+    overrides: userRepoOverrides
+  });
+});
+
+// Reset cached `team/controller` preloaded by `test/setup.ts` so it sees the mocked container.
+vi.resetModules();
+
+const [
+  { createDefaultInstanceConfig, getTestInstanceConfig, setTestLicenseActive },
+  {
+    checkTeamAIPoints,
+    checkTeamMemberLimit,
+    checkTeamAppTypeLimit,
+    checkTeamDatasetFolderLimit,
+    checkDatasetIndexLimit,
+    checkTeamDatasetLimit,
+    checkTeamDatasetSyncPermission,
+    checkTeamModelPlanPermission,
+    checkTeamSandboxPermission,
+    getAppQuotaResource,
+    withTeamResourceQuotaLock
+  },
+  { quotaLock },
+  walletUtils,
+  vectorController
+] = await Promise.all([
+  import('@test/utils/instanceConfigSnapshot'),
+  import('@fastgpt/service/support/permission/teamLimit'),
+  import('@fastgpt/dal/redis/lease/quotaLock'),
+  import('@fastgpt/service/support/wallet/sub/utils'),
+  import('@fastgpt/service/common/vectorDB/controller')
+]);
 
 beforeEach(() => {
   global.systemInstanceConfig = createDefaultInstanceConfig();
+});
+
+afterEach(() => {
+  resetDalRepoOverrides(appRepoOverrides);
+  resetDalRepoOverrides(datasetRepoOverrides);
+  resetDalRepoOverrides(teamMemberRepoOverrides);
+  resetDalRepoOverrides(teamRepoOverrides);
+  resetDalRepoOverrides(userRepoOverrides);
 });
 
 // Valid ObjectId for testing
@@ -64,6 +149,16 @@ describe('checkTeamAIPoints', () => {
       totalPoints: 2000,
       usedPoints: 500
     });
+  });
+
+  it('积分总量很大时仍按未舍入的微小正余量放行', async () => {
+    getTestInstanceConfig().commercial.subPlans = { standard: {} };
+    vi.spyOn(walletUtils.teamPoint, 'getTeamPoints').mockResolvedValue({
+      totalPoints: 1e9,
+      usedPoints: 1e9,
+      surplusPoints: 0.00000001
+    });
+    await expect(checkTeamAIPoints(mockTeamId)).resolves.toBeDefined();
   });
 
   it('积分额度为 null 时不限制', async () => {
@@ -148,7 +243,7 @@ describe('checkTeamMemberLimit', () => {
   });
 
   it('当团队成员数量未超限时正常通过', async () => {
-    vi.spyOn(MongoTeamMember, 'countDocuments').mockResolvedValue(5);
+    teamMemberRepoOverrides.countByTeam = vi.fn().mockResolvedValue(5);
 
     const mockStandard = {
       standard: {
@@ -161,7 +256,7 @@ describe('checkTeamMemberLimit', () => {
   });
 
   it('当新增成员后超过限制时抛出错误', async () => {
-    vi.spyOn(MongoTeamMember, 'countDocuments').mockResolvedValue(8);
+    teamMemberRepoOverrides.countByTeam = vi.fn().mockResolvedValue(8);
 
     const mockStandard = {
       standard: {
@@ -174,7 +269,7 @@ describe('checkTeamMemberLimit', () => {
   });
 
   it('当新增成员后刚好达到限制时正常通过', async () => {
-    vi.spyOn(MongoTeamMember, 'countDocuments').mockResolvedValue(8);
+    teamMemberRepoOverrides.countByTeam = vi.fn().mockResolvedValue(8);
 
     const mockStandard = {
       standard: {
@@ -187,7 +282,7 @@ describe('checkTeamMemberLimit', () => {
   });
 
   it('当 maxTeamMember 未设置时不限制', async () => {
-    vi.spyOn(MongoTeamMember, 'countDocuments').mockResolvedValue(100);
+    teamMemberRepoOverrides.countByTeam = vi.fn().mockResolvedValue(100);
 
     const mockStandard = {
       standard: {}
@@ -197,8 +292,9 @@ describe('checkTeamMemberLimit', () => {
     await expect(checkTeamMemberLimit(mockTeamId, 50)).resolves.toBeUndefined();
   });
 
-  it('查询时排除已离开的成员', async () => {
-    const countSpy = vi.spyOn(MongoTeamMember, 'countDocuments').mockResolvedValue(5);
+  it('查询时仅统计有效在册状态成员（排除已离开与待确认离开）', async () => {
+    const countSpy = vi.fn().mockResolvedValue(5);
+    teamMemberRepoOverrides.countByTeam = countSpy;
 
     const mockStandard = {
       standard: {
@@ -211,8 +307,91 @@ describe('checkTeamMemberLimit', () => {
 
     expect(countSpy).toHaveBeenCalledWith({
       teamId: mockTeamId,
-      status: { $ne: TeamMemberStatusEnum.leave }
+      statuses: [...effectiveTeamMemberStatuses]
     });
+  });
+
+  it('传入 tx 时串行执行配额检查并透传 tx 至套餐与有效成员计数查询', async () => {
+    const events: string[] = [];
+    const ownerId = '507f1f77bcf86cd799439012';
+    const rootUserId = '507f1f77bcf86cd799439013';
+    const planDeferred =
+      Promise.withResolvers<Awaited<ReturnType<typeof walletUtils.getTeamStandPlan>>>();
+    const standardPlan: TeamPlanStandardType = {
+      _id: '507f1f77bcf86cd799439014',
+      teamId: mockTeamId,
+      type: SubTypeEnum.standard,
+      currentMode: SubModeEnum.month,
+      nextMode: SubModeEnum.month,
+      currentSubLevel: StandardSubLevelEnum.basic,
+      nextSubLevel: StandardSubLevelEnum.basic,
+      totalPoints: 2000,
+      surplusPoints: 1500,
+      currentExtraDatasetSize: 0,
+      price: 99,
+      maxTeamMember: 10,
+      maxAppAmount: 50,
+      maxDatasetAmount: 20,
+      maxDatasetSize: 100,
+      chatHistoryStoreDuration: 30
+    };
+
+    const planSpy = vi.spyOn(walletUtils, 'getTeamStandPlan').mockImplementation(() => {
+      events.push('getTeamStandPlan:start');
+      return planDeferred.promise;
+    });
+    const findOwnerSpy = vi.fn<TeamRepository['findOwnerById']>(async () => {
+      events.push('findOwnerById');
+      return { _id: mockTeamId, ownerId };
+    });
+    const findRootSpy = vi.fn<UserRepository['findIdByUsername']>(async () => {
+      events.push('findIdByUsername');
+      return rootUserId;
+    });
+    const countSpy = vi.fn<TeamMemberRepository['countByTeam']>(async () => {
+      events.push('countByTeam');
+      return 8;
+    });
+    teamRepoOverrides.findOwnerById = findOwnerSpy;
+    userRepoOverrides.findIdByUsername = findRootSpy;
+    teamMemberRepoOverrides.countByTeam = countSpy;
+
+    await runInTransaction(
+      async (tx) => {
+        const promise = checkTeamMemberLimit({ teamId: mockTeamId, newCount: 3, tx });
+        await Promise.resolve();
+        expect(events).toEqual(['getTeamStandPlan:start']);
+        expect(findOwnerSpy).not.toHaveBeenCalled();
+        expect(findRootSpy).not.toHaveBeenCalled();
+        expect(countSpy).not.toHaveBeenCalled();
+
+        events.push('getTeamStandPlan:end');
+        planDeferred.resolve({ [SubTypeEnum.standard]: standardPlan });
+        await expect(promise).rejects.toBe(TeamErrEnum.teamOverSize);
+
+        expect(events).toEqual([
+          'getTeamStandPlan:start',
+          'getTeamStandPlan:end',
+          'findOwnerById',
+          'findIdByUsername',
+          'countByTeam'
+        ]);
+        expect(planSpy).toHaveBeenCalledWith({
+          teamId: mockTeamId,
+          readPreference: 'primary',
+          tx
+        });
+        expect(findOwnerSpy).toHaveBeenCalledWith({ id: mockTeamId, tx });
+        expect(findRootSpy).toHaveBeenCalledWith({ username: 'root', tx });
+        expect(countSpy).toHaveBeenCalledWith({
+          teamId: mockTeamId,
+          statuses: [...effectiveTeamMemberStatuses],
+          excludeUserId: rootUserId,
+          tx
+        });
+      },
+      { repos: [TeamSubscriptionRepoToken, TeamRepoToken, UserRepoToken, TeamMemberRepoToken] }
+    );
   });
 });
 
@@ -224,7 +403,7 @@ describe('checkTeamAppTypeLimit', () => {
 
   describe('app 类型检查', () => {
     it('当应用数量未超限时正常通过', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(30);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(30);
 
       const mockStandard = {
         standard: {
@@ -243,7 +422,7 @@ describe('checkTeamAppTypeLimit', () => {
     });
 
     it('当应用数量超限时抛出错误', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(45);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(45);
 
       const mockStandard = {
         standard: {
@@ -262,7 +441,7 @@ describe('checkTeamAppTypeLimit', () => {
     });
 
     it('当 maxAppAmount 未设置时不限制', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(100);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(100);
 
       const mockStandard = {
         standard: {}
@@ -279,7 +458,7 @@ describe('checkTeamAppTypeLimit', () => {
     });
 
     it('默认 amount 为 1', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(49);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(49);
 
       const mockStandard = {
         standard: {
@@ -297,7 +476,8 @@ describe('checkTeamAppTypeLimit', () => {
     });
 
     it('查询时只统计 chatAgent/simple/workflow 类型', async () => {
-      const countSpy = vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(30);
+      const countSpy = vi.fn<AppRepository['count']>().mockResolvedValue(30);
+      appRepoOverrides.count = countSpy;
 
       const mockStandard = {
         standard: {
@@ -313,17 +493,16 @@ describe('checkTeamAppTypeLimit', () => {
 
       expect(countSpy).toHaveBeenCalledWith({
         teamId: mockTeamId,
-        type: {
-          $in: AppTypeList
-        }
+        types: AppTypeList
       });
     });
 
     it.each([99, 100])('系统配额将新增数量计入边界：已有 %s 个', async (totalApps) => {
       const countSpy = vi
-        .spyOn(MongoApp, 'countDocuments')
+        .fn<AppRepository['count']>()
         .mockResolvedValueOnce(0)
         .mockResolvedValueOnce(totalApps);
+      appRepoOverrides.count = countSpy;
       const standardSpy = vi
         .spyOn(walletUtils, 'getTeamStandPlan')
         .mockResolvedValue({ standard: undefined });
@@ -335,12 +514,13 @@ describe('checkTeamAppTypeLimit', () => {
       } else {
         await expect(check).rejects.toBe(SystemErrEnum.licenseAppAmountLimit);
       }
-      expect(countSpy).toHaveBeenLastCalledWith({ type: { $in: AppTypeList } });
+      expect(countSpy).toHaveBeenLastCalledWith({ types: AppTypeList });
       expect(standardSpy).toHaveBeenCalledWith({ teamId: mockTeamId, readPreference: 'primary' });
     });
 
     it('当系统许可证限制存在且超限时抛出系统错误', async () => {
-      vi.spyOn(MongoApp, 'countDocuments')
+      appRepoOverrides.count = vi
+        .fn<AppRepository['count']>()
         .mockResolvedValueOnce(30) // 团队应用数
         .mockResolvedValueOnce(150); // 系统总应用数
 
@@ -364,7 +544,10 @@ describe('checkTeamAppTypeLimit', () => {
     });
 
     it('当系统许可证限制存在但未超限时正常通过', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValueOnce(30).mockResolvedValueOnce(80);
+      appRepoOverrides.count = vi
+        .fn<AppRepository['count']>()
+        .mockResolvedValueOnce(30)
+        .mockResolvedValueOnce(80);
 
       const mockStandard = {
         standard: {
@@ -388,7 +571,7 @@ describe('checkTeamAppTypeLimit', () => {
 
   describe('tool 类型检查', () => {
     it('当工具数量未超限时正常通过', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(500);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(500);
 
       await expect(
         checkTeamAppTypeLimit({
@@ -400,7 +583,7 @@ describe('checkTeamAppTypeLimit', () => {
     });
 
     it('当工具数量超过 1000 时抛出错误', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(950);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(950);
 
       await expect(
         checkTeamAppTypeLimit({
@@ -412,7 +595,7 @@ describe('checkTeamAppTypeLimit', () => {
     });
 
     it('当工具数量刚好达到 1000 时正常通过', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(999);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(999);
 
       await expect(
         checkTeamAppTypeLimit({
@@ -426,7 +609,7 @@ describe('checkTeamAppTypeLimit', () => {
 
   describe('folder 类型检查', () => {
     it('当文件夹数量未超限时正常通过', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(500);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(500);
 
       await expect(
         checkTeamAppTypeLimit({
@@ -438,7 +621,7 @@ describe('checkTeamAppTypeLimit', () => {
     });
 
     it('当文件夹数量超过 1000 时抛出错误', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(950);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(950);
 
       await expect(
         checkTeamAppTypeLimit({
@@ -450,7 +633,7 @@ describe('checkTeamAppTypeLimit', () => {
     });
 
     it('当文件夹数量刚好达到 1000 时正常通过', async () => {
-      vi.spyOn(MongoApp, 'countDocuments').mockResolvedValue(999);
+      appRepoOverrides.count = vi.fn<AppRepository['count']>().mockResolvedValue(999);
 
       await expect(
         checkTeamAppTypeLimit({
@@ -469,7 +652,7 @@ describe('checkTeamDatasetFolderLimit', () => {
   });
 
   it('当知识库文件夹数量未超限时正常通过', async () => {
-    vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValue(500);
+    datasetRepoOverrides.count = vi.fn().mockResolvedValue(500);
 
     await expect(
       checkTeamDatasetFolderLimit({
@@ -480,7 +663,7 @@ describe('checkTeamDatasetFolderLimit', () => {
   });
 
   it('当知识库文件夹数量超过上限时抛出错误', async () => {
-    vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValue(950);
+    datasetRepoOverrides.count = vi.fn().mockResolvedValue(950);
 
     await expect(
       checkTeamDatasetFolderLimit({
@@ -491,7 +674,7 @@ describe('checkTeamDatasetFolderLimit', () => {
   });
 
   it('当知识库文件夹数量刚好达到上限时正常通过', async () => {
-    vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValue(999);
+    datasetRepoOverrides.count = vi.fn().mockResolvedValue(999);
 
     await expect(
       checkTeamDatasetFolderLimit({
@@ -502,7 +685,8 @@ describe('checkTeamDatasetFolderLimit', () => {
   });
 
   it('查询时只统计知识库 folder 类型', async () => {
-    const countSpy = vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValue(0);
+    const countSpy = vi.fn().mockResolvedValue(0);
+    datasetRepoOverrides.count = countSpy;
 
     await checkTeamDatasetFolderLimit({
       teamId: mockTeamId
@@ -520,7 +704,7 @@ describe('checkDatasetIndexLimit', () => {
     vi.clearAllMocks();
   });
 
-  it('当 standard 不存在时直接返回', async () => {
+  it('当 standard 不存在时直接返回积分余额', async () => {
     const mockPlanStatus = {
       standard: undefined,
       totalPoints: 1000,
@@ -535,7 +719,7 @@ describe('checkDatasetIndexLimit', () => {
         teamId: mockTeamId,
         insertLen: 100
       })
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ totalPoints: 1000, usedPoints: 500 });
   });
 
   it('当数据集大小未超限时正常通过', async () => {
@@ -555,7 +739,7 @@ describe('checkDatasetIndexLimit', () => {
         teamId: mockTeamId,
         insertLen: 1000
       })
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ totalPoints: 2000, usedPoints: 500 });
   });
 
   it('积分和知识库额度为 null 时不限制', async () => {
@@ -574,7 +758,7 @@ describe('checkDatasetIndexLimit', () => {
         teamId: mockTeamId,
         insertLen: 1000
       })
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ totalPoints: null, usedPoints: null });
   });
 
   it('当数据集大小超限时抛出错误', async () => {
@@ -673,7 +857,7 @@ describe('checkDatasetIndexLimit', () => {
       checkDatasetIndexLimit({
         teamId: mockTeamId
       })
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ totalPoints: 2000, usedPoints: 500 });
   });
 
   it('数据集大小检查优先于积分检查', async () => {
@@ -704,7 +888,7 @@ describe('checkTeamDatasetLimit', () => {
   });
 
   it('当数据集数量未超限时正常通过', async () => {
-    vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValue(10);
+    datasetRepoOverrides.count = vi.fn().mockResolvedValue(10);
 
     const mockStandard = {
       standard: {
@@ -717,7 +901,7 @@ describe('checkTeamDatasetLimit', () => {
   });
 
   it('当数据集数量超限时抛出错误', async () => {
-    vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValue(20);
+    datasetRepoOverrides.count = vi.fn().mockResolvedValue(20);
 
     const mockStandard = {
       standard: {
@@ -732,7 +916,7 @@ describe('checkTeamDatasetLimit', () => {
   });
 
   it('当数据集数量刚好达到限制时抛出错误', async () => {
-    vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValue(20);
+    datasetRepoOverrides.count = vi.fn().mockResolvedValue(20);
 
     const mockStandard = {
       standard: {
@@ -747,7 +931,7 @@ describe('checkTeamDatasetLimit', () => {
   });
 
   it('当 maxDatasetAmount 未设置时不限制', async () => {
-    vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValue(100);
+    datasetRepoOverrides.count = vi.fn().mockResolvedValue(100);
 
     const mockStandard = {
       standard: {}
@@ -758,7 +942,8 @@ describe('checkTeamDatasetLimit', () => {
   });
 
   it('查询时排除文件夹类型', async () => {
-    const countSpy = vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValue(10);
+    const countSpy = vi.fn().mockResolvedValue(10);
+    datasetRepoOverrides.count = countSpy;
 
     const mockStandard = {
       standard: {
@@ -771,12 +956,13 @@ describe('checkTeamDatasetLimit', () => {
 
     expect(countSpy).toHaveBeenCalledWith({
       teamId: mockTeamId,
-      type: { $ne: DatasetTypeEnum.folder }
+      excludeFolder: true
     });
   });
 
   it('当系统许可证限制存在且超限时抛出系统错误', async () => {
-    vi.spyOn(MongoDataset, 'countDocuments')
+    datasetRepoOverrides.count = vi
+      .fn()
       .mockResolvedValueOnce(10) // 团队数据集数
       .mockResolvedValueOnce(150); // 系统总数据集数
 
@@ -797,7 +983,7 @@ describe('checkTeamDatasetLimit', () => {
   });
 
   it('当系统许可证限制存在但未超限时正常通过', async () => {
-    vi.spyOn(MongoDataset, 'countDocuments').mockResolvedValueOnce(10).mockResolvedValueOnce(80);
+    datasetRepoOverrides.count = vi.fn().mockResolvedValueOnce(10).mockResolvedValueOnce(80);
 
     const mockStandard = {
       standard: {
@@ -814,10 +1000,8 @@ describe('checkTeamDatasetLimit', () => {
   });
 
   it('系统许可证限制检查也排除文件夹类型', async () => {
-    const countSpy = vi
-      .spyOn(MongoDataset, 'countDocuments')
-      .mockResolvedValueOnce(10)
-      .mockResolvedValueOnce(80);
+    const countSpy = vi.fn().mockResolvedValueOnce(10).mockResolvedValueOnce(80);
+    datasetRepoOverrides.count = countSpy;
 
     const mockStandard = {
       standard: {
@@ -833,7 +1017,7 @@ describe('checkTeamDatasetLimit', () => {
     await checkTeamDatasetLimit(mockTeamId);
 
     expect(countSpy).toHaveBeenNthCalledWith(2, {
-      type: { $ne: DatasetTypeEnum.folder }
+      excludeFolder: true
     });
   });
 });
@@ -960,5 +1144,149 @@ describe('checkTeamSandboxPermission', () => {
     vi.spyOn(walletUtils, 'getTeamStandPlan').mockResolvedValue(mockStandard as any);
 
     await expect(checkTeamSandboxPermission(mockTeamId)).resolves.toBeUndefined();
+  });
+});
+
+describe('checkTeamModelPlanPermission', () => {
+  const basePlanTemplate: TeamStandardSubPlanItemType = {
+    price: 0,
+    totalPoints: 100,
+    maxTeamMember: 5,
+    maxAppAmount: 10,
+    maxDatasetAmount: 10,
+    maxDatasetSize: 100,
+    chatHistoryStoreDuration: 30
+  };
+  const makeTeamPlanStatus = (teamModelRequestsPerMinute?: number): TeamPlanStatusType => ({
+    standard: {
+      _id: '507f1f77bcf86cd799439015',
+      teamId: mockTeamId,
+      type: SubTypeEnum.standard,
+      currentMode: SubModeEnum.month,
+      nextMode: SubModeEnum.month,
+      currentSubLevel: StandardSubLevelEnum.basic,
+      nextSubLevel: StandardSubLevelEnum.basic,
+      totalPoints: 100,
+      surplusPoints: 100,
+      currentExtraDatasetSize: 0,
+      maxTeamMember: 5,
+      maxAppAmount: 10,
+      maxDatasetAmount: 10,
+      maxDatasetSize: 100,
+      chatHistoryStoreDuration: 30,
+      ...(teamModelRequestsPerMinute !== undefined ? { teamModelRequestsPerMinute } : {})
+    },
+    totalPoints: 100,
+    usedPoints: 0,
+    datasetMaxSize: 100
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getTestInstanceConfig().commercial.subPlans = undefined;
+  });
+
+  it('当实例套餐配置 standard 不存在时直接放行', async () => {
+    const getTeamPlanStatusSpy = vi.spyOn(walletUtils, 'getTeamPlanStatus');
+
+    await expect(checkTeamModelPlanPermission(mockTeamId)).resolves.toBeUndefined();
+    expect(getTeamPlanStatusSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 0])(
+    '当 teamModelRequestsPerMinute 为 %s 时拒绝并抛出 teamModelNotSupport',
+    async (limit) => {
+      getTestInstanceConfig().commercial.subPlans = {
+        standard: {
+          [StandardSubLevelEnum.basic]: basePlanTemplate
+        }
+      };
+      vi.spyOn(walletUtils, 'getTeamPlanStatus').mockResolvedValue(makeTeamPlanStatus(limit));
+
+      await expect(checkTeamModelPlanPermission(mockTeamId)).rejects.toBe(
+        ModelErrEnum.teamModelNotSupport
+      );
+    }
+  );
+
+  it('当 teamModelRequestsPerMinute 为正整数时正常通过', async () => {
+    getTestInstanceConfig().commercial.subPlans = {
+      standard: {
+        [StandardSubLevelEnum.basic]: basePlanTemplate
+      }
+    };
+    vi.spyOn(walletUtils, 'getTeamPlanStatus').mockResolvedValue(makeTeamPlanStatus(60));
+
+    await expect(checkTeamModelPlanPermission(mockTeamId)).resolves.toBeUndefined();
+  });
+});
+
+describe('getAppQuotaResource & withTeamResourceQuotaLock', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('maps app, tool, and folder types to distinct quota resources', () => {
+    expect(getAppQuotaResource(AppTypeEnum.simple)).toBe('app');
+    expect(getAppQuotaResource(AppTypeEnum.workflow)).toBe('app');
+    expect(getAppQuotaResource(AppTypeEnum.chatAgent)).toBe('app');
+    expect(getAppQuotaResource(AppTypeEnum.workflowTool)).toBe('tool');
+    expect(getAppQuotaResource(AppTypeEnum.httpToolSet)).toBe('tool');
+    expect(getAppQuotaResource(AppTypeEnum.mcpToolSet)).toBe('tool');
+    expect(getAppQuotaResource(AppTypeEnum.folder)).toBe('appFolder');
+    expect(getAppQuotaResource(AppTypeEnum.toolFolder)).toBe('appFolder');
+  });
+
+  it('uses team scope by default and switches to single instance scope when license limit is enabled', async () => {
+    const withLockSpy = vi
+      .spyOn(quotaLock, 'withLock')
+      .mockImplementation(async (_target, fn) =>
+        fn({ signal: new AbortController().signal, assertValid: () => undefined })
+      );
+
+    await withTeamResourceQuotaLock({ teamId: mockTeamId, resource: 'app' }, async () => 'ok');
+    expect(withLockSpy).toHaveBeenLastCalledWith(
+      { scope: 'team', teamId: mockTeamId, resource: 'app' },
+      expect.any(Function)
+    );
+
+    setTestLicenseActive(true);
+    try {
+      const licenseData = getTestInstanceConfig().license.data;
+      if (!licenseData) {
+        throw new Error('Expected active test license fixture');
+      }
+      licenseData.limits.maxApps = 10;
+      licenseData.limits.maxDatasets = 5;
+      licenseData.maxApps = 10;
+      licenseData.maxDatasets = 5;
+
+      await withTeamResourceQuotaLock({ teamId: mockTeamId, resource: 'app' }, async () => 'ok');
+      expect(withLockSpy).toHaveBeenLastCalledWith(
+        { scope: 'instance', resource: 'app' },
+        expect.any(Function)
+      );
+
+      await withTeamResourceQuotaLock(
+        { teamId: mockTeamId, resource: 'dataset' },
+        async () => 'ok'
+      );
+      expect(withLockSpy).toHaveBeenLastCalledWith(
+        { scope: 'instance', resource: 'dataset' },
+        expect.any(Function)
+      );
+
+      // 文件夹与工具不受实例 License 上限影响，始终使用团队锁。
+      await withTeamResourceQuotaLock(
+        { teamId: mockTeamId, resource: 'appFolder' },
+        async () => 'ok'
+      );
+      expect(withLockSpy).toHaveBeenLastCalledWith(
+        { scope: 'team', teamId: mockTeamId, resource: 'appFolder' },
+        expect.any(Function)
+      );
+    } finally {
+      setTestLicenseActive(false);
+    }
   });
 });

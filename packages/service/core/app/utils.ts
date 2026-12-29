@@ -1,11 +1,24 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AgentSkillRepoToken } from '@fastgpt/dal/db/repos/agentSkill/repo';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { getDatasetModelReference } from '../dataset/model';
-import { MongoDataset } from '../dataset/schema';
 import { DatasetTypeEnum, DatasetTypeMap } from '@fastgpt/global/core/dataset/constants';
-import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import {
+  FlowNodeInputTypeEnum,
+  FlowNodeTypeEnum
+} from '@fastgpt/global/core/workflow/node/constant';
 import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
-import type { StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node';
-import { nodeInputIsReference } from '@fastgpt/global/common/workflow/reference';
-import { projectExternalVariableInput } from '@fastgpt/global/common/workflow/input';
+import type { StoreNodeItemReadType } from '@fastgpt/global/core/workflow/type/node';
+import {
+  getSelectedInputRenderType,
+  nodeInputIsReference
+} from '@fastgpt/global/common/workflow/reference';
+import {
+  parseSelectedDatasetSnapshots,
+  projectExternalVariableInput,
+  type SelectedDatasetSnapshot
+} from '@fastgpt/global/common/workflow/input';
+import { stripLegacySystemToolInputCanEdit } from '@fastgpt/global/common/workflow/migration';
 import {
   initAgentToolInputType,
   normalizeFlowNodeInputType
@@ -18,6 +31,7 @@ import { getErrText } from '@fastgpt/global/common/error/utils';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
 import { PluginErrEnum } from '@fastgpt/global/common/error/code/plugin';
 import {
+  getAgentToolSource,
   isSystemOrCommercialToolId,
   mergeToolSetChildDescriptions,
   splitCombineToolId
@@ -29,12 +43,9 @@ import {
   SelectedAgentSkillItemTypeSchema,
   StoredSelectedAgentSkillItemTypeSchema,
   type AppFormEditFormType,
-  type StoredSelectedAgentSkillItemType,
   type SelectedAgentSkillItemType
 } from '@fastgpt/global/core/app/formEdit/type';
 import { authSkillByTmbId } from '../../support/permission/skill/auth';
-import { MongoAgentSkills } from '../ai/skill/model/schema';
-import { AgentSkillSourceEnum } from '@fastgpt/global/core/ai/skill/constants';
 import { SkillErrEnum } from '@fastgpt/global/common/error/code/skill';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
 import { getAppResourceKey, normalizeAppToolResource } from './resource/utils';
@@ -48,7 +59,7 @@ import { storeSecretValue } from '../../common/secret/utils';
 import { StoreSecretValueTypeSchema } from '@fastgpt/global/common/secret/type';
 import z from 'zod';
 
-type DetailWorkflowNode = StoreNodeItemType;
+type DetailWorkflowNode = StoreNodeItemReadType;
 
 /**
  * 重写应用工作流节点并填充资源详情；工作流外部引用只返回摘要，ToolSet source app 保留自有鉴权配置。
@@ -75,8 +86,6 @@ export async function rewriteAppWorkflowToDetail({
   const snapshotResourceKeys = new Set(resources.map(getAppResourceKey));
   const hasSnapshotResource = (type: 'agent' | 'tool' | 'dataset' | 'skill', id: string) =>
     snapshotResourceKeys.has(getAppResourceKey({ type, id }));
-  type SelectedDatasetSnapshot = Pick<SelectedDatasetType, 'datasetId'> &
-    Partial<SelectedDatasetType>;
   const defaultDeletedDatasetAvatar = DatasetTypeMap[DatasetTypeEnum.dataset].avatar;
 
   /**
@@ -161,7 +170,8 @@ export async function rewriteAppWorkflowToDetail({
         versionId,
         lang: metadataLocale ?? 'en',
         source,
-        teamId
+        teamId,
+        ...(viewerTmbId ? { tmbId: viewerTmbId } : {})
       });
 
       return {
@@ -174,14 +184,14 @@ export async function rewriteAppWorkflowToDetail({
         error:
           error === PluginErrEnum.unExist || error === AppErrEnum.unExist
             ? 'tool_missing'
-            : getErrText(error, '', lang)
+            : getErrText(error, { lang })
       };
     }
   };
-  type AgentSkillSnapshot = StoredSelectedAgentSkillItemType & Partial<SelectedAgentSkillItemType>;
   const AgentSkillSnapshotSchema = SelectedAgentSkillItemTypeSchema.partial().extend({
     skillId: StoredSelectedAgentSkillItemTypeSchema.shape.skillId
   });
+  type AgentSkillSnapshot = z.infer<typeof AgentSkillSnapshotSchema>;
 
   /**
    * 通用外部资源快照解析驱动：
@@ -249,20 +259,21 @@ export async function rewriteAppWorkflowToDetail({
           })
         ).skill,
       fetchLiveFromDb: () =>
-        MongoAgentSkills.findOne({
-          _id: skillId,
-          deleteTime: null,
-          ...(isRoot ? {} : { $or: [{ teamId }, { source: AgentSkillSourceEnum.system }] })
-        }).lean(),
+        injectRepo(AgentSkillRepoToken).findActiveById({
+          id: skillId,
+          ...(isRoot ? {} : { teamId, allowSystem: true })
+        }),
       unAuthError: SkillErrEnum.unAuthSkill,
-      formatLive: (skill) => ({
+      formatLive: (skill): SelectedAgentSkillItemType => ({
         skillId: String(skill._id),
+        source: skill.source,
         name: skill.name,
         description: skill.description,
         avatar: skill.avatar
       }),
-      formatFallback: (snapshot, error) => ({
+      formatFallback: (snapshot, error): SelectedAgentSkillItemType => ({
         skillId: snapshot.skillId,
+        ...(snapshot.source ? { source: snapshot.source } : {}),
         name: snapshot.name ?? 'Invalid',
         description: snapshot.description ?? '',
         avatar: snapshot.avatar,
@@ -304,6 +315,21 @@ export async function rewriteAppWorkflowToDetail({
       value: hasSavedValue ? savedInput.value : normalizedInput.value
     });
   };
+  const hydrateToolSelectDatasetInputs = async (inputs: FlowNodeInputItemType[]) => {
+    await Promise.all(
+      inputs.map(async (input) => {
+        if (nodeInputIsReference(input)) return;
+        if (getSelectedInputRenderType(input) !== FlowNodeInputTypeEnum.selectDataset) return;
+        if (input.value === undefined || input.value === null) return;
+        const datasets = await formatSelectedDatasetValue(
+          parseSelectedDatasetSnapshots(input.value)
+        );
+        if (datasets) {
+          input.value = datasets;
+        }
+      })
+    );
+  };
   const formatSelectedDatasetValue = async (
     value?: SelectedDatasetSnapshot[] | SelectedDatasetSnapshot
   ): Promise<SelectedDatasetType[] | undefined> => {
@@ -325,18 +351,17 @@ export async function rewriteAppWorkflowToDetail({
             })
           ).dataset,
         fetchLiveFromDb: () =>
-          MongoDataset.findOne({
-            _id: datasetId,
-            deleteTime: null,
-            ...(!isRoot && teamId && { teamId })
-          }).lean(),
+          injectRepo(DatasetRepoToken).findActiveDetailRefById({
+            id: datasetId,
+            ...(!isRoot && teamId ? { teamId: String(teamId) } : {})
+          }),
         unAuthError: DatasetErrEnum.unAuthDataset,
         formatLive: (dataset) => {
           const modelReference = getDatasetModelReference(dataset, 'embedding');
 
           return {
             datasetId: String(dataset._id),
-            avatar: dataset.avatar,
+            avatar: dataset.avatar ?? undefined,
             name: dataset.name,
             // 详情接口只返回知识库绑定的模型引用，不因模型停用或下架阻断应用详情。
             vectorModel: {
@@ -407,10 +432,7 @@ export async function rewriteAppWorkflowToDetail({
           versionId: node.version ?? '',
           resourceType: node.flowNodeType === FlowNodeTypeEnum.appModule ? 'agent' : 'tool',
           metadataLocale: node.metadataLocale,
-          source:
-            node.source ??
-            node.toolConfig?.systemTool?.source ??
-            node.toolConfig?.systemToolSet?.source
+          source: getAgentToolSource(node)
         });
         if (result.success) {
           const preview = result.data!;
@@ -476,6 +498,9 @@ export async function rewriteAppWorkflowToDetail({
           };
         }
       }
+      // 固定版本的系统/商业工具快照可能残留旧版编辑器标记，在读取边界移除以保持入参可配置。
+      node.inputs = stripLegacySystemToolInputCanEdit(node);
+
       // 只有子应用节点消费外部变量；当前工作流入口和其他节点保留原始输入定义。
       if (
         node.flowNodeType === FlowNodeTypeEnum.appModule ||
@@ -497,10 +522,12 @@ export async function rewriteAppWorkflowToDetail({
             : [];
           const toolNodes = await Promise.all(
             tools.map(async (tool) => {
+              // 历史工具可能只保存配置内的来源，用它预览以避免加载同名系统工具。
+              const source = getAgentToolSource(tool);
               const result = await loadToolNode({
                 id: tool.id,
                 versionId: tool.version,
-                source: tool.source,
+                source,
                 resourceType: 'tool',
                 metadataLocale: tool.metadataLocale
               });
@@ -540,6 +567,8 @@ export async function rewriteAppWorkflowToDetail({
                   };
                 });
 
+                await hydrateToolSelectDatasetInputs(mergedInputs);
+
                 formatToolInputSecrets({ inputs: mergedInputs, flowNodeType: data.flowNodeType });
                 // 旧工具用英文重建缺失文案，但不把回退语言写成历史 metadataLocale。
                 const { metadataLocale: previewLocale, ...toolData } = data;
@@ -553,10 +582,12 @@ export async function rewriteAppWorkflowToDetail({
                     : {}),
                   name: tool.name ?? data.name,
                   avatar: tool.avatar ?? data.avatar,
-                  source: tool.source ?? data.source,
+                  source: source ?? getAgentToolSource(data),
                   toolConfig:
                     (tool.toolConfig?.mcpToolSet && 'toolId' in tool.toolConfig.mcpToolSet) ||
-                    (tool.toolConfig?.httpToolSet && 'toolId' in tool.toolConfig.httpToolSet)
+                    (tool.toolConfig?.httpToolSet && 'toolId' in tool.toolConfig.httpToolSet) ||
+                    (tool.toolConfig?.mcpTool && 'toolId' in tool.toolConfig.mcpTool) ||
+                    (tool.toolConfig?.httpTool && 'toolId' in tool.toolConfig.httpTool)
                       ? data.toolConfig
                       : (tool.toolConfig ?? data.toolConfig),
                   inputs: mergedInputs
@@ -565,7 +596,7 @@ export async function rewriteAppWorkflowToDetail({
                 return {
                   id: tool.id,
                   pluginId: tool.id,
-                  source: tool.source,
+                  source,
                   version: tool.version ?? '',
                   metadataLocale: tool.metadataLocale,
                   toolConfig: tool.toolConfig,
@@ -631,6 +662,9 @@ export async function rewriteAppWorkflowToDetail({
             }
           })
         );
+      }
+      if (node.flowNodeType === FlowNodeTypeEnum.tool) {
+        await hydrateToolSelectDatasetInputs(node.inputs);
       }
     })
   );

@@ -1,7 +1,31 @@
 import z from 'zod';
-import type { PublishChannelEnum } from './constant';
+import { DEFAULT_OUT_LINK_QPM, PublishChannelEnum } from './constant';
 import type { OutLinkBrandConfigType } from './branding';
 import { BoolSchema } from '../../common/zod';
+import {
+  fallbackEnum,
+  optionalFallbackEnum,
+  requiredFallbackEnum,
+  strictEnum
+} from '../../common/zod/enum';
+
+export const OutLinkQpmWriteSchema = z.int().positive();
+export type OutLinkQpmWriteType = z.infer<typeof OutLinkQpmWriteSchema>;
+
+// 新建和编辑只允许正整数。兼容历史 QPM 为 0 等无效值，列表和运行时均按默认每分钟 100 次处理。
+export const OutLinkQpmReadSchema = OutLinkQpmWriteSchema.catch(DEFAULT_OUT_LINK_QPM);
+export type OutLinkQpmReadType = z.infer<typeof OutLinkQpmReadSchema>;
+
+/** 发布渠道写契约（不可静默降级的创建/写入边界）。 */
+export const PublishChannelWriteSchema = strictEnum(PublishChannelEnum, {
+  reason: '创建发布渠道写路径强校验，拒绝写入非法或未注册的渠道类型'
+});
+
+/** 发布渠道读契约（兼容存量或滚动升级期未知渠道，统一回退为 `'unknown'`）。 */
+export const PublishChannelReadSchema = fallbackEnum(PublishChannelEnum);
+
+/** 必填发布渠道查询筛选契约（缺省或空串返回 400，非空未知渠道降级为 `'unknown'`）。 */
+export const PublishChannelQuerySchema = requiredFallbackEnum(PublishChannelEnum);
 
 export const FeishuAppSchema = z.object({
   appId: z.string().trim().min(1),
@@ -37,13 +61,20 @@ export const WecomAppSchema = z.object({
 
 export type WecomAppType = z.infer<typeof WecomAppSchema>;
 
-export const WecomConnectionErrorCodeSchema = z.enum([
-  'AUTH_FAILED', // Bot ID 或 Secret 无效，企微认证失败。
-  'NETWORK_ERROR', // WebSocket、网络或心跳异常。
-  'CONNECTION_CONFLICT' // Bot 被其他连接占用或踢下线。
-]);
+export const WecomConnectionErrorCodeSchema = strictEnum(
+  [
+    'AUTH_FAILED', // Bot ID 或 Secret 无效，企微认证失败。
+    'NETWORK_ERROR', // WebSocket、网络或心跳异常。
+    'CONNECTION_CONFLICT' // Bot 被其他连接占用或踢下线。
+  ],
+  {
+    reason: '企微长连接存储配置与状态上报写契约，拒绝非法错误码'
+  }
+);
 
-export const WecomConnectionStatusSchema = z.enum(['offline', 'online', 'error']);
+export const WecomConnectionStatusSchema = strictEnum(['offline', 'online', 'error'], {
+  reason: '企微长连接存储配置状态写契约，缺省为 offline，显式非法状态必须拒绝'
+});
 
 export const WecomConnectionStatusMetaSchema = z.object({
   lastReportedAt: z.date().meta({ description: '最近一次有效状态上报的服务端接收时间' }),
@@ -68,6 +99,17 @@ export const WecomWebSocketAppSchema = z.object({
 
 export type WecomWebSocketAppType = z.infer<typeof WecomWebSocketAppSchema>;
 
+export const WechatConnectionStatusValues = ['online', 'offline', 'error'] as const;
+const WechatConnectionErrorValues = [
+  'invalid_url',
+  'private_address',
+  'request_failed',
+  'session_expired'
+] as const;
+
+/** 微信渠道连接状态读契约：显式未知状态回退为 `'unknown'`，不伪造为 `'online'` 或静默改成 `'offline'`。 */
+const WechatConnectionStatusReadSchema = fallbackEnum(WechatConnectionStatusValues);
+
 /**
  * WeChat Claw Bot app config.
  * @see https://github.com/Tencent/openclaw-weixin
@@ -78,11 +120,22 @@ export const WechatAppSchema = z.object({
   accountId: z.string().default(''),
   userId: z.string().optional(),
   syncBuf: z.string().default(''),
-  status: z.enum(['online', 'offline', 'error']).default('offline'),
+  // 缺失 status 默认视为未登录 offline；显式未知或损坏状态由 fallbackEnum 回退为 'unknown'。
+  status: WechatConnectionStatusReadSchema.default('offline'),
+  bindingId: z.uuid().optional(),
+  qrAttemptId: z.uuid().optional(),
   loginTime: z.string().optional(),
   lastError: z.string().optional()
 });
 export type WechatAppType = z.infer<typeof WechatAppSchema>;
+
+export const WechatConnectionErrorSchema = strictEnum(WechatConnectionErrorValues, {
+  reason: '微信轮询异常落库写契约，拒绝写入未登记错误码'
+});
+export type WechatConnectionErrorType = z.infer<typeof WechatConnectionErrorSchema>;
+
+/** 微信连接异常原因读契约：缺失与跨版本未知错误码统一降级为 `undefined`。 */
+export const WechatConnectionErrorReadSchema = optionalFallbackEnum(WechatConnectionErrorValues);
 
 /**
  * WeChat Official Account app config.
@@ -99,6 +152,24 @@ export const OffiAccountAppSchema = z.object({
 
 export type OffiAccountAppType = z.infer<typeof OffiAccountAppSchema>;
 
+/** 单应用 MCP 发布渠道的工具与调用身份配置。 */
+export const McpOutLinkAppSchema = z.object({
+  toolName: z.string().trim().min(1).max(100).meta({
+    example: 'customer_support',
+    description: 'MCP 工具名称'
+  }),
+  description: z.string().trim().min(1).max(2000).meta({
+    example: '回答客户售后问题',
+    description: 'MCP 工具描述'
+  }),
+  authProxy: z.boolean().optional().meta({
+    example: false,
+    description: '是否允许调用方代理团队成员执行此应用，默认关闭。仅应用所有者或团队 Owner 可开启。'
+  })
+});
+
+export type McpOutLinkAppType = z.infer<typeof McpOutLinkAppSchema>;
+
 export type OutlinkAppType =
   | FeishuAppType
   | WecomAppType
@@ -106,6 +177,7 @@ export type OutlinkAppType =
   | OffiAccountAppType
   | DingtalkAppType
   | WechatAppType
+  | McpOutLinkAppType
   | undefined;
 
 export type OutLinkSchemaType<T extends OutlinkAppType = undefined> = OutLinkBrandConfigType & {
@@ -116,21 +188,21 @@ export type OutLinkSchemaType<T extends OutlinkAppType = undefined> = OutLinkBra
   appId: string;
   name: string;
   usagePoints: number;
-  lastTime: Date;
+  lastTime?: Date;
   type: PublishChannelEnum;
 
   // whether to show the quote
-  showCite: boolean;
+  showCite?: boolean;
   // whether to show the running status
-  showRunningStatus: boolean;
+  showRunningStatus?: boolean;
   // whether to show skill reference logs
-  showSkillReferences: boolean;
+  showSkillReferences?: boolean;
   // whether to show the full text reader
-  showFullText: boolean;
+  showFullText?: boolean;
   // whether can download source
-  canDownloadSource: boolean;
+  canDownloadSource?: boolean;
   // whether to show the whole response button
-  showWholeResponse: boolean;
+  showWholeResponse?: boolean;
   // Only share links use this field; legacy share links may omit it.
   allowAnonymous?: boolean;
 
@@ -142,8 +214,8 @@ export type OutLinkSchemaType<T extends OutlinkAppType = undefined> = OutLinkBra
   limit?: {
     expiredTime?: Date;
     // Questions per minute
-    QPM: number;
-    maxUsagePoints: number;
+    QPM?: number;
+    maxUsagePoints?: number;
     // Verification message hook url
     hookUrl?: string;
   };

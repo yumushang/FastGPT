@@ -1,37 +1,63 @@
 import { checkCreateResourceParent } from '../../../common/parentFolder/depth';
 import { defaultSubtreeMaxDepth } from '@fastgpt/global/common/parentFolder/subtree';
 import { assertParentPlanAcyclic } from '../../../common/parentFolder/parentPlan';
-import { UserError } from '@fastgpt/global/common/error/utils';
+import { UserConfigError, UserError } from '@fastgpt/global/common/error/utils';
+import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import {
   DatasetCollectionDataProcessModeEnum,
   DatasetCollectionTypeEnum,
+  DatasetTypeEnum,
   TrainingModeEnum
 } from '@fastgpt/global/core/dataset/constants';
 import type {
+  CollectionTagLabelType,
   DatasetCollectionSchemaType,
-  DatasetSchemaType
+  DatasetEntityType
 } from '@fastgpt/global/core/dataset/type';
-import { UsageSourceEnum } from '@fastgpt/global/support/wallet/usage/constants';
+import { datasetDataDocumentTrainingStatusByMode } from '@fastgpt/global/core/dataset/data/utils';
+import { isImageEmbeddingModel } from '@fastgpt/global/core/ai/model/utils';
 import { predictDataLimitLength } from '../../../../global/core/dataset/utils';
+import { createEntityId, type EntityId } from '@fastgpt/global/common/string/entityId';
 import { delImgByRelatedId } from '../../../common/file/image/controller';
-import { Types } from '../../../common/mongo';
-import type { ClientSession } from '../../../common/mongo';
 import { getLogger, LogCategories } from '../../../common/logger';
-import { mongoSessionRun } from '../../../common/mongo/sessionRun';
-import { deleteDatasetDataVector } from '../../../common/vectorDB/controller';
+import { runInTransaction, withMongoCommitTimeout } from '@fastgpt/dal/db/transaction';
+import { DbConfigurationError, isDbTransactionOutcomeUnknownError } from '@fastgpt/dal/db/errors';
+import type { DbSession, DialectAwareRepoToken } from '@fastgpt/dal/db/types';
+import { scheduleBatchVectorDeletion } from '../vectorTask/service';
 import { checkDatasetIndexLimit } from '../../../support/permission/teamLimit';
-import { createTrainingUsage } from '../../../support/wallet/usage/controller';
+import { createTrainingUsages } from '../../../support/wallet/usage/controller';
 import { getTeamModelHandle } from '../../ai/model/catalog/service';
 import type { ModelHandle } from '../../ai/model/catalog/handle';
-import { MongoDatasetData } from '../data/schema';
 import { getDatasetModelReference } from '../model';
-import { rawText2Chunks } from '../read';
-import { MongoDatasetTraining } from '../training/schema';
-import { MongoDatasetCollection } from './schema';
-import { createOrGetCollectionTags } from './utils';
+import { rawText2Chunks, type DatasetImportTable } from '../read';
+import { hasLegacyMongoSource } from '../../../common/db/dialect';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { DatasetCollectionTagRepoToken } from '@fastgpt/dal/db/repos/datasetCollectionTag/repo';
+import { DatasetCollectionTagV2RepoToken } from '@fastgpt/dal/db/repos/datasetCollectionTagV2/repo';
+import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
+import { ImageRepoToken } from '@fastgpt/dal/db/repos/image/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
+import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
+import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
+import { VectorTaskRepoToken } from '@fastgpt/dal/db/repos/vectorTask/repo';
+import { DatasetParseChunkRepoToken } from '@fastgpt/dal/db/repos/datasetParseChunk/repo';
+import type {
+  DatasetCollectionBasicMetaDTO,
+  DatasetCollectionDeleteDetailDTO,
+  DatasetCollectionDTO,
+  DatasetCollectionIdDatasetDTO,
+  DatasetCollectionParseRawTextKeyDTO,
+  DatasetCollectionSubtreeNodeView
+} from '@fastgpt/dal/db/repos/datasetCollection/repo.type';
+import { DatasetQaTrainingRepoToken } from '@fastgpt/dal/db/repos/datasetQaTraining/repo';
+import { collectionDeleteMQService, type DatasetDeleteJobData } from '@fastgpt/dal/redis/bullmq';
+import { buildDatasetCollectionNameSortKey } from './sortKey';
+import { createOrGetCollectionTags, getTrainingModeByCollection } from './utils';
 
 import { hashStr } from '@fastgpt/global/common/string/tools';
-import { retryFn } from '@fastgpt/global/common/system/utils';
 import { DatasetDataIndexTypeEnum } from '@fastgpt/global/core/dataset/data/constants';
 import {
   computedCollectionChunkSettings,
@@ -43,21 +69,29 @@ import type {
 } from '@fastgpt/global/openapi/core/dataset/collection/createApi';
 import { getS3DatasetSource } from '../../../common/s3/sources/dataset';
 import { isAuthorizedDatasetFileS3Key } from '../../../common/s3/sources/dataset/key';
-import { isS3ObjectKey, removeS3TTL } from '../../../common/s3/utils';
+import { isS3ObjectKey, removeS3TTL, scheduleS3Deletion } from '../../../common/s3/utils';
+import {
+  getChunkImageCleanupPrefixes,
+  getChunkImageReferences,
+  parseChunkImageKey
+} from '../data/inlineImages/utils';
 import {
   createCollectionPermissionsBatch,
   deleteCollectionPermissions,
   moveCollectionPermissionsBatch,
   syncMovedCollectionPermissionDescendants
 } from '../../../support/permission/collection/controller';
-import { getFullTextStore } from '../data/textStore';
 import {
-  preCreateDatasetDataAndPushToTrainingQueue,
-  pushDataListToTrainingQueue,
-  pushDatasetToParseQueue
-} from '../training/controller';
+  appendDatasetIndexTraining,
+  appendDatasetQaTraining,
+  ensureDatasetCollectionTraining,
+  resolveAppendDatasetIndexTrainingTxRepos
+} from '../training/orchestration';
+import { serviceEnv } from '../../../env';
+import { getDatasetSynonymTransformContext } from '../synonym/service';
+import { getDeletableParseRawTextS3Key } from '../training/mongo/progress';
+import { enqueueDatasetTrainingBatch } from '../training/runtime';
 import { getDatasetImageIndexCapability } from '../utils';
-import { getTrainingModeByCollection } from './utils';
 
 const logger = getLogger(LogCategories.MODULE.DATASET);
 
@@ -75,15 +109,74 @@ export const API_FILE_FILE_BATCH_SIZE = 200;
  */
 export const API_FILE_FILE_COMMIT_TIMEOUT_MS = 5 * 60 * 1000;
 
+const resolveCreateCollectionsTxRepos = (
+  collections: ReadonlyArray<Pick<CreateOneCollectionParams, 'datasetId' | 'fileId' | 'tags'>>
+): DialectAwareRepoToken[] => {
+  const hasTags = collections.some((item) => Boolean(item.tags?.length));
+  const hasLegacyStringTags =
+    hasLegacyMongoSource() &&
+    collections.some((item) => item.tags?.some((tag) => typeof tag === 'string'));
+  const hasAuthorizedS3File = collections.some(
+    ({ fileId, datasetId }) =>
+      Boolean(fileId) &&
+      isS3ObjectKey(fileId, 'dataset') &&
+      isAuthorizedDatasetFileS3Key({ key: fileId, datasetId })
+  );
+
+  return [
+    DatasetCollectionRepoToken,
+    DatasetRepoToken,
+    ResourcePermissionRepoToken,
+    ...(hasTags ? [DatasetCollectionTagV2RepoToken] : []),
+    ...(hasLegacyStringTags ? [DatasetCollectionTagRepoToken] : []),
+    ...(hasAuthorizedS3File ? [S3TtlRepoToken] : [])
+  ];
+};
+
+const dedupeTxRepos = (repos: readonly DialectAwareRepoToken[]): DialectAwareRepoToken[] => [
+  ...new Set(repos)
+];
+
+/** 供同事务建库 + 写集合入口预声明 collection/training/S3-TTL 仓储依赖。 */
+export const resolveCreateCollectionAndInsertTxRepos = ({
+  datasetId,
+  fileId,
+  tags,
+  hasDataS3Ttl = false,
+  trainingMode
+}: {
+  datasetId: string;
+  fileId?: string;
+  tags?: CreateOneCollectionParams['tags'];
+  hasDataS3Ttl?: boolean;
+  trainingMode?: TrainingModeEnum;
+}): DialectAwareRepoToken[] => {
+  const trainingRepos: DialectAwareRepoToken[] = trainingMode
+    ? trainingMode === TrainingModeEnum.qa
+      ? [UsageRepoToken, UsageItemRepoToken, DatasetQaTrainingRepoToken]
+      : resolveAppendDatasetIndexTrainingTxRepos({
+          hasWork: true,
+          hasS3Ttl: false
+        })
+    : [UsageRepoToken, UsageItemRepoToken];
+  return dedupeTxRepos([
+    ...resolveCreateCollectionsTxRepos([{ datasetId, fileId, tags }]),
+    ...trainingRepos,
+    ...(hasDataS3Ttl ? [S3TtlRepoToken] : [])
+  ]);
+};
+
 export type BulkInsertCollectionDoc = {
-  /** 调用方预生成的 ObjectId，以便同轮后续节点直接引用 */
-  _id: Types.ObjectId;
+  /** 调用方预生成的实体 ID，以便同轮后续节点直接引用。 */
+  _id: EntityId;
   name: string;
   metadata?: Record<string, unknown>;
   type: DatasetCollectionTypeEnum;
   apiFileId: string;
   apiFileParentId?: string | null;
-  parentId: Types.ObjectId | null;
+  parentId: EntityId | null;
+  /** API 目录级同步范围标记；自动补建祖先为 false，显式或自动展开目录为 true */
+  syncChildren?: boolean;
   /**
    * 缺省 = 继承父级（与 schema default 一致）。必须与同一轮 file 的取值一致，
    * 否则一次导入里目录与文件权限口径不同：目录名与层级会按继承态外泄
@@ -96,18 +189,21 @@ export type BulkInsertCollectionDoc = {
  * 只适用于 folder：folder 无关联账单/队列，可容忍批级部分失败；file 走 createApiFileCollectionsBatch（全事务）。
  * 每批（insertMany + ACL 初始化）在**同一事务**内：ACL 行与 collection 必须同时落库，
  * 否则启用态下会出现「有目录但没有任何权限行」的不可见节点。
- * 批失败时按 _id 回查实际落库情况：事务失败即整批未落库，回查主要作为兜底与观测。
+ * - 未传外部 `tx` 时：本函数按批开启独立事务；若单批失败，仅作为兜底按 `_id` 回查实际落库情况并返回成功/失败清单。
+ * - 传入外部 `tx` 时：失败直接原样抛出交由外层 `runInTransaction` 回滚与重试，绝不吞异常或做事务外回查。
  */
 export const bulkInsertFolderCollections = async ({
   teamId,
   tmbId,
   datasetId,
-  docs
+  docs,
+  tx: externalTx
 }: {
   teamId: string;
   tmbId: string;
   datasetId: string;
   docs: BulkInsertCollectionDoc[];
+  tx?: DbSession;
 }): Promise<{ successApiFileIds: string[]; failedApiFileIds: string[] }> => {
   const successApiFileIds: string[] = [];
   const failedApiFileIds: string[] = [];
@@ -117,30 +213,44 @@ export const bulkInsertFolderCollections = async ({
     const batch = docs.slice(i, i + API_FILE_FOLDER_BATCH_SIZE);
 
     try {
-      await mongoSessionRun(async (session) => {
+      const batchCollections = batch.map((doc) => ({
+        ...doc,
+        _id: doc._id,
+        teamId,
+        tmbId,
+        datasetId,
+        parentId: doc.parentId ?? null,
+        apiFileParentId: doc.apiFileParentId ?? undefined
+      }));
+      const insertBatch = async (writeTx: DbSession) => {
         await createCollections({
-          collections: batch.map((doc) => ({
-            ...doc,
-            teamId,
-            tmbId,
-            datasetId,
-            parentId: doc.parentId ? String(doc.parentId) : null,
-            apiFileParentId: doc.apiFileParentId ?? undefined
-          })),
-          session
+          collections: batchCollections,
+          tx: writeTx
         });
-      });
+      };
+
+      if (externalTx) {
+        await insertBatch(externalTx);
+      } else {
+        const repos = resolveCreateCollectionsTxRepos(batchCollections);
+        await runInTransaction(insertBatch, withMongoCommitTimeout(repos));
+      }
       successApiFileIds.push(...batch.map((doc) => doc.apiFileId));
     } catch (error) {
+      // 外层事务调用方由外层 runInTransaction 统一处理回滚与重试，不得在此吞掉异常或做事务外回查。
+      if (externalTx) {
+        throw error;
+      }
       try {
-        const landed = await MongoDatasetCollection.find(
-          { teamId, _id: { $in: batch.map((doc) => doc._id) } },
-          '_id'
-        ).lean();
-        const landedIds = new Set(landed.map((item) => String(item._id)));
+        const landedIds = new Set(
+          await injectRepo(DatasetCollectionRepoToken).findExistingIds({
+            teamId: String(teamId),
+            ids: batch.map((doc) => doc._id)
+          })
+        );
 
         for (const doc of batch) {
-          if (landedIds.has(String(doc._id))) successApiFileIds.push(doc.apiFileId);
+          if (landedIds.has(doc._id)) successApiFileIds.push(doc.apiFileId);
           else failedApiFileIds.push(doc.apiFileId);
         }
 
@@ -148,7 +258,7 @@ export const bulkInsertFolderCollections = async ({
           teamId,
           datasetId,
           batchSize: batch.length,
-          landedSize: landed.length,
+          landedSize: landedIds.size,
           error
         });
       } catch (recoveryError) {
@@ -169,8 +279,8 @@ export const bulkInsertFolderCollections = async ({
 };
 
 export type BulkUpdateCollectionParentItem = {
-  _id: string;
-  parentId: Types.ObjectId | null;
+  _id: EntityId;
+  parentId: EntityId | null;
   /** server 侧父节点 id；挂到知识库根时是根哨兵 id 或 null */
   apiFileParentId: string | null;
 };
@@ -179,12 +289,12 @@ export type BulkUpdateCollectionParentItem = {
 export const bulkUpdateCollectionsParent = async ({
   teamId,
   updates,
-  session
+  tx
 }: {
   teamId: string;
   updates: BulkUpdateCollectionParentItem[];
   /** 与 ACL 迁移同事务时传入，避免 parentId 与权限快照各自成功 */
-  session?: ClientSession;
+  tx?: DbSession;
 }): Promise<{
   successIds: string[];
   failedIds: string[];
@@ -198,34 +308,15 @@ export const bulkUpdateCollectionsParent = async ({
   const failedIds: string[] = [];
   if (updates.length === 0) return { successIds, failedIds, matchedCount: 0 };
 
-  let matchedCount = 0;
   try {
-    // 已 resolve 的 BulkWriteResult 不含 writeErrors；mongoose 只在 mongoose.results[i] 标记未执行的 op（cast/校验失败），成功为 null
-    const result: {
-      matchedCount?: number;
-      mongoose?: { validationErrors?: Error[]; results?: Array<unknown | null> };
-    } = await MongoDatasetCollection.bulkWrite(
-      updates.map((item) => ({
-        updateOne: {
-          filter: { _id: item._id, teamId },
-          update: {
-            // 模型类型侧 parentId 是 string（global DatasetCollectionSchemaType.ParentIdSchema），mongoose schema 侧是 Schema.Types.ObjectId，传 hex 串由驱动转回 ObjectId
-            $set: {
-              parentId: item.parentId ? String(item.parentId) : null,
-              ...(item.apiFileParentId != null ? { apiFileParentId: item.apiFileParentId } : {})
-            },
-            // 远端根节点没有父级；清除旧字段，避免存入接口 schema 不接受的 null。
-            ...(item.apiFileParentId == null ? { $unset: { apiFileParentId: 1 } } : {})
-          }
-        }
+    return await injectRepo(DatasetCollectionRepoToken).bulkUpdateParents({
+      teamId: String(teamId),
+      updates: updates.map((item) => ({
+        id: String(item._id),
+        parentId: item.parentId ?? null,
+        apiFileParentId: item.apiFileParentId
       })),
-      { ordered: false, ...(session ? { session } : {}) }
-    );
-    matchedCount = result.matchedCount ?? 0;
-
-    updates.forEach((item, index) => {
-      if (result.mongoose?.results?.[index]) failedIds.push(item._id);
-      else successIds.push(item._id);
+      tx
     });
   } catch (error) {
     logger.warn('Bulk update collection parent failed', {
@@ -236,19 +327,19 @@ export const bulkUpdateCollectionsParent = async ({
     failedIds.push(...updates.map((item) => item._id));
   }
 
-  return { successIds, failedIds, matchedCount };
+  return { successIds, failedIds, matchedCount: 0 };
 };
 
 export type BulkMoveCollectionParentItem = {
   /** collection _id，同时也是 ACL 的 resourceId */
-  _id: string;
-  datasetId: string;
+  _id: EntityId;
+  datasetId: EntityId;
   type: DatasetCollectionTypeEnum;
   inheritPermission?: boolean;
   /** 变更前的父级 collection _id；null = dataset 根 */
-  oldParentId: string | null;
+  oldParentId: EntityId | null;
   /** 变更后的父级 collection _id；null = dataset 根 */
-  newParentId: Types.ObjectId | null;
+  newParentId: EntityId | null;
   /** server 侧父节点 id */
   apiFileParentId: string | null;
 };
@@ -258,18 +349,21 @@ export type BulkMoveCollectionParentItem = {
  *
  * 两者必须在同一事务内：ACL 要读**变更前**的父级才能剥离旧继承位，所以它先于 parentId 写入；
  * 只剩一半会留下「快照按新父级算、parentId 仍是旧父级」的错位节点。
- * 调用方负责开事务（`mongoSessionRun`）。
+ * 调用方负责开事务（`runInTransaction`）。
  */
 export const bulkMoveCollectionsParent = async ({
   teamId,
   items,
-  session
+  tx
 }: {
   teamId: string;
   items: BulkMoveCollectionParentItem[];
-  session: ClientSession;
+  tx?: DbSession;
 }) => {
   if (items.length === 0) return { successIds: [], failedIds: [], matchedCount: 0 };
+  if (!tx) {
+    throw new DbConfigurationError('bulkMoveCollectionsParent requires tx');
+  }
 
   // 树结构校验独立于 ACL，按知识库隔离读取涉及的祖先；关闭态和独立态也不能成环。
   const byDataset = new Map<string, BulkMoveCollectionParentItem[]>();
@@ -278,19 +372,20 @@ export const bulkMoveCollectionsParent = async ({
     list.push(item);
     byDataset.set(item.datasetId, list);
   }
+  const collectionRepo = injectRepo(DatasetCollectionRepoToken);
   for (const [datasetId, updates] of byDataset) {
     await assertParentPlanAcyclic({
       changes: updates.map((item) => ({
         id: item._id,
-        parentId: item.newParentId ? String(item.newParentId) : null
+        parentId: item.newParentId ?? null
       })),
       loadParents: async (ids) => {
-        const parents = await MongoDatasetCollection.find(
-          { teamId, datasetId, _id: { $in: ids } },
-          '_id parentId'
-        )
-          .session(session)
-          .lean();
+        const parents = await collectionRepo.listIdAndParentByIds({
+          teamId: String(teamId),
+          datasetId: String(datasetId),
+          ids: ids.map(String),
+          tx
+        });
         return parents.map((item) => ({
           id: String(item._id),
           parentId: item.parentId ? String(item.parentId) : null
@@ -303,12 +398,12 @@ export const bulkMoveCollectionsParent = async ({
   for (const [datasetId, updates] of byDataset) {
     for (let offset = 0; offset < updates.length; offset += 1000) {
       const batch = updates.slice(offset, offset + 1000);
-      const sources = await MongoDatasetCollection.find(
-        { teamId, datasetId, _id: { $in: batch.map((item) => item._id) } },
-        '_id parentId type inheritPermission'
-      )
-        .session(session)
-        .lean();
+      const sources = await collectionRepo.listMoveSourceStatesByIds({
+        teamId: String(teamId),
+        datasetId: String(datasetId),
+        ids: batch.map((item) => String(item._id)),
+        tx
+      });
       const byId = new Map(sources.map((item) => [String(item._id), item]));
       if (
         batch.some((item) => {
@@ -333,11 +428,11 @@ export const bulkMoveCollectionsParent = async ({
       collectionId: item._id,
       datasetId: item.datasetId,
       oldParentId: item.oldParentId,
-      newParentId: item.newParentId ? String(item.newParentId) : null,
+      newParentId: item.newParentId ?? null,
       type: item.type,
       inheritPermission: item.inheritPermission
     })),
-    session
+    tx
   });
 
   // 第二阶段：所有节点的 parentId 一次性写入。失败必须抛错，让第一阶段的 ACL 写入同事务回滚。
@@ -348,7 +443,7 @@ export const bulkMoveCollectionsParent = async ({
       parentId: item.newParentId,
       apiFileParentId: item.apiFileParentId
     })),
-    session
+    tx
   });
 
   // bulkUpdateCollectionsParent 为兼容独立调用会把写入异常转换成结果；组合迁移不能沿用该语义，
@@ -364,7 +459,7 @@ export const bulkMoveCollectionsParent = async ({
     teamId,
     folders: movedFolders,
     movedCollectionIds: new Set(items.map((item) => item._id)),
-    session
+    tx
   });
 
   return result;
@@ -385,9 +480,9 @@ export const formatCollectionParamsByDataset = async ({
   createCollectionParams,
   modelAuthContext
 }: {
-  dataset: DatasetSchemaType;
+  dataset: DatasetEntityType;
   /** name 不是公共参数（逐文件不同），故此处不要求 */
-  createCollectionParams: Omit<CreateOneCollectionParams, 'name' | 'session'>;
+  createCollectionParams: Omit<CreateOneCollectionParams, 'name' | 'tx'>;
   modelAuthContext?: DatasetModelAuthContext;
 }) => {
   const modelHandle =
@@ -473,27 +568,30 @@ export const formatCollectionParamsByDataset = async ({
   };
 };
 
-export const createCollectionAndInsertData = async ({
+/**
+ * 统一解析模型与分块配置、切分输入分块、校验 V1 条数上限与团队容量，并构造 `formattedData`。
+ */
+const prepareCollectionInsertInput = async ({
   dataset,
   rawText,
+  importedTable,
   imageIds,
   createCollectionParams,
   backupParse = false,
-  billId,
-  session,
+  maxChunks,
+  estimatedChunkCount,
   modelAuthContext
 }: {
-  dataset: DatasetSchemaType;
+  dataset: DatasetEntityType;
   rawText?: string;
+  importedTable?: DatasetImportTable;
   imageIds?: string[];
   createCollectionParams: CreateOneCollectionParams;
   modelAuthContext?: DatasetModelAuthContext;
-
   backupParse?: boolean;
-
-  billId?: string;
-  session?: ClientSession;
-}): Promise<CreateCollectionWithResultResponseType> => {
+  maxChunks?: number;
+  estimatedChunkCount?: number;
+}) => {
   const {
     agentModelData,
     embeddingModelData,
@@ -506,7 +604,6 @@ export const createCollectionAndInsertData = async ({
   const teamId = formatCreateCollectionParams.teamId;
   const tmbId = formatCreateCollectionParams.tmbId;
 
-  // 1. split chunks or create image chunks
   const {
     chunks,
     chunkSize,
@@ -514,20 +611,22 @@ export const createCollectionAndInsertData = async ({
   }: {
     chunks: Array<{
       q?: string;
-      a?: string; // answer or custom content
+      a?: string;
       imageId?: string;
       indexes?: string[];
+      metadata?: Record<string, unknown>;
     }>;
     chunkSize?: number;
     indexSize?: number;
   } = await (async () => {
+    const { chunkSize, indexSize } = formatCreateCollectionParams;
+    if (importedTable) return { chunks: importedTable.chunks, chunkSize, indexSize };
     if (rawText) {
-      // Process text chunks
-      const chunks = await rawText2Chunks({
+      const parsedChunks = await rawText2Chunks({
         rawText,
         chunkTriggerType: formatCreateCollectionParams.chunkTriggerType,
         chunkTriggerMinSize: formatCreateCollectionParams.chunkTriggerMinSize,
-        chunkSize: formatCreateCollectionParams.chunkSize,
+        chunkSize,
         paragraphChunkDeep: formatCreateCollectionParams.paragraphChunkDeep,
         paragraphChunkMinSize: formatCreateCollectionParams.paragraphChunkMinSize,
         maxSize: getLLMMaxChunkSize(agentModelData),
@@ -539,161 +638,316 @@ export const createCollectionAndInsertData = async ({
         trainingType,
         backupParse
       });
+      return { chunks: parsedChunks, chunkSize, indexSize };
+    }
+    if (imageIds) {
       return {
-        chunks,
-        chunkSize: formatCreateCollectionParams.chunkSize,
-        indexSize: formatCreateCollectionParams.indexSize
+        chunks: imageIds.map((imageId: string) => ({
+          imageId,
+          indexes: []
+        }))
       };
     }
-
-    if (imageIds) {
-      // Process image chunks
-      const chunks = imageIds.map((imageId: string) => ({
-        imageId,
-        indexes: []
-      }));
-      return { chunks };
-    }
-
-    return {
-      chunks: [],
-      chunkSize: formatCreateCollectionParams.chunkSize,
-      indexSize: formatCreateCollectionParams.indexSize
-    };
+    return { chunks: [], chunkSize, indexSize };
   })();
 
-  // 2. auth limit
+  if (maxChunks !== undefined && chunks.length > maxChunks) {
+    throw new UserConfigError(
+      `Sync dataset import chunk count ${chunks.length} exceeds limit ${maxChunks}`,
+      i18nT('dataset:legacy_import_chunk_limit_exceeded')
+    );
+  }
+
+  // V2 模板/备份传入精确有效行数，按 100% 与 V1 保持同一准入口径
+  const insertLen =
+    estimatedChunkCount !== undefined
+      ? predictDataLimitLength(trainingMode, { length: estimatedChunkCount })
+      : predictDataLimitLength(trainingMode, chunks);
   await checkDatasetIndexLimit({
     teamId,
-    insertLen: predictDataLimitLength(trainingMode, chunks)
+    insertLen
   });
 
-  const fn = async (session: ClientSession): Promise<CreateCollectionWithResultResponseType> => {
-    // 3. Create collection
-    const { _id: collectionId } = await createOneCollection({
+  const formattedData = chunks.map((item, chunkIndex) => ({
+    ...item,
+    indexes: item.indexes?.map((text) => ({ type: DatasetDataIndexTypeEnum.custom, text })),
+    chunkIndex
+  }));
+
+  return {
+    agentModelData,
+    embeddingModelData,
+    vlmModelData,
+    formatCreateCollectionParams,
+    trainingType,
+    trainingMode,
+    teamId,
+    tmbId,
+    chunkSize,
+    indexSize,
+    formattedData
+  };
+};
+
+export const createCollectionAndInsertData = async ({
+  dataset,
+  rawText,
+  importedTable,
+  imageIds,
+  createCollectionParams,
+  backupParse = false,
+  maxChunks,
+  estimatedChunkCount,
+  asyncStaging = false,
+  tx,
+  modelAuthContext
+}: {
+  dataset: DatasetEntityType;
+  rawText?: string;
+  importedTable?: DatasetImportTable;
+  imageIds?: string[];
+  createCollectionParams: CreateOneCollectionParams;
+  modelAuthContext?: DatasetModelAuthContext;
+
+  backupParse?: boolean;
+  /** 同步写入上限（用于已弃用的 V1 模板/备份接口兜底，超出后拒绝并提示迁移至异步 V2 接口）。 */
+  maxChunks?: number;
+  /** 异步结构化导入（V2 模板/备份）已精确计数的有效分块数，按 100% 与 V1 口径对齐校验容量。 */
+  estimatedChunkCount?: number;
+  /**
+   * 对已有正文（如站点整站爬虫 `websiteProcessor`）启用「先建集合、Worker 异步暂存转正」：
+   * 先将正文上传至临时 S3 对象，校验模型与配额（保留爬虫早停语义）后单事务建集合并绑定 `training.parse.rawTextS3Key`，
+   * 交由文档 Worker 统一走独立暂存表分页落库与搬运转正，既避免 Worker 二次爬源站，也消除先写分块后建集合路径。
+   */
+  asyncStaging?: boolean;
+
+  tx?: DbSession;
+}): Promise<CreateCollectionWithResultResponseType> => {
+  const needsParse = !rawText && !importedTable && !imageIds;
+  if (asyncStaging && !needsParse) {
+    if (tx) {
+      throw new DbConfigurationError(
+        'createCollectionAndInsertData asyncStaging cannot be combined with an external transaction'
+      );
+    }
+    if (!rawText) {
+      throw new DbConfigurationError(
+        'createCollectionAndInsertData asyncStaging requires rawText input'
+      );
+    }
+
+    const {
+      agentModelData,
+      embeddingModelData,
+      vlmModelData,
+      formatCreateCollectionParams,
+      trainingType
+    } = await formatCollectionParamsByDataset({
+      dataset,
+      createCollectionParams,
+      modelAuthContext
+    });
+    const teamId = formatCreateCollectionParams.teamId;
+    const tmbId = formatCreateCollectionParams.tmbId;
+    const datasetId = String(dataset._id);
+
+    // 保留爬虫早停语义：额度不足或模型不可用时立即中止，不建空集合。
+    await checkDatasetIndexLimit({ teamId, insertLen: 1 });
+
+    const rawTextS3Key = await getS3DatasetSource().upload({
+      datasetId,
+      buffer: Buffer.from(rawText, 'utf-8'),
+      filename: 'parse-source.txt',
+      contentType: 'text/plain; charset=UTF-8'
+    });
+
+    const requestedTags = cloneCollectionTagLabels(formatCreateCollectionParams.tags);
+
+    let collectionId = '';
+    try {
+      collectionId = await runInTransaction(
+        async (activeTx) => {
+          const collection = await createOneCollection({
+            ...formatCreateCollectionParams,
+            tags: requestedTags,
+            name: createCollectionParams.name,
+            trainingType,
+            chunkSize: formatCreateCollectionParams.chunkSize,
+            indexSize: formatCreateCollectionParams.indexSize,
+            // 不提前落盘 hashRawText/rawTextLength，待 Worker 完整转正后再原子发布 hashRawText；
+            // 若异步容量/模型校验失败，下次整站爬取可识别未落地并原地重试恢复。
+            tx: activeTx
+          });
+          const createdId = String(collection._id);
+          await ensureDatasetCollectionTraining(
+            {
+              teamId,
+              tmbId,
+              datasetId,
+              collectionId: createdId,
+              vectorModelId: embeddingModelData.modelId!,
+              agentModelId: agentModelData.modelId,
+              vlmModelId: vlmModelData?.modelId,
+              parse: true,
+              parsePayload: { rawTextS3Key }
+            },
+            activeTx
+          );
+          return createdId;
+        },
+        withMongoCommitTimeout(
+          resolveCreateCollectionAndInsertTxRepos({
+            datasetId,
+            fileId: formatCreateCollectionParams.fileId,
+            tags: requestedTags,
+            hasDataS3Ttl: true
+          })
+        )
+      );
+    } catch (error) {
+      if (!isDbTransactionOutcomeUnknownError(error)) {
+        await scheduleS3Deletion({
+          bucketName: 'private',
+          key: rawTextS3Key,
+          delayMs: 0
+        }).catch((cleanupError) => {
+          logger.warn(
+            'Failed to cleanup temp parse rawText S3 object after collection create error',
+            {
+              datasetId,
+              rawTextS3Key,
+              error: cleanupError
+            }
+          );
+        });
+      }
+      throw error;
+    }
+
+    await enqueueDatasetTrainingBatch({ teamId, collectionIds: [collectionId] });
+    return {
+      collectionId,
+      results: { insertLen: 0 }
+    };
+  }
+
+  const {
+    agentModelData,
+    embeddingModelData,
+    vlmModelData,
+    formatCreateCollectionParams,
+    trainingType,
+    trainingMode,
+    teamId,
+    tmbId,
+    chunkSize,
+    indexSize,
+    formattedData
+  } = await prepareCollectionInsertInput({
+    dataset,
+    rawText,
+    importedTable,
+    imageIds,
+    createCollectionParams,
+    backupParse,
+    maxChunks,
+    estimatedChunkCount,
+    modelAuthContext
+  });
+
+  const requestedTags = cloneCollectionTagLabels(formatCreateCollectionParams.tags);
+  // 自启事务与外传 tx 路径均在进入事务前预读同义词版本，避免在事务回调内读取同义词仓储。
+  const preloadedSynonymVersion =
+    !needsParse &&
+    trainingMode !== TrainingModeEnum.qa &&
+    formattedData.length > 0 &&
+    serviceEnv.DATASET_SYNONYM_ENABLED
+      ? (await getDatasetSynonymTransformContext({ teamId, datasetId: String(dataset._id) }))
+          ?.version
+      : undefined;
+  const create = async (activeTx: DbSession) => {
+    const collection = await createOneCollection({
       ...formatCreateCollectionParams,
-      // name 不参与公共参数计算（批量路径下逐文件不同），此处补回
+      tags: requestedTags,
       name: createCollectionParams.name,
       trainingType,
       chunkSize,
       indexSize,
-
       hashRawText: rawText ? hashStr(rawText) : undefined,
-      rawTextLength: rawText?.length,
-      session
+      rawTextLength: rawText?.length ?? importedTable?.rawTextLength,
+      tx: activeTx
     });
 
-    // 4. create training bill
-    const traingUsageId = await (async () => {
-      if (billId) return billId;
-      const { usageId: newUsageId } = await createTrainingUsage({
-        teamId,
-        tmbId,
-        appName: createCollectionParams.name,
-        billSource: UsageSourceEnum.training,
-        vectorModelId: embeddingModelData.modelId!,
-        agentModelId: agentModelData.modelId,
-        vllmModelId: vlmModelData?.modelId,
-        session
-      });
-      return newUsageId;
-    })();
-
-    // 5. insert to training queue
-    const insertResults = await (async () => {
-      if (imageIds) {
-        // 图片先落库为 indexing 数据，再由 ImageParse/向量处理接力更新同一条数据。
-        return preCreateDatasetDataAndPushToTrainingQueue({
-          teamId,
-          tmbId,
-          datasetId: dataset._id,
-          collectionId,
-          agentModel: agentModelData,
-          vectorModel: embeddingModelData,
-          vlmModel: vlmModelData,
-          indexSize,
-          mode: trainingMode,
-          billId: traingUsageId,
-          data: chunks.map((item, index) => ({
-            ...item,
-            indexes: item.indexes?.map((text) => ({
-              type: DatasetDataIndexTypeEnum.custom,
-              text
-            })),
-            chunkIndex: index
-          })),
-          session
-        });
+    const collectionId = String(collection._id);
+    const scope = { teamId, tmbId, datasetId: String(dataset._id), collectionId };
+    const models = {
+      vectorModelId: embeddingModelData.modelId!,
+      agentModelId: agentModelData.modelId,
+      vlmModelId: vlmModelData?.modelId
+    };
+    const { insertLen } = await (async () => {
+      const input = { ...scope, ...models };
+      if (needsParse) {
+        await ensureDatasetCollectionTraining({ ...input, parse: true }, activeTx);
+        return { insertLen: 0 };
       }
-      if (rawText) {
-        const formattedData = chunks.map((item, index) => ({
-          ...item,
-          indexes: item.indexes?.map((text) => ({
-            type: DatasetDataIndexTypeEnum.custom,
-            text
-          })),
-          chunkIndex: index
-        }));
+      if (trainingMode === TrainingModeEnum.qa) {
+        return appendDatasetQaTraining(
+          { ...input, data: formattedData, agentModel: agentModelData },
+          activeTx
+        );
+      }
+      const indexStatus = datasetDataDocumentTrainingStatusByMode[trainingMode];
+      if (!indexStatus) throw new Error(`Unsupported collection training mode: ${trainingMode}`);
 
-        // QA 模式在生成前不预落库，由 downstream generateQA 拆分叶子分块后批量落库
-        if (trainingMode === TrainingModeEnum.qa) {
-          return pushDataListToTrainingQueue({
-            teamId,
-            tmbId,
-            datasetId: dataset._id,
-            collectionId,
-            agentModel: agentModelData,
-            vectorModel: embeddingModelData,
-            vlmModel: vlmModelData,
-            indexSize,
-            mode: trainingMode,
-            billId: traingUsageId,
-            data: formattedData,
-            session
-          });
-        }
-
-        // rawText（手动输入文本、备份、模板、集合同步等）均先落库为 indexing 数据，再派发索引任务
-        return preCreateDatasetDataAndPushToTrainingQueue({
-          teamId,
-          tmbId,
-          datasetId: dataset._id,
-          collectionId,
-          agentModel: agentModelData,
-          vectorModel: embeddingModelData,
-          vlmModel: vlmModelData,
-          indexSize,
-          mode: trainingMode,
-          billId: traingUsageId,
+      return appendDatasetIndexTraining(
+        {
+          ...input,
           data: formattedData,
-          session
-        });
-      }
-      await pushDatasetToParseQueue({
-        teamId,
-        tmbId,
-        datasetId: dataset._id,
-        collectionId,
-        billId: traingUsageId,
-        session
-      });
-      return {
-        insertLen: 0
-      };
+          indexSize,
+          indexStatus,
+          agentModel: agentModelData,
+          vlmModel: vlmModelData,
+          supportImageEmbedding: isImageEmbeddingModel(embeddingModelData),
+          ...(preloadedSynonymVersion !== undefined
+            ? { synonymVersion: preloadedSynonymVersion }
+            : {})
+        },
+        activeTx
+      );
     })();
 
     return {
-      collectionId: String(collectionId),
-      results: {
-        insertLen: insertResults.insertLen
-      }
+      collectionId,
+      results: { insertLen }
     };
   };
 
-  if (session) {
-    return fn(session);
+  // 外层事务还能写 ACL 或其他集合，只能由拥有事务的调用方投递。
+  if (tx) return create(tx);
+
+  const hasDataS3Ttl =
+    !needsParse &&
+    (getChunkImageReferences(formattedData).size > 0 ||
+      formattedData.some(
+        (item) => Boolean(item.imageId) && isS3ObjectKey(item.imageId, 'dataset')
+      ));
+  const result = await runInTransaction(
+    create,
+    withMongoCommitTimeout(
+      resolveCreateCollectionAndInsertTxRepos({
+        datasetId: String(dataset._id),
+        fileId: formatCreateCollectionParams.fileId,
+        tags: requestedTags,
+        hasDataS3Ttl,
+        ...(needsParse ? {} : { trainingMode })
+      })
+    )
+  );
+  if (needsParse || result.results.insertLen > 0) {
+    await enqueueDatasetTrainingBatch({ teamId, collectionIds: [result.collectionId] });
   }
-  return mongoSessionRun(fn);
+  return result;
 };
 
 export type CreateOneCollectionParams = ApiCreateDatasetCollectionParams & {
@@ -702,17 +956,62 @@ export type CreateOneCollectionParams = ApiCreateDatasetCollectionParams & {
   name: string;
   type: DatasetCollectionTypeEnum;
   fileId?: string;
+  /** 仅可信重训/同步路径继承，外部入参不开放。 */
+  chunkImagePrefixId?: string;
   rawLink?: string;
   externalFileId?: string;
   externalFileUrl?: string;
   apiFileId?: string;
   apiFileParentId?: string;
+  syncChildren?: boolean;
   rawTextLength?: number;
   hashRawText?: string;
   createTime?: Date;
   updateTime?: Date;
-  session?: ClientSession;
+  tx?: DbSession;
 };
+/** 深拷贝集合标签入参快照，避免事务外预检与事务内写入读取到可变数组或对象引用。 */
+export const cloneCollectionTagLabels = (
+  tags?: readonly CollectionTagLabelType[]
+): CollectionTagLabelType[] | undefined =>
+  tags?.map((tag) =>
+    typeof tag === 'string'
+      ? tag
+      : { ...tag, value: Array.isArray(tag.value) ? [...tag.value] : tag.value }
+  );
+
+/** 基于标签入参快照解析事务依赖的仓储 Token（含 V2 与受开关门控的旧版标签仓储）。 */
+export const resolveCollectionCreateTxRepos = ({
+  baseRepos,
+  tagLists
+}: {
+  baseRepos: readonly DialectAwareRepoToken[];
+  tagLists: ReadonlyArray<readonly CollectionTagLabelType[] | undefined>;
+}): readonly DialectAwareRepoToken[] => {
+  const requiresTagV2Repo = tagLists.some((tags) => Boolean(tags && tags.length > 0));
+  const requiresLegacyTagRepo =
+    hasLegacyMongoSource() &&
+    tagLists.some((tags) => Boolean(tags?.some((tag) => typeof tag === 'string')));
+  return [
+    ...baseRepos,
+    ...(requiresTagV2Repo ? [DatasetCollectionTagV2RepoToken] : []),
+    ...(requiresLegacyTagRepo ? [DatasetCollectionTagRepoToken] : [])
+  ];
+};
+
+const COLLECTION_CREATE_BASE_TX_REPOS = [
+  DatasetCollectionRepoToken,
+  DatasetRepoToken,
+  ResourcePermissionRepoToken
+] as const;
+
+/** 异步入队/批量创建 API 文件集合事务的基础仓储依赖（不含动态标签与 S3-TTL 仓储）。 */
+export const COLLECTION_ASYNC_STAGING_BASE_TX_REPOS = [
+  ...COLLECTION_CREATE_BASE_TX_REPOS,
+  UsageRepoToken,
+  UsageItemRepoToken
+] as const;
+
 /**
  * 批量创建集合，统一标签解析、文档构造、文件 TTL 和 ACL 初始化。
  * 同一团队/知识库/标签组合只解析一次；父目录须已创建且类型合法，目录树由上层按层提交。
@@ -722,46 +1021,60 @@ export type CreateOneCollectionParams = ApiCreateDatasetCollectionParams & {
  */
 export async function createCollections({
   collections,
-  session
+  tx
 }: {
-  collections: (Omit<CreateOneCollectionParams, 'session'> & {
-    _id?: Types.ObjectId;
+  collections: (Omit<CreateOneCollectionParams, 'tx'> & {
+    _id?: string;
+    training?: DatasetCollectionSchemaType['training'];
     /** 可信内部兼容转换：复用同位置旧节点，或其目录内正文的 owner 与完整权限。 */
     permissionSourceCollectionId?: string;
   })[];
-  session?: ClientSession;
+  tx?: DbSession;
 }) {
   if (collections.length === 0) return [];
 
-  const fn = async (s: ClientSession) => {
+  if (collections.some(({ fileId }) => fileId && parseChunkImageKey(fileId)))
+    throw new UserError('Chunk images cannot be imported as source files');
+
+  const snapshottedCollections = collections.map((item) => ({
+    ...item,
+    tags: cloneCollectionTagLabels(item.tags)
+  }));
+
+  const fn = async (activeTx: DbSession) => {
+    const collectionRepo = injectRepo(DatasetCollectionRepoToken);
     // 权限复用必须读取本事务的真实来源；不能把请求或规划时的 ACL 快照直接写给新集合。
     const permissionSourceIds = [
       ...new Set(
-        collections.flatMap((item) =>
+        snapshottedCollections.flatMap((item) =>
           item.permissionSourceCollectionId ? [item.permissionSourceCollectionId] : []
         )
       )
     ];
-    const sources = new Map<string, DatasetCollectionSchemaType>();
-    for (let offset = 0; offset < permissionSourceIds.length; offset += 1000) {
-      const rows = await MongoDatasetCollection.find(
-        { _id: { $in: permissionSourceIds.slice(offset, offset + 1000) } },
-        '_id teamId datasetId tmbId parentId type inheritPermission'
-      )
-        .session(s)
-        .lean();
+    const sources = new Map<
+      string,
+      Pick<
+        DatasetCollectionSchemaType,
+        '_id' | 'teamId' | 'datasetId' | 'tmbId' | 'parentId' | 'type' | 'inheritPermission'
+      >
+    >();
+    if (permissionSourceIds.length > 0) {
+      const rows = await collectionRepo.findPermissionSourcesByIds({
+        ids: permissionSourceIds.map(String),
+        tx: activeTx
+      });
       for (const row of rows) sources.set(String(row._id), row);
     }
     const permissionSourceById = new Map<string, string>();
 
     // 1. 标签可能新增文档，必须在当前事务内解析，不能随模型参数提前计算。
     const tagsByKey = new Map<string, Awaited<ReturnType<typeof createOrGetCollectionTags>>>();
-    const docs: (Omit<CreateOneCollectionParams, 'session' | 'parentId' | 'tags'> & {
-      _id: Types.ObjectId;
+    const docs: (Omit<CreateOneCollectionParams, 'tx' | 'parentId' | 'tags'> & {
+      _id: string;
       parentId: string | null;
       tags: Awaited<ReturnType<typeof createOrGetCollectionTags>> | undefined;
     })[] = [];
-    for (const { permissionSourceCollectionId, ...props } of collections) {
+    for (const { permissionSourceCollectionId, ...props } of snapshottedCollections) {
       const source = permissionSourceCollectionId
         ? sources.get(permissionSourceCollectionId)
         : undefined;
@@ -781,17 +1094,21 @@ export async function createCollections({
       }
       const key = JSON.stringify([props.teamId, props.datasetId, props.tags]);
       if (!tagsByKey.has(key)) {
-        tagsByKey.set(
-          key,
-          await createOrGetCollectionTags({
-            tags: props.tags,
-            teamId: props.teamId,
-            datasetId: props.datasetId,
-            session: s
-          })
-        );
+        // TOCTOU 防护：仅在快照包含非空标签并已声明 DatasetCollectionTagV2RepoToken 时访问标签仓储。
+        const resolvedTags =
+          props.tags && props.tags.length > 0
+            ? await createOrGetCollectionTags({
+                tags: props.tags,
+                teamId: props.teamId,
+                datasetId: props.datasetId,
+                tx: activeTx
+              })
+            : props.tags !== undefined
+              ? []
+              : undefined;
+        tagsByKey.set(key, resolvedTags);
       }
-      const id = props._id ?? new Types.ObjectId();
+      const id = props._id ?? createEntityId();
       if (permissionSourceCollectionId)
         permissionSourceById.set(String(id), permissionSourceCollectionId);
       docs.push({
@@ -834,14 +1151,12 @@ export async function createCollections({
           const key = JSON.stringify([doc.teamId, doc.datasetId, id]);
           const cached = parentCache.get(key);
           if (cached) return cached;
-          const parent = Promise.resolve(
-            MongoDatasetCollection.findOne(
-              { _id: id, teamId: doc.teamId, datasetId: doc.datasetId },
-              '_id parentId type'
-            )
-              .session(s)
-              .lean()
-          );
+          const parent = collectionRepo.findParentLinkById({
+            id: String(id),
+            teamId: String(doc.teamId),
+            datasetId: String(doc.datasetId),
+            tx: activeTx
+          });
           parentCache.set(key, parent);
           return parent;
         },
@@ -853,7 +1168,18 @@ export async function createCollections({
     }
 
     // 2. 创建集合并按父级去重初始化快照。关闭态不需要 collection ACL；独立态仍须拒绝。
-    const created = await MongoDatasetCollection.insertMany(docs, { session: s, ordered: true });
+    const created = await collectionRepo.createMany({
+      items: docs.map((doc) => ({
+        ...doc,
+        _id: String(doc._id),
+        teamId: String(doc.teamId),
+        tmbId: String(doc.tmbId),
+        datasetId: String(doc.datasetId),
+        parentId: doc.parentId ? String(doc.parentId) : null,
+        nameSortKey: buildDatasetCollectionNameSortKey(doc.name)
+      })),
+      tx: activeTx
+    });
     const byTeam = new Map<string, typeof docs>();
     for (const doc of docs) {
       const items = byTeam.get(doc.teamId) ?? [];
@@ -871,7 +1197,7 @@ export async function createCollections({
           inheritPermission: doc.inheritPermission,
           permissionSourceCollectionId: permissionSourceById.get(String(doc._id))
         })),
-        session: s
+        tx: activeTx
       });
     }
 
@@ -883,21 +1209,25 @@ export async function createCollections({
         isAuthorizedDatasetFileS3Key({ key: fileId, datasetId }) &&
         !fileKeys.has(fileId)
       ) {
-        await removeS3TTL({ key: fileId, bucketName: 'private', session: s });
+        await removeS3TTL({ key: fileId, bucketName: 'private', tx: activeTx });
         fileKeys.add(fileId);
       }
     }
     return created;
   };
 
-  return session ? fn(session) : mongoSessionRun(fn);
+  if (tx) {
+    return fn(tx);
+  }
+  const repos = resolveCreateCollectionsTxRepos(snapshottedCollections);
+  return runInTransaction(fn, withMongoCommitTimeout(repos));
 }
 
 /** 单条创建复用批量持久化，返回原有集合文档；外部传入的 _id 不得用于普通创建。 */
-export async function createOneCollection({ session, ...props }: CreateOneCollectionParams) {
+export async function createOneCollection({ tx, ...props }: CreateOneCollectionParams) {
   const [collection] = await createCollections({
-    collections: [{ ...props, _id: undefined }],
-    session
+    collections: [{ ...props, _id: undefined, training: undefined }],
+    tx
   });
   return collection;
 }
@@ -925,29 +1255,27 @@ export type CreateApiFileCollectionItem = {
 
 /**
  * 批量创建进入解析队列的 API 文件；模型参数只计算一次，集合、ACL 和队列批量写入。
- * 首次导入默认整批共用账单；同步通过 perFile 保留逐文件账单，且可保留原额度估算。
+ * 每篇文档独立绑定账单，解析完成后按集合设置选择下游阶段。
  * 全部写入共享事务，任一失败整体回滚；文件正文由解析队列处理，不在这里切块。
  */
 export const createApiFileCollectionsBatch = async ({
   dataset,
   files,
   createCollectionParams,
-  billing = { mode: 'shared' },
   indexLimitEstimate,
-  session,
+  tx,
   modelAuthContext
 }: {
-  dataset: DatasetSchemaType;
+  dataset: DatasetEntityType;
   files: CreateApiFileCollectionItem[];
   /** 逐文件身份、位置和继承设置由 files 提供，不得被请求公共参数覆盖。 */
   createCollectionParams: Omit<
     CreateOneCollectionParams,
-    'name' | 'apiFileId' | 'apiFileParentId' | 'parentId' | 'session' | 'inheritPermission'
+    'name' | 'apiFileId' | 'apiFileParentId' | 'parentId' | 'tx' | 'inheritPermission'
   >;
-  billing?: { mode: 'shared'; billId?: string } | { mode: 'perFile' };
   /** 缺省按文件数预估；同步的旧解析路径没有已知分块，传 0 保留其原估算契约。 */
   indexLimitEstimate?: number;
-  session?: ClientSession;
+  tx?: DbSession;
   modelAuthContext?: DatasetModelAuthContext;
 }): Promise<{ collectionIds: string[] }> => {
   if (files.length === 0) return { collectionIds: [] };
@@ -964,11 +1292,36 @@ export const createApiFileCollectionsBatch = async ({
   const tmbId = formatCreateCollectionParams.tmbId;
   await checkDatasetIndexLimit({ teamId, insertLen: indexLimitEstimate ?? files.length });
 
-  const create = async (s: ClientSession) => {
+  const requestedTags = cloneCollectionTagLabels(formatCreateCollectionParams.tags);
+  const create = async (writeTx: DbSession) => {
+    // 预分配集合 ID，批量账单和集合在一个事务写入，避免按文件逐条往返 MongoDB。
+    const ids = files.map(() => createEntityId());
+    const usageIds = await createTrainingUsages(
+      {
+        teamId,
+        tmbId,
+        vectorModelId: embeddingModelData.modelId!,
+        agentModelId: agentModelData.modelId,
+        vllmModelId: vlmModelData?.modelId,
+        bills: files.map(({ name }, index) => ({
+          appName: name,
+          trainingCollectionId: ids[index]
+        }))
+      },
+      writeTx
+    );
     // 2. 复用通用持久化：标签、字段与 ACL 初始化不再维护单独的 API 文件实现。
     const collections = await createCollections({
-      collections: files.map((file) => ({
+      collections: files.map((file, index) => ({
         ...formatCreateCollectionParams,
+        tags: requestedTags,
+        _id: ids[index],
+        training: {
+          status: 'active',
+          usageId: usageIds[index],
+          revision: 1,
+          parse: { status: 'active' }
+        },
         name: file.name,
         type: DatasetCollectionTypeEnum.apiFile,
         datasetId: String(dataset._id),
@@ -984,65 +1337,49 @@ export const createApiFileCollectionsBatch = async ({
         hashRawText: undefined,
         rawTextLength: undefined
       })),
-      session: s
+      tx: writeTx
     });
 
-    // 3. 账单归属独立于批量写入：同步仍是一文件一账单，首次导入可整批共用。
-    const createBill = async (appName: string) =>
-      (
-        await createTrainingUsage({
-          teamId,
-          tmbId,
-          appName,
-          billSource: UsageSourceEnum.training,
-          vectorModelId: embeddingModelData.modelId!,
-          agentModelId: agentModelData.modelId,
-          vllmModelId: vlmModelData?.modelId,
-          session: s
-        })
-      ).usageId;
-    const billIds = await (async () => {
-      if (billing.mode === 'shared') {
-        const billId =
-          billing.billId ??
-          (await createBill(
-            files.length > 1 ? `${files[0].name} +${files.length - 1}` : files[0].name
-          ));
-        return files.map(() => billId);
-      }
-      // 保留既有账单条数与名称；同一 Mongo 事务内顺序执行写入。
-      const ids: string[] = [];
-      for (const file of files) ids.push(await createBill(file.name));
-      return ids;
-    })();
-
-    // 4. 即使逐文件账单不同，解析队列仍可一次写入，避免逐文件往返数据库。
     const collectionIds = collections.map((collection) => String(collection._id));
-    await pushDatasetToParseQueue({
-      teamId,
-      tmbId,
-      datasetId: String(dataset._id),
-      items: collectionIds.map((collectionId, index) => ({ collectionId, billId: billIds[index] })),
-      session: s
-    });
     return { collectionIds };
   };
-  return session ? create(session) : mongoSessionRun(create);
+  if (tx) return create(tx);
+
+  const result = await runInTransaction(
+    create,
+    withMongoCommitTimeout(
+      dedupeTxRepos([
+        ...resolveCreateCollectionsTxRepos(
+          files.map(() => ({
+            datasetId: String(dataset._id),
+            fileId: formatCreateCollectionParams.fileId,
+            tags: requestedTags
+          }))
+        ),
+        UsageRepoToken,
+        UsageItemRepoToken
+      ])
+    )
+  );
+  await enqueueDatasetTrainingBatch({
+    teamId,
+    collectionIds: result.collectionIds
+  });
+  return result;
 };
 
-/* delete collection related images/files */
+/** 旧图片仅按实际字符串关联，避免将非字符串元数据强转成其他图片的删除键。 */
 export const delCollectionRelatedSource = async ({
   collections,
-  session
+  tx
 }: {
   collections: {
     teamId: string;
-    fileId?: string;
     metadata?: {
-      relatedImgId?: string;
+      relatedImgId?: unknown;
     };
   }[];
-  session?: ClientSession;
+  tx?: DbSession;
 }) => {
   if (collections.length === 0) return;
 
@@ -1050,161 +1387,313 @@ export const delCollectionRelatedSource = async ({
 
   if (!teamId) return Promise.reject('teamId is not exist');
 
-  // FIXME: 兼容旧解析图像删除
   const relatedImageIds = collections
-    .map((item) => item?.metadata?.relatedImgId || '')
-    .filter(Boolean);
+    .map((item) => item.metadata?.relatedImgId)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
 
-  // Delete files and images in parallel
-  await Promise.all([
-    // Delete images
-    delImgByRelatedId({
-      teamId,
-      relateIds: relatedImageIds,
-      session
-    })
-  ]);
+  // 删除关联旧解析图像（同一 tx 串行执行）
+  await delImgByRelatedId({
+    teamId,
+    relateIds: relatedImageIds,
+    tx
+  });
 };
-/**
- * 删除集合及关联数据：Mongo 分块、任务、全文和 ACL 必须随调用方事务一起提交或回滚。
- * 同一 session 的数据库操作顺序执行；事务内失败交给外层重试整段回调，不能在已中止事务中局部重试。
- * 向量与对象存储仍沿用现有外部清理行为，不属于 Mongo 事务。
- */
+
+/** 独立图片和源文件按所属知识库的实际 key 回收，分块内嵌图片由文档前缀统一回收。 */
+const ownedFileKeys = (rows: { datasetId: string; imageId?: string | null }[]) =>
+  rows.flatMap(({ datasetId, imageId }) =>
+    imageId &&
+    !parseChunkImageKey(imageId) &&
+    isAuthorizedDatasetFileS3Key({ key: imageId, datasetId })
+      ? [imageId]
+      : []
+  );
+
+async function deleteFiles(keys: string[], tx: DbSession) {
+  if (keys.length)
+    await scheduleS3Deletion({ bucketName: 'private', keys: [...new Set(keys)], delayMs: 0, tx });
+}
+
+const getRawTextKeys = (rows: DatasetCollectionParseRawTextKeyDTO[]) =>
+  rows.flatMap((row) => {
+    const key = getDeletableParseRawTextS3Key({
+      key: row.training?.parse?.rawTextS3Key,
+      fileId: row.fileId,
+      datasetId: row.datasetId
+    });
+    return key ? [key] : [];
+  });
+
+/** 单个知识库内按范围标记，事务提交后唤醒同一删除队列。 */
+export async function markCollectionsForDeletion(input: {
+  teamId: string;
+  datasetId: string;
+  collectionIds: readonly string[] | 'all';
+  tx?: DbSession;
+}): Promise<void> {
+  const { teamId, datasetId, tx } = input;
+  if (!tx) {
+    return runInTransaction(
+      (tx) => markCollectionsForDeletion({ ...input, tx }),
+      withMongoCommitTimeout([DatasetCollectionRepoToken, S3TtlRepoToken])
+    );
+  }
+
+  const repo = injectRepo(DatasetCollectionRepoToken);
+  const scope = { teamId, datasetId, tx };
+  let count = 0;
+  if (input.collectionIds === 'all') {
+    for await (const batch of repo.iterateActiveDeletionBatches(scope)) {
+      await deleteFiles(getRawTextKeys(batch), tx);
+      count += await repo.markForDeletion({ ...scope, collectionIds: batch.map((row) => row._id) });
+    }
+  } else {
+    const { collectionIds } = input;
+    const rows = await repo.listParseRawTextKeysByIds({ teamId, collectionIds, tx });
+    await deleteFiles(getRawTextKeys(rows.filter((row) => row.datasetId === datasetId)), tx);
+    count = await repo.markForDeletion({ ...scope, collectionIds });
+  }
+  if (count) {
+    tx.afterCommit(async () => {
+      await collectionDeleteMQService.addJob({ teamId, datasetId });
+    });
+  }
+}
+
+/** 按知识库分组标记集合，事务提交后由删除队列分批回收关联资源。 */
 export async function delCollection({
   collections,
-  session,
-  delImg = true,
-  delFile = true
+  tx
 }: {
-  collections: DatasetCollectionSchemaType[];
-  session: ClientSession;
-  delImg: boolean;
-  delFile: boolean;
+  collections: Pick<DatasetCollectionSchemaType, '_id' | 'teamId' | 'datasetId'>[];
+  tx: DbSession;
+  // 兼容 Pro 同步入口传入的完整删除参数，不再提供同步删除分支。
+  delImg?: true;
+  delFile?: true;
 }) {
-  if (collections.length === 0) return;
-
+  if (!collections.length) return;
   const teamId = collections[0].teamId;
-
   if (!teamId) return Promise.reject('teamId is not exist');
-
-  const s3DatasetSource = getS3DatasetSource();
-  const datasetIds = Array.from(new Set(collections.map((item) => String(item.datasetId))));
-  const collectionIds = collections.map((item) => String(item._id));
-
-  const imageCollectionIds = collections
-    .filter((item) => item.type === DatasetCollectionTypeEnum.images)
-    .map((item) => String(item._id));
-  const imageDatas = await MongoDatasetData.find(
-    {
-      teamId,
-      datasetId: { $in: datasetIds },
-      collectionId: { $in: imageCollectionIds }
-    },
-    { imageId: 1, datasetId: 1 }
-  ).lean();
-  // 只删除归属于该图片集合 dataset 的 key，避免脏数据里的外库 key 被跨库物理删除。
-  const imageIds = imageDatas
-    .filter(
-      (item) =>
-        !!item.imageId &&
-        isAuthorizedDatasetFileS3Key({
-          key: item.imageId,
-          datasetId: String(item.datasetId)
-        })
-    )
-    .map((item) => item.imageId!);
-
-  const remove = async () => {
-    // 同一 session 不并行发起 Mongo 写入；重建失败时旧分块和旧任务必须随集合一起恢复。
-    await MongoDatasetTraining.deleteMany(
-      { teamId, datasetId: { $in: datasetIds }, collectionId: { $in: collectionIds } },
-      { session }
-    );
-    await getFullTextStore().deleteByCollectionIds({ teamId, datasetIds, collectionIds }, session);
-    await MongoDatasetData.deleteMany(
-      { teamId, datasetId: { $in: datasetIds }, collectionId: { $in: collectionIds } },
-      { session }
-    );
-
-    await Promise.all([
-      // Delete images if needed
-      ...(delImg // 兼容旧图像删除
-        ? [
-            delImgByRelatedId({
-              teamId,
-              relateIds: collections
-                .map((item) => item?.metadata?.relatedImgId || '')
-                .filter(Boolean)
-            })
-          ]
-        : []),
-      // Delete files if needed
-      ...(delFile
-        ? [
-            getS3DatasetSource().deleteDatasetFilesByKeys(
-              // 同样只删除归属于各自 dataset 的 fileId，避免误删外库文件。
-              collections
-                .filter(
-                  (item) =>
-                    !!item.fileId &&
-                    isAuthorizedDatasetFileS3Key({
-                      key: item.fileId,
-                      datasetId: String(item.datasetId)
-                    })
-                )
-                .map((item) => item.fileId!)
-            )
-          ]
-        : []),
-      // Delete vector data
-      deleteDatasetDataVector({ teamId, datasetIds, collectionIds })
-    ]);
-
-    // delete collections
-    await MongoDatasetCollection.deleteMany(
-      {
-        teamId,
-        _id: { $in: collectionIds }
-      },
-      { session }
-    ).lean();
-
-    // delete collection permission snapshots (same transaction)
-    await deleteCollectionPermissions({ teamId, collectionIds, session });
-
-    // delete s3 images which are uploaded by users
-    await s3DatasetSource.deleteDatasetFilesByKeys(imageIds);
-  };
-
-  if (session?.inTransaction()) await remove();
-  else await retryFn(remove);
+  const idsByDataset = new Map<string, string[]>();
+  for (const item of collections) {
+    const datasetId = String(item.datasetId);
+    const ids = idsByDataset.get(datasetId) ?? [];
+    ids.push(String(item._id));
+    idsByDataset.set(datasetId, ids);
+  }
+  for (const [datasetId, collectionIds] of idsByDataset) {
+    await markCollectionsForDeletion({ teamId, datasetId, collectionIds, tx });
+  }
 }
+
+/** 每轮从主库重新取标记。每批独立提交，崩溃后从剩余分块继续，不需要额外的进度记录。 */
+export async function cleanupDeletedCollections({ teamId, datasetId }: DatasetDeleteJobData) {
+  const repo = injectRepo(DatasetCollectionRepoToken);
+  const data = injectRepo(DatasetDataRepoToken);
+  const qa = injectRepo(DatasetQaTrainingRepoToken);
+  // 历史站点的独立图片也可能挂在链接等普通集合上，仍按旧分块的实际 key 清理。
+  const dataset = await injectRepo(DatasetRepoToken).findTypeAndApiServer({ teamId, datasetId });
+  // 只在当前任务中隔离坏数据，保留删除标记，修复后由补建任务继续回收。
+  const excluded = new Set<string>();
+  const validBatch = <T extends object>(
+    items: (T | { invalidCollectionId: string })[]
+  ): items is T[] => {
+    let valid = true;
+    for (const row of items) {
+      if (!('invalidCollectionId' in row)) continue;
+      valid = false;
+      const collectionId = row.invalidCollectionId;
+      if (excluded.has(collectionId)) continue;
+      excluded.add(collectionId);
+      logger.warn('Skipped corrupt collection during deletion', {
+        teamId,
+        datasetId,
+        collectionId
+      });
+    }
+    return valid;
+  };
+  while (true) {
+    const done = await runInTransaction(
+      async (tx) => {
+        const collections = await repo.listPendingDeletion({
+          teamId,
+          datasetId,
+          excludedCollectionIds: [...excluded],
+          tx
+        });
+        if (!collections.length) return true;
+        if (!validBatch(collections)) return false;
+        const collectionIds = collections.map((item) => item._id);
+        const scope = { teamId, datasetId, collectionIds, tx };
+        const rows = await data.listDeletionBatch(scope);
+        if (!validBatch(rows)) return false;
+        if (rows.length) {
+          await scheduleBatchVectorDeletion({ teamId, rows, tx });
+          const images = new Set(
+            collections
+              .filter(
+                (item) =>
+                  dataset?.type === DatasetTypeEnum.websiteDataset ||
+                  item.type === DatasetCollectionTypeEnum.images
+              )
+              .map((item) => item._id)
+          );
+          await deleteFiles(ownedFileKeys(rows.filter((row) => images.has(row.collectionId))), tx);
+          await data.deleteBatch({ teamId, datasetId, ids: rows.map((item) => item._id), tx });
+          return false;
+        }
+        if (await qa.deleteMany({ ...scope, batchSize: 500 })) return false;
+        if (
+          await injectRepo(DatasetParseChunkRepoToken).deleteBatchByScope({
+            scope: {
+              teamId,
+              datasetIds: [datasetId],
+              collectionIds
+            },
+            limit: 500,
+            tx
+          })
+        )
+          return false;
+
+        // 最后一批才移除删除凭据。ACL、旧图及源文件清理登记失败时整轮回滚。
+        await delCollectionRelatedSource({ collections, tx });
+        const prefixes = getChunkImageCleanupPrefixes(collections);
+        if (prefixes.length) {
+          await scheduleS3Deletion({ bucketName: 'private', prefixes, delayMs: 0, tx });
+        }
+        await deleteFiles(
+          ownedFileKeys(collections.map(({ fileId }) => ({ datasetId, imageId: fileId }))),
+          tx
+        );
+        // 允许切换期间删除。与续写权限的批次按同一知识库串行提交，避免删完父记录又补回 ACL。
+        await injectRepo(DatasetRepoToken).lockCollectionPermissionFlag({ teamId, datasetId, tx });
+        await deleteCollectionPermissions({ teamId, collectionIds, tx });
+        await repo.deleteByIds({ teamId, collectionIds, markedOnly: true, tx });
+        return false;
+      },
+      withMongoCommitTimeout([
+        DatasetCollectionRepoToken,
+        DatasetDataRepoToken,
+        VectorTaskRepoToken,
+        DatasetQaTrainingRepoToken,
+        DatasetParseChunkRepoToken,
+        ImageRepoToken,
+        DatasetRepoToken,
+        ResourcePermissionRepoToken,
+        S3TtlRepoToken
+      ])
+    );
+    if (done) return;
+  }
+}
+
+const ID_DATASET_FIELDS = new Set(['_id', 'datasetId']);
+const BASIC_META_FIELDS = new Set(['_id', 'parentId', 'name', 'metadata']);
+const DELETE_DETAIL_FIELDS = new Set([
+  '_id',
+  'teamId',
+  'name',
+  'type',
+  'datasetId',
+  'fileId',
+  'metadata',
+  'parentId',
+  'apiFileId',
+  'apiFileParentId'
+]);
+
+/** 将调用方请求的空格字段串精确收敛为对应的最小集合子树窄视图。 */
+export const resolveCollectionSubtreeNodeView = (
+  fields?: string
+): DatasetCollectionSubtreeNodeView => {
+  if (!fields) return 'full';
+  const tokens = fields.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return 'full';
+  if (tokens.every((token) => ID_DATASET_FIELDS.has(token))) return 'idDataset';
+  if (tokens.every((token) => BASIC_META_FIELDS.has(token))) return 'basicMeta';
+  if (tokens.every((token) => DELETE_DETAIL_FIELDS.has(token))) return 'deleteDetail';
+  return 'full';
+};
 
 /** 查找团队内 collection 及其全部子节点，固定根的 dataset 范围；返回 [根, ...子孙]。 */
 export async function findCollectionAndAllChildren({
   teamId,
   collectionId,
-  fields = '_id datasetId'
+  fields = '_id datasetId',
+  tx
 }: {
   teamId: string;
   collectionId: string;
   fields?: string;
-}) {
-  const root = await MongoDatasetCollection.findOne({ _id: collectionId, teamId }).lean();
+  tx?: DbSession;
+}): Promise<
+  Array<
+    | DatasetCollectionIdDatasetDTO
+    | DatasetCollectionBasicMetaDTO
+    | DatasetCollectionDeleteDetailDTO
+    | DatasetCollectionDTO
+  >
+> {
+  const collectionRepo = injectRepo(DatasetCollectionRepoToken);
+  const normalizedTeamId = String(teamId);
+  const normalizedCollectionId = String(collectionId);
+  const view = resolveCollectionSubtreeNodeView(fields);
+
+  const root = await collectionRepo.findSubtreeNodeById({
+    id: normalizedCollectionId,
+    teamId: normalizedTeamId,
+    view: 'idDataset',
+    tx
+  });
   if (!root) {
     throw new Error('Collection not found');
   }
-  const find = async (id: string): Promise<any[]> => {
-    const children = await MongoDatasetCollection.find(
-      { teamId, datasetId: root.datasetId, parentId: id },
-      fields
-    ).lean();
-    let list = children;
+  const rootDatasetId = String(root.datasetId);
+
+  const find = async (
+    id: string
+  ): Promise<
+    Array<
+      | DatasetCollectionIdDatasetDTO
+      | DatasetCollectionBasicMetaDTO
+      | DatasetCollectionDeleteDetailDTO
+      | DatasetCollectionDTO
+    >
+  > => {
+    const children = await collectionRepo.listSubtreeNodesByParent({
+      teamId: normalizedTeamId,
+      datasetId: rootDatasetId,
+      parentId: id,
+      view,
+      tx
+    });
+    let list: Array<
+      | DatasetCollectionIdDatasetDTO
+      | DatasetCollectionBasicMetaDTO
+      | DatasetCollectionDeleteDetailDTO
+      | DatasetCollectionDTO
+    > = children;
     for (const child of children) {
       list = list.concat(await find(String(child._id)));
     }
     return list;
   };
-  const children = await find(collectionId);
-  return [root, ...children];
+
+  const rootNode =
+    view === 'idDataset'
+      ? root
+      : await collectionRepo.findSubtreeNodeById({
+          id: normalizedCollectionId,
+          teamId: normalizedTeamId,
+          view,
+          tx
+        });
+  if (!rootNode) {
+    throw new Error('Collection not found');
+  }
+
+  const children = await find(normalizedCollectionId);
+  return [rootNode, ...children];
 }

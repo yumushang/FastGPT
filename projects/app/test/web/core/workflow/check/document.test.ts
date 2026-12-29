@@ -3,33 +3,30 @@ import {
   WorkflowDiagnosticCodeEnum
 } from '@fastgpt/global/core/workflow/diagnostic/constants';
 import { describe, expect, it } from 'vitest';
-import type { Node, Edge } from 'reactflow';
+import type { Node, Edge } from '@xyflow/react';
 import type { FlowNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 import {
   FlowNodeTypeEnum,
   FlowNodeInputTypeEnum,
   FlowNodeOutputTypeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
-import { createWorkflowCheckDocument } from '@/web/core/workflow/check/document';
+import { createWorkflowCheckDocument } from '@fastgpt/workflow-core/validation/document';
 import { NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 
 describe('createWorkflowCheckDocument', () => {
   const makeNodes = (): Node<FlowNodeItemType>[] =>
-    ['start', 'target', 'other'].map(
-      (id) =>
-        ({
-          id,
-          position: { x: 0, y: 0 },
-          data: {
-            nodeId: id,
-            name: id,
-            flowNodeType:
-              id === 'start' ? FlowNodeTypeEnum.workflowStart : FlowNodeTypeEnum.textEditor,
-            inputs: [],
-            outputs: []
-          }
-        }) as Node<FlowNodeItemType>
-    );
+    ['start', 'target', 'other'].map((id) => ({
+      id,
+      position: { x: 0, y: 0 },
+      data: {
+        id,
+        nodeId: id,
+        name: id,
+        flowNodeType: id === 'start' ? FlowNodeTypeEnum.workflowStart : FlowNodeTypeEnum.textEditor,
+        inputs: [],
+        outputs: []
+      }
+    }));
 
   it('preserves invalid references and resource markers without serializing UI functions or mutating the graph', () => {
     const nodes = makeNodes();
@@ -61,9 +58,8 @@ describe('createWorkflowCheckDocument', () => {
     const { document, diagnostics } = createWorkflowCheckDocument({
       nodes: makeNodes(),
       edges: [
-        { id: 'default', source: 'start', target: 'target' },
+        { source: 'start', target: 'target' },
         {
-          id: 'right',
           source: 'target',
           target: 'other',
           sourceHandle: 'target-source-right',
@@ -105,18 +101,24 @@ describe('createWorkflowCheckDocument', () => {
   });
 
   it('turns malformed handle errors into concrete diagnostics and continues projecting', () => {
-    const { diagnostics, document } = createWorkflowCheckDocument({
-      nodes: makeNodes(),
-      edges: [
+    const { diagnostics, document }: ReturnType<typeof createWorkflowCheckDocument> = Reflect.apply(
+      createWorkflowCheckDocument,
+      undefined,
+      [
         {
-          id: 'malformed',
-          source: 'start',
-          target: 'target',
-          sourceHandle: 42 as unknown as string
-        },
-        { id: 'valid', source: 'start', target: 'other' }
+          nodes: makeNodes(),
+          edges: [
+            {
+              id: 'malformed',
+              source: 'start',
+              target: 'target',
+              sourceHandle: 42
+            },
+            { id: 'valid', source: 'start', target: 'other' }
+          ]
+        }
       ]
-    });
+    );
     expect(diagnostics).toEqual([
       expect.objectContaining({
         code: WorkflowDiagnosticCodeEnum.edgeInvalid,

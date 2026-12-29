@@ -1,6 +1,7 @@
 import React, { type CSSProperties } from 'react';
-import { Box, Flex, Grid, HStack } from '@chakra-ui/react';
+import { Badge, Box, Flex, Grid, HStack } from '@chakra-ui/react';
 import dynamic from 'next/dynamic';
+import { ChatRoleMap } from '@fastgpt/global/core/chat/constants';
 import type { ChatHistoryItemResType } from '@fastgpt/global/core/chat/type';
 import { getChildrenTotalPoints } from '@fastgpt/global/core/chat/utils/mergeNode';
 import { DatasetSearchModeMap } from '@fastgpt/global/core/dataset/constants';
@@ -8,6 +9,8 @@ import styles from '@/components/Markdown/index.module.scss';
 import { formatNumber } from '@fastgpt/global/common/math/tools';
 import { getFileIcon } from '@fastgpt/global/common/file/icon';
 import { completionFinishReasonMap } from '@fastgpt/global/core/ai/constants';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
+import { DispatchHistoryPreviewListReadSchema } from '@fastgpt/global/core/workflow/runtime/type';
 import {
   formatModerationLabel,
   ModerationStageEnum
@@ -36,6 +39,12 @@ const ModerationRecordsRow = ({
 
   if (!moderationRecords || moderationRecords.length === 0) return null;
 
+  const renderUnknownBadge = () => (
+    <Badge colorScheme="gray" variant="subtle" px={2} py={0.5} borderRadius={'md'} fontSize={'xs'}>
+      {t('common:UnKnow')}
+    </Badge>
+  );
+
   const renderModerationStageText = (stage: NodeModerationRecordType['stage']) => {
     switch (stage) {
       case ModerationStageEnum.entry:
@@ -43,20 +52,26 @@ const ModerationRecordsRow = ({
       case ModerationStageEnum.modelInput:
         return t('chat:response.moderation_stage_model_input');
       case ModerationStageEnum.output:
-      default:
         return t('chat:response.moderation_stage_output');
+      case UNKNOWN_ENUM_VALUE:
+      default:
+        return renderUnknownBadge();
     }
   };
 
   const renderModerationVerdictText = (verdict: NodeModerationRecordType['verdict']) => {
     switch (verdict) {
+      case 'pass':
+        return t('chat:response.moderation_result_pass');
       case 'error':
         return t('chat:response.moderation_result_error');
       case 'suspected':
         return t('chat:response.moderation_result_suspected');
       case 'block':
-      default:
         return t('chat:response.moderation_result_block');
+      case UNKNOWN_ENUM_VALUE:
+      default:
+        return renderUnknownBadge();
     }
   };
 
@@ -172,20 +187,20 @@ export const CommonInfoRows = ({ activeModule }: { activeModule: ChatHistoryItem
   const { t } = useSafeTranslation();
   const hasChildResponses = (activeModule.childrenResponses?.length ?? 0) > 0;
   const childTotalPoints = getChildrenTotalPoints(activeModule);
+  const agentPlanStatusKey =
+    activeModule.agentPlanStatus && Object.hasOwn(agentPlanStatusMap, activeModule.agentPlanStatus)
+      ? agentPlanStatusMap[activeModule.agentPlanStatus]
+      : undefined;
 
   return (
     <>
       <Row
         label={t('chat:response.node_name')}
-        value={t(activeModule.moduleName as any, activeModule.moduleNameArgs)}
+        value={t(activeModule.moduleName, activeModule.moduleNameArgs)}
       />
       <Row
         label={t('chat:response.status')}
-        value={
-          activeModule.agentPlanStatus
-            ? t(agentPlanStatusMap[activeModule.agentPlanStatus] as any)
-            : undefined
-        }
+        value={agentPlanStatusKey ? t(agentPlanStatusKey) : undefined}
       />
       {activeModule.totalPoints !== undefined && (
         <Row
@@ -220,43 +235,112 @@ const LlmRequestIdsRow = ({
       rawDom={
         <Grid templateColumns={'repeat(2, minmax(0, 1fr))'} gap={2}>
           {requestIds.map((requestId, index) => (
-            <Flex
-              key={index}
-              role={'group'}
-              alignItems={'center'}
-              gap={2}
-              bg={'myGray.100'}
-              borderRadius={'6px'}
-              px={3}
-              py={2}
-              cursor={'pointer'}
-              color={'myGray.900'}
-              _hover={{ color: 'primary.600' }}
-              onClick={() => onOpenRequestIdDetail(requestId)}
-              title={t('chat:response.click_to_expand')}
-            >
-              <Box
-                flex={'1 0 0'}
-                w={0}
-                fontSize={'12px'}
-                lineHeight={'16px'}
-                letterSpacing={'0.4px'}
-                textOverflow={'ellipsis'}
-                overflow={'hidden'}
-                whiteSpace={'nowrap'}
+            <MyTooltip key={index} label={t('chat:response.click_to_expand')}>
+              <Flex
+                role={'group'}
+                alignItems={'center'}
+                gap={2}
+                bg={'myGray.100'}
+                borderRadius={'6px'}
+                px={3}
+                py={2}
+                cursor={'pointer'}
+                color={'myGray.900'}
+                _hover={{ color: 'primary.600' }}
+                onClick={() => onOpenRequestIdDetail(requestId)}
               >
-                {requestId}
-              </Box>
-              <MyIcon
-                name={'common/upperRight'}
-                w={'16px'}
-                h={'16px'}
-                color={'myGray.500'}
-                _groupHover={{ color: 'primary.600' }}
-              />
-            </Flex>
+                <Box
+                  flex={'1 0 0'}
+                  w={0}
+                  fontSize={'12px'}
+                  lineHeight={'16px'}
+                  letterSpacing={'0.4px'}
+                  textOverflow={'ellipsis'}
+                  overflow={'hidden'}
+                  whiteSpace={'nowrap'}
+                >
+                  {requestId}
+                </Box>
+                <MyIcon
+                  name={'common/upperRight'}
+                  w={'16px'}
+                  h={'16px'}
+                  color={'myGray.500'}
+                  _groupHover={{ color: 'primary.600' }}
+                />
+              </Flex>
+            </MyTooltip>
           ))}
         </Grid>
+      }
+    />
+  );
+};
+
+type TokenUsageCounts = {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+};
+
+const hasPositiveTokenCount = (value?: number): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0;
+
+const formatTokenNumber = (value: number) => value.toLocaleString('en-US');
+
+/**
+ * 统一展示 LLM Token 消耗明细（输入 / 输出 / 缓存读取 / 缓存创建），缺省或零值项自动省略。
+ */
+const TokenUsageRow = ({ label, usage }: { label: string; usage: TokenUsageCounts }) => {
+  const { t } = useSafeTranslation();
+  const candidates: { key: string; label: string; value?: number }[] = [
+    { key: 'input', label: t('chat:response.token_input'), value: usage.inputTokens },
+    { key: 'output', label: t('chat:response.token_output'), value: usage.outputTokens },
+    {
+      key: 'cacheRead',
+      label: t('chat:response.token_cache_read'),
+      value: usage.cacheReadTokens
+    },
+    {
+      key: 'cacheCreation',
+      label: t('chat:response.token_cache_creation'),
+      value: usage.cacheCreationTokens
+    }
+  ];
+  const items = candidates.filter((item): item is { key: string; label: string; value: number } =>
+    hasPositiveTokenCount(item.value)
+  );
+
+  if (items.length === 0) return null;
+
+  return (
+    <Row
+      label={label}
+      rawDomBoxProps={responseRowValueBoxStyles}
+      rawDom={
+        <Box lineHeight={'18px'} wordBreak={'break-word'}>
+          {items.map((item, index) => (
+            <React.Fragment key={item.key}>
+              {index > 0 && (
+                <Box as={'span'} color={'myGray.400'}>
+                  {' · '}
+                </Box>
+              )}
+              <Box as={'span'} color={'myGray.600'}>
+                {item.label}
+              </Box>{' '}
+              <Box
+                as={'span'}
+                color={'myGray.900'}
+                fontWeight={500}
+                style={{ fontVariantNumeric: 'tabular-nums' }}
+              >
+                {formatTokenNumber(item.value)}
+              </Box>
+            </React.Fragment>
+          ))}
+        </Box>
       }
     />
   );
@@ -270,30 +354,63 @@ export const AiChatRows = ({
   onOpenRequestIdDetail?: (requestId: string) => void;
 }) => {
   const { t } = useSafeTranslation();
+  const historyPreview =
+    activeModule.historyPreview !== undefined
+      ? DispatchHistoryPreviewListReadSchema.parse(activeModule.historyPreview)
+      : undefined;
   const hasError = Boolean(activeModule.error || activeModule.errorText);
+  const hasLlmTokens =
+    hasPositiveTokenCount(activeModule.inputTokens) ||
+    hasPositiveTokenCount(activeModule.outputTokens);
+  const hasToolCallTokens =
+    hasPositiveTokenCount(activeModule.toolCallInputTokens) ||
+    hasPositiveTokenCount(activeModule.toolCallOutputTokens);
+
+  const finishReasonText =
+    !hasError &&
+    activeModule.finishReason &&
+    Object.hasOwn(completionFinishReasonMap, activeModule.finishReason)
+      ? completionFinishReasonMap[activeModule.finishReason]
+      : undefined;
 
   return (
     <>
-      {!hasError && activeModule.finishReason && (
-        <Row
-          label={t('chat:response.completion_finish_reason')}
-          value={t(completionFinishReasonMap[activeModule.finishReason])}
-        />
+      {finishReasonText && (
+        <Row label={t('chat:response.completion_finish_reason')} value={t(finishReasonText)} />
       )}
       <Row label={t('chat:response.model')} value={activeModule.model} />
-      {activeModule.tokens && (
-        <Row label={t('chat:response.llm_tokens')} value={`${activeModule.tokens}`} />
-      )}
-      {(!!activeModule.inputTokens || !!activeModule.outputTokens) && (
+      {hasPositiveTokenCount(activeModule.tokens) && (
         <Row
           label={t('chat:response.llm_tokens')}
-          value={`Input/Output = ${activeModule.inputTokens || 0}/${activeModule.outputTokens || 0}`}
+          value={formatTokenNumber(activeModule.tokens)}
+          renderStringAsMarkdown={false}
         />
       )}
-      {(!!activeModule.toolCallInputTokens || !!activeModule.toolCallOutputTokens) && (
-        <Row
+      <TokenUsageRow
+        label={t('chat:response.llm_tokens')}
+        usage={
+          !hasLlmTokens && hasToolCallTokens
+            ? {
+                inputTokens: activeModule.toolCallInputTokens,
+                outputTokens: activeModule.toolCallOutputTokens,
+                cacheReadTokens: activeModule.cacheReadTokens,
+                cacheCreationTokens: activeModule.cacheCreationTokens
+              }
+            : {
+                inputTokens: activeModule.inputTokens,
+                outputTokens: activeModule.outputTokens,
+                cacheReadTokens: activeModule.cacheReadTokens,
+                cacheCreationTokens: activeModule.cacheCreationTokens
+              }
+        }
+      />
+      {hasLlmTokens && hasToolCallTokens && (
+        <TokenUsageRow
           label={t('chat:response.tool_call_tokens')}
-          value={`Input/Output = ${activeModule.toolCallInputTokens || 0}/${activeModule.toolCallOutputTokens || 0}`}
+          usage={{
+            inputTokens: activeModule.toolCallInputTokens,
+            outputTokens: activeModule.toolCallOutputTokens
+          }}
         />
       )}
       {activeModule.compressTextAgent && (
@@ -302,9 +419,9 @@ export const AiChatRows = ({
             label={t('chat:response.compress_llm_usage_point')}
             value={`${activeModule.compressTextAgent.totalPoints}`}
           />
-          <Row
+          <TokenUsageRow
             label={t('chat:response.compress_llm_usage')}
-            value={`${activeModule.compressTextAgent.inputTokens}/${activeModule.compressTextAgent.outputTokens}`}
+            usage={activeModule.compressTextAgent}
           />
         </>
       )}
@@ -330,9 +447,9 @@ export const AiChatRows = ({
         label={t('chat:response.history_preview')}
         rawDomBoxProps={responseRowValueBoxStyles}
         rawDom={
-          activeModule.historyPreview ? (
+          historyPreview && historyPreview.length > 0 ? (
             <Box>
-              {activeModule.historyPreview.map((item, i) => (
+              {historyPreview.map((item, i) => (
                 <Box
                   key={i}
                   _notLast={{
@@ -342,7 +459,11 @@ export const AiChatRows = ({
                   }}
                   pb={2}
                 >
-                  <Box fontWeight={'bold'}>{item.obj}</Box>
+                  <Box fontWeight={'bold'}>
+                    {item.obj !== UNKNOWN_ENUM_VALUE && Object.hasOwn(ChatRoleMap, item.obj)
+                      ? item.obj
+                      : t('common:UnKnow')}
+                  </Box>
                   <Box whiteSpace={'pre-wrap'}>{item.value}</Box>
                 </Box>
               ))}
@@ -364,6 +485,12 @@ export const DatasetSearchRows = ({
   dataId?: string;
 }) => {
   const { t } = useSafeTranslation();
+  const searchModeTitle =
+    activeModule.searchMode &&
+    activeModule.searchMode !== UNKNOWN_ENUM_VALUE &&
+    Object.hasOwn(DatasetSearchModeMap, activeModule.searchMode)
+      ? DatasetSearchModeMap[activeModule.searchMode].title
+      : 'common:UnKnow';
 
   return (
     <>
@@ -373,7 +500,7 @@ export const DatasetSearchRows = ({
           rawDomBoxProps={responseRowValueBoxStyles}
           rawDom={
             <Flex>
-              <Box>{t(DatasetSearchModeMap[activeModule.searchMode]?.title as any)}</Box>
+              <Box>{t(searchModeTitle)}</Box>
               {activeModule.embeddingWeight && (
                 <>{`(${t('chat:response.hybrid_weight', {
                   emb: activeModule.embeddingWeight,

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
+import { ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import type { MyLLMModelItemType } from '@fastgpt/global/openapi/core/ai/model/api';
 import { useUserModelStore } from '@/web/core/ai/model/useUserModelStore';
 import {
@@ -9,8 +9,13 @@ import {
   peekModelCatalog
 } from '@/web/core/ai/model/modelData';
 import { getModelSummary } from '@/web/core/ai/model/useModelSummary';
-import { getWorkflowModelCheckData } from '@/web/core/workflow/modelData';
-import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
+import {
+  getWorkflowModelCheckData,
+  peekWorkflowEnvironmentModels
+} from '@/web/core/workflow/modelData';
+import { NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
+import { buildWorkflowLLMModelMap } from '@fastgpt/global/common/workflow/editor/utils';
+import { AiChatModule } from '@fastgpt/global/core/workflow/template/system/aiChat';
 import {
   FlowNodeInputTypeEnum,
   FlowNodeTypeEnum
@@ -37,9 +42,8 @@ const makeModel = (modelId: string, vision = false): MyLLMModelItemType => ({
   name: modelId,
   provider: 'p',
   type: ModelTypeEnum.llm,
-  scope: 'system',
+  scope: ModelScopeEnum.system,
   isActive: true,
-  isCustom: false,
   config: { maxContext: 4096, maxResponse: 1024, quoteMaxToken: 2000, vision }
 });
 const models = [
@@ -79,18 +83,17 @@ describe('getWorkflowModelCheckData', () => {
         nodes: [
           {
             data: {
-              id: 'agent',
-              nodeId: 'agent',
-              name: 'Agent',
               flowNodeType: FlowNodeTypeEnum.agent,
               inputs: [
                 {
                   key: NodeInputKeyEnum.aiModelId,
+                  label: 'model',
                   value: '{{selectedModel}}',
                   renderTypeList: [FlowNodeInputTypeEnum.hidden]
                 },
                 {
                   key: NodeInputKeyEnum.datasetParams,
+                  label: 'datasetParams',
                   renderTypeList: [FlowNodeInputTypeEnum.hidden],
                   value: {
                     datasets: [{ datasetId: 'dataset-id' }],
@@ -104,13 +107,13 @@ describe('getWorkflowModelCheckData', () => {
                   ? [
                       {
                         key: 'customModel',
+                        label: 'customModel',
                         value: staticModelId,
                         renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel]
                       }
                     ]
                   : [])
-              ],
-              outputs: []
+              ]
             }
           }
         ],
@@ -133,6 +136,63 @@ describe('getWorkflowModelCheckData', () => {
       }
     }
   );
+
+  it('loads autoRerankStatus only when a node statically binds multiple embedding models without explicit rerank', async () => {
+    mocks.catalog.mockResolvedValueOnce({
+      version: 'v1-auto-rerank',
+      data: {
+        models,
+        providers: [],
+        defaultModelIds: { llm: 'system' },
+        autoRerankStatus: 'unconfigured'
+      }
+    });
+
+    const data = await getWorkflowModelCheckData({
+      appId: 'app-1',
+      nodes: [
+        {
+          data: {
+            flowNodeType: FlowNodeTypeEnum.datasetSearchNode,
+            inputs: [
+              {
+                key: NodeInputKeyEnum.datasetSelectList,
+                label: 'datasets',
+                renderTypeList: [FlowNodeInputTypeEnum.selectDataset],
+                value: [
+                  { datasetId: 'ds-a', vectorModel: { modelId: 'embed-a', model: 'bge-m3' } },
+                  {
+                    datasetId: 'ds-b',
+                    vectorModel: { modelId: 'embed-b', model: 'text-embedding-3' }
+                  }
+                ]
+              },
+              {
+                key: NodeInputKeyEnum.datasetSearchMode,
+                label: 'searchMode',
+                renderTypeList: [FlowNodeInputTypeEnum.hidden],
+                value: 'embedding'
+              },
+              {
+                key: NodeInputKeyEnum.datasetSearchUsingReRank,
+                label: 'usingReRank',
+                renderTypeList: [FlowNodeInputTypeEnum.hidden],
+                value: false
+              }
+            ]
+          }
+        }
+      ]
+    });
+
+    expect(mocks.catalog).toHaveBeenCalledOnce();
+    expect(mocks.summary).not.toHaveBeenCalled();
+    expect(data).toEqual({
+      references: [],
+      defaultModelIds: {},
+      autoRerankStatus: 'unconfigured'
+    });
+  });
 });
 
 describe('getModelSummary', () => {
@@ -311,6 +371,49 @@ describe('catalog consumers', () => {
       (await getModelDefault({ modelType: ModelTypeEnum.llm, businessDefaultModelId: 'team-only' }))
         ?.modelId
     ).toBe('team-only');
+  });
+
+  it('resolves reasoning output capabilities using the correct model identity', async () => {
+    const systemModel = makeModel('system');
+    systemModel.config.reasoning = true;
+    const teamModel: MyLLMModelItemType = {
+      ...makeModel(systemModel.model),
+      model: systemModel.model,
+      scope: ModelScopeEnum.team,
+      tmbId: 'member'
+    };
+    mocks.catalog.mockResolvedValueOnce({
+      version: 'v-reasoning',
+      data: { models: [systemModel, teamModel], providers: [], defaultModelIds: {} }
+    });
+    await getModelList({ modelType: ModelTypeEnum.llm });
+
+    const environment = peekWorkflowEnvironmentModels();
+    expect(environment?.defaultModelIds[ModelTypeEnum.llm]).toBe(systemModel.modelId);
+    const llmModelMap = buildWorkflowLLMModelMap(environment?.models)!;
+    const reasoningCondition = AiChatModule.outputs.find(
+      ({ id }) => id === NodeOutputKeyEnum.reasoningText
+    )!.invalidCondition!;
+    const legacyInput = {
+      key: NodeInputKeyEnum.aiModel,
+      label: 'model',
+      value: systemModel.model,
+      renderTypeList: [FlowNodeInputTypeEnum.hidden]
+    };
+    expect(reasoningCondition({ llmModelMap, inputs: [legacyInput] })).toBe(false);
+    expect(
+      reasoningCondition({
+        llmModelMap,
+        inputs: [
+          legacyInput,
+          {
+            ...legacyInput,
+            key: NodeInputKeyEnum.aiModelId,
+            value: teamModel.modelId
+          }
+        ]
+      })
+    ).toBe(true);
   });
 
   it('propagates network failure and retries instead of treating it as an empty catalog', async () => {

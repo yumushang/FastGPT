@@ -1,10 +1,13 @@
 import z from 'zod';
+import { requiredFallbackEnum } from '../zod/enum';
 
 export const I18nStringSchema = z.object({
   en: z.string(),
   'zh-CN': z.string(),
   'zh-Hant': z.string().optional(),
-  'ko-KR': z.string().optional()
+  'ko-KR': z.string().optional(),
+  'tr-TR': z.string().optional(),
+  ar: z.string().optional()
 });
 export type I18nStringType = z.infer<typeof I18nStringSchema>;
 
@@ -12,13 +15,21 @@ export enum LangEnum {
   'zh_CN' = 'zh-CN',
   'zh_Hant' = 'zh-Hant',
   'en' = 'en',
-  'ko_KR' = 'ko-KR'
+  'ko_KR' = 'ko-KR',
+  'tr_TR' = 'tr-TR',
+  'ar' = 'ar'
 }
 
 export type localeType = `${LangEnum}`;
-export const LocaleList = ['en', 'zh-CN', 'zh-Hant', 'ko-KR'] as const;
+export const LocaleList = ['en', 'zh-CN', 'zh-Hant', 'ko-KR', 'tr-TR', 'ar'] as const;
 
-export const LanguageSchema = z.enum(LocaleList).meta({ description: '用户语言偏好' });
+// 保留必填与非空白字符串校验，仅将当前版本不识别的非空白语言标识回退为英文。
+export const LanguageSchema = z
+  .preprocess(
+    (value) => (typeof value === 'string' && value.trim().length === 0 ? '' : value),
+    requiredFallbackEnum(LocaleList, LangEnum.en)
+  )
+  .meta({ description: '用户语言偏好' });
 
 export const langMap = {
   [LangEnum.en]: {
@@ -36,6 +47,14 @@ export const langMap = {
   [LangEnum.ko_KR]: {
     label: '한국어 (대한민국)',
     avatar: 'common/language/SouthKorea'
+  },
+  [LangEnum.tr_TR]: {
+    label: 'Türkçe (Türkiye)',
+    avatar: 'common/language/Turkey'
+  },
+  [LangEnum.ar]: {
+    label: 'العربية',
+    avatar: 'common/language/translate'
   }
 };
 

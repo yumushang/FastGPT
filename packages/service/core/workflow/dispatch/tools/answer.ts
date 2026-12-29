@@ -1,5 +1,6 @@
 import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import { workflowSseEvent } from '@fastgpt/global/core/workflow/runtime/sse';
+import { getWorkflowContext, isWorkflowStopping } from '../context';
 
 import { NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import type { DispatchNodeResultType, ModuleDispatchProps } from '../../types/runtime';
@@ -16,14 +17,10 @@ export type AnswerResponse = DispatchNodeResultType<{
 
 export const dispatchAnswer = async (props: Record<string, any>): Promise<AnswerResponse> => {
   const {
-    workflowStreamResponse,
-    runningUserInfo,
-    runningAppInfo,
-    chatId,
-    responseChatItemId,
-    node,
     params: { text = '' }
   } = props as AnswerProps;
+  const workflowContext = getWorkflowContext();
+  const { workflowStreamResponse, stopSignal } = workflowContext;
 
   const formatText = typeof text === 'string' ? text : JSON.stringify(text, null, 2);
   const responseText = `\n${formatText}`;
@@ -32,8 +29,13 @@ export const dispatchAnswer = async (props: Record<string, any>): Promise<Answer
   const check = await checkOutputTextModeration({
     text: formatText,
     targetField: 'answerNode',
-    context: getDispatchModerationContext(props)
+    context: getDispatchModerationContext(props),
+    signal: stopSignal
   });
+
+  if (check.aborted || isWorkflowStopping(workflowContext)) {
+    return {};
+  }
 
   if (!check.isPass) {
     return getNodeErrResponse({

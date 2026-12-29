@@ -1,15 +1,17 @@
 import { type ChatItemMiniType } from '@fastgpt/global/core/chat/type';
+import { getLowestReasoningEffort } from '@fastgpt/global/core/ai/llm/utils';
 import { chats2GPTMessages } from '@fastgpt/global/core/chat/adapt';
 import { filterGPTMessageByMaxContext } from '../llm/utils';
-import json5 from 'json5';
 import { createLLMResponse } from '../llm/request';
 import { useTextCosine } from '../hooks/useTextCosine';
 import { getLogger, LogCategories } from '../../../common/logger';
+import { trackQueryExtensionPerf } from '../../../common/opsPerf/datasetSearch';
 import type { OpenaiAccountType } from '@fastgpt/global/support/user/team/type';
 import type {
   EmbeddingModelDataType,
   LLMModelDataType
 } from '@fastgpt/global/core/ai/model/schema';
+import { parseModelJsonArray } from './utils';
 
 const logger = getLogger(LogCategories.MODULE.AI.FUNCTIONS);
 
@@ -116,7 +118,8 @@ export const queryExtension = async ({
   embeddingModel,
   userKey,
   teamId,
-  generateCount = 10 // 生成优化问题集的数量，默认为10个
+  generateCount = 10, // 生成优化问题集的数量，默认为10个
+  signal
 }: {
   chatBg?: string;
   query: string;
@@ -126,6 +129,7 @@ export const queryExtension = async ({
   userKey?: OpenaiAccountType;
   teamId: string;
   generateCount?: number;
+  signal?: AbortSignal;
 }): Promise<{
   rawQuery: string;
   extensionQueries: string[];
@@ -135,108 +139,95 @@ export const queryExtension = async ({
   seconds: number;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
   usedUserOpenAIKey: boolean;
   embeddingTokens: number;
-}> => {
-  const startTime = Date.now();
-  const getSeconds = () => +((Date.now() - startTime) / 1000).toFixed(2);
-  // 1. Request model
-  const filterHistories = await filterGPTMessageByMaxContext({
-    messages: chats2GPTMessages({ messages: histories, reserveId: false }),
-    maxContext: llmModel.config.maxContext - 1000
-  });
-
-  const historyFewShot = filterHistories
-    .map((item) => {
-      const role = item.role;
-      const content = item.content;
-      if ((role === 'user' || role === 'assistant') && content) {
-        if (typeof content === 'string') {
-          return `${role}: ${content}`;
-        } else {
-          return `${role}: ${content.map((item) => (item.type === 'text' ? item.text : '')).join('\n')}`;
-        }
-      }
-    })
-    .filter(Boolean)
-    .join('\n');
-  const messages = [
-    {
-      role: 'system',
-      content: queryExtensionSystemPrompt
-    },
-    {
-      role: 'user',
-      content: buildQueryExtensionUserPrompt({
-        chatBg,
-        histories: historyFewShot,
-        query,
-        count: generateCount
-      })
-    }
-  ] as any;
-
-  const {
-    answerText: answer,
-    requestId,
-    usage: { inputTokens, outputTokens, usedUserOpenAIKey }
-  } = await createLLMResponse({
-    userKey,
-    teamId,
-    body: {
-      stream: true,
-      model: llmModel,
-      messages,
-      ...(llmModel.config.reasoning ? { reasoning_effort: 'none' as const } : {})
-    }
-  });
-
-  if (!answer) {
-    return {
-      rawQuery: query,
-      extensionQueries: [],
-      llmModel: llmModel.model,
-      embeddingModel: embeddingModel.model,
-      requestId,
-      seconds: getSeconds(),
-      inputTokens: inputTokens,
-      outputTokens: outputTokens,
-      usedUserOpenAIKey,
-      embeddingTokens: 0
-    };
-  }
-
-  // 2. Parse answer
-  const start = answer.indexOf('[');
-  const end = answer.lastIndexOf(']');
-  if (start === -1 || end === -1) {
-    logger.warn('Query extension returned invalid JSON', {
-      answer
+}> =>
+  trackQueryExtensionPerf({ teamId, model: llmModel }, async () => {
+    const startTime = Date.now();
+    const getSeconds = () => +((Date.now() - startTime) / 1000).toFixed(2);
+    // 1. Request model
+    const filterHistories = await filterGPTMessageByMaxContext({
+      messages: chats2GPTMessages({ messages: histories, reserveId: false }),
+      maxContext: llmModel.config.maxContext - 1000
     });
-    return {
-      rawQuery: query,
-      extensionQueries: [],
-      llmModel: llmModel.model,
-      embeddingModel: embeddingModel.model,
+
+    const historyFewShot = filterHistories
+      .map((item) => {
+        const role = item.role;
+        const content = item.content;
+        if ((role === 'user' || role === 'assistant') && content) {
+          if (typeof content === 'string') {
+            return `${role}: ${content}`;
+          } else {
+            return `${role}: ${content.map((item) => (item.type === 'text' ? item.text : '')).join('\n')}`;
+          }
+        }
+      })
+      .filter(Boolean)
+      .join('\n');
+    const messages = [
+      {
+        role: 'system',
+        content: queryExtensionSystemPrompt
+      },
+      {
+        role: 'user',
+        content: buildQueryExtensionUserPrompt({
+          chatBg,
+          histories: historyFewShot,
+          query,
+          count: generateCount
+        })
+      }
+    ] as any;
+
+    const lowestReasoningEffort = getLowestReasoningEffort(llmModel);
+    const {
+      answerText: answer,
       requestId,
-      seconds: getSeconds(),
-      inputTokens: inputTokens,
-      outputTokens: outputTokens,
-      usedUserOpenAIKey,
-      embeddingTokens: 0
-    };
-  }
+      usage: { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, usedUserOpenAIKey }
+    } = await createLLMResponse({
+      userKey,
+      teamId,
+      signal,
+      body: {
+        stream: true,
+        model: llmModel,
+        messages,
+        ...(lowestReasoningEffort ? { reasoning_effort: lowestReasoningEffort } : {})
+      }
+    });
 
-  // Intercept the content of [] and retain []
-  const jsonStr = answer
-    .substring(start, end + 1)
-    .replace(/(\\n|\\)/g, '')
-    .replace(/  /g, '');
+    if (!answer || signal?.aborted) {
+      return {
+        rawQuery: query,
+        extensionQueries: [],
+        llmModel: llmModel.model,
+        embeddingModel: embeddingModel.model,
+        requestId,
+        seconds: getSeconds(),
+        inputTokens: inputTokens,
+        outputTokens: outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+        usedUserOpenAIKey,
+        embeddingTokens: 0
+      };
+    }
 
-  try {
-    let queries = json5.parse(jsonStr) as string[];
-
-    if (!Array.isArray(queries) || queries.length === 0) {
+    // 2. Parse answer
+    const parsedRes = parseModelJsonArray(answer);
+    if (!parsedRes.ok) {
+      logger.warn(
+        parsedRes.stage === 'missing_array'
+          ? 'Query extension returned invalid JSON'
+          : 'Query extension failed to parse JSON',
+        parsedRes.stage === 'parse_json'
+          ? { stage: parsedRes.stage, error: parsedRes.error }
+          : { stage: parsedRes.stage }
+      );
       return {
         rawQuery: query,
         extensionQueries: [],
@@ -246,16 +237,15 @@ export const queryExtension = async ({
         seconds: getSeconds(),
         inputTokens,
         outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
         usedUserOpenAIKey,
         embeddingTokens: 0
       };
     }
 
-    // 3. 通过计算获取到最优的检索词
-    const { lazyGreedyQuerySelection, embeddingModel: useEmbeddingModel } = useTextCosine({
-      embeddingModel
-    });
-    queries = queries.map((item) => String(item).trim()).filter(Boolean);
+    const queries = parsedRes.items.map((item) => String(item).trim()).filter(Boolean);
+
     if (queries.length === 0) {
       return {
         rawQuery: query,
@@ -266,46 +256,58 @@ export const queryExtension = async ({
         seconds: getSeconds(),
         inputTokens,
         outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
         usedUserOpenAIKey,
         embeddingTokens: 0
       };
     }
 
-    const { selectedData: selectedQueries, embeddingTokens } = await lazyGreedyQuerySelection({
-      originalText: query,
-      candidates: queries,
-      k: Math.min(3, queries.length), // 至多 3 个
-      alpha: 0.3
-    });
+    try {
+      // 3. 通过计算获取到最优的检索词
+      const { lazyGreedyQuerySelection, embeddingModel: useEmbeddingModel } = useTextCosine({
+        embeddingModel
+      });
 
-    return {
-      rawQuery: query,
-      extensionQueries: selectedQueries,
-      llmModel: llmModel.model,
-      embeddingModel: useEmbeddingModel,
-      requestId,
-      seconds: getSeconds(),
-      inputTokens,
-      outputTokens,
-      usedUserOpenAIKey,
-      embeddingTokens
-    };
-  } catch (error) {
-    logger.warn('Query extension failed', {
-      error,
-      answer
-    });
-    return {
-      rawQuery: query,
-      extensionQueries: [],
-      llmModel: llmModel.model,
-      embeddingModel: embeddingModel.model,
-      requestId,
-      seconds: getSeconds(),
-      inputTokens,
-      outputTokens,
-      usedUserOpenAIKey,
-      embeddingTokens: 0
-    };
-  }
-};
+      const { selectedData: selectedQueries, embeddingTokens } = await lazyGreedyQuerySelection({
+        originalText: query,
+        candidates: queries,
+        k: Math.min(3, queries.length), // 至多 3 个
+        alpha: 0.3
+      });
+
+      return {
+        rawQuery: query,
+        extensionQueries: selectedQueries,
+        llmModel: llmModel.model,
+        embeddingModel: useEmbeddingModel,
+        requestId,
+        seconds: getSeconds(),
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+        usedUserOpenAIKey,
+        embeddingTokens
+      };
+    } catch (error) {
+      logger.warn('Query extension failed', {
+        stage: 'select_queries',
+        error
+      });
+      return {
+        rawQuery: query,
+        extensionQueries: [],
+        llmModel: llmModel.model,
+        embeddingModel: embeddingModel.model,
+        requestId,
+        seconds: getSeconds(),
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+        usedUserOpenAIKey,
+        embeddingTokens: 0
+      };
+    }
+  });

@@ -90,6 +90,14 @@ Compare the app, identity, request body, and `stream` value in both calls. Test 
 
 ---
 
+### Does QA extraction index the images in my document?
+
+No. QA generates questions and answers from the text in each chunk. An answer may keep an image link from the source, but that does not index the image itself.
+
+In v4.15.0 through v4.17.6, first configure a vision-language model to search by image description, or an image-capable embedding model to search by image similarity. Then select **Chunk** and enable **Automatic image indexing**. Self-hosted deployments need the commercial edition for this feature.
+
+---
+
 ### Connection error
 
 From the FastGPT service network, check the AI Proxy address, port, DNS, TLS, and proxy configuration. Then check AI Proxy connectivity to the model upstream. For containers on a shared network, use service names and container ports; for host services, use a host address reachable from the container.
@@ -101,6 +109,14 @@ From the FastGPT service network, check the AI Proxy address, port, DNS, TLS, an
 1. Enable the new Embedding model in the admin panel's **Model Configuration**, then refresh the page. For older versions that configure models through `vectorModels` in `config.json`, restart the service after editing the file.
 2. Existing Datasets do not automatically switch models. As the Dataset owner, open its **Configuration** page, select the new **Embedding model**, and confirm reindexing. You do not need to delete the Dataset.
 3. If processing or reindexing is in progress, wait for it to finish before switching. Reindexing calls the selected model and is billed according to its pricing.
+
+---
+
+### Can I disable sign-in for the entire self-hosted admin console?
+
+Versions v4.18.0 through v4.18.4 have no setting that opens the entire admin console to anonymous visitors. Managing Apps and teams still requires authentication and the appropriate permissions.
+
+If visitors only need to chat with an App, ask a member with App management permissions to publish it and create a share link under **Publishing channels → Login-Free Window**. Visitors can chat directly if the link allows anonymous access and has no additional identity checks. Protected links require sign-in and read access to the App. When a member of the team that owns the App creates the link, usage counts toward that team. Share the link only with the intended audience.
 
 ---
 
@@ -132,9 +148,9 @@ What to do: before upgrading, follow [Milvus BM25 Full-Text Search Configuration
 
 ### Deploying with docker-compose reports AGENT_SANDBOX_OPENSANDBOX_IMAGE is not configured or AGENT_SANDBOX_PREVIEW_PROXY_URL is wrong
 
-Applies to: 4.16.0 and later. Since 4.16.0 the sandbox image is set only by `AGENT_SANDBOX_OPENSANDBOX_IMAGE`, and `AGENT_SANDBOX_PREVIEW_PROXY_URL` must be configured. Using a 4.15 or earlier docker-compose template with a newer image causes both errors.
+Applies to: 4.16.0–4.17.x (starting in 4.18.0, these settings live in **Admin → Subservices → Agent Sandbox**). In 4.16.0–4.17.x, the sandbox image is set only by `AGENT_SANDBOX_OPENSANDBOX_IMAGE`, and `AGENT_SANDBOX_PREVIEW_PROXY_URL` must be configured. Using a 4.15 or earlier docker-compose template with a newer image causes both errors.
 
-What to do: follow [Deploy with Docker Compose](/en/self-host/deploy/docker) and use the one-click script, or manually download the template that matches the image version (use `main` for 4.17.x and `v4.16` for 4.16.x).
+What to do: follow [Deploy with Docker Compose](/en/self-host/deploy/docker) and use the one-click script, or manually download the template that matches the image version (use `main` for 4.18.x, `v4.17` for 4.17.x, and `v4.16` for 4.16.x).
 
 Note: running the one-click script again in a directory that is already deployed regenerates the database passwords and `AES256_SECRET_KEY` and overwrites `docker-compose.yml`. Back up the original file first. To keep your data, choose not to auto-generate passwords (or set `FASTGPT_AUTO_GENERATE_CREDENTIALS=false`) and copy the original passwords and secrets over.
 
@@ -227,11 +243,15 @@ The Loop Node added in 4.15.0 keeps only the value of the last iteration in its 
 
 ### The sandbox fails to start with "Sandbox work directory is not writable: /workspace", even though volume permissions are correct
 
-When using OpenSandbox in 4.15.2 and later, the sandbox checks whether `/workspace` is writable at startup and exits with this error when the check fails. If the owner and permissions of `/workspace` in the volume are already valid, the host Docker daemon's default seccomp profile may be blocking the sandbox container.
+When using OpenSandbox in 4.15.2 and later, the sandbox checks whether its working directory is writable at startup (`/home/sandbox/workspace` with the volume mounted at `/home/sandbox` in V4.18.0+, or `/workspace` in V4.17.x and earlier) and exits with this error when the check fails. If the owner and permissions inside the volume are already valid, the host Docker daemon's default seccomp profile may be blocking the sandbox container.
 
-Run the command below with the sandbox image (`<volume-name>` is the volume mounted at `/workspace`, visible via `docker inspect <sandbox-container-name>`). Outputting `fail` followed by `ok` confirms seccomp as the cause:
+Run the command below with the sandbox image (`<volume-name>` is the persistent volume attached to the container, visible via `docker inspect <sandbox-container-name>`). Outputting `fail` followed by `ok` confirms seccomp as the cause:
 
 ```bash
+# V4.18.0+ (persistent volume mounted at /home/sandbox)
+for o in "" "--security-opt seccomp=unconfined"; do docker run --rm $o -v <volume-name>:/home/sandbox --entrypoint bash <sandbox-image> -c '[ -w /home/sandbox/workspace ] && echo ok || echo fail'; done
+
+# V4.17.x and earlier (persistent volume mounted at /workspace)
 for o in "" "--security-opt seccomp=unconfined"; do docker run --rm $o -v <volume-name>:/workspace --entrypoint bash <sandbox-image> -c '[ -w /workspace ] && echo ok || echo fail'; done
 ```
 
@@ -252,3 +272,40 @@ Add `FASTGPT_BASE_URL: http://fastgpt-app:3000` to the `fastgpt-plugin` environm
 With native tool calling in v4.14.19, the Tool calling node sets `tool_choice` to `none` by default on the seventh request after six consecutive rounds with tool calls and no answer text. Multiple calls in one round count once. Answer text resets the counter. For a long task, split it across two Tool calling nodes, pass the first node’s AI Response Content to the second, and check each stage in the debugger.
 
 In v4.16.2 through v4.17.4, the next request triggers this guard after five consecutive rounds with no answer text and the same tool names, in the same order, with matching argument-string lengths for each tool. Different argument values of the same length still count as a repeat.
+
+---
+
+### Why does an Agent see only `JSON structural summary` after calling a document parser?
+
+In v4.17.6 through v4.18.1, fastAgent uses the model’s context window to determine how much of a tool result to send without compression. For large JSON results, it may keep only the structure and selected values. The `markdown` key alone does not tell you whether the model received the full text or whether parsing failed.
+
+You cannot adjust this threshold in the MinerU parser settings. Try a model with a larger context window, or import the document into a Dataset and retrieve passages relevant to each question.
+
+---
+
+### Can I see the global variable values for each turn in Chat logs?
+
+In v4.17.6 through v4.18.1, the variable columns in a log export cannot reconstruct values turn by turn. The export selects non-password variables from the currently published App configuration and reads their saved values for each Session. If a model number changes from 100 to 200 in one Session, its column shows only 200. If the last saved value is the number `0` or the boolean `false`, the exported cell is blank.
+
+If execution details are available for a **Variable Update** node, check the values it wrote in that turn. You can include a non-sensitive model number in each question. Exports include at most 100 messages per Session. For a complete history, record the number alongside each message in your own system.
+
+---
+
+### Why does an AI Chat node show “This model has been removed” after I copy a workflow to another environment?
+
+In v4.17.6 through v4.18.1, the **AI Chat** node references the selected model by `modelId`. A model recreated under the same name in the target environment may have a different ID. The message appears if the node still references the original ID and the target team’s model catalog cannot resolve it.
+
+When importing JSON, FastGPT can also use the `model` identifier in the file to match a system model of the same type. If no match is found, the selection may be empty.
+
+Select an available model in each affected node. Image, audio, or video inputs that the new model does not support may turn off automatically. Check these options and the reasoning settings, test the workflow, then save and publish it.
+
+---
+
+### How many folders can I create in the Dataset list?
+
+In the self-hosted versions below, the default limit when creating folders from the Dataset list is 1,000 per team. This total spans all levels and excludes folders inside individual Datasets.
+
+The default maximum depth is four levels below the root. Changing it also affects creating and moving App folders, Skill folders, and ordinary folders inside a Dataset.
+
+- In v4.18.0 and v4.18.1, go to **Admin → System settings → Limits & Concurrency** and adjust **Dataset Folder Limit** and **Max Folder Depth**.
+- In v4.17.6 and v4.17.7, use `DATASET_FOLDER_MAX_AMOUNT` for the count limit and `MAX_FOLDER_DEPTH` for the depth limit.

@@ -1,12 +1,9 @@
 import { serviceEnv } from '../../env';
-import {
-  FastGPTPluginClient,
-  type PluginStreamAnswerType,
-  type PluginStreamResponseDataType
-} from '@fastgpt/global/sdk/fastgpt-plugin';
+import { FastGPTPluginClient } from '@fastgpt/global/sdk/fastgpt-plugin';
 import type { localeType } from '@fastgpt/global/common/i18n/type';
 import { parseI18nString } from '@fastgpt/global/common/i18n/utils';
 import { AsyncLocalStorage } from 'async_hooks';
+import { WORKFLOW_IDEMPOTENCY_KEY_HEADER } from '../../core/workflow/memo/policy';
 
 const getPluginConfig = () => ({
   baseUrl: serviceEnv.PLUGIN_BASE_URL,
@@ -17,9 +14,19 @@ export const PLUGIN_BASE_URL = serviceEnv.PLUGIN_BASE_URL;
 export const PLUGIN_TOKEN = serviceEnv.PLUGIN_TOKEN;
 
 const PluginClientLocaleContext = new AsyncLocalStorage<localeType | undefined>();
+const PluginClientIdempotencyKeyContext = new AsyncLocalStorage<string | undefined>();
 
 export const withPluginClientLocale = <T>(lang: localeType | undefined, fn: () => Promise<T>) => {
   return PluginClientLocaleContext.run(lang, fn);
+};
+
+/** 为单次画布系统工具调用绑定确定性 `X-FastGPT-Idempotency-Key`（不覆盖显式同名头，不泄露给并发或 Agent 子调用）。 */
+export const withPluginClientIdempotencyKey = <T>(
+  idempotencyKey: string | undefined,
+  fn: () => Promise<T>
+) => {
+  if (!idempotencyKey) return fn();
+  return PluginClientIdempotencyKeyContext.run(idempotencyKey, fn);
 };
 
 const localizePluginErrorResponse = async (response: Response): Promise<Response> => {
@@ -55,7 +62,18 @@ const localizePluginErrorResponse = async (response: Response): Promise<Response
 };
 
 const localizedFetch: typeof globalThis.fetch = async (input, init) => {
-  const response = await fetch(input, init);
+  const idempotencyKey = PluginClientIdempotencyKeyContext.getStore();
+  let finalInit = init;
+  if (idempotencyKey) {
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined)
+    );
+    if (!headers.has(WORKFLOW_IDEMPOTENCY_KEY_HEADER)) {
+      headers.set(WORKFLOW_IDEMPOTENCY_KEY_HEADER, idempotencyKey);
+    }
+    finalInit = { ...init, headers };
+  }
+  const response = await fetch(input, finalInit);
   return localizePluginErrorResponse(response);
 };
 
@@ -87,126 +105,3 @@ export const pluginClient = new Proxy({} as FastGPTPluginClient, {
     return val;
   }
 });
-
-type RunPluginToolStreamParams = {
-  pluginId: string;
-  version?: string;
-  source?: string;
-  secrets?: Record<string, unknown>;
-  systemVar: Record<string, unknown>;
-  input: Record<string, unknown>;
-  childId?: string;
-  onMessage?: (message: PluginStreamAnswerType) => void;
-};
-
-type ToolStreamMessage =
-  | {
-      type: 'response';
-      data: PluginStreamResponseDataType;
-    }
-  | {
-      type: 'stream';
-      data: PluginStreamAnswerType;
-    }
-  | {
-      type: 'error';
-      data: unknown;
-    };
-
-const buildPluginApiUrl = (path: string) => {
-  const { baseUrl } = getPluginConfig();
-  const trimmed = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
-  return `${trimmed}${path}`;
-};
-
-const parseSseData = (chunk: string): ToolStreamMessage | null => {
-  const data = chunk
-    .split('\n')
-    .filter((line) => line.startsWith('data:'))
-    .map((line) => line.slice('data:'.length).trim())
-    .join('\n');
-
-  if (!data) return null;
-
-  try {
-    return JSON.parse(data);
-  } catch (error) {
-    return null;
-  }
-};
-
-export const runPluginToolStream = async ({
-  onMessage,
-  ...params
-}: RunPluginToolStreamParams): Promise<{
-  output?: PluginStreamResponseDataType;
-  error?: unknown;
-}> => {
-  const { token } = getPluginConfig();
-  const response = await fetch(buildPluginApiUrl('/api/tool/runStream'), {
-    method: 'POST',
-    headers: {
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      Accept: 'text/event-stream',
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(params)
-  });
-
-  if (!response.ok) {
-    const error = await response.text().catch(() => response.statusText);
-    return {
-      error: error || response.statusText
-    };
-  }
-
-  if (!response.body) {
-    return {
-      error: 'Tool stream response body is empty'
-    };
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let output: PluginStreamResponseDataType | undefined;
-
-  while (true) {
-    const { value, done } = await reader.read();
-    buffer += decoder.decode(value, { stream: !done });
-    const chunks = buffer.split('\n\n');
-    buffer = chunks.pop() || '';
-
-    for (const chunk of chunks) {
-      const message = parseSseData(chunk);
-      if (!message) continue;
-
-      if (message.type === 'stream') {
-        onMessage?.(message.data);
-      } else if (message.type === 'response') {
-        output = message.data;
-      } else if (message.type === 'error') {
-        return {
-          error: message.data
-        };
-      }
-    }
-
-    if (done) break;
-  }
-
-  const message = parseSseData(buffer);
-  if (message?.type === 'stream') {
-    onMessage?.(message.data);
-  } else if (message?.type === 'response') {
-    output = message.data;
-  } else if (message?.type === 'error') {
-    return {
-      error: message.data
-    };
-  }
-
-  return {
-    output
-  };
-};

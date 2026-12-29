@@ -151,7 +151,7 @@ describe('ChatAgentHelper', () => {
     expect(mocks.getChatHistories).toHaveBeenCalledExactlyOnceWith({
       appId: 'app-1',
       sourceType: 'chatAgentHelper',
-      pageNum: 1,
+      offset: 0,
       pageSize: 1
     });
     expect(useChatStore.getState().appBuilderChatIdMap).toEqual({ 'app-1': 'server-chat' });
@@ -217,7 +217,8 @@ describe('ChatAgentHelper', () => {
     expect(mocks.loadChatAgentConfig).toHaveBeenCalledExactlyOnceWith({
       appId: 'app-1',
       chatId: 'saved-chat',
-      responseChatItemId: 'response-1'
+      responseChatItemId: 'response-1',
+      promptRefVersion: 'v2'
     });
     expect(mocks.onApply).toHaveBeenCalledExactlyOnceWith({ tools: [] });
     expect(mocks.toast).not.toHaveBeenCalled();

@@ -1,12 +1,14 @@
 import z from 'zod';
+import { SessionLifecycleSchema } from '../../../support/user/session/type';
 import { ObjectIdSchema } from '../../../common/type/mongo';
+import { optionalEmptyToUndefined } from '../../../common/zod';
 import { PaginationResponseSchema, createPaginationSchema } from '../../api';
 
 /* ============================================================================
  * API: 获取团队列表
  * Route: POST /proApi/admin/team/getTeams
  * Method: POST
- * Description: 分页获取团队列表，支持按团队名称或所有者用户名搜索
+ * Description: 分页获取团队列表，支持按团队所有者用户名、团队名称模糊搜索及团队ID精确搜索
  * Tags: ['Admin', 'Teams', 'Read']
  * ============================================================================ */
 
@@ -19,12 +21,14 @@ export const TeamItemSchema = z.object({
 });
 
 export const GetTeamsBodySchema = createPaginationSchema({
-  search: z
+  username: z
     .string()
     .trim()
     .max(100)
     .optional()
-    .meta({ description: '搜索关键词（团队名称或所有者用户名）' })
+    .meta({ description: '团队所有者用户名（模糊匹配）' }),
+  teamName: z.string().trim().max(100).optional().meta({ description: '团队名称（模糊匹配）' }),
+  teamId: optionalEmptyToUndefined(ObjectIdSchema).meta({ description: '团队ID（精确匹配）' })
 });
 export type GetTeamsBodyType = z.infer<typeof GetTeamsBodySchema>;
 
@@ -34,7 +38,7 @@ export type GetTeamsResponseType = z.infer<typeof GetTeamsResponseSchema>;
 export const TeamMemberItemSchema = z.object({
   userName: z.string().default('').meta({ description: '成员用户名' }),
   teamId: z.string().meta({ description: '团队ID' }),
-  role: z.string().meta({ description: '成员角色' }),
+  role: z.string().nullish().meta({ description: '成员角色；非 owner 成员通常为空' }),
   status: z.string().meta({ description: '成员状态' })
 });
 
@@ -77,9 +81,11 @@ export const AdminSwitchTeamBodySchema = z
 export type AdminSwitchTeamBodyType = z.infer<typeof AdminSwitchTeamBodySchema>;
 
 export const AdminSwitchTeamResponseSchema = z.object({
+  session: SessionLifecycleSchema,
+  refreshToken: z.string().optional().meta({ description: '仅 Header 传输的原生客户端返回' }),
   token: z.string().meta({
-    example: '68ad85a7463006c963799a05:abc123def456',
-    description: '切换团队后生成的新登录会话令牌，同时写入登录 Cookie'
+    example: 'at.68ad85a7463006c963799a05:device.2.2.exampleAccessTokenSecretValue12345678901',
+    description: '切换团队后生成的新短期 Access Token，同时写入登录 Cookie'
   }),
   teamId: ObjectIdSchema.meta({
     example: '68ad85a7463006c963799a06',
@@ -112,6 +118,10 @@ export const AdminTeamSelectorItemSchema = z.object({
   avatar: z.string().nullish().meta({
     example: '/icon/logo.svg',
     description: '团队头像'
+  }),
+  isOwner: z.boolean().optional().default(false).meta({
+    example: true,
+    description: '当前管理员是否为该团队所有者'
   })
 });
 export type AdminTeamSelectorItemType = z.infer<typeof AdminTeamSelectorItemSchema>;

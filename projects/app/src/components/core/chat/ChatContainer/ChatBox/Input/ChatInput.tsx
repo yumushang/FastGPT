@@ -27,7 +27,7 @@ import { isChatFileAllowedBySelectConfig } from '../utils/file';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import VoiceInput, { type VoiceInputComponentRef } from './VoiceInput';
 import MyBox from '@fastgpt/web/components/common/MyBox';
-import type { WorkflowInteractiveResponseType } from '@fastgpt/global/core/workflow/template/system/interactive/type';
+import type { ClientInteractiveCard } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import {
   applyInputGuide,
@@ -54,7 +54,7 @@ const completionNavigationKeys = new Set([
 ]);
 
 type ChatInputProps = BoxProps & {
-  lastInteractive?: WorkflowInteractiveResponseType;
+  lastInteractive?: ClientInteractiveCard;
   onSendMessage: SendPromptFnType;
   onStopChat: () => Promise<void>;
   enableInputGuide: boolean;
@@ -175,8 +175,13 @@ const ChatInput = ({
     showSelectAudio ||
     showSelectCustomFileExtension;
   const isFileTypeAllowed = useCallback(
-    (file: File) => isChatFileAllowedBySelectConfig({ file, fileSelectConfig }),
-    [fileSelectConfig]
+    (file: File) =>
+      isChatFileAllowedBySelectConfig({
+        file,
+        fileSelectConfig,
+        sourceType: sourceTarget.sourceType
+      }),
+    [fileSelectConfig, sourceTarget.sourceType]
   );
   const canUseInputGuide =
     enableInputGuide &&
@@ -282,20 +287,27 @@ const ChatInput = ({
         text: val.trim(),
         files: fileList,
         interactive: lastInteractive,
+        interruptId: lastInteractive?.interruptId,
         clearInput: true
       });
     },
     [inputValue, lastInteractive, canSendMessage, fileList, onSendMessage, resetCompletionContext]
   );
-  const { runAsync: handleStop, loading: isStopping } = useRequest(async () => {
+  const stoppingRef = useRef(false);
+  const [isStopping, setIsStopping] = useState(false);
+  const handleStop = useCallback(async () => {
+    if (stoppingRef.current || !isChatting) return;
+    stoppingRef.current = true;
+    setIsStopping(true);
     try {
-      if (isChatting) {
-        await onStopChat();
-      }
+      await onStopChat();
     } catch {
       return;
+    } finally {
+      stoppingRef.current = false;
+      setIsStopping(false);
     }
-  });
+  }, [isChatting, onStopChat]);
 
   const RenderTextarea = useMemo(
     () => (
@@ -661,7 +673,7 @@ const ChatInput = ({
                 isChatting ? 'primary.50' : canSendMessage ? 'primary.500' : 'rgba(17, 24, 36, 0.1)'
               }
               borderRadius={['md', 'lg']}
-              cursor={isChatting ? 'pointer' : canSendMessage ? 'pointer' : 'not-allowed'}
+              cursor={!isStopping && (isChatting || canSendMessage) ? 'pointer' : 'not-allowed'}
               onClick={(e) => {
                 e.stopPropagation();
                 if (isChatting) {

@@ -1,22 +1,23 @@
 import { NextAPI } from '@/service/middleware/entry';
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { sseErrRes } from '@fastgpt/service/common/response';
-import { responseWrite } from '@fastgpt/service/common/response';
+import { sseErrRes, responseWrite } from '@fastgpt/service/common/response';
 import { authSkill } from '@fastgpt/service/support/permission/skill/auth';
 import { WritePermissionVal } from '@fastgpt/global/support/permission/constant';
 import {
   getSkillEditRuntimeContext,
-  getSkillEditRuntimeStatus,
   initSkillEditRuntimeSandbox
 } from '@fastgpt/service/core/ai/sandbox/application/skillEdit/runtime';
-import { SkillRuntimeBodySchema } from '@fastgpt/global/core/ai/skill/api';
+import { SkillRuntimeBodySchema } from '@fastgpt/global/openapi/core/ai/skill/api';
 import { SseResponseEventEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import type { SandboxStatusItemType } from '@fastgpt/global/core/chat/type';
-import { isValidObjectId } from 'mongoose';
+import { isValidEntityId } from '@fastgpt/global/common/string/entityId';
+import { ERROR_RESPONSE } from '@fastgpt/global/common/error/errorCode';
 import { SkillErrEnum } from '@fastgpt/global/common/error/code/skill';
 import { UserError } from '@fastgpt/global/common/error/utils';
-import { SandboxErrEnum } from '@fastgpt/global/common/error/code/sandbox';
-import { AgentSkillCreationStatusEnum } from '@fastgpt/global/core/ai/skill/constants';
+import {
+  AgentSkillCreationStatusEnum,
+  AgentSkillTypeEnum
+} from '@fastgpt/global/core/ai/skill/constants';
 import {
   ApiRequestInputParseError,
   parseApiInput
@@ -25,7 +26,7 @@ import {
 /**
  * 初始化 Skill Edit runtime sandbox。
  *
- * 该接口只负责启动、恢复或复用沙盒；runtime 升级判断和触发由 getStatus/upgrade 承担。
+ * 自动处理冷恢复、同 PVC 静默换镜像及激活就绪；未迁移存量实例会在 context 构造阶段抛出 409。
  */
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') {
@@ -44,7 +45,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       bodySchema: SkillRuntimeBodySchema
     }).body;
 
-    if (!isValidObjectId(skillId)) {
+    if (!isValidEntityId(skillId)) {
       sseErrRes(res, SkillErrEnum.invalidSkillId);
       res.end();
       return;
@@ -57,6 +58,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       skillId,
       per: WritePermissionVal
     });
+
+    if (skill.type !== AgentSkillTypeEnum.skill) {
+      sseErrRes(res, SkillErrEnum.unAuthSkill);
+      res.end();
+      return;
+    }
 
     if (skill.creationStatus !== AgentSkillCreationStatusEnum.ready || !skill.currentVersionId) {
       sseErrRes(res, skill.creationError || SkillErrEnum.noStorage);
@@ -76,15 +83,6 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       skillId,
       teamId
     });
-    const status = await getSkillEditRuntimeStatus({ context });
-
-    if (status.status !== 'readyToInit') {
-      const errorMessage =
-        status.status === 'upgrading'
-          ? SandboxErrEnum.runtimeUpgradeInProgress
-          : status.lastError || SandboxErrEnum.runtimeUpgradeFailed;
-      throw new UserError(errorMessage);
-    }
 
     await initSkillEditRuntimeSandbox({
       context,
@@ -93,8 +91,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     res.end();
   } catch (error) {
+    // 保留已登记的业务/会话错误码（含 message 命中 ERROR_RESPONSE 的 Error，如 session_access_expired），
+    // 避免被包装成通用错误阻塞 SSE 续约。
+    const errorKey =
+      typeof error === 'string' ? error : error instanceof Error ? error.message : undefined;
     const responseError =
-      error instanceof UserError || error instanceof ApiRequestInputParseError
+      error instanceof UserError ||
+      error instanceof ApiRequestInputParseError ||
+      (typeof errorKey === 'string' && Object.hasOwn(ERROR_RESPONSE, errorKey))
         ? error
         : new Error('Failed to initialize skill runtime', { cause: error });
     sseErrRes(res, responseError);

@@ -4,8 +4,8 @@ import type {
   SkillModuleResponseItemType,
   ToolModuleResponseItemType
 } from '../../chat/type';
-import type { AgentPlanStatusType, AgentPlanType } from '../../ai/agent/type';
-import type { WorkflowInteractiveResponseType } from '../template/system/interactive/type';
+import type { AgentPlanType } from '../../ai/agent/type';
+import type { ClientInteractiveCard } from '../template/system/interactive/type';
 import type { WorkflowBuilderVersion } from '../builder/type';
 import { SseResponseEventEnum } from './constants';
 import { textAdaptGptResponse } from './utils';
@@ -15,28 +15,63 @@ export type WorkflowAnswerChunk = ReturnType<typeof textAdaptGptResponse>;
 export type WorkflowToolDeltaType = Pick<ToolModuleResponseItemType, 'id'> &
   Partial<Omit<ToolModuleResponseItemType, 'id'>>;
 
-export type WorkflowSsePayloadMap = {
-  [SseResponseEventEnum.error]: Record<string, any>;
-  [SseResponseEventEnum.workflowDuration]: { durationSeconds: number };
-  [SseResponseEventEnum.chatTitle]: { title: string };
+export const SUB_AGENT_INNER_SSE_EVENT_SET: ReadonlySet<SseResponseEventEnum> = new Set([
+  SseResponseEventEnum.answer,
+  SseResponseEventEnum.fastAnswer,
+  SseResponseEventEnum.toolCall,
+  SseResponseEventEnum.toolParams,
+  SseResponseEventEnum.toolResponse,
+  SseResponseEventEnum.plan,
+  SseResponseEventEnum.skillCall
+]);
+
+export type SubAgentInnerSsePayloadMap = {
   [SseResponseEventEnum.answer]: WorkflowAnswerChunk;
   [SseResponseEventEnum.fastAnswer]: WorkflowAnswerChunk;
+  [SseResponseEventEnum.toolCall]: { tool: ToolModuleResponseItemType };
+  [SseResponseEventEnum.toolParams]: { tool: WorkflowToolDeltaType };
+  [SseResponseEventEnum.toolResponse]: { tool: WorkflowToolDeltaType };
+  [SseResponseEventEnum.plan]: { plan: AgentPlanType };
+  [SseResponseEventEnum.skillCall]: { skill: SkillModuleResponseItemType };
+};
+
+export type SubAgentInnerSseEventEnum = keyof SubAgentInnerSsePayloadMap;
+
+export type SubAgentSseEventPayload<
+  E extends SubAgentInnerSseEventEnum = SubAgentInnerSseEventEnum
+> = {
+  toolCallPath: string[];
+  event: E;
+  responseValueId?: string;
+  data: SubAgentInnerSsePayloadMap[E];
+};
+
+export type WorkflowSsePayloadMap = Omit<
+  SubAgentInnerSsePayloadMap,
+  SseResponseEventEnum.toolCall
+> & {
+  [SseResponseEventEnum.toolCall]: {
+    tool: ToolModuleResponseItemType;
+    displayOnly?: boolean;
+  };
   [SseResponseEventEnum.flowNodeStatus]: {
     status: 'running';
     name: string;
   };
+  [SseResponseEventEnum.error]: Record<string, any>;
+  [SseResponseEventEnum.workflowDuration]: { durationSeconds: number };
+  [SseResponseEventEnum.chatTitle]: { title: string };
   [SseResponseEventEnum.flowNodeResponse]: ChatHistoryItemResType;
-  [SseResponseEventEnum.toolCall]: { tool: ToolModuleResponseItemType };
-  [SseResponseEventEnum.toolParams]: { tool: WorkflowToolDeltaType };
-  [SseResponseEventEnum.toolResponse]: { tool: WorkflowToolDeltaType };
   [SseResponseEventEnum.flowResponses]: Record<string, any>;
   [SseResponseEventEnum.updateVariables]: Record<string, any>;
-  [SseResponseEventEnum.interactive]: { interactive: WorkflowInteractiveResponseType };
-  [SseResponseEventEnum.plan]: { plan: AgentPlanType };
-  [SseResponseEventEnum.planStatus]: { planStatus: AgentPlanStatusType };
+  [SseResponseEventEnum.interactive]: { interactive: ClientInteractiveCard };
   [SseResponseEventEnum.sandboxStatus]: SandboxStatusItemType;
-  [SseResponseEventEnum.skillCall]: { skill: SkillModuleResponseItemType };
   [SseResponseEventEnum.workflowBuilderVersion]: { version: WorkflowBuilderVersion };
+  [SseResponseEventEnum.subAgentEvent]: SubAgentSseEventPayload;
+  [SseResponseEventEnum.streamReset]: {
+    epoch: number;
+    reason?: 'shutdown' | 'stall';
+  };
 };
 
 export type WorkflowTypedSseEvent<
@@ -248,7 +283,7 @@ export const workflowSseEvent = {
    * 输出交互节点配置，前端据此渲染需要用户继续操作的交互表单。
    */
   interactive(
-    interactive: WorkflowInteractiveResponseType
+    interactive: ClientInteractiveCard
   ): WorkflowTypedSseEvent<SseResponseEventEnum.interactive> {
     return {
       event: SseResponseEventEnum.interactive,
@@ -269,27 +304,13 @@ export const workflowSseEvent = {
   },
 
   /**
-   * 输出 Agent 计划内容，使用固定 id 时前端会替换同一条计划展示。
+   * 输出 Agent 计划内容，前端优先按 planId、否则按 stream id 匹配并就地更新同一条计划展示。
    */
   plan(plan: AgentPlanType, id?: string): WorkflowTypedSseEvent<SseResponseEventEnum.plan> {
     return {
       ...(id && { id }),
       event: SseResponseEventEnum.plan,
       data: { plan }
-    };
-  },
-
-  /**
-   * 输出 Agent 计划状态，通常用于标记计划生成、运行或完成状态。
-   */
-  planStatus(
-    planStatus: AgentPlanStatusType,
-    id?: string
-  ): WorkflowTypedSseEvent<SseResponseEventEnum.planStatus> {
-    return {
-      ...(id && { id }),
-      event: SseResponseEventEnum.planStatus,
-      data: { planStatus }
     };
   },
 
@@ -324,6 +345,31 @@ export const workflowSseEvent = {
     return {
       event: SseResponseEventEnum.chatTitle,
       data: { title }
+    };
+  },
+
+  /**
+   * 输出嵌套子 Agent 的单信封实时事件，仅承载白名单子事件，不干扰主气泡与旧客户端。
+   */
+  subAgentEvent<E extends SubAgentInnerSseEventEnum>(
+    payload: SubAgentSseEventPayload<E>
+  ): WorkflowTypedSseEvent<SseResponseEventEnum.subAgentEvent> {
+    return {
+      event: SseResponseEventEnum.subAgentEvent,
+      data: payload
+    };
+  },
+
+  /**
+   * 输出代次续跑流重置控制事件，通知支持重置的 Web 客户端清空当前气泡缓冲并接收新代次重放与续流。
+   */
+  streamReset(payload: {
+    epoch: number;
+    reason?: 'shutdown' | 'stall';
+  }): WorkflowTypedSseEvent<SseResponseEventEnum.streamReset> {
+    return {
+      event: SseResponseEventEnum.streamReset,
+      data: payload
     };
   },
 

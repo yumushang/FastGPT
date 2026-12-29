@@ -1,25 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-type ProfilePayload = {
-  kind: string;
-  toolName?: string;
-  ok: boolean;
-  error?: string;
-  totalMs: number;
-  stages: Record<string, { n: number; ms: number; params?: Record<string, unknown>[] }>;
-  mongo: { ops: number; ms: number; top: Record<string, number> };
-  inflight: number;
-  cpuMs: number;
-  elu: number;
-  meta?: Record<string, unknown>;
-};
+import type { RequestProfilePayload } from '@fastgpt/service/common/profiling';
 
 type ProfilingModule = typeof import('@fastgpt/service/common/profiling');
 let loggerMocks: { info: ReturnType<typeof vi.fn>; warn: ReturnType<typeof vi.fn> };
 let recordMetric: ReturnType<typeof vi.fn>;
+let getMeterSpy: ReturnType<typeof vi.fn>;
 let profiling: ProfilingModule;
 
-const getLastPayload = (): ProfilePayload => {
+const getLastPayload = (): RequestProfilePayload => {
   const lastCall = loggerMocks.info.mock.calls.at(-1);
   expect(lastCall).toBeDefined();
 
@@ -29,7 +17,8 @@ const getLastPayload = (): ProfilePayload => {
     .replaceAll('{{', '{')
     .replaceAll('}}', '}');
 
-  return JSON.parse(json) as ProfilePayload;
+  const parsed: unknown = JSON.parse(json);
+  return profiling.RequestProfilePayloadSchema.parse(parsed);
 };
 
 // profiler 会被 common/mongo 在 setup 阶段提前加载，必须先重置模块注册表再注入 mock。
@@ -37,6 +26,7 @@ beforeEach(async () => {
   vi.resetModules();
   loggerMocks = { info: vi.fn(), warn: vi.fn() };
   recordMetric = vi.fn();
+  getMeterSpy = vi.fn(() => ({ createHistogram: () => ({ record: recordMetric }) }));
 
   vi.doMock('@fastgpt/service/common/logger', () => ({
     getLogger: () => ({
@@ -50,7 +40,7 @@ beforeEach(async () => {
     }
   }));
   vi.doMock('@fastgpt/service/common/metrics', () => ({
-    getMeter: () => ({ createHistogram: () => ({ record: recordMetric }) })
+    getMeter: getMeterSpy
   }));
 
   profiling = await import('@fastgpt/service/common/profiling');
@@ -59,6 +49,7 @@ beforeEach(async () => {
 afterEach(() => {
   vi.doUnmock('@fastgpt/service/common/logger');
   vi.doUnmock('@fastgpt/service/common/metrics');
+  Reflect.deleteProperty(globalThis, Symbol.for('@fastgpt/service/common/profiling/state'));
   vi.resetModules();
 });
 
@@ -90,6 +81,14 @@ describe('withRequestProfile', () => {
     expect(payload.mongo.ops).toBe(4);
     expect(payload.mongo.ms).toBe(11);
     expect(payload.mongo.top).toEqual({ apps: 2, app_versions: 1 });
+    expect(payload.db).toEqual({
+      ops: 4,
+      ms: 11,
+      top: { apps: 2, app_versions: 1 },
+      dialects: {
+        mongo: { ops: 4, ms: 11 }
+      }
+    });
     expect(payload.meta).toEqual({ appId: 'app-1', nodeCount: 12 });
     expect(typeof payload.inflight).toBe('number');
     expect(typeof payload.totalMs).toBe('number');
@@ -171,7 +170,80 @@ describe('withRequestProfile', () => {
     expect(() => profiling.markProfileError('ignored')).not.toThrow();
     profiling.setProfileMeta({ ignored: true });
     profiling.recordMongoOperation({ durationMs: 1 });
+    profiling.recordDbOperation({ dialect: 'oceanbase', table: 'apps', durationMs: 2 });
     expect(loggerMocks.info).not.toHaveBeenCalled();
+  });
+
+  it('双引擎采集同时支持纯 OceanBase 与混合模式，并保持 mongo 兼容字段口径准确', async () => {
+    // 1. 纯 OceanBase 请求：db 统计准确记录 oceanbase 维度，mongo 兼容字段准确为 0
+    await profiling.withRequestProfile({ kind: 'GET /api/ob' }, async () => {
+      profiling.recordDbOperation({
+        dialect: 'oceanbase',
+        table: 'app_registrations',
+        durationMs: 4.5
+      });
+      profiling.recordDbOperation({
+        dialect: 'oceanbase',
+        table: 'app_registrations',
+        durationMs: 2.5
+      });
+      profiling.recordDbOperation({
+        dialect: 'oceanbase',
+        table: 'datasets',
+        durationMs: 3
+      });
+    });
+
+    const obPayload = getLastPayload();
+    expect(obPayload.mongo).toEqual({ ops: 0, ms: 0, top: {} });
+    expect(obPayload.db).toEqual({
+      ops: 3,
+      ms: 10,
+      top: { app_registrations: 2, datasets: 1 },
+      dialects: {
+        oceanbase: { ops: 3, ms: 10 }
+      }
+    });
+
+    // 2. 混合模式请求（OceanBase + fallbackMongo）：db 汇总双边并按方言拆分，mongo 仅统计实际 Mongo 操作
+    await profiling.withRequestProfile({ kind: 'POST /api/hybrid' }, async () => {
+      profiling.recordDbOperation({
+        dialect: 'oceanbase',
+        table: 'app_registrations',
+        durationMs: 6
+      });
+      profiling.recordDbOperation({
+        dialect: 'mongo',
+        table: 'users',
+        durationMs: 4
+      });
+      profiling.recordMongoOperation({
+        collectionName: 'users',
+        durationMs: 2
+      });
+      // 非法或负耗时安全钳制为 0
+      profiling.recordDbOperation({
+        dialect: 'oceanbase',
+        table: 'apps',
+        durationMs: Number.NaN
+      });
+    });
+
+    const hybridPayload = getLastPayload();
+    expect(hybridPayload.mongo).toEqual({
+      ops: 2,
+      ms: 6,
+      top: { users: 2 }
+    });
+    expect(hybridPayload.db).toEqual({
+      ops: 4,
+      ms: 12,
+      top: { users: 2, app_registrations: 1, apps: 1 },
+      dialects: {
+        mongo: { ops: 2, ms: 6 },
+        oceanbase: { ops: 2, ms: 6 }
+      }
+    });
   });
 
   it('隔离并发请求的阶段、参数和失败状态，退出后清理上下文', async () => {
@@ -286,5 +358,70 @@ describe('profileStage', () => {
       sync: { n: 1 },
       async: { n: 1, params: [{}] }
     });
+  });
+
+  it('跨 vi.resetModules() 重载共享 AsyncLocalStorage 上下文、inflightCount 与指标仪表缓存', async () => {
+    // 在 outer withRequestProfile 之外预先重载第二个模块副本，避免并发请求继承外层 AsyncLocalStorage 上下文。
+    vi.resetModules();
+    const freshProfiling = await import('@fastgpt/service/common/profiling');
+
+    let releaseOuter!: () => void;
+    const outerPending = new Promise<void>((resolve) => {
+      releaseOuter = resolve;
+    });
+    let markOuterEntered!: () => void;
+    const outerEntered = new Promise<void>((resolve) => {
+      markOuterEntered = resolve;
+    });
+
+    const outerRequest = profiling.withRequestProfile({ kind: 'chunk-a' }, async () => {
+      await profiling.profileStage({ event: 'stage.a' }, () => undefined);
+
+      expect(freshProfiling.isProfiling()).toBe(true);
+      await freshProfiling.profileStage({ event: 'stage.b' }, () => undefined);
+      freshProfiling.recordDbOperation({ dialect: 'oceanbase', table: 'apps', durationMs: 4 });
+      freshProfiling.setProfileMeta({ chunkReloaded: true });
+      await freshProfiling.withRequestProfile({ kind: 'nested-ignored' }, async () => {
+        expect(freshProfiling.isProfiling()).toBe(true);
+      });
+
+      markOuterEntered();
+      await outerPending;
+    });
+
+    await outerEntered;
+    await freshProfiling.withRequestProfile({ kind: 'chunk-b' }, async () => undefined);
+    expect(getLastPayload()).toMatchObject({
+      kind: 'chunk-b',
+      inflight: 2
+    });
+
+    releaseOuter();
+    await outerRequest;
+    expect(getLastPayload()).toMatchObject({
+      kind: 'chunk-a',
+      inflight: 1,
+      meta: { chunkReloaded: true },
+      stages: {
+        'stage.a': { n: 1 },
+        'stage.b': { n: 1 }
+      },
+      db: {
+        ops: 1,
+        dialects: { oceanbase: { ops: 1 } }
+      }
+    });
+
+    // 所有并发请求退出并再次重载模块后，inflight 归 1 且共享 instrumentsPromise 不重复调用 getMeter。
+    vi.resetModules();
+    const thirdProfiling = await import('@fastgpt/service/common/profiling');
+    const recordCountBefore = recordMetric.mock.calls.length;
+    await thirdProfiling.withRequestProfile({ kind: 'chunk-c' }, async () => undefined);
+    expect(getLastPayload()).toMatchObject({
+      kind: 'chunk-c',
+      inflight: 1
+    });
+    expect(recordMetric.mock.calls.length).toBeGreaterThan(recordCountBefore);
+    expect(getMeterSpy).toHaveBeenCalledTimes(1);
   });
 });

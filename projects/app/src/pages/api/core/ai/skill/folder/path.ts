@@ -1,7 +1,7 @@
 import type { ParentTreePathItemType } from '@fastgpt/global/common/parentFolder/type';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { NextAPI } from '@/service/middleware/entry';
-import { authSkill } from '@fastgpt/service/support/permission/skill/auth';
+import { authSkillNode } from '@fastgpt/service/support/permission/skill/auth';
 import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import {
   getAgentSkillFolderAccess,
@@ -40,14 +40,14 @@ async function handler(
   });
 
   if (type === 'parent') {
-    await authSkill({
+    await authSkillNode({
       req,
       authToken: true,
       authApiKey: true,
       skillId,
       per: ReadPermissionVal
     });
-    return await getSkillFolderPath(skillId, type, teamId);
+    return await getSkillFolderPath({ skillId, type, teamId });
   }
 
   const { folder, hasReadPermission, canBrowse } = await getAgentSkillFolderAccess({
@@ -57,7 +57,7 @@ async function handler(
     folderId: skillId
   });
   if (!folder) {
-    await authSkill({
+    await authSkillNode({
       req,
       authToken: true,
       authApiKey: true,
@@ -68,7 +68,7 @@ async function handler(
   }
 
   if (!canBrowse) {
-    await authSkill({
+    await authSkillNode({
       req,
       authToken: true,
       authApiKey: true,
@@ -77,7 +77,7 @@ async function handler(
     });
   }
 
-  const paths = await getSkillFolderPath(skillId, type, teamId);
+  const paths = await getSkillFolderPath({ skillId, type, teamId });
   return paths.map((path) =>
     path.parentId === skillId
       ? { ...path, folderAccessMode: hasReadPermission ? 'read' : 'navigate' }

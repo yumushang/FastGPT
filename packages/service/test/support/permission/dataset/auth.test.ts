@@ -1,6 +1,10 @@
+import { IncomingMessage } from 'node:http';
+import { Socket } from 'node:net';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Types } from '@fastgpt/service/common/mongo';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setDisableApiDatasetSuperAdmin } from '@test/utils/serviceEnv';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
 import { TeamPermission } from '@fastgpt/global/support/permission/user/controller';
 import {
@@ -43,11 +47,27 @@ vi.mock('@fastgpt/service/core/dataset/controller', () => ({
   getCollectionWithDataset: mockGetCollectionWithDataset
 }));
 
-vi.mock('@fastgpt/service/core/dataset/schema', () => ({
-  MongoDataset: {
-    findOne: mockFindDataset
-  }
-}));
+vi.mock('@fastgpt/dal/db/container', async () => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    vi.importActual<typeof import('@fastgpt/dal/db/container')>('@fastgpt/dal/db/container')
+  ]);
+  const withDatasetMock = createDalRepoContainerMock({
+    actual,
+    tokenName: 'DatasetRepository',
+    overrides: {
+      findById: mockFindDataset,
+      findRebuildTask: vi.fn().mockResolvedValue(undefined)
+    }
+  });
+  return createDalRepoContainerMock({
+    actual: withDatasetMock,
+    tokenName: 'DatasetDataRepository',
+    overrides: {
+      findById: mockFindDatasetDataById
+    }
+  });
+});
 
 vi.mock('@fastgpt/service/support/user/team/controller', () => ({
   getTmbInfoByTmbId: mockGetTmbInfoByTmbId
@@ -61,12 +81,6 @@ vi.mock('@fastgpt/service/support/permission/collection/auth', () => ({
   resolveCollectionPermission: mockResolveCollectionPermission
 }));
 
-vi.mock('@fastgpt/service/core/dataset/data/schema', () => ({
-  MongoDatasetData: {
-    findById: mockFindDatasetDataById
-  }
-}));
-
 vi.mock('@fastgpt/service/common/s3/sources/dataset', () => ({
   getS3DatasetSource: () => ({
     isObjectExists: mockIsObjectExists,
@@ -75,6 +89,7 @@ vi.mock('@fastgpt/service/common/s3/sources/dataset', () => ({
 }));
 
 import {
+  authDataset,
   authDatasetByTmbId,
   authDatasetCollection,
   authDatasetCollectionCreate,
@@ -84,16 +99,18 @@ import { authCollectionFile } from '@fastgpt/service/support/permission/auth/fil
 import type { NodeHttpRequest } from '@fastgpt/service/types/http';
 
 /** parseHeaderCert 已被 mock，请求对象仅作占位；测试关注的是鉴权分支而非请求内容。 */
-const mockReq = {} as unknown as NodeHttpRequest;
+const mockReq: NodeHttpRequest = new IncomingMessage(new Socket());
 
 const datasetId = '507f1f77bcf86cd799439011';
 const collectionId = '507f1f77bcf86cd799439012';
 
 const mockDatasetQuery = (dataset: Record<string, unknown>) => {
-  mockFindDataset.mockReturnValue({
-    lean: vi.fn().mockResolvedValue(dataset)
-  });
+  mockFindDataset.mockResolvedValue(dataset);
 };
+
+afterEach(() => {
+  setDisableApiDatasetSuperAdmin(false);
+});
 
 describe('authDatasetCollection', () => {
   beforeEach(() => {
@@ -151,9 +168,7 @@ describe('authDatasetCollection', () => {
   });
 
   it('rejects with unExist when dataset does not exist or is soft deleted', async () => {
-    mockFindDataset.mockReturnValue({
-      lean: vi.fn().mockResolvedValue(null)
-    });
+    mockFindDataset.mockResolvedValue(null);
 
     await expect(
       authDatasetByTmbId({
@@ -162,7 +177,7 @@ describe('authDatasetCollection', () => {
         per: ReadPermissionVal
       })
     ).rejects.toBe(DatasetErrEnum.unExist);
-    expect(mockFindDataset).toHaveBeenCalledWith({ _id: datasetId, deleteTime: null });
+    expect(mockFindDataset).toHaveBeenCalledWith({ id: datasetId, activeOnly: true });
   });
 
   it('falls back to the parent ACL for an inherited dataset', async () => {
@@ -270,7 +285,7 @@ describe('authDatasetCollection', () => {
       per: ReadPermissionVal,
       tmbInfo: pending
     });
-    expect(mockFindDataset).toHaveBeenCalledExactlyOnceWith({ _id: datasetId, deleteTime: null });
+    expect(mockFindDataset).toHaveBeenCalledExactlyOnceWith({ id: datasetId, activeOnly: true });
     expect(mockGetTmbInfoByTmbId).not.toHaveBeenCalled();
     expect(mockGetTmbPermission).not.toHaveBeenCalled();
 
@@ -298,7 +313,7 @@ describe('authDatasetCollection', () => {
 
     await expect(
       authDatasetCollection({
-        mockReq,
+        req: mockReq,
         authToken: true,
         collectionId,
         per: ReadPermissionVal
@@ -314,7 +329,7 @@ describe('authDatasetCollection', () => {
     });
 
     const result = await authDatasetCollection({
-      mockReq,
+      req: mockReq,
       authToken: true,
       collectionId,
       per: ReadPermissionVal
@@ -346,7 +361,7 @@ describe('authDatasetCollection', () => {
     mockGetTmbPermission.mockResolvedValue(ReadPermissionVal);
 
     const result = await authDatasetCollection({
-      mockReq,
+      req: mockReq,
       authToken: true,
       collectionId,
       per: OwnerPermissionVal
@@ -382,7 +397,7 @@ describe('authDatasetCollection', () => {
     mockResolveCollectionPermission.mockResolvedValue(ReadRoleVal);
 
     const result = await authDatasetCollection({
-      mockReq,
+      req: mockReq,
       authToken: true,
       collectionId,
       per: ReadPermissionVal
@@ -391,7 +406,7 @@ describe('authDatasetCollection', () => {
 
     await expect(
       authDatasetCollection({
-        mockReq,
+        req: mockReq,
         authToken: true,
         collectionId,
         per: ManagePermissionVal
@@ -421,7 +436,7 @@ describe('authDatasetCollection', () => {
     mockGetTmbPermission.mockResolvedValue(ReadPermissionVal);
 
     const result = await authDatasetCollection({
-      mockReq,
+      req: mockReq,
       authToken: true,
       collectionId,
       per: ReadPermissionVal
@@ -430,6 +445,94 @@ describe('authDatasetCollection', () => {
     expect(result.permission.role).toBe(ManageRoleVal);
     expect(result.permission.checkPer(OwnerPermissionVal)).toBe(false);
     expect(mockResolveCollectionPermission).not.toHaveBeenCalled();
+  });
+
+  it('disableSuperAdmin applies to the dataset gate and the collection bypass alike', async () => {
+    setDisableApiDatasetSuperAdmin(true);
+    mockParseHeaderCert.mockResolvedValue({
+      teamId: 'team-a',
+      tmbId: 'tmb-a',
+      userId: 'user-a',
+      isRoot: true
+    });
+    mockDatasetQuery({
+      _id: datasetId,
+      teamId: 'team-a',
+      tmbId: 'tmb-other',
+      collectionPermissionEnabled: true,
+      apiDatasetServer: { apiServer: { baseUrl: 'https://example.com' } }
+    });
+    mockGetCollectionWithDataset.mockResolvedValue({
+      _id: collectionId,
+      teamId: 'team-a',
+      datasetId,
+      tmbId: 'tmb-other',
+      dataset: {
+        apiDatasetServer: { apiServer: { baseUrl: 'https://example.com' } }
+      }
+    });
+    mockResolveCollectionPermission.mockResolvedValue(ReadRoleVal);
+
+    // 没有 dataset ACL：root 在 Dataset 读门槛就被拒，连 collection 层都到不了
+    await expect(
+      authDatasetCollection({
+        req: mockReq,
+        authToken: true,
+        collectionId,
+        per: ReadPermissionVal
+      })
+    ).rejects.toBe(DatasetErrEnum.unAuthDataset);
+    expect(mockResolveCollectionPermission).not.toHaveBeenCalled();
+
+    // 有 dataset ACL read：能进知识库，但 collection 维度仍只按文件 ACL，root 不短路
+    mockGetTmbPermission.mockResolvedValue(ReadPermissionVal);
+    const result = await authDatasetCollection({
+      req: mockReq,
+      authToken: true,
+      collectionId,
+      per: ReadPermissionVal
+    });
+
+    expect(result.permission.role).toBe(ReadRoleVal);
+    expect(mockResolveCollectionPermission).toHaveBeenCalled();
+
+    await expect(
+      authDatasetCollection({
+        req: mockReq,
+        authToken: true,
+        collectionId,
+        per: ManagePermissionVal
+      })
+    ).rejects.toBe(DatasetErrEnum.unAuthDatasetCollection);
+  });
+
+  it('disableSuperAdmin also removes the team-owner bypass on the dataset', async () => {
+    setDisableApiDatasetSuperAdmin(true);
+    mockDatasetQuery({
+      _id: datasetId,
+      teamId: 'team-a',
+      tmbId: 'tmb-other',
+      apiDatasetServer: { apiServer: { baseUrl: 'https://example.com' } }
+    });
+
+    await expect(
+      authDatasetByTmbId({ tmbId: 'tmb-a', datasetId, per: ReadPermissionVal })
+    ).rejects.toBe(DatasetErrEnum.unAuthDataset);
+
+    // 未开启时团队 owner 仍按 owner 处理
+    setDisableApiDatasetSuperAdmin(false);
+    mockDatasetQuery({ _id: datasetId, teamId: 'team-a', tmbId: 'tmb-other' });
+    const result = await authDatasetByTmbId({ tmbId: 'tmb-a', datasetId, per: ReadPermissionVal });
+    expect(result.dataset.permission.isOwner).toBe(true);
+  });
+
+  it('只收紧 API 文件库：普通知识库的团队 owner 仍旁路', async () => {
+    setDisableApiDatasetSuperAdmin(true);
+    mockDatasetQuery({ _id: datasetId, teamId: 'team-a', tmbId: 'tmb-other' });
+
+    const result = await authDatasetByTmbId({ tmbId: 'tmb-a', datasetId, per: ReadPermissionVal });
+
+    expect(result.dataset.permission.isOwner).toBe(true);
   });
 
   it('grants the team owner owner role on a collection owned by another member', async () => {
@@ -452,7 +555,7 @@ describe('authDatasetCollection', () => {
     });
 
     const result = await authDatasetCollection({
-      mockReq,
+      req: mockReq,
       authToken: true,
       collectionId,
       per: OwnerPermissionVal
@@ -462,6 +565,141 @@ describe('authDatasetCollection', () => {
     expect(result.permission.checkPer(OwnerPermissionVal)).toBe(true);
     // 短路生效：启用态下也不读物化快照
     expect(mockResolveCollectionPermission).not.toHaveBeenCalled();
+  });
+
+  it('does not treat the collection creator as owner under permission sync', async () => {
+    const apiDatasetServer = {
+      apiServer: { baseUrl: 'https://example.com' },
+      permissionSync: true
+    };
+    mockGetTmbInfoByTmbId.mockResolvedValue({
+      teamId: 'team-a',
+      permission: { isOwner: false }
+    });
+    mockDatasetQuery({
+      _id: datasetId,
+      teamId: 'team-a',
+      tmbId: 'tmb-other',
+      collectionPermissionEnabled: true,
+      apiDatasetServer
+    });
+    // 创建者是当前用户，但外部 ACL 只给了 read
+    mockGetCollectionWithDataset.mockResolvedValue({
+      _id: collectionId,
+      teamId: 'team-a',
+      datasetId,
+      tmbId: 'tmb-a',
+      dataset: { apiDatasetServer }
+    });
+    mockGetTmbPermission.mockResolvedValue(ReadPermissionVal);
+    mockResolveCollectionPermission.mockResolvedValue(ReadRoleVal);
+
+    const result = await authDatasetCollection({
+      req: mockReq,
+      authToken: true,
+      collectionId,
+      per: ReadPermissionVal
+    });
+    expect(result.permission.role).toBe(ReadRoleVal);
+    expect(result.permission.isOwner).toBe(false);
+
+    await expect(
+      authDatasetCollection({
+        req: mockReq,
+        authToken: true,
+        collectionId,
+        per: OwnerPermissionVal
+      })
+    ).rejects.toBe(DatasetErrEnum.unAuthDatasetCollection);
+  });
+
+  it('keeps the creator owner when collection permissions are enabled manually', async () => {
+    mockGetTmbInfoByTmbId.mockResolvedValue({
+      teamId: 'team-a',
+      permission: { isOwner: false }
+    });
+    mockDatasetQuery({
+      _id: datasetId,
+      teamId: 'team-a',
+      tmbId: 'tmb-other',
+      collectionPermissionEnabled: true
+    });
+    mockGetCollectionWithDataset.mockResolvedValue({
+      _id: collectionId,
+      teamId: 'team-a',
+      datasetId,
+      tmbId: 'tmb-a'
+    });
+    mockGetTmbPermission.mockResolvedValue(ReadPermissionVal);
+    mockResolveCollectionPermission.mockResolvedValue(ReadRoleVal);
+
+    const result = await authDatasetCollection({
+      req: mockReq,
+      authToken: true,
+      collectionId,
+      per: OwnerPermissionVal
+    });
+    // 非托管启用态保留「创建者即 owner」语义
+    expect(result.permission.isOwner).toBe(true);
+    expect(result.permission.checkPer(OwnerPermissionVal)).toBe(true);
+  });
+});
+
+describe('authDataset isRoot', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockParseHeaderCert.mockResolvedValue({
+      teamId: 'team-b',
+      tmbId: 'root-tmb',
+      userId: 'root-user',
+      isRoot: true
+    });
+    mockGetTmbInfoByTmbId.mockResolvedValue({
+      teamId: 'team-b',
+      permission: { isOwner: false }
+    });
+    mockGetTmbPermission.mockResolvedValue(ReadRoleVal);
+  });
+
+  it('返回有效 root 标记：disableSuperAdmin 关闭了 header 旁路', async () => {
+    setDisableApiDatasetSuperAdmin(true);
+    mockDatasetQuery({
+      _id: datasetId,
+      teamId: 'team-b',
+      tmbId: 'owner-tmb',
+      inheritPermission: false,
+      collectionPermissionEnabled: false,
+      apiDatasetServer: { apiServer: { baseUrl: 'https://example.com' } }
+    });
+
+    const result = await authDataset({
+      req: mockReq,
+      authToken: true,
+      datasetId,
+      per: ReadPermissionVal
+    });
+
+    expect(result.isRoot).toBe(false);
+    expect(result.permission.isOwner).toBe(false);
+  });
+
+  it('未开启 disableSuperAdmin 时 root 仍返回 true 并短路为 owner', async () => {
+    mockDatasetQuery({
+      _id: datasetId,
+      teamId: 'team-b',
+      tmbId: 'owner-tmb',
+      inheritPermission: false
+    });
+
+    const result = await authDataset({
+      req: mockReq,
+      authToken: true,
+      datasetId,
+      per: OwnerPermissionVal
+    });
+
+    expect(result.isRoot).toBe(true);
+    expect(result.permission.isOwner).toBe(true);
   });
 });
 
@@ -491,7 +729,7 @@ describe('authDatasetCollectionCreate', () => {
 
     await expect(
       authDatasetCollectionCreate({
-        mockReq,
+        req: mockReq,
         authToken: true,
         datasetId
       })
@@ -511,7 +749,7 @@ describe('authDatasetCollectionCreate', () => {
 
     await expect(
       authDatasetCollectionCreate({
-        mockReq,
+        req: mockReq,
         authToken: true,
         datasetId,
         parentId: collectionId
@@ -529,7 +767,12 @@ describe('authDatasetCollectionCreate', () => {
     });
     mockGetTmbPermission.mockResolvedValue(WritePermissionVal);
     await expect(
-      authDatasetCollectionCreate({ mockReq, authToken: true, datasetId, parentId: collectionId })
+      authDatasetCollectionCreate({
+        req: mockReq,
+        authToken: true,
+        datasetId,
+        parentId: collectionId
+      })
     ).rejects.toBe(CommonErrEnum.invalidParams);
   });
 
@@ -544,7 +787,7 @@ describe('authDatasetCollectionCreate', () => {
 
     await expect(
       authDatasetCollectionCreate({
-        mockReq,
+        req: mockReq,
         authToken: true,
         datasetId,
         parentId: collectionId
@@ -579,7 +822,7 @@ describe('authCollectionFile', () => {
     });
 
     const result = await authCollectionFile({
-      mockReq,
+      req: mockReq,
       authToken: true,
       fileId: `dataset/${datasetId}/demo.pdf`,
       per: OwnerPermissionVal
@@ -599,7 +842,7 @@ describe('authCollectionFile', () => {
 
     await expect(
       authCollectionFile({
-        mockReq,
+        req: mockReq,
         authToken: true,
         fileId: `dataset/${datasetId}/secret.pdf`,
         per: OwnerPermissionVal
@@ -656,7 +899,7 @@ describe('authDatasetData imageId signing binding', () => {
     });
 
     const result = await authDatasetData({
-      mockReq,
+      req: mockReq,
       authToken: true,
       dataId,
       per: ReadPermissionVal
@@ -681,7 +924,7 @@ describe('authDatasetData imageId signing binding', () => {
     });
 
     const result = await authDatasetData({
-      mockReq,
+      req: mockReq,
       authToken: true,
       dataId,
       per: ReadPermissionVal
@@ -709,7 +952,7 @@ describe('authDatasetData imageId signing binding', () => {
 
     await expect(
       authDatasetData({
-        mockReq,
+        req: mockReq,
         authToken: true,
         dataId,
         per: ReadPermissionVal
@@ -717,5 +960,55 @@ describe('authDatasetData imageId signing binding', () => {
     ).rejects.toBe(DatasetErrEnum.unAuthDatasetData);
 
     expect(mockCreateGetDatasetFileURL).not.toHaveBeenCalled();
+  });
+
+  it('normalizes ObjectId teamId to string on datasetData', async () => {
+    const teamObjectId = new Types.ObjectId('507f1f77bcf86cd799439014');
+    mockFindDatasetDataById.mockResolvedValue({
+      _id: new Types.ObjectId(dataId),
+      teamId: teamObjectId,
+      collectionId: new Types.ObjectId(collectionId),
+      datasetId: new Types.ObjectId(datasetId),
+      q: 'q',
+      a: 'a',
+      chunkIndex: 0,
+      indexes: [],
+      tmbId: 'tmb-a'
+    });
+
+    const result = await authDatasetData({
+      req: mockReq,
+      authToken: true,
+      dataId,
+      per: ReadPermissionVal
+    });
+
+    expect(result.datasetData.teamId).toBe(String(teamObjectId));
+    expect(typeof result.datasetData.teamId).toBe('string');
+    expect(result.datasetData.updateTime).toEqual(new Date(0));
+  });
+
+  it('falls back null updateTime to epoch Date(0) in authDatasetData', async () => {
+    mockFindDatasetDataById.mockResolvedValue({
+      _id: dataId,
+      teamId: 'team-a',
+      collectionId,
+      datasetId,
+      q: 'q',
+      a: 'a',
+      updateTime: null,
+      chunkIndex: 0,
+      indexes: [],
+      tmbId: 'tmb-a'
+    });
+
+    const result = await authDatasetData({
+      req: mockReq,
+      authToken: true,
+      dataId,
+      per: ReadPermissionVal
+    });
+
+    expect(result.datasetData.updateTime).toEqual(new Date(0));
   });
 });

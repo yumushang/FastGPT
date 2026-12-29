@@ -1,21 +1,29 @@
+import {
+  createTestWorkflowDispatch,
+  captureTestWorkflowContext,
+  getCapturedTestWorkflowContext,
+  runWithTestWorkflowContext as runWithContext
+} from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import {
   VariableInputEnum,
   WorkflowIOValueTypeEnum
 } from '@fastgpt/global/core/workflow/constants';
-import { WorkflowVariableState } from '@fastgpt/service/core/workflow/dispatch/utils/variables';
+import { WorkflowVariableState } from '@fastgpt/service/core/workflow/dispatch/context/variables';
 import { summarizeRuntimeNodeResponses } from '@fastgpt/service/core/workflow/dispatch/utils/summary';
 import {
   ChatFileTypeEnum,
   ChatRoleEnum,
   ChatSourceTypeEnum
 } from '@fastgpt/global/core/chat/constants';
-import { prepareWorkflowFileContext } from '@fastgpt/service/core/workflow/utils/fileContext';
+import { prepareWorkflowFileContext } from '@fastgpt/service/core/workflow/dispatch/context/file';
 import {
   getWorkflowFileContext,
-  runWithContext
-} from '@fastgpt/service/core/workflow/utils/context';
+  hasAppCycle,
+  isInsideToolCall
+} from '@fastgpt/service/core/workflow/dispatch/context';
+import { createWorkflowCheckpointContext } from '@fastgpt/service/core/workflow/checkpoint/context';
 
 const mocks = vi.hoisted(() => ({
   runWorkflow: vi.fn(),
@@ -26,7 +34,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@fastgpt/service/core/workflow/dispatch', () => ({
-  runWorkflow: (args: any) => mocks.runWorkflow(args)
+  runWorkflow: (args: any) => mocks.runWorkflow(captureTestWorkflowContext(args))
 }));
 
 vi.mock('@fastgpt/service/support/permission/app/auth', () => ({
@@ -55,15 +63,18 @@ vi.mock('@fastgpt/service/core/app/tool/systemTool/systemTool.repo', () => ({
 }));
 
 import {
-  dispatchApp,
-  dispatchPlugin
+  dispatchPlugin as dispatchPluginWithoutContext,
+  dispatchSubAgentTool as dispatchSubAgentToolWithoutContext
 } from '@fastgpt/service/core/workflow/dispatch/ai/agent/sub/app';
+
+const dispatchApp = createTestWorkflowDispatch(dispatchSubAgentToolWithoutContext);
+const dispatchPlugin = createTestWorkflowDispatch(dispatchPluginWithoutContext);
 
 const createVariableState = () =>
   WorkflowVariableState.create({
     timezone: 'Asia/Shanghai',
     runningAppInfo: {
-      sourceType: 'app',
+      sourceType: ChatSourceTypeEnum.app,
       sourceId: 'parent-app',
       teamId: 'team',
       tmbId: 'member',
@@ -119,8 +130,8 @@ describe('agent sub app dispatchPlugin', () => {
       chatId: 'chat',
       responseChatItemId: 'response',
       histories: [],
-      variableState: await createVariableState(),
-      checkIsStopping: vi.fn(() => false),
+      variableContext: await createVariableState(),
+
       maxRunTimes: 20,
       workflowDispatchDeep: 0,
       stream: true
@@ -137,12 +148,22 @@ describe('agent sub app dispatchPlugin', () => {
       currentCost: 0
     });
     await dispatchSystemWorkflow();
+    const childProps = mocks.runWorkflow.mock.calls[0][0];
+    const childControl = getCapturedTestWorkflowContext(childProps).runtimeControl;
+    expect(childControl.mode).toBe('test');
+    expect(childControl.budget.remainingSteps).toBe(20);
+    expect(isInsideToolCall(childControl)).toBe(true);
+    expect(hasAppCycle(childControl, 'commercial-system-workflow')).toBe(true);
+    for (const key of ['mode', 'maxRunTimes', 'workflowDispatchDeep', 'isToolCall']) {
+      expect(childProps).not.toHaveProperty(key);
+    }
     expect(mocks.runWorkflow).toHaveBeenCalledWith(
       expect.objectContaining({
-        stream: false,
-        workflowStreamResponse: undefined
+        stream: false
       })
     );
+    expect(childProps).not.toHaveProperty('workflowStreamResponse');
+    expect(getCapturedTestWorkflowContext(childProps).workflowStreamResponse).toBeUndefined();
   });
 
   it('does not expose system workflow LLM tokens to the parent agent summary', async () => {
@@ -249,8 +270,8 @@ describe('agent sub app dispatchPlugin', () => {
       chatId: 'chat',
       responseChatItemId: 'response',
       histories: [],
-      variableState: await createVariableState(),
-      checkIsStopping: vi.fn(() => false),
+      variableContext: await createVariableState(),
+
       maxRunTimes: 20,
       workflowDispatchDeep: 0
     } as any);
@@ -262,7 +283,11 @@ describe('agent sub app dispatchPlugin', () => {
         versionId: 'plugin-fixed-version'
       })
     );
-    expect(mocks.runWorkflow.mock.calls[0][0].variableState.get('counter')).toBe(0);
+    expect(
+      getCapturedTestWorkflowContext(mocks.runWorkflow.mock.calls[0][0]).variableContext.get(
+        'counter'
+      )
+    ).toBe(0);
     expect(mocks.serverGetWorkflowToolRunUserQuery).toHaveBeenCalledWith(
       expect.objectContaining({
         variables: expect.objectContaining({
@@ -357,7 +382,7 @@ describe('agent sub app dispatchPlugin', () => {
           id: 'failedResponse',
           nodeId: 'failedNode',
           moduleName: 'Failed node',
-          moduleType: FlowNodeTypeEnum.systemConfig,
+          moduleType: FlowNodeTypeEnum.chatNode,
           errorText: 'child failed'
         }
       ])
@@ -420,7 +445,7 @@ describe('agent sub app dispatchPlugin', () => {
       name: 'default.pdf',
       type: ChatFileTypeEnum.file
     };
-    const { fileContext, fileRegistrar } = await prepareWorkflowFileContext({
+    const { fileContext } = await prepareWorkflowFileContext({
       query: [{ file: { ...defaultFile, url: '' } }],
       histories: [],
       scope: {
@@ -477,7 +502,9 @@ describe('agent sub app dispatchPlugin', () => {
         type: 'chatObject',
         objectKey: defaultKey
       });
-      expect(props.variableState.get('defaultFiles')).toEqual([defaultUrl]);
+      expect(getCapturedTestWorkflowContext(props).variableContext.get('defaultFiles')).toEqual([
+        defaultUrl
+      ]);
       return {
         flowUsages: [],
         workflowRuntimeSummary: summarizeRuntimeNodeResponses(undefined, [
@@ -493,49 +520,68 @@ describe('agent sub app dispatchPlugin', () => {
     });
     const variableState = await createVariableState();
 
-    await runWithContext(
-      {
-        mcpClientMemory: {},
-        fileContext,
-        fileRegistrar
-      },
-      () =>
-        dispatchPlugin({
-          app: { id: 'child-app', name: 'Child Workflow Tool' },
-          runningAppInfo: {
-            sourceType: 'app',
-            sourceId: 'parent-app',
-            teamId: 'team',
-            tmbId: 'member',
-            name: 'parent'
-          },
-          runningUserInfo: { teamId: 'team', tmbId: 'member' },
-          customAppVariables: {},
-          userChatInput: '',
-          timezone: 'Asia/Shanghai',
-          uid: 'user',
-          chatId: 'chat',
-          responseChatItemId: 'response',
-          histories: [],
-          variableState,
-          checkIsStopping: vi.fn(() => false),
-          maxRunTimes: 20,
-          workflowDispatchDeep: 0
-        } as any)
+    await runWithContext({ checkIsStopping: () => false, mcpClientMemory: {}, fileContext }, () =>
+      dispatchPlugin({
+        app: { id: 'child-app', name: 'Child Workflow Tool' },
+        runningAppInfo: {
+          sourceType: 'app',
+          sourceId: 'parent-app',
+          teamId: 'team',
+          tmbId: 'member',
+          name: 'parent'
+        },
+        runningUserInfo: { teamId: 'team', tmbId: 'member' },
+        customAppVariables: {},
+        userChatInput: '',
+        timezone: 'Asia/Shanghai',
+        uid: 'user',
+        chatId: 'chat',
+        responseChatItemId: 'response',
+        histories: [],
+        variableContext: variableState,
+
+        maxRunTimes: 20,
+        workflowDispatchDeep: 0
+      } as any)
     );
   });
 
-  it('returns plugin child interactive state and forwards lastInteractive on resume', async () => {
-    const previousInteractive = {
-      type: 'userSelect',
-      entryNodeIds: ['select_1'],
-      memoryEdges: [{ source: 'before', target: 'select_1', status: 'active' }],
-      nodeOutputs: [{ nodeId: 'select_1', key: 'result', value: 'restored' }]
+  it('returns plugin child interactive state and restores child variables from checkpointContext on resume', async () => {
+    const previousInterrupt = {
+      interruptId: 'int_select_1',
+      scopePath: 'root/child',
+      rootEntryNodeId: 'select_1',
+      sourceNodeId: 'select_1',
+      priority: 1 as const,
+      prompt: {
+        type: 'userSelect' as const,
+        params: { description: 'Choose', userSelectOptions: [] }
+      }
     };
-    const nextInteractive = {
-      type: 'userInput',
-      entryNodeIds: ['input_2']
+    const nextInterrupt = {
+      interruptId: 'int_input_2',
+      scopePath: 'root/child',
+      rootEntryNodeId: 'input_2',
+      sourceNodeId: 'input_2',
+      priority: 1 as const,
+      prompt: {
+        type: 'userInput' as const,
+        params: { description: 'Fill', inputForm: [] }
+      }
     };
+    const checkpointContext = createWorkflowCheckpointContext({
+      checkpoint: {
+        scopes: {
+          root: {
+            nodeState: {
+              childVariables: { counter: 41 }
+            }
+          }
+        },
+        pendingInterrupts: [previousInterrupt]
+      },
+      answeringInterrupt: previousInterrupt
+    });
     mocks.authAppByTmbId.mockResolvedValue({
       app: {
         _id: 'child-plugin',
@@ -558,13 +604,33 @@ describe('agent sub app dispatchPlugin', () => {
       edges: [
         { source: 'before', sourceHandle: 'output', target: 'select_1', targetHandle: 'input' }
       ],
-      chatConfig: { variables: [] }
+      chatConfig: {
+        variables: [
+          {
+            key: 'counter',
+            type: VariableInputEnum.numberInput,
+            valueType: WorkflowIOValueTypeEnum.number,
+            defaultValue: 0
+          }
+        ]
+      }
     });
-    mocks.runWorkflow.mockResolvedValue({
-      assistantResponses: [{ text: { content: 'waiting for plugin input' } }],
-      flowUsages: [],
-      workflowRuntimeSummary: undefined,
-      workflowInteractiveResponse: nextInteractive
+    mocks.runWorkflow.mockImplementationOnce(async (args: any) => {
+      const captured = getCapturedTestWorkflowContext(args);
+      expect(captured.checkpointContext?.scopePath).toBe('root/child');
+      expect(captured.checkpointContext?.isOnResumePath()).toBe(true);
+      const state = captured.variableContext;
+      expect(state.get('counter')).toBe(41);
+      await state.set('counter', 42);
+      return {
+        assistantResponses: [{ text: { content: 'waiting for plugin input' } }],
+        flowUsages: [],
+        workflowRuntimeSummary: undefined,
+        workflowSuspendResult: {
+          scopes: {},
+          pendingInterrupts: [nextInterrupt]
+        }
+      };
     });
 
     const result = await dispatchPlugin({
@@ -589,33 +655,98 @@ describe('agent sub app dispatchPlugin', () => {
       uid: 'user',
       chatId: 'chat',
       responseChatItemId: 'response',
-      variableState: await createVariableState(),
-      checkIsStopping: vi.fn(() => false),
+      variableContext: await createVariableState(),
+      checkpointContext,
       maxRunTimes: 20,
       workflowDispatchDeep: 0,
-      lastInteractive: previousInteractive,
       query: [{ text: { content: '{"selection":"Confirm"}' } }]
     } as any);
 
     expect(mocks.runWorkflow).toHaveBeenCalledWith(
       expect.objectContaining({
-        lastInteractive: previousInteractive,
         query: [{ text: { content: '{"selection":"Confirm"}' } }],
-        runtimeEdges: previousInteractive.memoryEdges,
         runtimeNodes: [
           expect.objectContaining({
             nodeId: 'select_1',
-            isEntry: true,
-            outputs: [{ key: 'result', value: 'restored' }]
+            isEntry: false
           })
         ]
       })
     );
     expect(result).toMatchObject({
       response: 'waiting for plugin input',
-      interactive: nextInteractive
+      interactive: [nextInterrupt]
     });
-    expect(result.assistantMessages).toBeUndefined();
+    expect('assistantMessages' in result).toBe(false);
+    expect(checkpointContext.snapshotScopes().root?.nodeState).toMatchObject({
+      childVariables: { counter: 42 }
+    });
+  });
+
+  it('omits empty toolInput in dispatchPlugin nodeResponse while preserving empty toolRes object', async () => {
+    mocks.serverGetWorkflowToolRunUserQuery.mockReturnValueOnce({ value: [] });
+    mocks.getSystemToolWorkflowRuntime.mockResolvedValueOnce({
+      id: 'commercial-child-plugin',
+      name: 'Child Plugin',
+      avatar: 'logo.svg',
+      nodes: [],
+      edges: [],
+      chatConfig: {},
+      currentCost: 0
+    });
+    mocks.runWorkflow.mockResolvedValueOnce({
+      assistantResponses: [],
+      flowUsages: [],
+      workflowRuntimeSummary: summarizeRuntimeNodeResponses(undefined, [
+        {
+          id: 'pluginOutputResponse',
+          nodeId: 'pluginOutputNode',
+          moduleName: 'Output',
+          moduleType: FlowNodeTypeEnum.pluginOutput,
+          pluginOutput: {}
+        }
+      ])
+    });
+
+    const result = await dispatchPlugin({
+      app: {
+        id: 'associated-app',
+        name: 'Child Plugin',
+        avatar: 'logo.svg',
+        systemToolId: 'commercial-child-plugin'
+      },
+      runningAppInfo: {
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: 'parent-app',
+        teamId: 'team',
+        tmbId: 'member',
+        name: 'parent'
+      },
+      runningUserInfo: {
+        username: 'user',
+        teamName: 'team',
+        memberName: 'member',
+        contact: '',
+        teamId: 'team',
+        tmbId: 'member'
+      },
+      externalProvider: {},
+      customAppVariables: {},
+      timezone: 'Asia/Shanghai',
+      uid: 'user',
+      chatId: 'chat',
+      responseChatItemId: 'response',
+      variableContext: await createVariableState(),
+      maxRunTimes: 20,
+      workflowDispatchDeep: 0,
+      query: []
+    });
+
+    expect(result.errorMessage).toBeUndefined();
+    expect(result.response).toBe('{}');
+    expect(result.nodeResponse).toBeDefined();
+    expect('toolInput' in (result.nodeResponse ?? {})).toBe(false);
+    expect(result.nodeResponse?.toolRes).toEqual({});
   });
 });
 
@@ -641,16 +772,35 @@ describe('agent sub app dispatchApp', () => {
   });
 
   it('returns child response and interactive state without child transcript messages', async () => {
-    const previousInteractive = {
-      type: 'userSelect',
-      entryNodeIds: ['select_1'],
-      memoryEdges: [{ source: 'before', target: 'select_1', status: 'active' }],
-      nodeOutputs: [{ nodeId: 'select_1', key: 'result', value: 'restored' }]
+    const previousInterrupt = {
+      interruptId: 'int_select_1',
+      scopePath: 'root/child',
+      rootEntryNodeId: 'select_1',
+      sourceNodeId: 'select_1',
+      priority: 1 as const,
+      prompt: {
+        type: 'userSelect' as const,
+        params: { description: 'Choose', userSelectOptions: [] }
+      }
     };
-    const nextInteractive = {
-      type: 'userInput',
-      entryNodeIds: ['input_2']
+    const nextInterrupt = {
+      interruptId: 'int_input_2',
+      scopePath: 'root/child',
+      rootEntryNodeId: 'input_2',
+      sourceNodeId: 'input_2',
+      priority: 1 as const,
+      prompt: {
+        type: 'userInput' as const,
+        params: { description: 'Fill', inputForm: [] }
+      }
     };
+    const checkpointContext = createWorkflowCheckpointContext({
+      checkpoint: {
+        scopes: {},
+        pendingInterrupts: [previousInterrupt]
+      },
+      answeringInterrupt: previousInterrupt
+    });
     mocks.getAppVersionById.mockResolvedValue({
       resources: [],
       nodes: [
@@ -685,10 +835,14 @@ describe('agent sub app dispatchApp', () => {
       ],
       flowUsages: [],
       workflowRuntimeSummary: undefined,
-      workflowInteractiveResponse: nextInteractive
+      workflowSuspendResult: {
+        scopes: {},
+        pendingInterrupts: [nextInterrupt]
+      }
     });
 
     const result = await dispatchApp({
+      callId: 'call_child_1',
       app: {
         id: 'child-app',
         name: 'Child App',
@@ -711,24 +865,25 @@ describe('agent sub app dispatchApp', () => {
       uid: 'user',
       chatId: 'chat',
       responseChatItemId: 'response',
-      variableState: await createVariableState(),
-      checkIsStopping: vi.fn(() => false),
+      variableContext: await createVariableState(),
+      checkpointContext,
       maxRunTimes: 20,
       workflowDispatchDeep: 0,
-      lastInteractive: previousInteractive,
       query: [{ text: { content: '{"ces ":"33"}' } }]
     } as any);
 
+    const callArgs = mocks.runWorkflow.mock.calls[0][0];
+    expect(getCapturedTestWorkflowContext(callArgs).checkpointContext?.scopePath).toBe(
+      'root/child'
+    );
+    expect(getCapturedTestWorkflowContext(callArgs).checkpointContext?.isOnResumePath()).toBe(true);
     expect(mocks.runWorkflow).toHaveBeenCalledWith(
       expect.objectContaining({
-        lastInteractive: previousInteractive,
         query: [{ text: { content: '{"ces ":"33"}' } }],
-        runtimeEdges: previousInteractive.memoryEdges,
         runtimeNodes: [
           expect.objectContaining({
             nodeId: 'select_1',
-            isEntry: true,
-            outputs: [{ key: 'result', value: 'restored' }]
+            isEntry: false
           })
         ]
       })
@@ -739,13 +894,13 @@ describe('agent sub app dispatchApp', () => {
         versionId: 'app-fixed-version'
       })
     );
-    expect(result.response).toBe('child answer');
+    expect(result.response).toBe('');
     expect(result.nodeResponse).toMatchObject({
       moduleType: FlowNodeTypeEnum.appModule,
-      toolRes: 'child answer'
+      toolRes: ''
     });
-    expect(result.assistantMessages).toBeUndefined();
-    expect(result.interactive).toBe(nextInteractive);
+    expect('assistantMessages' in result).toBe(false);
+    expect(result.interactive).toEqual([nextInterrupt]);
   });
 
   it('does not allow workflow tool arguments to override internal variables', async () => {
@@ -755,6 +910,13 @@ describe('agent sub app dispatchApp', () => {
       edges: [],
       chatConfig: {
         variables: [
+          {
+            key: 'code',
+            label: 'code',
+            type: VariableInputEnum.password,
+            valueType: WorkflowIOValueTypeEnum.string,
+            description: ''
+          },
           {
             key: 'internal',
             label: 'Internal',
@@ -771,7 +933,8 @@ describe('agent sub app dispatchApp', () => {
       workflowRuntimeSummary: undefined
     });
 
-    await dispatchApp({
+    const result = await dispatchApp({
+      callId: 'call_child_2',
       app: {
         id: 'child-app',
         name: 'Child App'
@@ -788,6 +951,7 @@ describe('agent sub app dispatchApp', () => {
         tmbId: 'member'
       },
       customAppVariables: {
+        code: '123456',
         internal: 'external value'
       },
       userChatInput: 'hello',
@@ -795,18 +959,24 @@ describe('agent sub app dispatchApp', () => {
       uid: 'user',
       chatId: 'chat',
       responseChatItemId: 'response',
-      variableState: await createVariableState(),
-      checkIsStopping: vi.fn(() => false),
+      variableContext: await createVariableState(),
+
       maxRunTimes: 20,
       workflowDispatchDeep: 0
     } as any);
 
-    expect(mocks.runWorkflow.mock.calls[0][0].variableState.get('internal')).toBe(
-      'internal default'
-    );
+    expect(result.nodeResponse?.toolInput).toMatchObject({ code: '1***6', userChatInput: 'hello' });
+    expect(
+      getCapturedTestWorkflowContext(mocks.runWorkflow.mock.calls[0][0]).variableContext.get('code')
+    ).toBe('123456');
+    expect(
+      getCapturedTestWorkflowContext(mocks.runWorkflow.mock.calls[0][0]).variableContext.get(
+        'internal'
+      )
+    ).toBe('internal default');
   });
 
-  it('forwards fileUrlList into child query and propagates sandbox usage', async () => {
+  it('forwards fileUrlList into child query and runs child workflow in tool-call scope', async () => {
     const fileUrl = 'https://files.example.com/input.pdf';
     mocks.getAppVersionById.mockResolvedValue({
       resources: [],
@@ -817,13 +987,11 @@ describe('agent sub app dispatchApp', () => {
     mocks.runWorkflow.mockResolvedValue({
       assistantResponses: [{ text: { content: 'final child agent answer' } }],
       flowUsages: [],
-      workflowRuntimeSummary: {
-        ...summarizeRuntimeNodeResponses(undefined, []),
-        hasAgentSandbox: true
-      }
+      workflowRuntimeSummary: summarizeRuntimeNodeResponses(undefined, [])
     });
 
     const result = await dispatchApp({
+      callId: 'call_child_3',
       app: { id: 'child-app', name: 'Child ChatAgent' },
       runningAppInfo: {
         sourceType: ChatSourceTypeEnum.app,
@@ -852,8 +1020,8 @@ describe('agent sub app dispatchApp', () => {
         expect.objectContaining({ text: { content: 'analyze this file' } })
       ])
     );
+    expect(isInsideToolCall(getCapturedTestWorkflowContext(callArgs).runtimeControl)).toBe(true);
     expect(result.response).toBe('final child agent answer');
-    expect(result.nodeSummary?.hasAgentSandbox).toBe(true);
   });
 });
 
@@ -861,9 +1029,10 @@ describe('Agent nested workflow memory isolation', () => {
   it.each(['app', 'plugin'] as const)(
     'isolates the shared descendant of two cloned %s tools across calls and reloads',
     async (type) => {
-      const { WorkflowMemoryState } = await import('@fastgpt/service/core/workflow/memory/state');
+      const { WorkflowMemoryContext } =
+        await import('@fastgpt/service/core/workflow/dispatch/context/memory');
       const rootSource = { sourceType: ChatSourceTypeEnum.app, sourceId: 'parent-app' };
-      let rootState = WorkflowMemoryState.fromRecord({}, { rootSource });
+      let rootState = WorkflowMemoryContext.fromRecord({}, { rootSource });
       let agentState = rootState.fork('node:agent1');
       const descendantSource = { sourceType: ChatSourceTypeEnum.app, sourceId: 'shared-plugin' };
       const seen: Array<{ appId: string; previous: unknown; key: string }> = [];
@@ -879,7 +1048,8 @@ describe('Agent nested workflow memory isolation', () => {
       });
       mocks.serverGetWorkflowToolRunUserQuery.mockReturnValue({ value: [] });
       mocks.runWorkflow.mockImplementation(async (args: any) => {
-        const descendantState = args.memoryState.fork('node:shared_plugin_node');
+        const descendantState =
+          getCapturedTestWorkflowContext(args).memoryContext.fork('node:shared_plugin_node');
         const key = descendantState.getNodeMemoryKey({
           runningAppInfo: descendantSource,
           nodeId: 'extract_1'
@@ -913,7 +1083,7 @@ describe('Agent nested workflow memory isolation', () => {
       const callTool = async (id: string) => {
         const props = {
           app: { id, name: id },
-          memoryState: agentState,
+          memoryContext: agentState,
           runningAppInfo: { ...rootSource, teamId: 'team', tmbId: 'member', name: 'Parent' },
           runningUserInfo: {
             teamId: 'team',
@@ -937,7 +1107,9 @@ describe('Agent nested workflow memory isolation', () => {
           externalProvider: {},
           query: []
         };
-        return type === 'app' ? dispatchApp(props) : dispatchPlugin(props);
+        return type === 'app'
+          ? dispatchApp({ ...props, callId: `call_${id}` })
+          : dispatchPlugin(props);
       };
 
       await Promise.all([callTool('clone_A'), callTool('clone_B')]);
@@ -946,7 +1118,7 @@ describe('Agent nested workflow memory isolation', () => {
       expect(Object.keys(agentState.getDelta())).toHaveLength(2);
 
       rootState.merge(agentState.getDelta());
-      rootState = WorkflowMemoryState.fromHistories(
+      rootState = WorkflowMemoryContext.fromHistories(
         [{ obj: ChatRoleEnum.AI, value: [], memories: rootState.toRecord() }],
         { rootSource }
       );

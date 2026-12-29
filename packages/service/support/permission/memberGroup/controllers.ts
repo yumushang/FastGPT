@@ -1,100 +1,58 @@
-import { type MemberGroupSchemaType } from '@fastgpt/global/support/permission/memberGroup/type';
-import { MongoGroupMemberModel } from './groupMemberSchema';
-import { MongoMemberGroupModel } from './memberGroupSchema';
-import { DefaultGroupName } from '@fastgpt/global/support/user/team/group/constant';
-import { type ClientSession } from 'mongoose';
-import type { GroupMemberRole } from '@fastgpt/global/support/permission/memberGroup/constant';
-import { type AuthModeType, type AuthResponseType } from '../type';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { GroupMemberRepoToken } from '@fastgpt/dal/db/repos/groupMember/repo';
+import type { MemberGroupSummaryDTO } from '@fastgpt/dal/db/repos/memberGroup/repo.type';
 import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
+import type { GroupMemberRole } from '@fastgpt/global/support/permission/memberGroup/constant';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { TeamPermission } from '@fastgpt/global/support/permission/user/controller';
 import { getTmbInfoByTmbId } from '../../user/team/controller';
 import { parseHeaderCert } from '../auth/common';
+import type { AuthModeType, AuthResponseType } from '../type';
+import { memberGroupService } from './service';
 
 /**
- * Get the default group of a team
- * @param{Object} obj
- * @param{string} obj.teamId
- * @param{ClientSession} obj.session
+ * 兼容未迁入 DAL 的存量 Mongoose 调用方（如非 `.lean()` 文档或测试根用户夹具）在运行时传入 `ObjectId`：
+ * 仅将非空对象归一为字符串，保持 `string` 与 `null`/`undefined` 原样透传，
+ * 既守住 DAL 仓储层 `EntityIdStringSchema` 严进约束，也避免读取路径 `tryOid` 将 `ObjectId` 静默判空。
+ * 待上游存量非 DAL 调用方全量迁入 DAL 后可移除。
  */
+const coerceLegacyEntityId = (value: string): string =>
+  value !== null && typeof value === 'object' ? String(value) : value;
+
+/** 获取团队默认全员组（兼容运行时传入 `ObjectId` 的存量调用方）。 */
 export const getTeamDefaultGroup = async ({
   teamId,
-  session
+  tx
 }: {
   teamId: string;
-  session?: ClientSession;
-}) => {
-  const group = await MongoMemberGroupModel.findOne({ teamId, name: DefaultGroupName }, undefined, {
-    session
-  }).lean();
+  tx?: DbSession;
+}): Promise<MemberGroupSummaryDTO> =>
+  memberGroupService.getTeamDefaultGroup({
+    teamId: coerceLegacyEntityId(teamId),
+    tx
+  });
 
-  // Create the default group if it does not exist
-  if (!group) {
-    try {
-      const [group] = await MongoMemberGroupModel.create(
-        [
-          {
-            teamId,
-            name: DefaultGroupName
-          }
-        ],
-        { session }
-      );
-
-      return group;
-    } catch (error: any) {
-      if (error?.code === 11000) {
-        const existingGroup = await MongoMemberGroupModel.findOne(
-          { teamId, name: DefaultGroupName },
-          undefined,
-          { session }
-        ).lean();
-        if (existingGroup) return existingGroup;
-      }
-      throw error;
-    }
-  }
-  return group;
-};
-
+/** 按成员读取其所属成员组身份摘要及团队默认组（兼容运行时传入 `ObjectId` 的存量调用方）。 */
 export const getGroupsByTmbId = async ({
   tmbId,
   teamId,
   role,
-  session
+  tx
 }: {
   tmbId: string;
   teamId: string;
   role?: `${GroupMemberRole}`[];
-  session?: ClientSession;
-}) =>
-  (
-    await Promise.all([
-      (
-        await MongoGroupMemberModel.find(
-          {
-            tmbId,
-            groupId: {
-              $exists: true
-            },
-            ...(role ? { role: { $in: role } } : {})
-          },
-          undefined,
-          { session }
-        )
-          .populate<{ group: MemberGroupSchemaType }>('group')
-          .lean()
-      ).map((item) => item.group),
-      role ? [] : getTeamDefaultGroup({ teamId, session })
-    ])
-  ).flat();
+  tx?: DbSession;
+}): Promise<MemberGroupSummaryDTO[]> =>
+  memberGroupService.getGroupsByTmbId({
+    tmbId: coerceLegacyEntityId(tmbId),
+    teamId: coerceLegacyEntityId(teamId),
+    role,
+    tx
+  });
 
-export const getGroupMembersByGroupId = async (groupId: string) => {
-  return await MongoGroupMemberModel.find({
-    groupId
-  }).lean();
-};
-
-// auth group member role
+/** 校验当前请求方是否具备指定群组的角色权限（root 或团队管理员直接放行）。 */
 export const authGroupMemberRole = async ({
   groupId,
   role,
@@ -104,7 +62,9 @@ export const authGroupMemberRole = async ({
   role: `${GroupMemberRole}`[];
 } & AuthModeType): Promise<AuthResponseType> => {
   const result = await parseHeaderCert(props);
-  const { teamId, tmbId, isRoot } = result;
+  const teamId = coerceLegacyEntityId(result.teamId);
+  const tmbId = coerceLegacyEntityId(result.tmbId);
+  const { isRoot } = result;
   if (isRoot) {
     return {
       ...result,
@@ -115,13 +75,20 @@ export const authGroupMemberRole = async ({
       tmbId
     };
   }
+  const normalizedGroupId = coerceLegacyEntityId(groupId);
   const [groupMember, tmb] = await Promise.all([
-    MongoGroupMemberModel.findOne({ groupId, tmbId }),
+    injectRepo(GroupMemberRepoToken).findDisplayByGroupAndTmb({
+      groupId: normalizedGroupId,
+      tmbId
+    }),
     getTmbInfoByTmbId({ tmbId })
   ]);
 
-  // Team admin or role check
-  if (tmb.permission.hasManagePer || (groupMember && role.includes(groupMember.role))) {
+  // 团队管理员直接放行；群组成员按严格角色集合校验，跨版本未知角色 fail-closed 拒权（403）而非抛 500。
+  if (
+    tmb.permission.hasManagePer ||
+    (groupMember && groupMember.role !== UNKNOWN_ENUM_VALUE && role.includes(groupMember.role))
+  ) {
     return {
       ...result,
       permission: tmb.permission,

@@ -1,10 +1,10 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import type { LexicalEditor } from 'lexical';
-import { useCallback } from 'react';
 import type { EditorVariableLabelPickerType } from '../../Textarea/PromptEditor/type';
 import type { EditorVariablePickerType } from '@fastgpt/global/core/workflow/type/io';
 import Editor from './Editor';
 import { editorStateToText } from '../../Textarea/PromptEditor/utils';
+import { VariableLabelContext } from '../../Textarea/PromptEditor/context';
 
 const HttpInput = ({
   variables = [],
@@ -45,7 +45,7 @@ const HttpInput = ({
   );
 
   return (
-    <>
+    <VariableLabelContext.Provider value={variableLabels}>
       <Editor
         variables={variables}
         variableLabels={variableLabels}
@@ -58,7 +58,7 @@ const HttpInput = ({
         tabIndex={tabIndex}
         resetOnValueChange={resetOnValueChange}
       />
-    </>
+    </VariableLabelContext.Provider>
   );
 };
 export default React.memo(HttpInput);

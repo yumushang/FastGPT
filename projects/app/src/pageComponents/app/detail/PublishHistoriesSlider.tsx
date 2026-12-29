@@ -1,3 +1,4 @@
+import ScrollList from '@fastgpt/web/components/common/ScrollList';
 import React, { useState } from 'react';
 import {
   getAppVersionDetail,
@@ -10,7 +11,7 @@ import { Box, Button, CloseButton, Flex, Input } from '@chakra-ui/react';
 import { useContextSelector } from 'use-context-selector';
 import { AppContext } from './context';
 import LightRowTabs from '@fastgpt/web/components/common/Tabs/LightRowTabs';
-import type { WorkflowSnapshotsType } from './WorkflowComponents/context/workflowSnapshotContext';
+import type { WorkflowVersionEntry } from '@/web/core/workflow/editor/session/workflowHistory';
 import { formatTime2YMDHMS } from '@fastgpt/global/common/string/time';
 import Tag from '@fastgpt/web/components/common/Tag';
 import MyIcon from '@fastgpt/web/components/common/Icon';
@@ -25,10 +26,11 @@ import type {
 import type { SimpleAppSnapshotType } from './Edit/FormComponent/useSnapshots';
 import AppDetailPanelModal, {
   APP_DETAIL_PANEL_WIDTH_PX,
+  usePanelContentMounted,
   type AppDetailPanelModalProps
 } from './components/AppDetailPanelModal';
 
-const PublishHistoriesSlider = <T extends SimpleAppSnapshotType | WorkflowSnapshotsType>({
+const PublishHistoriesSlider = <T extends SimpleAppSnapshotType | WorkflowVersionEntry>({
   isOpen,
   onClose,
   past,
@@ -40,13 +42,15 @@ const PublishHistoriesSlider = <T extends SimpleAppSnapshotType | WorkflowSnapsh
   isOpen: boolean;
   onClose: () => void;
   past: T[];
-  onSwitchTmpVersion: (params: T, customTitle: string) => void;
-  onSwitchCloudVersion: (appVersion: AppVersionSchemaType) => void;
+  onSwitchTmpVersion: (params: T, customTitle: string) => boolean | Promise<boolean>;
+  onSwitchCloudVersion: (appVersion: AppVersionSchemaType) => boolean | Promise<boolean>;
   topOffset?: AppDetailPanelModalProps['top'];
   panelHeight?: AppDetailPanelModalProps['height'];
 }) => {
   const { t } = useSafeTranslation();
   const [currentTab, setCurrentTab] = useState<'myEdit' | 'teamCloud'>('myEdit');
+  // 收起动画跑完再卸载版本列表，否则内容会在动画第一帧就消失。
+  const isContentMounted = usePanelContentMounted(isOpen);
 
   return (
     <AppDetailPanelModal
@@ -79,7 +83,7 @@ const PublishHistoriesSlider = <T extends SimpleAppSnapshotType | WorkflowSnapsh
       }
     >
       <Box display={'flex'} flex={'1 0 0'} minH={0} flexDirection={'column'}>
-        {isOpen &&
+        {isContentMounted &&
           (currentTab === 'myEdit' ? (
             <MyEdit past={past} onSwitchTmpVersion={onSwitchTmpVersion} />
           ) : (
@@ -92,12 +96,12 @@ const PublishHistoriesSlider = <T extends SimpleAppSnapshotType | WorkflowSnapsh
 
 export default PublishHistoriesSlider;
 
-const MyEdit = <T extends SimpleAppSnapshotType | WorkflowSnapshotsType>({
+const MyEdit = <T extends SimpleAppSnapshotType | WorkflowVersionEntry>({
   past,
   onSwitchTmpVersion
 }: {
   past: T[];
-  onSwitchTmpVersion: (params: T, customTitle: string) => void;
+  onSwitchTmpVersion: (params: T, customTitle: string) => boolean | Promise<boolean>;
 }) => {
   const { t } = useSafeTranslation();
   const { toast } = useToast();
@@ -112,7 +116,11 @@ const MyEdit = <T extends SimpleAppSnapshotType | WorkflowSnapshotsType>({
             onClick={async () => {
               const initialSnapshot = past[past.length - 1];
 
-              onSwitchTmpVersion(initialSnapshot, t('app:version_initial_copy'));
+              const switched = await onSwitchTmpVersion(
+                initialSnapshot,
+                t('app:version_initial_copy')
+              );
+              if (!switched) return;
               toast({
                 title: t('workflow:workflow.Switch_success'),
                 status: 'success'
@@ -137,8 +145,12 @@ const MyEdit = <T extends SimpleAppSnapshotType | WorkflowSnapshotsType>({
               _hover={{
                 bg: 'primary.50'
               }}
-              onClick={() => {
-                onSwitchTmpVersion(item, `${t('app:version_copy')}-${item.title}`);
+              onClick={async () => {
+                const switched = await onSwitchTmpVersion(
+                  item,
+                  `${t('app:version_copy')}-${item.title}`
+                );
+                if (!switched) return;
                 toast({
                   title: t('workflow:workflow.Switch_success'),
                   status: 'success'
@@ -189,22 +201,20 @@ const MyEdit = <T extends SimpleAppSnapshotType | WorkflowSnapshotsType>({
 const TeamCloud = ({
   onSwitchCloudVersion
 }: {
-  onSwitchCloudVersion: (appVersion: AppVersionSchemaType) => void;
+  onSwitchCloudVersion: (appVersion: AppVersionSchemaType) => boolean | Promise<boolean>;
 }) => {
   const { t } = useSafeTranslation();
   const { appDetail } = useContextSelector(AppContext, (v) => v);
 
   const {
-    ScrollData,
+    scrollProps,
     data: scrollDataList,
     isInitialLoading,
     setData
   } = useScrollPagination(getAppVersionList, {
-    pageSize: 20,
     params: {
       appId: appDetail._id
-    },
-    refreshDeps: [appDetail._id]
+    }
   });
   const [editIndex, setEditIndex] = useState<number | undefined>(undefined);
   const [hoveredIndex, setHoveredIndex] = useState<number | undefined>(undefined);
@@ -217,7 +227,8 @@ const TeamCloud = ({
 
       if (!versionDetail) return;
 
-      onSwitchCloudVersion(versionDetail);
+      const switched = await onSwitchCloudVersion(versionDetail);
+      if (!switched) return;
       toast({
         title: t('workflow:workflow.Switch_success'),
         status: 'success'
@@ -253,7 +264,7 @@ const TeamCloud = ({
       flex={'1 0 0'}
       minH={0}
     >
-      <ScrollData px={6} pb={6}>
+      <ScrollList {...scrollProps} px={6} pb={6}>
         {scrollDataList.map((item, index) => {
           const firstPublishedIndex = scrollDataList.findIndex((data) => data.isPublish);
 
@@ -327,8 +338,7 @@ const TeamCloud = ({
                     onBlur={(e) => onUpdateVersion(item, e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
-                        // @ts-ignore
-                        onUpdateVersion(item, e.target.value);
+                        onUpdateVersion(item, e.currentTarget.value);
                       }
                     }}
                   />
@@ -337,7 +347,7 @@ const TeamCloud = ({
             </Flex>
           );
         })}
-      </ScrollData>
+      </ScrollList>
     </MyBox>
   );
 };

@@ -1,28 +1,29 @@
+import { DatasetAuditEventEnum } from '@fastgpt/global/core/dataset/audit/constants/event';
 import { NextAPI } from '@/service/middleware/entry';
 import { authChatTargetCrud } from '@fastgpt/service/core/chat/auth';
 import { authCollectionInChat } from '@/service/support/permission/auth/chat';
+import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
-import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
+import { isMediaCollectionType } from '@fastgpt/global/core/dataset/utils';
+import { AuthUserTypeEnum, ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import {
   assertMemberRateLimit,
   MemberRateLimitPolicy
 } from '@fastgpt/service/common/rateLimit/interface/member';
-import { readFromSecondary } from '@fastgpt/service/common/mongo/utils';
-import { responseWriteController } from '@fastgpt/service/common/response';
-import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import { getCollectionWithDataset } from '@fastgpt/service/core/dataset/controller';
-import { MongoDatasetData } from '@fastgpt/service/core/dataset/data/schema';
 import { authDatasetCollection } from '@fastgpt/service/support/permission/dataset/auth';
 import { type ApiRequestProps } from '@fastgpt/next/type';
 import { type NextApiResponse } from 'next';
-import { sanitizeCsvField } from '@fastgpt/service/common/file/csv';
+import { writeXlsxResponse } from '@fastgpt/service/common/file/xlsx/response';
 import { replaceS3KeysToPreviewUrls } from '@fastgpt/service/common/s3/utils/preview';
 import { createDatasetFileS3KeyFilter } from '@fastgpt/service/common/s3/sources/dataset/key';
-import { getStorageFileUrlExpiredTime } from '@fastgpt/service/common/s3/config/constants';
+import { getStorageFileUrlTtlMs } from '@fastgpt/service/common/s3/config/constants';
 import { ExportCollectionBodySchema } from '@fastgpt/global/openapi/core/dataset/collection/api';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
-const logger = getLogger(LogCategories.MODULE.DATASET.COLLECTION);
-
+import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
+import { buildCollectionExportAuditLog } from '@fastgpt/service/core/dataset/audit/collection';
 async function handler(req: ApiRequestProps, res: NextApiResponse) {
   const parseBody = parseApiInput({ req, bodySchema: ExportCollectionBodySchema }).body;
   const collectionId = parseBody.collectionId;
@@ -31,7 +32,8 @@ async function handler(req: ApiRequestProps, res: NextApiResponse) {
     collection,
     teamId: userTeamId,
     tmbId,
-    chatTime
+    chatTime,
+    authType
   } = await (async () => {
     if (!('chatItemDataId' in parseBody)) {
       const result = await authDatasetCollection({
@@ -88,75 +90,54 @@ async function handler(req: ApiRequestProps, res: NextApiResponse) {
     };
   })();
 
+  if (isMediaCollectionType(collection.type)) {
+    return Promise.reject(CommonErrEnum.invalidParams);
+  }
+
+  const shouldAuditExport =
+    !('chatItemDataId' in parseBody) &&
+    (authType === AuthUserTypeEnum.token || authType === AuthUserTypeEnum.root);
+
   await assertMemberRateLimit({
     policy: MemberRateLimitPolicy.ExportDataset,
     memberId: String(tmbId)
   });
 
-  const where = {
-    teamId: userTeamId,
-    datasetId: collection.datasetId,
-    collectionId,
-    ...(chatTime
-      ? {
-          $or: [
-            { updateTime: { $lt: new Date(chatTime) } },
-            { history: { $elemMatch: { updateTime: { $lt: new Date(chatTime) } } } }
-          ]
-        }
-      : {})
-  };
-
-  res.setHeader('Content-Type', 'text/csv; charset=utf-8;');
-  res.setHeader('Content-Disposition', 'attachment; filename=data.csv; ');
-
-  const cursor = MongoDatasetData.find(where, 'q a', {
-    ...readFromSecondary,
-    batchSize: 1000
-  })
-    .sort({ chunkIndex: 1 })
-    .limit(50000)
-    .cursor();
-
-  const write = responseWriteController({
-    res,
-    readStream: cursor
-  });
-
-  write(`\uFEFFq,a`);
-
-  cursor.on('data', async (doc) => {
-    cursor.pause();
-
-    try {
-      const [sanitizedQ, sanitizedA] = await replaceS3KeysToPreviewUrls(
-        [sanitizeCsvField(doc.q || ''), sanitizeCsvField(doc.a || '')],
-        getStorageFileUrlExpiredTime(),
-        {
-          filter: createDatasetFileS3KeyFilter(collection.datasetId)
-        }
-      );
-
-      write(`\n${sanitizedQ},${sanitizedA}`);
-    } catch (error) {
-      logger.error(`export usage error`, { error });
-      cursor.destroy();
-      return;
+  async function* rows(signal: AbortSignal) {
+    yield ['q', 'a'];
+    const iterator = injectRepo(DatasetDataRepoToken).iterateCollectionExportRows({
+      teamId: String(userTeamId),
+      datasetId: String(collection.datasetId),
+      collectionId: String(collectionId),
+      beforeUpdateTime: chatTime ? new Date(chatTime) : undefined,
+      limit: 50000,
+      batchSize: 1000,
+      signal,
+      useReadReplica: true
+    });
+    for await (const doc of iterator) {
+      yield await replaceS3KeysToPreviewUrls({
+        documentQuoteTexts: [doc.q || '', doc.a || ''],
+        expiry: { ttlMs: getStorageFileUrlTtlMs() },
+        options: { filter: createDatasetFileS3KeyFilter(collection.datasetId) }
+      });
     }
+  }
 
-    cursor.resume();
-  });
-
-  cursor.on('end', () => {
-    cursor.close();
-    res.end();
-  });
-
-  cursor.on('error', (err) => {
-    logger.error(`export usage error`, { error: err });
-    res.status(500);
-    res.end();
-  });
+  try {
+    await writeXlsxResponse({ res, filename: 'data.xlsx', sheet: { name: 'Data', rows } });
+  } finally {
+    if (shouldAuditExport) {
+      void addAuditLog(
+        buildCollectionExportAuditLog({
+          tmbId,
+          collection,
+          event: DatasetAuditEventEnum.DATASET_COLLECTION_QA_EXPORT
+        })
+      );
+    }
+  }
 }
 
+export const config = { api: { responseLimit: false } };
 export default NextAPI(handler);

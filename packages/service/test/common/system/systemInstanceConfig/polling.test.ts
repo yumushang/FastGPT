@@ -1,5 +1,36 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MongoSystemInstanceConfig } from '../../../../common/system/systemInstanceConfig/schema';
+import { SystemInstanceConfigRepoToken } from '@fastgpt/dal/db/repos/systemInstanceConfig/repo';
+import type {
+  SystemInstanceConfigRepository,
+  SystemInstanceConfigScopeVersionDTO
+} from '@fastgpt/dal/db/repos/systemInstanceConfig/repo.type';
+import {
+  clearSystemInstanceConfigCollection,
+  createSystemInstanceConfigContainerMock,
+  findOneSystemInstanceConfigDoc,
+  getSystemInstanceConfigCollection,
+  seedSystemInstanceConfigDocs
+} from '@test/utils/systemInstanceConfigFixture';
+
+const pollingMocks = vi.hoisted(() => ({
+  findScopeVersions: undefined as SystemInstanceConfigRepository['findScopeVersions'] | undefined
+}));
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [actual, { createSystemInstanceConfigContainerMock: createMock }] = await Promise.all([
+    importOriginal<typeof import('@fastgpt/dal/db/container')>(),
+    import('@test/utils/systemInstanceConfigFixture')
+  ]);
+  return createMock(actual, {
+    mockHandlers: {
+      findScopeVersions: (...args) =>
+        pollingMocks.findScopeVersions
+          ? pollingMocks.findScopeVersions(...args)
+          : actual.injectRepo(SystemInstanceConfigRepoToken).findScopeVersions(...args)
+    }
+  });
+});
+
 import {
   readSystemConfigScopeVersions,
   startSystemConfigPolling
@@ -7,22 +38,30 @@ import {
 
 describe('readSystemConfigScopeVersions', () => {
   it('reads only primary version metadata and includes document identity', async () => {
-    const doc = await MongoSystemInstanceConfig.create({
+    await clearSystemInstanceConfigCollection();
+    await seedSystemInstanceConfigDocs({
       domain: 'site',
       revision: 3,
       overrides: { name: 'Config' }
     });
+    const doc = await findOneSystemInstanceConfigDoc({ domain: 'site' });
     // 开发期残留 scope 不能再触发系统配置刷新。
-    await MongoSystemInstanceConfig.collection.insertOne({
+    await getSystemInstanceConfigCollection().insertOne({
       domain: 'langfuse',
       overrides: {},
       revision: 99,
       schemaVersion: 1
     });
-    const find = vi.spyOn(MongoSystemInstanceConfig.collection, 'find');
+    const find = vi.spyOn(Object.getPrototypeOf(getSystemInstanceConfigCollection()), 'find');
     try {
-      expect(await readSystemConfigScopeVersions()).toEqual({ site: `${doc._id}:3` });
-      const options = find.mock.calls[0][1];
+      expect(await readSystemConfigScopeVersions()).toEqual({ site: `${String(doc?._id)}:3` });
+      const instanceConfigCalls = find.mock.calls.filter(
+        (call) => typeof call[0] === 'object' && call[0] !== null && 'domain' in call[0]
+      );
+      expect(instanceConfigCalls.length).toBeGreaterThan(0);
+      const options = instanceConfigCalls[0][1] as
+        | { projection?: unknown; readPreference?: string | { mode?: string } }
+        | undefined;
       expect(options?.projection).toEqual({ _id: 1, domain: 1, revision: 1 });
       const preference = options?.readPreference;
       expect(typeof preference === 'string' ? preference : preference?.mode).toBe('primary');
@@ -33,21 +72,25 @@ describe('readSystemConfigScopeVersions', () => {
 });
 
 describe('startSystemConfigPolling', () => {
-  const read = vi.fn();
-  const refresh = vi.fn();
+  const read = vi.fn<() => Promise<SystemInstanceConfigScopeVersionDTO[]>>();
+  const refresh =
+    vi.fn<(params: { changedScopes: string[]; initialLoad: boolean }) => Promise<void>>();
   let stop: (() => Promise<void>) | undefined;
   let stopPro: (() => Promise<void>) | undefined;
-  const row = (domain: string, revision: number, _id = domain) => ({ domain, revision, _id });
+  const row = (
+    domain: SystemInstanceConfigScopeVersionDTO['domain'],
+    revision: number,
+    _id: string = domain
+  ): SystemInstanceConfigScopeVersionDTO => ({ domain, revision, _id });
 
   beforeEach(() => {
     vi.useFakeTimers();
     read.mockReset().mockResolvedValue([row('site', 1)]);
     refresh.mockReset().mockResolvedValue(undefined);
-    vi.spyOn(MongoSystemInstanceConfig, 'find').mockImplementation(
-      () => ({ read: () => ({ lean: read }) }) as any
-    );
+    pollingMocks.findScopeVersions = async () => read();
   });
   afterEach(async () => {
+    pollingMocks.findScopeVersions = undefined;
     await stop?.();
     await stopPro?.();
     stop = undefined;
@@ -101,28 +144,6 @@ describe('startSystemConfigPolling', () => {
     expect(refresh).toHaveBeenCalledTimes(2);
   });
 
-  it('detects auxiliary changes without blocking config refresh when metadata is unavailable', async () => {
-    const metadata = vi.fn().mockResolvedValue({ 'migration:license-config': 'pending' });
-    stop = startSystemConfigPolling({ key: 'pro', refresh, readAuxiliaryVersions: metadata });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(refresh).toHaveBeenCalledWith({
-      changedScopes: ['site', 'migration:license-config'],
-      initialLoad: true
-    });
-
-    metadata.mockRejectedValueOnce(new Error('temporary metadata failure'));
-    read.mockResolvedValue([row('site', 2)]);
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(refresh).toHaveBeenLastCalledWith({ changedScopes: ['site'], initialLoad: false });
-
-    metadata.mockResolvedValue({ 'migration:license-config': 'succeeded' });
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(refresh).toHaveBeenLastCalledWith({
-      changedScopes: ['migration:license-config'],
-      initialLoad: false
-    });
-  });
-
   it('waits one second after a slow refresh and catches writes made during that refresh', async () => {
     let finish: () => void = () => {};
     refresh.mockImplementationOnce(
@@ -169,7 +190,7 @@ describe('startSystemConfigPolling', () => {
   });
 
   it('does not publish a query that completes after stopping', async () => {
-    let finish: (value: unknown[]) => void = () => {};
+    let finish: (value: SystemInstanceConfigScopeVersionDTO[]) => void = () => {};
     read.mockImplementationOnce(
       () =>
         new Promise((resolve) => {

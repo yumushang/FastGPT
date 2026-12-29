@@ -21,6 +21,9 @@ export const runAuxiliaryGeneration = async <T>({
   sourceType,
   sourceId,
   chatId,
+  generationToken,
+  runId,
+  epoch,
   query,
   userAnswer,
   files,
@@ -51,7 +54,10 @@ export const runAuxiliaryGeneration = async <T>({
       teamId,
       sourceType,
       sourceId,
-      chatId
+      chatId,
+      generationToken,
+      runId,
+      epoch
     });
     onStreamContextReady?.(streamContext);
     const usageContext = await createAuxiliaryGenerationUsage({
@@ -71,6 +77,7 @@ export const runAuxiliaryGeneration = async <T>({
       requestOrigin: req.headers.origin,
       streamWriter: streamContext.write,
       checkIsStopping: stopController.checkIsStopping,
+      stopSignal: stopController.stopSignal,
       usageSink: usageContext.pushUsage,
       maxFiles,
       customPdfParse,
@@ -81,9 +88,7 @@ export const runAuxiliaryGeneration = async <T>({
         isRoot,
         lang
       }
-    });
-
-    streamContext.writeDone();
+    }).finally(usageContext.flush);
 
     return {
       ...result,
@@ -91,8 +96,11 @@ export const runAuxiliaryGeneration = async <T>({
       streamContext
     };
   } catch (error) {
-    await streamContext?.flushResume().catch(() => undefined);
-    streamContext?.cleanup();
+    // 调用方通过 onStreamContextReady 接管流上下文时，由外层在落库、释放租约和写入错误帧后统一收尾。
+    if (!onStreamContextReady) {
+      await streamContext?.flushResume().catch(() => undefined);
+      streamContext?.cleanup();
+    }
     throw error;
   } finally {
     await stopController.cleanup();

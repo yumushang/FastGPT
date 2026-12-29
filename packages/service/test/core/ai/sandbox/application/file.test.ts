@@ -1,15 +1,35 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Readable } from 'node:stream';
+import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
+import { SandboxErrEnum } from '@fastgpt/global/common/error/code/sandbox';
+import { UserError } from '@fastgpt/global/common/error/utils';
 import {
-  isSandboxPathDirectory,
-  getSandboxFileContent,
+  GIB_BYTES,
+  MIB_BYTES,
+  SANDBOX_PROVIDER,
+  SandboxInstanceStatusEnum
+} from '@fastgpt/global/core/ai/sandbox/constants';
+import {
   addDirectoryToArchive,
   prepareSandboxFileParentDirectories,
-  resolveSandboxWorkspacePath,
+  resolveSandboxDownloadTarget,
   writeUrlFilesToSandbox
 } from '@fastgpt/service/core/ai/sandbox/application/file';
-import type { SandboxClient } from '@fastgpt/service/core/ai/sandbox/application/runtime/client';
-import type { DirectoryEntry, FileInfo, FileReadResult } from '@fastgpt-sdk/sandbox-adapter';
+import * as diskCheckModule from '@fastgpt/service/core/ai/sandbox/application/diskCheck';
+import * as ideAgentModule from '@fastgpt/service/core/ai/sandbox/application/ideAgent';
+import * as quotaModule from '@fastgpt/service/core/ai/sandbox/application/quota';
+import * as sandboxEventsModule from '@fastgpt/service/core/ai/sandbox/observability/events';
+import * as pvcResizeModule from '@fastgpt/service/core/ai/sandbox/application/pvcResize/service';
+import * as volumeServiceModule from '@fastgpt/service/core/ai/sandbox/infrastructure/volume/service';
+import { OpenSandboxClient } from '@fastgpt/service/core/ai/sandbox/infrastructure/opensandbox/opensandbox';
+import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
+import { resolveSandboxRuntimePath } from '@fastgpt/service/core/ai/sandbox/utils';
+import { SandboxClient } from '@fastgpt/service/core/ai/sandbox/application/runtime/client';
+import type { PreparedSandboxRuntime } from '@fastgpt/service/core/ai/sandbox/application/runtime/type';
+import type {
+  DirectoryEntry,
+  FileInfo
+} from '@fastgpt/service/core/ai/sandbox/infrastructure/opensandbox/type';
 
 const axiosMock = vi.hoisted(() => ({
   get: vi.fn()
@@ -23,24 +43,45 @@ vi.mock('@fastgpt/service/common/api/axios', async (importOriginal) => {
   };
 });
 
-vi.mock('@fastgpt/service/core/ai/sandbox/infrastructure/provider/runtimeProfile', () => ({
-  getSandboxRuntimeProfile: () => ({ workDirectory: '/workspace' })
+vi.mock('@fastgpt/service/core/ai/sandbox/infrastructure/opensandbox/runtimeProfile', () => ({
+  getSandboxStaticRuntimePaths: () => ({
+    workDirectory: '/workspace',
+    homeDirectory: '/home/sandbox',
+    skillsRootPath: '/workspace/skills',
+    builtinSkillsRootPath: '/var/lib/fastgpt-runtime/skills'
+  })
 }));
 
 const sessionWorkDirectory = '/workspace/sessions/chat-1';
-const resolveSessionPath = (path: string) =>
-  resolveSandboxWorkspacePath(path, sessionWorkDirectory, {
-    allowAbsolutePath: true,
-    workspaceRoot: '/workspace'
+const resolveSessionPath = (
+  path: string,
+  options?: { allowAbsolutePath?: boolean; allowOutsideWorkspace?: boolean }
+) =>
+  resolveSandboxRuntimePath({
+    path,
+    runtimePaths: {
+      workspaceRoot: '/workspace',
+      sessionWorkDirectory
+    },
+    options
   });
 
 // ─── helpers ───────────────────────────────────────────────────────────────
 
-function makeSandbox(providerOverrides: Partial<SandboxClient['provider']> = {}): SandboxClient {
-  return {
-    provider: providerOverrides,
-    resolveRuntimePath: vi.fn(resolveSessionPath)
-  } as unknown as SandboxClient;
+type WriteUrlSandbox = Parameters<typeof writeUrlFilesToSandbox>[0]['sandbox'];
+type ArchiveTarget = Parameters<typeof addDirectoryToArchive>[0]['archive'];
+
+function makeSandbox(
+  opensandboxOverrides: Partial<SandboxClient['opensandbox']> = {}
+): SandboxClient {
+  const partial: Partial<SandboxClient> = {
+    opensandbox: opensandboxOverrides as SandboxClient['opensandbox'],
+    resolveRuntimePath: vi.fn(resolveSessionPath),
+    runWithRecovery: vi.fn(async <T>(fn: () => Promise<T>) =>
+      fn()
+    ) as SandboxClient['runWithRecovery']
+  };
+  return partial as SandboxClient;
 }
 
 function makeDirectoryEntry(
@@ -56,16 +97,8 @@ function makeDirectoryEntry(
   };
 }
 
-function makeReadResult(path: string, content: string, error: Error | null = null): FileReadResult {
-  return {
-    path,
-    content: new TextEncoder().encode(content),
-    error
-  };
-}
-
 function makeFileInfoMap(path: string, info: Partial<FileInfo>): Map<string, FileInfo> {
-  return new Map([[path, { path, ...info }]]);
+  return new Map([[path, { path, isDirectory: false, isFile: true, isSymlink: false, ...info }]]);
 }
 
 describe('writeUrlFilesToSandbox', () => {
@@ -74,16 +107,19 @@ describe('writeUrlFilesToSandbox', () => {
   });
 
   it('skips entries without a target path', async () => {
-    const sandbox = {
-      createDirectories: vi.fn(),
-      writeFiles: vi.fn()
-    } as unknown as Parameters<typeof writeUrlFilesToSandbox>[0];
+    const createDirectories = vi.fn<WriteUrlSandbox['createDirectories']>();
+    const writeFiles = vi.fn<WriteUrlSandbox['writeFiles']>();
+    const partialSandbox: Partial<WriteUrlSandbox> = { createDirectories, writeFiles };
+    const sandbox = partialSandbox as WriteUrlSandbox;
 
-    await writeUrlFilesToSandbox(sandbox, [{ path: '', url: 'https://example.com/ignored.txt' }]);
+    await writeUrlFilesToSandbox({
+      sandbox,
+      files: [{ path: '', url: 'https://example.com/ignored.txt' }]
+    });
 
     expect(axiosMock.get).not.toHaveBeenCalled();
-    expect(sandbox.createDirectories).not.toHaveBeenCalled();
-    expect(sandbox.writeFiles).not.toHaveBeenCalled();
+    expect(createDirectories).not.toHaveBeenCalled();
+    expect(writeFiles).not.toHaveBeenCalled();
   });
 
   it('downloads url files and writes them to sandbox', async () => {
@@ -92,15 +128,18 @@ describe('writeUrlFilesToSandbox', () => {
     axiosMock.get
       .mockResolvedValueOnce({ data: Readable.from([first]), headers: {} })
       .mockResolvedValueOnce({ data: Readable.from([second]), headers: {} });
-    const sandbox = {
-      createDirectories: vi.fn(async () => undefined),
-      writeFiles: vi.fn(async () => undefined)
-    } as unknown as Parameters<typeof writeUrlFilesToSandbox>[0];
+    const createDirectories = vi.fn<WriteUrlSandbox['createDirectories']>(async () => undefined);
+    const writeFiles = vi.fn<WriteUrlSandbox['writeFiles']>(async () => []);
+    const partialSandbox: Partial<WriteUrlSandbox> = { createDirectories, writeFiles };
+    const sandbox = partialSandbox as WriteUrlSandbox;
 
-    await writeUrlFilesToSandbox(sandbox, [
-      { path: '/workspace/a.txt', url: 'https://example.com/a.txt' },
-      { path: '/workspace/reports/b.txt', url: 'https://example.com/b.txt' }
-    ]);
+    await writeUrlFilesToSandbox({
+      sandbox,
+      files: [
+        { path: '/workspace/a.txt', url: 'https://example.com/a.txt' },
+        { path: '/workspace/reports/b.txt', url: 'https://example.com/b.txt' }
+      ]
+    });
 
     expect(axiosMock.get).toHaveBeenCalledWith(
       'https://example.com/a.txt',
@@ -110,28 +149,28 @@ describe('writeUrlFilesToSandbox', () => {
       'https://example.com/b.txt',
       expect.objectContaining({ responseType: 'stream' })
     );
-    expect(sandbox.createDirectories).toHaveBeenCalledWith(['/workspace', '/workspace/reports']);
-    expect(sandbox.writeFiles).toHaveBeenCalledWith([
+    expect(createDirectories).toHaveBeenCalledWith(['/workspace', '/workspace/reports']);
+    expect(writeFiles).toHaveBeenCalledWith([
       { path: '/workspace/a.txt', data: first },
       { path: '/workspace/reports/b.txt', data: second }
     ]);
-    expect(sandbox.createDirectories.mock.invocationCallOrder[0]).toBeLessThan(
-      sandbox.writeFiles.mock.invocationCallOrder[0]
+    expect(createDirectories.mock.invocationCallOrder[0]).toBeLessThan(
+      writeFiles.mock.invocationCallOrder[0]
     );
   });
 
   it('uses the injected reader for workflow context files', async () => {
     const sandbox = {
       createDirectories: vi.fn(async () => undefined),
-      writeFiles: vi.fn(async () => undefined)
+      writeFiles: vi.fn(async () => [])
     };
     const readInputFile = vi.fn().mockResolvedValue(Buffer.from('private'));
 
-    await writeUrlFilesToSandbox(
-      sandbox as any,
-      [{ path: '/workspace/private.pdf', url: 'https://files.example.com/signed' }],
+    await writeUrlFilesToSandbox({
+      sandbox: sandbox as any,
+      files: [{ path: '/workspace/private.pdf', url: 'https://files.example.com/signed' }],
       readInputFile
-    );
+    });
 
     expect(readInputFile).toHaveBeenCalledWith('https://files.example.com/signed');
     expect(axiosMock.get).not.toHaveBeenCalled();
@@ -140,15 +179,147 @@ describe('writeUrlFilesToSandbox', () => {
     ]);
   });
 
+  it('maps ENOSPC write failures to agentSandboxDiskQuotaExceeded with sandbox attribution context', async () => {
+    const recordSpy = vi
+      .spyOn(sandboxEventsModule, 'recordSandboxDiskQuotaEvent')
+      .mockImplementation(() => undefined);
+    const sandbox = {
+      sandboxId: 'sbx-file-enospc',
+      workspaceClaimName: 'claim-file-enospc',
+      sourceType: ChatSourceTypeEnum.app,
+      createDirectories: vi.fn(async () => undefined),
+      writeFiles: vi.fn(async () => [
+        {
+          path: '/workspace/a.txt',
+          bytesWritten: 0,
+          error: new Error('write /workspace/a.txt: no space left on device')
+        }
+      ])
+    };
+    const readInputFile = vi.fn().mockResolvedValue(Buffer.from('data'));
+
+    try {
+      await expect(
+        writeUrlFilesToSandbox({
+          sandbox: sandbox as any,
+          files: [{ path: '/workspace/a.txt', url: 'https://files.example.com/a.txt' }],
+          readInputFile
+        })
+      ).rejects.toThrowError(new UserError(SandboxErrEnum.agentSandboxDiskQuotaExceeded));
+
+      expect(recordSpy).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          sandboxId: 'sbx-file-enospc',
+          claimName: 'claim-file-enospc',
+          sourceType: ChatSourceTypeEnum.app
+        })
+      );
+    } finally {
+      recordSpy.mockRestore();
+    }
+  });
+
   it('rejects relative input URLs instead of calling an internal axios', async () => {
     const sandbox = { writeFiles: vi.fn() };
 
     await expect(
-      writeUrlFilesToSandbox(sandbox as any, [
-        { path: '/workspace/a.txt', url: '/api/system/file/d/token' }
-      ])
+      writeUrlFilesToSandbox({
+        sandbox: sandbox as any,
+        files: [{ path: '/workspace/a.txt', url: '/api/system/file/d/token' }]
+      })
     ).rejects.toThrow('absolute HTTP(S)');
     expect(axiosMock.get).not.toHaveBeenCalled();
+  });
+
+  it('keeps Docker pre-check before download, skips K8s pre-write probe, and retries only failed attachments using remaining bytes', async () => {
+    const order: string[] = [];
+    const sizedBuf = (bytes: number) =>
+      Object.defineProperty(Buffer.alloc(0), 'byteLength', { value: bytes });
+    const cfg = getTestInstanceConfig().subservice.agentSandbox;
+    const dockerSpy = vi
+      .spyOn(quotaModule, 'assertDockerSandboxWorkspaceWritable')
+      .mockImplementation(async () => void order.push('docker-precheck'));
+    const enqueueSpy = vi
+      .spyOn(diskCheckModule, 'enqueueSandboxDiskCheck')
+      .mockImplementation(() => undefined);
+    const sbx = new OpenSandboxClient(
+      { baseUrl: 'http://127.0.0.1:8080', apiKey: 'test-key', sessionId: 'sbx-file-test' },
+      {
+        volumes: [
+          {
+            name: 'workspace',
+            pvc: { claimName: 'claim-file-partial' },
+            mountPath: '/home/sandbox'
+          }
+        ]
+      }
+    );
+    vi.spyOn(sbx, 'createDirectories').mockResolvedValue(undefined);
+    const writeSpy = vi.spyOn(sbx, 'writeFiles').mockResolvedValue([]);
+    const files = [
+      { path: '/w/0', url: 'https://a/0' },
+      { path: '/w/1', url: 'https://a/1' }
+    ];
+    try {
+      await writeUrlFilesToSandbox({
+        sandbox: sbx,
+        files: [files[0]],
+        readInputFile: async () => (order.push('read'), Buffer.alloc(16))
+      });
+      expect(order).toEqual(['docker-precheck', 'read']);
+      expect(enqueueSpy).toHaveBeenLastCalledWith(sbx);
+
+      // 2 GiB 上限下：700 MiB 成功 + 900 MiB ENOSPC -> 扩容后仅 1230 MiB 可用（< 1600 MiB），须按 900 MiB 生效并仅重试 /w/1。
+      dockerSpy.mockRestore();
+      vi.useFakeTimers();
+      pvcResizeModule.resetSandboxPvcResizeStateForTest();
+      Object.assign(cfg.opensandbox, { runtime: 'kubernetes', enableDynamicPvcResize: true });
+      cfg.common.storageSizeGi = 2;
+      const fs = (totalMiB: number, availableMiB: number) => ({
+        totalBytes: totalMiB * MIB_BYTES,
+        usedBytes: 750 * MIB_BYTES,
+        availableBytes: availableMiB * MIB_BYTES
+      });
+      const fsSpy = vi
+        .spyOn(ideAgentModule, 'getSandboxFilesystemUsage')
+        .mockResolvedValueOnce(fs(990, 200))
+        .mockResolvedValue(fs(1998, 1230));
+      const resizeSpy = vi.spyOn(volumeServiceModule, 'resizeSessionVolume').mockResolvedValue({
+        claimName: 'claim-file-partial',
+        resized: true,
+        capacityBytes: 2 * GIB_BYTES
+      });
+
+      const [buf700, buf900] = [sizedBuf(700 * MIB_BYTES), sizedBuf(900 * MIB_BYTES)];
+      writeSpy
+        .mockResolvedValueOnce([
+          { path: '/w/0', bytesWritten: 700 * MIB_BYTES, error: null },
+          { path: '/w/1', bytesWritten: 0, error: new Error('no space left on device') }
+        ])
+        .mockResolvedValueOnce([{ path: '/w/1', bytesWritten: 900 * MIB_BYTES, error: null }]);
+
+      const promise = writeUrlFilesToSandbox({
+        sandbox: sbx,
+        files,
+        readInputFile: async (url) => (url.endsWith('/0') ? buf700 : buf900)
+      });
+      await vi.runAllTimersAsync();
+      await promise;
+
+      expect(resizeSpy).toHaveBeenCalledWith('claim-file-partial', {
+        storageSize: '2Gi',
+        signal: expect.any(AbortSignal)
+      });
+      expect(fsSpy).toHaveBeenCalledTimes(2);
+      expect(writeSpy).toHaveBeenLastCalledWith([{ path: '/w/1', data: buf900 }]);
+      expect(enqueueSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      pvcResizeModule.resetSandboxPvcResizeStateForTest();
+      Object.assign(cfg.opensandbox, { runtime: 'docker', enableDynamicPvcResize: false });
+      cfg.common.storageSizeGi = 1;
+    }
   });
 });
 
@@ -164,96 +335,156 @@ describe('prepareSandboxFileParentDirectories', () => {
 
 // ─── resolveSandboxWorkspacePath ───────────────────────────────────────────
 
-describe('resolveSandboxWorkspacePath', () => {
+describe('resolveSandboxRuntimePath', () => {
+  const paths = {
+    workspaceRoot: '/workspace',
+    sessionWorkDirectory: '/workspace'
+  };
+
   it('把根路径和相对路径锚定到 workDirectory，默认拒绝绝对路径', () => {
-    expect(resolveSandboxWorkspacePath('.', '/home/devbox/workspace')).toBe(
-      '/home/devbox/workspace'
-    );
-    expect(resolveSandboxWorkspacePath('', '/home/devbox/workspace/')).toBe(
-      '/home/devbox/workspace'
-    );
-    expect(resolveSandboxWorkspacePath('skills/a/SKILL.md', '/home/devbox/workspace')).toBe(
-      '/home/devbox/workspace/skills/a/SKILL.md'
-    );
-    expect(resolveSandboxWorkspacePath('./src/index.ts', '/workspace')).toBe(
+    expect(
+      resolveSandboxRuntimePath({
+        path: '.',
+        runtimePaths: {
+          workspaceRoot: '/home/devbox/workspace',
+          sessionWorkDirectory: '/home/devbox/workspace'
+        }
+      })
+    ).toBe('/home/devbox/workspace');
+    expect(
+      resolveSandboxRuntimePath({
+        path: '',
+        runtimePaths: {
+          workspaceRoot: '/home/devbox/workspace',
+          sessionWorkDirectory: '/home/devbox/workspace/'
+        }
+      })
+    ).toBe('/home/devbox/workspace');
+    expect(
+      resolveSandboxRuntimePath({
+        path: 'skills/a/SKILL.md',
+        runtimePaths: {
+          workspaceRoot: '/home/devbox/workspace',
+          sessionWorkDirectory: '/home/devbox/workspace'
+        }
+      })
+    ).toBe('/home/devbox/workspace/skills/a/SKILL.md');
+    expect(resolveSandboxRuntimePath({ path: './src/index.ts', runtimePaths: paths })).toBe(
       '/workspace/src/index.ts'
     );
     expect(() =>
-      resolveSandboxWorkspacePath('/home/devbox/workspace/src/index.ts', '/workspace')
+      resolveSandboxRuntimePath({
+        path: '/home/devbox/workspace/src/index.ts',
+        runtimePaths: paths
+      })
     ).toThrow('Absolute sandbox paths are not allowed');
   });
 });
 
-// ─── isSandboxPathDirectory ────────────────────────────────────────────────
+// ─── resolveSandboxDownloadTarget ──────────────────────────────────────────
 
-describe('isSandboxPathDirectory', () => {
+describe('resolveSandboxDownloadTarget', () => {
   it.each([
-    { path: 'src', isDirectory: true },
-    { path: 'main.py', isDirectory: false }
-  ])('根据 provider 信息判断 $path', async ({ path, isDirectory }) => {
+    { path: 'src', isDirectory: true, size: undefined },
+    { path: 'main.py', isDirectory: false, size: 42 }
+  ])('根据 provider 信息解析 $path 的类型与体积', async ({ path, isDirectory, size }) => {
     const providerPath = resolveSessionPath(path);
-    const getFileInfo = vi.fn().mockResolvedValue(makeFileInfoMap(providerPath, { isDirectory }));
-    const sandbox = makeSandbox({
-      getFileInfo
-    });
+    const getFileInfo = vi
+      .fn()
+      .mockResolvedValue(makeFileInfoMap(providerPath, { isDirectory, size }));
+    const sandbox = makeSandbox({ getFileInfo });
 
-    expect(await isSandboxPathDirectory(sandbox, path)).toBe(isDirectory);
+    await expect(resolveSandboxDownloadTarget(sandbox, path)).resolves.toEqual({
+      providerPath,
+      isDirectory,
+      size
+    });
     expect(getFileInfo).toHaveBeenCalledWith([providerPath]);
   });
 
-  it('fileInfo 不存在时按路径形态判断目录', async () => {
+  it('fileInfo 不存在时按路径形态兜底判断目录', async () => {
     const sandbox = makeSandbox({
       getFileInfo: vi.fn().mockResolvedValue(new Map())
     });
 
-    expect(await isSandboxPathDirectory(sandbox, '.')).toBe(true);
-    expect(await isSandboxPathDirectory(sandbox, '')).toBe(true);
-    expect(await isSandboxPathDirectory(sandbox, 'workspace/')).toBe(true);
-    expect(await isSandboxPathDirectory(sandbox, 'main.py')).toBe(false);
-  });
-});
-
-// ─── getSandboxFileContent ─────────────────────────────────────────────────
-
-describe('getSandboxFileContent', () => {
-  it('默认按二进制读取 session 文件并返回文件名和内容', async () => {
-    const readFiles = vi.fn().mockResolvedValue([makeReadResult('a/b/main.py', 'print(1)')]);
-    const sandbox = makeSandbox({ readFiles });
-
-    const result = await getSandboxFileContent(sandbox, 'a/b/main.py');
-
-    expect(result.contentType).toBe('application/octet-stream');
-    expect(result.fileName).toBe('main.py');
-    expect(result.content).toEqual(Buffer.from('print(1)'));
-    expect(readFiles).toHaveBeenCalledWith([resolveSessionPath('a/b/main.py')]);
+    expect((await resolveSandboxDownloadTarget(sandbox, '.')).isDirectory).toBe(true);
+    expect((await resolveSandboxDownloadTarget(sandbox, '')).isDirectory).toBe(true);
+    expect((await resolveSandboxDownloadTarget(sandbox, 'workspace/')).isDirectory).toBe(true);
+    expect((await resolveSandboxDownloadTarget(sandbox, 'main.py')).isDirectory).toBe(false);
   });
 
-  it.each([
-    { path: 'index.html', expectedContentType: 'text/html' },
-    { path: 'foo.unknown123', expectedContentType: 'application/octet-stream' }
-  ])('preview 时按 $path 推断 contentType', async ({ path, expectedContentType }) => {
-    const sandbox = makeSandbox({
-      readFiles: vi.fn().mockResolvedValue([makeReadResult(path, 'data')])
+  it('在 getFileInfo 遇到可恢复连接异常时通过 SandboxClient 自愈重试', async () => {
+    const query = {
+      sandboxId: 'sandbox-1',
+      sourceType: ChatSourceTypeEnum.app as const,
+      sourceId: 'app-1',
+      userId: 'user-1',
+      chatId: 'chat-1'
+    };
+    const brokenSandbox = {
+      id: 'remote-1',
+      close: vi.fn(async () => undefined),
+      getFileInfo: vi
+        .fn()
+        .mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))
+    };
+    const recoveredSandbox = {
+      id: 'remote-2',
+      close: vi.fn(async () => undefined),
+      getFileInfo: vi
+        .fn()
+        .mockResolvedValueOnce(
+          makeFileInfoMap('/workspace/sessions/chat-1/file.txt', { isDirectory: false, size: 17 })
+        )
+    };
+    const makeMockRuntime = (
+      opensandbox: Partial<PreparedSandboxRuntime['opensandbox']>
+    ): PreparedSandboxRuntime => {
+      const resource: Partial<PreparedSandboxRuntime['resource']> = {
+        ...query,
+        provider: SANDBOX_PROVIDER,
+        status: SandboxInstanceStatusEnum.running,
+        teamId: 'team-1'
+      };
+      const partial: Partial<PreparedSandboxRuntime> = {
+        resource: resource as PreparedSandboxRuntime['resource'],
+        opensandbox: opensandbox as PreparedSandboxRuntime['opensandbox']
+      };
+      return partial as PreparedSandboxRuntime;
+    };
+    const initialRuntime = makeMockRuntime(brokenSandbox);
+    const recoveredRuntime = makeMockRuntime(recoveredSandbox);
+    let currentRuntime = initialRuntime;
+    const prepare = vi.fn(async (_conn, options?: { verifyHealth?: boolean }) => {
+      if (options?.verifyHealth) {
+        currentRuntime = recoveredRuntime;
+      }
+      return currentRuntime;
     });
-    const result = await getSandboxFileContent(sandbox, path, true);
-    expect(result.contentType).toBe(expectedContentType);
-  });
-
-  it('读取失败时 reject', async () => {
-    const sandbox = makeSandbox({
-      readFiles: vi.fn().mockResolvedValue([makeReadResult('file.txt', '', new Error('not found'))])
+    const sandbox = new SandboxClient({
+      query,
+      runtime: initialRuntime,
+      prepare
     });
-    await expect(getSandboxFileContent(sandbox, 'file.txt')).rejects.toThrow(
-      'Failed to read file: not found'
-    );
+
+    await expect(resolveSandboxDownloadTarget(sandbox, 'file.txt')).resolves.toEqual({
+      providerPath: '/workspace/sessions/chat-1/file.txt',
+      isDirectory: false,
+      size: 17
+    });
+    expect(prepare).toHaveBeenCalledWith(expect.anything(), { verifyHealth: true });
+    expect(brokenSandbox.close).toHaveBeenCalled();
   });
 });
 
 // ─── addDirectoryToArchive ─────────────────────────────────────────────────
 
 describe('addDirectoryToArchive', () => {
-  function makeArchive() {
-    return { append: vi.fn() } as unknown as Parameters<typeof addDirectoryToArchive>[1];
+  function makeArchive(): ArchiveTarget {
+    const partial: Partial<ArchiveTarget> = {
+      append: vi.fn<ArchiveTarget['append']>().mockReturnThis()
+    };
+    return partial as ArchiveTarget;
   }
 
   it('逐文件把 provider download stream 交给 archive', async () => {
@@ -271,7 +502,7 @@ describe('addDirectoryToArchive', () => {
       listDirectory: vi.fn().mockResolvedValue(entries),
       readFileStream
     });
-    await addDirectoryToArchive(sandbox, archive, '/workspace', '');
+    await addDirectoryToArchive({ sandbox, archive, dirPath: '/workspace', archivePath: '' });
     expect(archive.append).toHaveBeenCalledTimes(2);
     expect(archive.append).toHaveBeenCalledWith(expect.anything(), { name: 'ok.py' });
     expect(readFileStream).toHaveBeenCalledWith('/workspace/ok.py');
@@ -292,7 +523,7 @@ describe('addDirectoryToArchive', () => {
       })()
     );
     const sandbox = makeSandbox({ listDirectory, readFileStream });
-    await addDirectoryToArchive(sandbox, archive, '/workspace', '');
+    await addDirectoryToArchive({ sandbox, archive, dirPath: '/workspace', archivePath: '' });
     expect(archive.append).toHaveBeenCalledWith(expect.anything(), { name: 'a/b/c.txt' });
   });
 
@@ -305,18 +536,31 @@ describe('addDirectoryToArchive', () => {
       ]);
     const sandbox = makeSandbox({ listDirectory });
     // depth=21 超过 MAX_ARCHIVE_DEPTH(20)，应直接返回不做任何操作
-    await addDirectoryToArchive(sandbox, archive, '/workspace', '', 21);
+    await addDirectoryToArchive({
+      sandbox,
+      archive,
+      dirPath: '/workspace',
+      archivePath: '',
+      depth: 21
+    });
     expect(listDirectory).not.toHaveBeenCalled();
     expect(archive.append).not.toHaveBeenCalled();
   });
 
-  it('允许归档 provider 返回的 workspace 外绝对路径', async () => {
+  it('拒绝下载工作区外的路径与归档 provider 返回的 workspace 外绝对路径', async () => {
+    const downloadSandbox = makeSandbox({ getFileInfo: vi.fn() });
+    await expect(
+      resolveSandboxDownloadTarget(downloadSandbox, '/etc/secret.txt')
+    ).rejects.toThrow();
+    await expect(
+      resolveSandboxDownloadTarget(
+        downloadSandbox,
+        '/var/lib/fastgpt-runtime/.fastgpt-ide-agent-password'
+      )
+    ).rejects.toThrow();
+
     const archive = makeArchive();
-    const readFileStream = vi.fn(() =>
-      (async function* () {
-        yield new TextEncoder().encode('secret');
-      })()
-    );
+    const readFileStream = vi.fn();
     const sandbox = makeSandbox({
       listDirectory: vi.fn().mockResolvedValue([
         makeDirectoryEntry('secret.txt', {
@@ -326,8 +570,58 @@ describe('addDirectoryToArchive', () => {
       readFileStream
     });
 
-    await addDirectoryToArchive(sandbox, archive, '/workspace', '');
-    expect(readFileStream).toHaveBeenCalledWith('/etc/secret.txt');
-    expect(archive.append).toHaveBeenCalledWith(expect.anything(), { name: 'secret.txt' });
+    await expect(
+      addDirectoryToArchive({ sandbox, archive, dirPath: '/workspace', archivePath: '' })
+    ).rejects.toThrow();
+    expect(readFileStream).not.toHaveBeenCalled();
+    expect(archive.append).not.toHaveBeenCalled();
+  });
+
+  it('仅归档 workspace 内部子目录（包括同名 lost+found），拒绝 $HOME 等 workspace 外根目录', async () => {
+    const archive = makeArchive();
+    await expect(
+      addDirectoryToArchive({
+        sandbox: makeSandbox({ listDirectory: vi.fn() }),
+        archive,
+        dirPath: '/home/sandbox',
+        archivePath: ''
+      })
+    ).rejects.toThrow();
+
+    const listDirectory = vi.fn().mockImplementation(async (dir: string) => {
+      if (dir === '/workspace') {
+        return [
+          makeDirectoryEntry('lost+found', {
+            isDirectory: true,
+            path: '/workspace/lost+found'
+          })
+        ];
+      }
+      if (dir === '/workspace/lost+found') {
+        return [
+          makeDirectoryEntry('keep.txt', {
+            path: '/workspace/lost+found/keep.txt'
+          })
+        ];
+      }
+      return [];
+    });
+    const readFileStream = vi.fn(() =>
+      (async function* () {
+        yield new TextEncoder().encode('data');
+      })()
+    );
+    const sandbox = makeSandbox({ listDirectory, readFileStream });
+
+    await addDirectoryToArchive({
+      sandbox,
+      archive,
+      dirPath: '/workspace',
+      archivePath: ''
+    });
+
+    expect(archive.append).toHaveBeenCalledWith(expect.anything(), {
+      name: 'lost+found/keep.txt'
+    });
   });
 });

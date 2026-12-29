@@ -10,13 +10,106 @@ import React, {
 import type { ECharts } from 'echarts';
 import { Box, HStack, IconButton, Skeleton } from '@chakra-ui/react';
 import json5 from 'json5';
-import { useMount } from 'ahooks';
 import { useTranslation } from 'next-i18next';
 import { useCopyData } from '@fastgpt/web/hooks/useCopyData';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import { MarkdownRendererRuntimeContext } from '../utils/runtimeContext';
+import { bindChartTooltips, glSeriesWithHtmlTooltip } from '../utils/echartsTooltip';
 import CodeBlockErrorCard from './CodeBlockErrorCard';
+
+const ECHARTS_GL_OPTION_KEYS = [
+  'grid3D',
+  'xAxis3D',
+  'yAxis3D',
+  'zAxis3D',
+  'geo3D',
+  'globe',
+  'mapbox3D',
+  'maptalks3D'
+] as const;
+
+const ECHARTS_GL_SERIES_TYPES = new Set([
+  ...glSeriesWithHtmlTooltip,
+  'lines3D',
+  'polygons3D',
+  'scatterGL',
+  'graphGL',
+  'flowGL',
+  'linesGL'
+]);
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null;
+
+const hasGlInSingleOption = (option: Record<string, unknown>): boolean => {
+  if (ECHARTS_GL_OPTION_KEYS.some((key) => option[key] !== undefined)) {
+    return true;
+  }
+
+  const seriesList = Array.isArray(option.series)
+    ? option.series
+    : isRecord(option.series)
+      ? [option.series]
+      : [];
+
+  return seriesList.some(
+    (item) =>
+      isRecord(item) && typeof item.type === 'string' && ECHARTS_GL_SERIES_TYPES.has(item.type)
+  );
+};
+
+// ECharts 会分别合并基础配置、时间轴帧和响应式配置，三者共用相同的渲染规则。
+const getChartOptions = (option: Record<string, unknown>) =>
+  [
+    option,
+    option.baseOption,
+    ...(isRecord(option.options) ? Object.values(option.options) : []),
+    ...(Array.isArray(option.media)
+      ? option.media.map((entry) => (isRecord(entry) ? entry.option : undefined))
+      : [])
+  ].filter(isRecord);
+
+/** 仅处理新解析的图表、系列和数据项提示，保留 dataset 中同名的业务字段。 */
+const prepareTooltips = (
+  options: Record<string, unknown>[],
+  asText: ReturnType<typeof bindChartTooltips>
+) => {
+  const prepare = (owner: unknown, allowShorthand = false) => {
+    if (!isRecord(owner) || !('tooltip' in owner)) return;
+    const { tooltip } = owner;
+    if (allowShorthand && typeof tooltip === 'string') {
+      owner.tooltip = { renderMode: 'richText', formatter: asText(tooltip) };
+      return;
+    }
+    for (const item of Array.isArray(tooltip) ? tooltip : [tooltip]) {
+      if (Array.isArray(item)) throw new Error('Invalid tooltip array');
+      if (!isRecord(item)) continue;
+      item.renderMode = 'richText';
+      if (typeof item.formatter === 'string') item.formatter = asText(item.formatter);
+    }
+  };
+
+  const prepareItems = (items: unknown) => {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!isRecord(item)) continue;
+      prepare(item, true);
+      prepareItems(item.children);
+    }
+  };
+
+  for (const option of options) {
+    prepare(option);
+    for (const series of Array.isArray(option.series) ? option.series : [option.series]) {
+      if (!isRecord(series)) continue;
+      prepare(series, true);
+      // graph 和 sankey 支持节点与边的别名，树形系列的子节点也能声明模板。
+      prepareItems(series.data ?? series.nodes);
+      prepareItems(series.edges ?? series.links);
+    }
+  }
+};
 
 const EChartsCodeBlock = ({ code }: { code: string }) => {
   const { t } = useTranslation();
@@ -26,11 +119,6 @@ const EChartsCodeBlock = ({ code }: { code: string }) => {
   const eChart = useRef<ECharts>();
   const [hasRenderError, setHasRenderError] = useState(false);
 
-  useMount(() => {
-    // @ts-ignore
-    import('echarts-gl');
-  });
-
   const parsedOption = useMemo(() => {
     const trimmed = (code || '').trim();
     // 快速边界检查：在大模型流式打字输出期间，如果首尾大括号尚未闭合，直接视为未就绪，避免抛出 JSON5 语法错误
@@ -39,16 +127,15 @@ const EChartsCodeBlock = ({ code }: { code: string }) => {
     }
 
     try {
-      const userOption = json5.parse(trimmed);
-      if (!userOption || typeof userOption !== 'object') {
-        return null;
-      }
-      // 关闭 ECharts 内部自带的 toolbox 工具栏，由外部统一 Chakra UI 操作栏接管
+      const userOption: unknown = json5.parse(trimmed);
+      if (!isRecord(userOption)) return null;
+
+      const options = getChartOptions(userOption);
       return {
-        ...userOption,
-        toolbox: {
-          show: false
-        }
+        requiresGl: options.some(hasGlInSingleOption),
+        options,
+        // 工具栏由外部 Chakra UI 操作栏接管
+        option: { ...userOption, toolbox: { show: false } }
       };
     } catch {
       // 流式输出期间中间语法不完整属于正常现象，静默返回 null 进入占位态，避免触发控制台或 Dev Overlay 报错
@@ -60,8 +147,17 @@ const EChartsCodeBlock = ({ code }: { code: string }) => {
     if (!parsedOption || !chartRef.current) return;
 
     let isMounted = true;
+    // 普通二维图仅依赖 echarts 核心，避免被 GL 扩展慢加载或 chunk 失败拖垮；
+    // 仅三维/GL 配置等待 echarts-gl 完成组件注册后再 init/setOption，消除首帧空白竞态。
+    const loadECharts = parsedOption.requiresGl
+      ? Promise.all([
+          import('echarts'),
+          // @ts-expect-error echarts-gl 未提供类型声明
+          import('echarts-gl')
+        ]).then(([module]) => module)
+      : import('echarts');
 
-    import('echarts')
+    loadECharts
       .then((module) => {
         if (!isMounted || !chartRef.current) return;
 
@@ -71,7 +167,12 @@ const EChartsCodeBlock = ({ code }: { code: string }) => {
             eChart.current.dispose();
           }
           eChart.current = module.init(chartRef.current);
-          eChart.current.setOption(parsedOption);
+          const asText = bindChartTooltips(module, {
+            chart: eChart.current,
+            requiresGl: parsedOption.requiresGl
+          });
+          prepareTooltips(parsedOption.options, asText);
+          eChart.current.setOption(parsedOption.option);
           // 初始化完成后立即根据容器真实宽度自适应拉满
           eChart.current.resize();
           setHasRenderError(false);

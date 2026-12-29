@@ -3,8 +3,10 @@ import {
   getS3ObjectKeysFromTexts,
   replaceS3KeysWithPreviewUrlMap
 } from '../../../common/s3/utils/preview';
-import { getStorageFileUrlExpiredTime } from '../../../common/s3/config/constants';
+import { getStorageFileUrlTtlMs } from '../../../common/s3/config/constants';
 import { addEndpointToImageUrl } from '../../../common/file/image/utils';
+import type { DatasetDataQuoteItemDTO } from '@fastgpt/dal/db/repos/datasetData/repo.type';
+import { parseDatasetDataMediaMeta } from '@fastgpt/global/core/dataset/utils';
 import type { DatasetDataSchemaType } from '@fastgpt/global/core/dataset/type';
 import { isS3ObjectKey } from '../../../common/s3/utils';
 import { matchDatasetDataMarkdownImages } from './utils';
@@ -94,8 +96,9 @@ export const formatDatasetDataValues = async (
     ...formatDatasetDataTextValue({ q, a, imageDescMap }),
     imageId
   }));
+  // 带独立 imageId 的分块仍可能通过编辑在 a 中写入内联图片，必须一并收集并签发。
   const rawTextObjectKeys = getS3ObjectKeysFromTexts(
-    normalizedItems.flatMap((item) => (item.imageId ? [] : [item.q, item.a]))
+    normalizedItems.flatMap((item) => (item.imageId ? [item.a] : [item.q, item.a]))
   );
   const rawImageObjectKeys = normalizedItems.flatMap(({ imageId }) =>
     imageId && isS3ObjectKey(imageId, 'dataset') ? [imageId] : []
@@ -106,7 +109,7 @@ export const formatDatasetDataValues = async (
 
   const previewUrlMap = await createS3KeysPreviewUrlMap({
     objectKeys: [...textObjectKeys, ...imageObjectKeys],
-    expiredTime: getStorageFileUrlExpiredTime()
+    ttlMs: getStorageFileUrlTtlMs()
   });
 
   return normalizedItems.map(({ q, a, imageId }) => {
@@ -125,7 +128,7 @@ export const formatDatasetDataValues = async (
 
     return {
       q: `![${q.replaceAll('\n', '')}](${imagePreivewUrl})`,
-      a,
+      a: a ? replaceS3KeysWithPreviewUrlMap(a, previewUrlMap) : a,
       imagePreivewUrl
     };
   });
@@ -141,7 +144,13 @@ export const formatDatasetDataValue = async (
 };
 
 export const getFormatDatasetCiteList = async (
-  list: DatasetDataSchemaType[],
+  list: (Pick<
+    DatasetDataSchemaType,
+    '_id' | 'q' | 'a' | 'imageId' | 'updateTime' | 'chunkIndex'
+  > & {
+    metadata?: DatasetDataSchemaType['metadata'];
+    history?: DatasetDataSchemaType['history'] | DatasetDataQuoteItemDTO['history'];
+  })[],
   options: FormatDatasetDataValuesOptions
 ) => {
   const formattedValues = await formatDatasetDataValues(
@@ -156,11 +165,15 @@ export const getFormatDatasetCiteList = async (
     }
   );
 
-  return list.map((item, index) => ({
-    _id: item._id,
-    ...formattedValues[index]!,
-    history: item.history,
-    updateTime: item.updateTime,
-    index: item.chunkIndex
-  }));
+  return list.map((item, index) => {
+    const mediaMeta = parseDatasetDataMediaMeta(item.metadata);
+    return {
+      _id: item._id,
+      ...formattedValues[index]!,
+      ...(mediaMeta ? { metadata: mediaMeta } : {}),
+      history: item.history,
+      updateTime: item.updateTime,
+      index: item.chunkIndex
+    };
+  });
 };

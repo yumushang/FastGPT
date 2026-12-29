@@ -24,6 +24,7 @@ const Header = ({
 }) => {
   const { t } = useTranslation();
   const appId = useContextSelector(AppContext, (v) => v.appId);
+  const appName = useContextSelector(AppContext, (v) => v.appDetail?.name);
   const router = useRouter();
 
   const { lastAppListRouteType } = useSystemStore();
@@ -49,14 +50,20 @@ const Header = ({
     [router, lastAppListRouteType]
   );
 
-  const { runAsync: saveMCPTools, loading: isSavingMCPTools } = useRequest(
-    async () => {
-      return await postUpdateMCPTools({ appId, url, toolList, headerSecret });
+  const { run: saveMCPTools, loading: isSavingMCPTools } = useRequest(
+    async (trimmedUrl: string) => {
+      return await postUpdateMCPTools({ appId, url: trimmedUrl, toolList, headerSecret });
     },
     {
       successToast: t('common:update_success')
     }
   );
+
+  const onClickSave = () => {
+    const trimmedUrl = url.trim();
+    if (!trimmedUrl) return;
+    saveMCPTools(trimmedUrl);
+  };
 
   return (
     <Box h={14}>
@@ -65,11 +72,12 @@ const Header = ({
           <RouteTab />
         </Flex>
       )} */}
-      <Flex w={'full'} alignItems={'center'} position={'relative'} h={'full'}>
-        <Box flex={'1'}>
+      <Flex w={'full'} alignItems={'center'} position={'relative'} h={'full'} gap={3}>
+        <Box flex={'1'} minW={0} overflow={'hidden'}>
           <FolderPath
-            rootName={t('common:All')}
+            rootName={t('app:tools')}
             paths={paths}
+            currentName={appName}
             hoverStyle={{ color: 'primary.600' }}
             onClick={onClickRoute}
             fontSize={'14px'}
@@ -80,7 +88,12 @@ const Header = ({
             <RouteTab />
           </Box>
         )} */}
-        <Button size={'sm'} isLoading={isSavingMCPTools} onClick={() => saveMCPTools()}>
+        <Button
+          size={'sm'}
+          isDisabled={!url.trim()}
+          isLoading={isSavingMCPTools}
+          onClick={onClickSave}
+        >
           {t('common:Save')}
         </Button>
       </Flex>

@@ -1,5 +1,7 @@
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
-import { getQuoteTemplate } from '@fastgpt/global/core/ai/prompt/AIChat';
+import { removeDatasetCiteText } from '@fastgpt/global/core/ai/llm/utils';
+import { hasLegacyQuoteInputs } from '@fastgpt/global/core/workflow/template/system/aiChat';
+import { AiChatQuoteSettingsSchema } from '@fastgpt/global/core/workflow/template/system/aiChat/type';
 import { GPTMessages2Chats } from '@fastgpt/global/core/chat/adapt';
 import { getHistoryPreview } from '@fastgpt/global/core/chat/utils';
 import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
@@ -7,8 +9,9 @@ import { workflowSseEvent } from '@fastgpt/global/core/workflow/runtime/sse';
 
 import { formatModelChars2Points } from '../../../../../support/wallet/usage/utils';
 import { createLLMResponse } from '../../../../ai/llm/request';
+import { prepareLastUserMessageMediaForRequest } from '../../../../ai/llm/utils';
 import { computedMaxToken } from '../../../../ai/utils';
-import { getWorkflowFileContext, getWorkflowFileMaxAmount } from '../../../utils/context';
+import { getWorkflowContext, getWorkflowFileContext, isWorkflowStopping } from '../../context';
 import { loadWorkflowModelResource } from '../../../resource/service';
 import { checkQuoteQAValue, getHistories, getNodeErrResponse } from '../../utils';
 import { getDispatchModerationContext } from '../../utils/runtime';
@@ -23,29 +26,30 @@ import { MODERATION_BLOCKED_ERROR_MESSAGE } from '@fastgpt/global/core/plugin/mo
  * 调度 AI Chat 节点：整理引用、历史和文件上下文，调用 LLM，并写入节点响应与用量。
  */
 export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResponse> => {
+  const workflowContext = getWorkflowContext();
+  const { fileContext, checkIsStopping, stopSignal, workflowStreamResponse } = workflowContext;
   const {
-    checkIsStopping,
     requestOrigin,
     stream = false,
     retainDatasetCite = true,
     externalProvider,
     histories,
-    node: { name, version, inputs },
+    node: { name, inputs },
     runningAppInfo,
     runningUserInfo,
-    workflowStreamResponse,
     chatConfig,
     usageId,
     params: {
       modelId,
-      model,
       temperature,
       maxToken,
       history = 6,
       userChatInput: rawUserChatInput = '',
       isResponseAnswerText = true,
       systemPrompt: rawSystemPrompt = '',
-      aiChatQuoteRole = 'system',
+      aiChatQuoteSettings,
+      /** @deprecated 旧节点的三个引用字段。 */
+      aiChatQuoteRole,
       quoteTemplate,
       quotePrompt,
       aiChatReasoning = true,
@@ -73,8 +77,7 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
   const modelConstantsData = await loadWorkflowModelResource({
     appTeamId: runningAppInfo.teamId,
     userInfo: runningUserInfo,
-    modelId,
-    model
+    modelId
   });
 
   try {
@@ -86,16 +89,22 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
 
     const chatHistories = getHistories(history, histories);
     quoteQA = checkQuoteQAValue(quoteQA);
+    const quoteSettings =
+      quoteQA && aiChatQuoteSettings && !hasLegacyQuoteInputs(inputs)
+        ? AiChatQuoteSettingsSchema.parse(aiChatQuoteSettings)
+        : undefined;
 
+    // 调用方控制全部引用，节点只能隐藏行内角标。
+    const citeMode = retainDatasetCite && (quoteSettings?.showCite === false ? 'mediaOnly' : true);
     const [datasetCiteData, userFiles] = await Promise.all([
       getDatasetCiteData({
         quoteQA,
         model: modelConstantsData,
-        quoteTemplate: quoteTemplate || getQuoteTemplate(version),
+        quoteSettings,
+        quoteTemplate,
         aiChatQuoteRole,
         datasetQuotePrompt: quotePrompt,
         userChatInput,
-        version,
         useDatasetQuote: quoteQA !== undefined
       }),
       getInputFiles({
@@ -123,17 +132,31 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
       userChatInput,
       userFiles,
       parseHistoryFiles: fileContextConfig.parseHistoryFiles,
-      maxFileAmount: getWorkflowFileMaxAmount(),
+      maxFileAmount: fileContext.limits.maxFileAmount,
       customPdfParse: chatConfig?.fileSelectConfig?.customPdfParse,
       usageId,
-      runningUserInfo
+      runningUserInfo,
+      stopSignal
+    });
+
+    // 提前对本轮 User 消息中的音视频附件做一次出站归一化，让真实送达模型的附件文件名锚点参与同一次模型输入审核并直接复用到下游请求。
+    const preparedMessages = await prepareLastUserMessageMediaForRequest({
+      messages: filterMessages,
+      useVision: aiChatVision,
+      useAudio: aiChatAudio,
+      useVideo: aiChatVideo,
+      fileContext: getWorkflowFileContext()
     });
 
     // 锚点 2：对最终发给 AI 的本轮上下文（系统提示词 + 本轮用户消息，跳过历史消息）进行一次统一拦截，违规直接节点报错
     const contextCheck = await checkModelContextModeration({
-      messages: filterMessages,
-      context: getDispatchModerationContext(props)
+      messages: preparedMessages,
+      context: getDispatchModerationContext(props),
+      signal: stopSignal
     });
+    if (contextCheck.aborted || isWorkflowStopping(workflowContext)) {
+      return {};
+    }
     if (contextCheck.isBlocked) {
       return getNodeErrResponse({
         error: contextCheck.blockErrorMessage || MODERATION_BLOCKED_ERROR_MESSAGE
@@ -146,7 +169,7 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
     const {
       completeMessages,
       reasoningText,
-      answerText,
+      answerText: rawAnswerText,
       finish_reason,
       responseEmptyTip,
       usage,
@@ -158,7 +181,7 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
       body: {
         model: modelConstantsData,
         stream,
-        messages: filterMessages,
+        messages: preparedMessages,
         temperature,
         max_tokens,
         top_p: aiChatTopP,
@@ -168,7 +191,7 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
           type: aiChatResponseFormat,
           json_schema: aiChatJsonSchema
         },
-        retainDatasetCite,
+        retainDatasetCite: citeMode,
         useVision: aiChatVision,
         useAudio: aiChatAudio,
         useVideo: aiChatVideo,
@@ -178,12 +201,15 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
       userKey: externalProvider.openaiAccount,
       teamId: runningUserInfo.teamId,
       isAborted: checkIsStopping,
+      signal: stopSignal,
       onReasoning({ text }) {
+        if (isWorkflowStopping(workflowContext)) return;
         firstTokenTime ??= Date.now();
         if (!aiChatReasoning) return;
         workflowStreamResponse?.(workflowSseEvent.reasoningDelta(text));
       },
       onStreaming({ text }) {
+        if (isWorkflowStopping(workflowContext)) return;
         firstTokenTime ??= Date.now();
         if (!isResponseAnswerText) return;
         workflowStreamResponse?.(workflowSseEvent.answerDelta(text));
@@ -194,7 +220,9 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
         error: responseEmptyTip,
         responseData: {
           inputTokens: usage.inputTokens,
-          outputTokens: usage.outputTokens
+          outputTokens: usage.outputTokens,
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheCreationTokens: usage.cacheCreationTokens
         }
       });
     }
@@ -207,7 +235,9 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
     const { totalPoints } = formatModelChars2Points({
       model: modelConstantsData,
       inputTokens: usage.inputTokens,
-      outputTokens: usage.outputTokens
+      outputTokens: usage.outputTokens,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheCreationTokens: usage.cacheCreationTokens
     });
     const points = usage.usedUserOpenAIKey ? 0 : totalPoints;
     props.usagePush([
@@ -216,10 +246,19 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
         totalPoints: points,
         modelId: modelConstantsData.modelId,
         inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens,
+        cacheCreationTokens: usage.cacheCreationTokens
       }
     ]);
 
+    // 流式请求保留原始正文，推理已在分片解析时过滤。新旧节点均按本轮策略写入答案和历史。
+    const answerText =
+      citeMode === true ? rawAnswerText : removeDatasetCiteText(rawAnswerText, citeMode);
+    const last = completeMessages.at(-1);
+    if (answerText !== rawAnswerText && last?.role === 'assistant') {
+      last.content = answerText;
+    }
     const chatCompleteMessages = GPTMessages2Chats({ messages: completeMessages });
 
     if (error) {
@@ -230,10 +269,16 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
           model: modelConstantsData.name,
           inputTokens: usage.inputTokens,
           outputTokens: usage.outputTokens,
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheCreationTokens: usage.cacheCreationTokens,
           query: `${userChatInput}`,
           maxToken: max_tokens,
           reasoningText,
-          historyPreview: getHistoryPreview(chatCompleteMessages, 10000, aiChatVision),
+          historyPreview: getHistoryPreview({
+            completeMessages: chatCompleteMessages,
+            size: 10000,
+            useVision: aiChatVision
+          }),
           contextTotalLen: completeMessages.length,
           finishReason: finish_reason,
           llmRequestIds: [requestId], // 记录 LLM 请求追踪 ID
@@ -244,7 +289,7 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
 
     return {
       data: {
-        answerText: answerText,
+        answerText,
         reasoningText,
         history: chatCompleteMessages
       },
@@ -256,10 +301,16 @@ export const dispatchChatCompletion = async (props: ChatProps): Promise<ChatResp
         model: modelConstantsData.name,
         inputTokens: usage.inputTokens,
         outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens,
+        cacheCreationTokens: usage.cacheCreationTokens,
         query: `${userChatInput}`,
         maxToken: max_tokens,
         reasoningText,
-        historyPreview: getHistoryPreview(chatCompleteMessages, 10000, aiChatVision),
+        historyPreview: getHistoryPreview({
+          completeMessages: chatCompleteMessages,
+          size: 10000,
+          useVision: aiChatVision
+        }),
         contextTotalLen: completeMessages.length,
         finishReason: finish_reason,
         llmRequestIds: [requestId], // 记录 LLM 请求追踪 ID

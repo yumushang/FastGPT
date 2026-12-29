@@ -1,7 +1,9 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { getLogger, LogCategories } from '../../logger';
 import { createHash } from 'node:crypto';
 import { batchRun } from '@fastgpt/global/common/system/utils';
-import { deleteS3DownloadAliasByObjects } from '../accessLink';
+import { s3DownloadAliasService } from '../accessLink/downloadAlias/aliasService';
 import { s3FileDeleteMQService, type S3MQJobData } from '@fastgpt/dal/redis/bullmq';
 import {
   InvalidStorageObjectKeyError,
@@ -15,7 +17,8 @@ export type { S3MQJobData } from '@fastgpt/dal/redis/bullmq';
 
 const logger = getLogger(LogCategories.INFRA.S3);
 
-export const addS3DelJob = (data: S3MQJobData) => s3FileDeleteMQService.addJob(data);
+export const addS3DelJob = (data: S3MQJobData & { ttlId: string }) =>
+  s3FileDeleteMQService.addJob(data);
 
 const assertNoFailedKeys = (failedKeys: string[] | undefined, action: string) => {
   if (!failedKeys || failedKeys.length === 0) return;
@@ -67,7 +70,18 @@ const assertAllKeysLegacyRawEligible = (keys: string[]) => {
   }
 };
 
-export const executeS3DeleteJob = async ({ prefix, bucketName, key, keys }: S3MQJobData) => {
+/**
+ * 物理清理（含派生文件）或确认头像仍被引用后才按 `ttlId` 结清登记；任一步失败均留给队列和定时扫描重试。
+ * 明确边界：无 `ttlId` 的旧队列任务仅执行清理不误清其他登记；前缀任务直接按目标前缀执行，不额外处理可复用 `chatId` 重放隔离。
+ */
+export const executeS3DeleteJob = async (data: S3MQJobData) => {
+  await deleteS3Objects(data);
+  if (data.ttlId) {
+    await injectRepo(S3TtlRepoToken).deleteById({ id: data.ttlId });
+  }
+};
+
+const deleteS3Objects = async ({ prefix, bucketName, key, keys }: S3MQJobData) => {
   const bucket = global.s3BucketMap?.[bucketName];
 
   if (!bucket) {
@@ -116,36 +130,41 @@ export const executeS3DeleteJob = async ({ prefix, bucketName, key, keys }: S3MQ
       })) as { keys?: string[] } | undefined;
     assertNoFailedKeys(result?.keys, 'keys');
 
-    deleteS3DownloadAliasByObjects({
-      bucketName,
-      objectKeys: keysToDelete
-    }).catch((error) => {
-      logger.warn('S3 download alias cleanup failed after delete job', {
+    s3DownloadAliasService
+      .deleteByObjects({
         bucketName,
-        count: keysToDelete.length,
-        error
+        objectKeys: keysToDelete
+      })
+      .catch((error) => {
+        logger.warn('S3 download alias cleanup failed after delete job', {
+          bucketName,
+          count: keysToDelete.length,
+          error
+        });
       });
-    });
 
-    await batchRun(keysToDelete, async (key) => {
-      if (isOpaqueS3ParsedObjectKey(key) || key.includes('-parsed/')) return;
-      const fileParsedPrefix = getS3ParsedPrefix(key);
-      const result = (await bucket.client
-        .deleteObjectsByPrefix({ prefix: fileParsedPrefix })
-        .catch((error) => {
-          // 只有源 key 本身是 legacy 时才跳过派生前缀删除；
-          // 合法 key 的派生前缀超长等问题仍按原有方式抛出，避免静默遗留孤儿对象。
-          if (!isLegacyStorageKeyError(error) || !isLegacySourceKey(key)) throw error;
-          // 前缀可能来自文件名/内容片段，只记录 hash 与长度，避免敏感内容进入日志。
-          logger.warn('Skip parsed prefix deletion for legacy key', {
-            bucketName,
-            prefixHash: createHash('sha256').update(fileParsedPrefix).digest('hex').slice(0, 16),
-            prefixLength: fileParsedPrefix.length,
-            reason: error.reason
-          });
-          return undefined;
-        })) as { keys?: string[] } | undefined;
-      assertNoFailedKeys(result?.keys, `parsed prefix ${fileParsedPrefix}`);
+    await batchRun({
+      arr: keysToDelete,
+      fn: async (key) => {
+        if (isOpaqueS3ParsedObjectKey(key) || key.includes('-parsed/')) return;
+        const fileParsedPrefix = getS3ParsedPrefix(key);
+        const result = (await bucket.client
+          .deleteObjectsByPrefix({ prefix: fileParsedPrefix })
+          .catch((error) => {
+            // 只有源 key 本身是 legacy 时才跳过派生前缀删除；
+            // 合法 key 的派生前缀超长等问题仍按原有方式抛出，避免静默遗留孤儿对象。
+            if (!isLegacyStorageKeyError(error) || !isLegacySourceKey(key)) throw error;
+            // 前缀可能来自文件名/内容片段，只记录 hash 与长度，避免敏感内容进入日志。
+            logger.warn('Skip parsed prefix deletion for legacy key', {
+              bucketName,
+              prefixHash: createHash('sha256').update(fileParsedPrefix).digest('hex').slice(0, 16),
+              prefixLength: fileParsedPrefix.length,
+              reason: error.reason
+            });
+            return undefined;
+          })) as { keys?: string[] } | undefined;
+        assertNoFailedKeys(result?.keys, `parsed prefix ${fileParsedPrefix}`);
+      }
     });
   }
   if (prefix) {

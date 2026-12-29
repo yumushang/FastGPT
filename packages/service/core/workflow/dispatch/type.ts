@@ -1,3 +1,5 @@
+import type { UserError } from '@fastgpt/global/common/error/utils';
+import type { ScheduleCursor } from '@fastgpt/global/core/workflow/checkpoint/type';
 import type {
   AIChatItemValueItemType,
   ChatHistoryItemResType,
@@ -5,13 +7,34 @@ import type {
 } from '@fastgpt/global/core/chat/type';
 import type { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
-import type {
-  InteractiveNodeResponseType,
-  WorkflowInteractiveResponseType
-} from '@fastgpt/global/core/workflow/template/system/interactive/type';
+import type { ClientInteractiveCard } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import { type RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import type { ChatNodeUsageType } from '@fastgpt/global/support/wallet/bill/type';
 import type { WorkflowRuntimeSummaryFields } from '../types/summary';
+import type { ModuleDispatchProps, WorkflowDispatchProps } from '../types/runtime';
+import type {
+  AnsweringInterruptInput,
+  WorkflowCheckpointContext,
+  WorkflowSuspendResult
+} from '../checkpoint/type';
+import type { WorkflowHotInterruptController } from '../interrupt/hotChannel';
+
+/** 已由入口或父工作流准备好上下文后，交给运行内核和调度队列的参数。 */
+export type RunWorkflowProps = WorkflowDispatchProps & {
+  agentSandboxPrepareActions?: ModuleDispatchProps<unknown>['agentSandboxPrepareActions'];
+  /** 仅供运行内核记录协议版本 tracing 属性，不传给节点。 */
+  apiVersion?: 'v1' | 'v2';
+  runtimeNodes: RuntimeNodeItemType[];
+  runtimeEdges: RuntimeEdgeItemType[];
+  /** 可选传入当前作用域的断点运行期上下文；未传时由内核自动创建空上下文。 */
+  checkpointContext?: WorkflowCheckpointContext;
+  /** 可选根工作流热中断控制器（支持运行期即时推卡与原地热唤醒）。 */
+  hotInterruptController?: WorkflowHotInterruptController;
+  /** 画布单步调试模式下本轮待续跑的交互节点 ID 列表。 */
+  debugResumeNodeIds?: string[];
+  debugSchedule?: ScheduleCursor;
+  concatUsage?: (points: number) => any;
+};
 
 /**
  * workflow 内部运行期使用的 nodeResponse 摘要。
@@ -29,6 +52,8 @@ import type { WorkflowRuntimeSummaryFields } from '../types/summary';
 export type WorkflowRuntimeSummaryType = WorkflowRuntimeSummaryFields;
 
 export type WorkflowDebugResponse = {
+  schedule?: ScheduleCursor;
+  scheduleError?: string;
   memoryEdges: RuntimeEdgeItemType[];
   memoryNodes: RuntimeNodeItemType[];
   entryNodeIds: string[]; // Next step entry nodes
@@ -38,15 +63,23 @@ export type WorkflowDebugResponse = {
       nodeId: string;
       type: 'skip' | 'run';
       response?: ChatHistoryItemResType;
-      interactiveResponse?: InteractiveNodeResponseType;
+      interactiveResponse?: ClientInteractiveCard;
     }
   >;
-  skipNodeQueue?: { id: string; skippedNodeIdList: string[] }[]; // Cache
 };
 export type DispatchFlowResponse = {
+  /** 当前调度器主动拒绝执行时可直接展示的错误，不从子节点错误摘要推断。 */
+  scheduleError?: UserError;
   flowUsages: ChatNodeUsageType[];
   debugResponse: WorkflowDebugResponse;
-  workflowInteractiveResponse?: WorkflowInteractiveResponseType;
+  /** 暂停时向客户端展示的队首扁平交互卡片（零引擎运行态字段）。 */
+  workflowInteractiveResponse?: ClientInteractiveCard;
+  /** 暂停时由服务端持久化到 chat_checkpoints 的完整作用域断点结果。 */
+  workflowSuspendResult?: WorkflowSuspendResult;
+  /** 本次运行期间通过热唤醒通道即时提交的中断答卷列表（供持久化阶段同步更新卡片状态与文件转正）。 */
+  hotAnsweredInterrupts?: AnsweringInterruptInput[];
+  /** 本次运行实际创建或复用的用量记录 ID，供调用方落盘至 chat_checkpoints。 */
+  usageId?: string;
   [DispatchNodeResponseKeyEnum.toolResponse]: ToolRunResponseItemType;
   [DispatchNodeResponseKeyEnum.assistantResponses]: AIChatItemValueItemType[];
   [DispatchNodeResponseKeyEnum.runTimes]: number;
@@ -57,5 +90,9 @@ export type DispatchFlowResponse = {
   workflowRuntimeSummary: WorkflowRuntimeSummaryType;
   /** 请求内保留的 flat nodeResponses；只有业务入口显式开启 retainInMemory 时才返回。 */
   flatNodeResponses?: ChatHistoryItemResType[];
+  /** 本轮工作流是否因主动停止或客户端中断而提前终止。 */
+  stopped?: boolean;
+  /** 本轮工作流是否因用户主动点击 Stop（Redis/本地停止信号）终止，严格区分于进程级停机信号。 */
+  stoppedByUser?: boolean;
   durationSeconds: number;
 };

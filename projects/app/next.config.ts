@@ -2,6 +2,7 @@ import type { NextConfig } from 'next';
 import path from 'path';
 
 import { webEnv } from '@fastgpt/web/env';
+import { OAUTH_WELL_KNOWN_PATH } from '@fastgpt/global/support/user/oauth/constants';
 
 const securityHeaders = [
   {
@@ -26,6 +27,13 @@ const securityHeaders = [
   }
 ];
 
+const noIndexHeaders = [
+  {
+    key: 'X-Robots-Tag',
+    value: 'noindex, nofollow'
+  }
+];
+
 const optimizedPackageImports = [
   '@chakra-ui/react',
   '@chakra-ui/icons',
@@ -37,9 +45,12 @@ const optimizedPackageImports = [
 const nextConfig: NextConfig = {
   agentRules: false,
   basePath: webEnv.NEXT_PUBLIC_BASE_URL || undefined,
+  typescript: {
+    ignoreBuildErrors: process.env.SKIP_TYPE_CHECK === 'true'
+  },
   i18n: {
     defaultLocale: 'en',
-    locales: ['en', 'zh-CN', 'zh-Hant', 'ko-KR'],
+    locales: ['en', 'zh-CN', 'zh-Hant', 'ko-KR', 'tr-TR', 'ar'],
     localeDetection: false
   },
   output: 'standalone',
@@ -53,6 +64,48 @@ const nextConfig: NextConfig = {
       {
         source: '/((?!chat/share$).*)',
         headers: securityHeaders
+      },
+      {
+        source: '/error/link',
+        headers: noIndexHeaders
+      },
+      {
+        source: '/apidoc/:path*',
+        headers: noIndexHeaders
+      },
+      {
+        source: '/api/apidoc/:path*',
+        headers: noIndexHeaders
+      }
+    ];
+  },
+  async redirects() {
+    const rawBasePath = (webEnv.NEXT_PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+    const normalizedBasePath = rawBasePath
+      ? rawBasePath.startsWith('/')
+        ? rawBasePath
+        : `/${rawBasePath}`
+      : '';
+    if (!normalizedBasePath) return [];
+    // RFC 8414 §3.1 规定带路径 issuer（如 https://example.org/fastgpt）的发现地址为
+    // /.well-known/oauth-authorization-server/fastgpt；Next.js 禁止 basePath: false 的 rewrite
+    // 指向相对内部路径，此处用 307 临时重定向到 basePath 下的标准发现路由（保留 Host 且不依赖固定端口）。
+    return [
+      {
+        source: `${OAUTH_WELL_KNOWN_PATH}${normalizedBasePath}`,
+        destination: `${normalizedBasePath}/api/oauth/wellKnown`,
+        basePath: false,
+        permanent: false
+      }
+    ];
+  },
+  async rewrites() {
+    // 根路径部署直接将 /.well-known/oauth-authorization-server 以 200 重写到 RFC 8414 平铺发现路由；
+    // 子路径部署同时保留 <basePath>/.well-known/oauth-authorization-server 直出，RFC 8414 §3.1 根路径变体由 redirects() 承接。
+    return [
+      {
+        source: OAUTH_WELL_KNOWN_PATH,
+        destination: '/api/oauth/wellKnown'
       }
     ];
   },
@@ -65,14 +118,13 @@ const nextConfig: NextConfig = {
       }
     }
   },
-  transpilePackages: ['@modelcontextprotocol/sdk', 'ahooks'],
+  // i18next v26 的浏览器产物含 Safari 13.0 不支持的语法，交给 Next.js 按 browserslist 降级。
+  transpilePackages: ['@modelcontextprotocol/sdk', 'ahooks', 'i18next'],
   serverExternalPackages: [
     '@node-rs/jieba',
     'bullmq',
     '@zilliz/milvus2-sdk-node',
     '@opentelemetry/api-logs',
-    '@mariozechner/pi-agent-core',
-    '@mariozechner/pi-ai',
     '@fastgpt-plugin/sdk-client'
   ],
   // 优化大库的 barrel exports tree-shaking

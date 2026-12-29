@@ -23,7 +23,7 @@ Follow [the domain glossary](./CONTEXT.md). Use these page contracts:
 - Reference: responsibility, inputs, configuration, outputs, boundaries, verified example.
 - Concept: object relationships, selection criteria, links to tasks and references.
 
-Frontmatter supports `title`, `description`, `icon`, `draft`, `releaseTime`, `sidebarTag`, and `upgradeTags`. Setting `draft: true` excludes a locale page from routes, navigation, search, sitemap, static index, and LLM exports; run `pnpm --dir document initDocToc` when publishing a draft. Quote values containing a colon. Use descriptive image alt text, inspect media for credentials and private data, and keep research screenshots separate from approved public assets.
+Frontmatter supports `title`, `description`, `icon`, `draft`, `releaseTime`, `sidebarTag`, and `upgradeTags`. Setting `draft: true` excludes a locale page from routes, navigation, search, sitemap, static index, and LLM exports; run `pnpm --dir document initDocToc` when publishing a draft. Quote values containing a colon. Use `<Alert context="info">` from `@/components/docs/Alert` for reader notices and tips instead of plain Markdown `>` blockquotes (use `context="warning"` or `context="error"` only for warnings/risks). Capture full-screen UI screenshots with clear red highlight boxes marking the relevant controls, use descriptive image alt text, inspect media for credentials and private data, and keep research screenshots separate from approved public assets. Keep every committed image and generated optimized asset within 200 KB—by resizing (for example scaling HiDPI captures to ~1200–1500 px wide), tuning compression, or converting formats such as via `node document/script/prepareScreenshots.mjs`—without sacrificing readability; if an image cannot stay under 200 KB without becoming too blurry, stop and notify the user instead of over-compressing it.
 
 ```mdx
 ---
@@ -61,6 +61,14 @@ For HTTP acceptance, start the site, then run:
 DOCS_TEST_ORIGIN=http://localhost:3210 pnpm --dir document test:site
 node document/script/check-doc-publication.mjs --base-url http://localhost:3210
 ```
+
+For a production robots cache check, run the URL without a query string:
+
+```bash
+node document/script/check-doc-publication.mjs --robots-only --base-url https://doc.fastgpt.io
+```
+
+This reads the rule and shared-cache lifetime that crawlers actually receive. If the current release is serving but this check reports an old blocked response, purge only `https://doc.fastgpt.io/robots.txt` in Cloudflare, then rerun the same command. A new query string tests a different cache key and cannot verify the original one. The check does not purge any URL.
 
 Use a browser to inspect both editions: first-task links, cross-directory section ownership, search results, language switching, keyboard access, mobile navigation, tables, and media. Production-host routing tests send explicit Host headers to the local server.
 

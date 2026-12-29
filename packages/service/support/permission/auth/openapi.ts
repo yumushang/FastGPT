@@ -1,7 +1,9 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { OpenApiRepoToken } from '@fastgpt/dal/db/repos/openApi/repo';
+import type { OpenApiDomainDTO } from '@fastgpt/dal/db/repos/openApi/repo.type';
 import { type AuthModeType, type AuthResponseType } from '../type';
-import { type OpenApiSchema } from '@fastgpt/global/support/openapi/type';
+import type { AppEntityType } from '@fastgpt/global/core/app/type';
 import { getTmbInfoByTmbId } from '../../user/team/controller';
-import { MongoOpenApi } from '../../openapi/schema';
 import { OpenApiErrEnum } from '@fastgpt/global/common/error/code/openapi';
 import { parseHeaderCert } from './common';
 import { ApiKeyTypeEnum } from '@fastgpt/global/support/openapi/constants';
@@ -22,15 +24,16 @@ export async function authOpenApiKeyCrud({
   id: string;
 }): Promise<
   AuthResponseType & {
-    openapi: OpenApiSchema;
+    openapi: OpenApiDomainDTO;
+    app?: AppEntityType;
   }
 > {
   const result = await parseHeaderCert({ req: props.req, authToken: true });
   const { tmbId, teamId } = result;
   const { permission: tmbPer } = await getTmbInfoByTmbId({ tmbId });
 
-  const { openapi, permission } = await (async () => {
-    const openapi = await MongoOpenApi.findOne({ _id: id, teamId });
+  const { openapi, permission, app } = await (async () => {
+    const openapi = await injectRepo(OpenApiRepoToken).findByIdInTeam({ id, teamId });
     if (!openapi) {
       return Promise.reject(OpenApiErrEnum.unExist);
     }
@@ -40,21 +43,25 @@ export async function authOpenApiKeyCrud({
     }
 
     const scope = resolveApiKeyScope(openapi);
+    let boundApp: AppEntityType | undefined;
     if (scope.type === ApiKeyTypeEnum.app) {
-      await authAppByTmbId({ tmbId, appId: scope.appId, per: ManagePermissionVal });
+      boundApp = (await authAppByTmbId({ tmbId, appId: scope.appId, per: ManagePermissionVal }))
+        .app;
     } else if (String(openapi.tmbId) !== tmbId) {
       return Promise.reject(OpenApiErrEnum.unAuth);
     }
 
     return {
       openapi,
-      permission: tmbPer
+      permission: tmbPer,
+      app: boundApp
     };
   })();
 
   return {
     ...result,
     openapi,
-    permission
+    permission,
+    app
   };
 }

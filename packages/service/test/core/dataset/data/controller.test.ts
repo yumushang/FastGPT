@@ -92,6 +92,19 @@ describe('formatDatasetDataValue', () => {
       'dataset/team/shared.png',
       'chat/app/file.pdf'
     ]);
+    expect(mockCreateS3DownloadAccessUrls.mock.calls[0][0]).toEqual([
+      expect.objectContaining({
+        objectKey: 'dataset/team/shared.png',
+        ttlMs: expect.any(Number)
+      }),
+      expect.objectContaining({
+        objectKey: 'chat/app/file.pdf',
+        ttlMs: expect.any(Number)
+      })
+    ]);
+    for (const item of mockCreateS3DownloadAccessUrls.mock.calls[0][0]) {
+      expect(item).not.toHaveProperty('expiredTime');
+    }
     expect(result).toEqual([
       {
         q: 'Question ![shared](https://files.test/dataset/team/shared.png)',
@@ -158,6 +171,32 @@ describe('formatDatasetDataValue', () => {
         q: '![Foreign image title](dataset/dataset-2/foreign-main.png)',
         a: undefined,
         imagePreivewUrl: 'dataset/dataset-2/foreign-main.png'
+      }
+    ]);
+  });
+
+  it('should sign authorized inline images in answer when chunk also has an independent imageId', async () => {
+    const result = await formatDatasetDataValues(
+      [
+        {
+          q: 'Main photo caption',
+          imageId: 'dataset/dataset-1/main.png',
+          a: 'See ![Figure [1]](dataset/dataset-1/chunk-images/col1/file/ans.png) and ![foreign](dataset/dataset-2/other.png)'
+        }
+      ],
+      { datasetIds: ['dataset-1'] }
+    );
+
+    expect(mockCreateS3DownloadAccessUrls).toHaveBeenCalledTimes(1);
+    expect(mockCreateS3DownloadAccessUrls.mock.calls[0][0].map((item) => item.objectKey)).toEqual([
+      'dataset/dataset-1/chunk-images/col1/file/ans.png',
+      'dataset/dataset-1/main.png'
+    ]);
+    expect(result).toEqual([
+      {
+        q: '![Main photo caption](https://files.test/dataset/dataset-1/main.png)',
+        a: 'See ![Figure [1]](https://files.test/dataset/dataset-1/chunk-images/col1/file/ans.png) and ![foreign](dataset/dataset-2/other.png)',
+        imagePreivewUrl: 'https://files.test/dataset/dataset-1/main.png'
       }
     ]);
   });

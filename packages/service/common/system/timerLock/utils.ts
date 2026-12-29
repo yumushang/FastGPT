@@ -1,58 +1,55 @@
-import { type ClientSession } from '../../mongo';
-import { MongoTimerLock } from './schema';
-import { addMinutes } from 'date-fns';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import { timerLockService } from './service';
 
-/*
-  利用唯一健，使得同一时间只有一个任务在执行，后创建的锁，会因唯一健创建失败，从而无法继续执行任务
-*/
+/**
+ * 利用唯一键与内联过期覆盖语义，使得同一时间仅有一个任务持有指定 `timerId` 锁。
+ * 需要持有凭据租约语义的新代码请直接使用 `timerLockService.acquireLease`。
+ */
 export const checkTimerLock = async ({
   timerId,
   lockMinuted,
-  session
+  ownerToken,
+  tx
 }: {
   timerId: string;
   lockMinuted: number;
-  session?: ClientSession;
-}) => {
-  try {
-    await MongoTimerLock.create(
-      [
-        {
-          timerId,
-          expiredTime: addMinutes(new Date(), lockMinuted)
-        }
-      ],
-      { session, ordered: true }
-    );
+  ownerToken?: string;
+  tx?: DbSession;
+}): Promise<boolean> =>
+  timerLockService.acquireLock({
+    timerId,
+    lockMinuted,
+    ...(ownerToken !== undefined ? { ownerToken } : {}),
+    tx
+  });
 
-    return true;
-  } catch (error) {
-    return false;
-  }
-};
-
+/** 按 `--<teamId>` 后缀批量清理指定团队的定时锁。 */
 export const cleanTimerLock = async ({
   teamId,
-  session
+  tx
 }: {
   teamId: string;
-  session?: ClientSession;
-}) => {
-  // Match timerId pattern where lockId (last segment) equals teamId
-  await MongoTimerLock.deleteMany(
-    {
-      timerId: new RegExp(`--${teamId}$`)
-    },
-    { session }
-  );
+  tx?: DbSession;
+}): Promise<void> => {
+  await timerLockService.cleanTeamLocks({
+    teamId,
+    tx
+  });
 };
 
+/** 主动删除指定 `timerId` 的定时锁（传入 `ownerToken` 时按持有凭据原子核对）。 */
 export const deleteTimerLock = async ({
   timerId,
-  session
+  ownerToken,
+  tx
 }: {
   timerId: string;
-  session?: ClientSession;
-}) => {
-  await MongoTimerLock.deleteOne({ timerId }, { session });
+  ownerToken?: string;
+  tx?: DbSession;
+}): Promise<void> => {
+  await timerLockService.deleteLock({
+    timerId,
+    ...(ownerToken !== undefined ? { ownerToken } : {}),
+    tx
+  });
 };

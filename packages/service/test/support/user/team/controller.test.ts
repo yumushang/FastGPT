@@ -1,4 +1,3 @@
-import { serviceEnv } from '@fastgpt/service/env';
 import {
   TeamApikeyCreateRoleVal,
   TeamAppCreateRoleVal,
@@ -6,39 +5,83 @@ import {
   TeamSkillCreateRoleVal
 } from '@fastgpt/global/support/permission/user/constant';
 
+import type { TeamRepository } from '@fastgpt/dal/db/repos/team/repo.type';
+import type { UserRepository } from '@fastgpt/dal/db/repos/user/repo.type';
+import { resetDalRepoOverrides } from '@fastgpt/service/test/utils/dalRepoMock';
 import { DefaultGroupName } from '@fastgpt/global/support/user/team/group/constant';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
+import { connectionMongo } from '@fastgpt/service/common/mongo';
 
-import { MongoMemberGroupModel } from '@fastgpt/service/support/permission/memberGroup/memberGroupSchema';
-import { MongoOrgModel } from '@fastgpt/service/support/permission/org/orgSchema';
-import { resourcePermissionRepo } from '@fastgpt/service/support/permission/repository/resourcePermissionRepo';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
-import { MongoUser } from '@fastgpt/service/support/user/schema';
-import {
-  assertTargetMemberNotRoot,
-  countEffectiveTeamMembers,
-  createDefaultTeam,
-  createUserLoginTeam,
-  ensureRootTeamMember,
-  getForeignRootMemberInfo,
-  getTeamOwner,
-  getTmbInfoByTmbId,
-  updateTeam
-} from '@fastgpt/service/support/user/team/controller';
-import { checkTeamMemberLimit } from '@fastgpt/service/support/permission/teamLimit';
-import * as walletSubUtils from '@fastgpt/service/support/wallet/sub/utils';
+import { findOneResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
+import { PRIVATE_URL_TEXT } from '@fastgpt/global/common/system/network';
 import {
+  TeamMemberCollectionName,
   TeamMemberRoleEnum,
   TeamMemberStatusEnum
 } from '@fastgpt/global/support/user/team/constant';
-import { MongoTeamMember } from '@fastgpt/service/support/user/team/teamMemberSchema';
-import { MongoTeam } from '@fastgpt/service/support/user/team/teamSchema';
-import { MongoTeamSub } from '@fastgpt/service/support/wallet/sub/schema';
+import { buildTeamMemberNameSortKey } from '@fastgpt/service/support/user/team/sortKey';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.unmock(import('@fastgpt/service/common/mongo/sessionRun'));
+const teamRepoOverrides = vi.hoisted<Partial<TeamRepository>>(() => ({}));
+const userRepoOverrides = vi.hoisted<Partial<UserRepository>>(() => ({}));
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  const withTeamMock = createDalRepoContainerMock({
+    actual,
+    tokenName: 'TeamRepository',
+    overrides: teamRepoOverrides
+  });
+  return createDalRepoContainerMock({
+    actual: withTeamMock,
+    tokenName: 'UserRepository',
+    overrides: userRepoOverrides
+  });
+});
+
+vi.resetModules();
+
+const [
+  { serviceEnv },
+  { injectRepo },
+  { MemberGroupRepoToken },
+  { OrgRepoToken },
+  { TeamRepoToken },
+  { TeamMemberRepoToken },
+  { UserRepoToken },
+  { runInTransaction },
+  { resourcePermissionService },
+  {
+    assertTargetMemberNotRoot,
+    countEffectiveTeamMembers,
+    createDefaultTeam,
+    createUserLoginTeam,
+    ensureRootTeamMember,
+    getForeignRootMemberInfo,
+    getTeamOwner,
+    getTmbInfoByTmbId,
+    updateTeam
+  },
+  { checkTeamMemberLimit },
+  walletSubUtils
+] = await Promise.all([
+  import('@fastgpt/service/env'),
+  import('@fastgpt/dal/db/container'),
+  import('@fastgpt/dal/db/repos/memberGroup/repo'),
+  import('@fastgpt/dal/db/repos/org/repo'),
+  import('@fastgpt/dal/db/repos/team/repo'),
+  import('@fastgpt/dal/db/repos/teamMember/repo'),
+  import('@fastgpt/dal/db/repos/user/repo'),
+  import('@fastgpt/dal/db/transaction'),
+  import('@fastgpt/service/support/permission/resourcePermissionService'),
+  import('@fastgpt/service/support/user/team/controller'),
+  import('@fastgpt/service/support/permission/teamLimit'),
+  import('@fastgpt/service/support/wallet/sub/utils')
+]);
 
 const originalDefaultPermissionsEnabled = serviceEnv.DEFAULT_TEAM_BASIC_PERMISSIONS_ENABLED;
 const defaultBasicRole =
@@ -60,31 +103,36 @@ describe('createDefaultTeam', () => {
   });
 
   it('creates the root team and initializes its default group permissions', async () => {
-    const owner = await MongoUser.create({
-      username: 'root-team-owner',
-      password: 'password'
+    const owner = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'root-team-owner',
+        password: 'password'
+      }
     });
 
-    const member = await mongoSessionRun((session) =>
+    const member = await runInTransaction((tx) =>
       createDefaultTeam({
         userId: String(owner._id),
         teamName: 'Root team',
         avatar: '/root-team.svg',
-        session
+        tx
       })
     );
     const teamId = String(member?.teamId);
-    const [team, group, rootOrg] = await Promise.all([
-      MongoTeam.findById(teamId).lean(),
-      MongoMemberGroupModel.findOne({ teamId, name: DefaultGroupName }).lean(),
-      MongoOrgModel.findOne({ teamId, path: '' }).lean()
+    const [team, defaultGroupId, rootOrg] = await Promise.all([
+      injectRepo(TeamRepoToken).findById({ id: teamId }),
+      injectRepo(MemberGroupRepoToken).findIdByTeamAndName({ teamId, name: DefaultGroupName }),
+      injectRepo(OrgRepoToken).findRootByTeam({ teamId })
     ]);
-    const permission = await MongoResourcePermission.findOne({
+    const group = defaultGroupId
+      ? await injectRepo(MemberGroupRepoToken).findDisplayById({ id: defaultGroupId, teamId })
+      : null;
+    const permission = await findOneResourcePermissionDoc({
       teamId,
       groupId: group?._id,
       resourceType: 'team',
       resourceId: null
-    }).lean();
+    });
 
     expect(member).toMatchObject({ name: 'Owner', role: 'owner', status: 'active' });
     expect(team).toMatchObject({ name: 'Root team', avatar: '/root-team.svg' });
@@ -95,31 +143,35 @@ describe('createDefaultTeam', () => {
   });
 
   it('rolls back the root team when default permission initialization fails', async () => {
-    const owner = await MongoUser.create({
-      username: 'root-team-rollback-owner',
-      password: 'password'
+    const owner = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'root-team-rollback-owner',
+        password: 'password'
+      }
     });
-    vi.spyOn(resourcePermissionRepo, 'updateCollaborator').mockRejectedValueOnce(
+    vi.spyOn(resourcePermissionService, 'updateTeamCollaborator').mockRejectedValueOnce(
       new Error('permission write failed')
     );
 
     await expect(
-      mongoSessionRun((session) =>
+      runInTransaction((tx) =>
         createDefaultTeam({
           userId: String(owner._id),
           teamName: 'Rollback root team',
-          session
+          tx
         })
       )
     ).rejects.toThrow('permission write failed');
 
     await expect(
       Promise.all([
-        MongoTeam.findOne({ ownerId: owner._id }).lean(),
-        MongoTeamMember.findOne({ userId: owner._id }).lean(),
-        MongoMemberGroupModel.findOne({ teamId: { $ne: null } }).lean(),
-        MongoResourcePermission.findOne({ teamId: { $ne: null } }).lean(),
-        MongoOrgModel.findOne({ teamId: { $ne: null } }).lean()
+        injectRepo(TeamRepoToken).findOldestByOwner({ ownerId: String(owner._id) }),
+        injectRepo(TeamMemberRepoToken).findFirstByUser({ userId: String(owner._id) }),
+        connectionMongo.connection
+          .collection('team_member_groups')
+          .findOne({ teamId: { $ne: null } }),
+        findOneResourcePermissionDoc({ teamId: { $ne: null } }),
+        connectionMongo.connection.collection('team_orgs').findOne({ teamId: { $ne: null } })
       ])
     ).resolves.toEqual([null, null, null, null, null]);
   });
@@ -134,30 +186,41 @@ describe('createUserLoginTeam', () => {
     'applies default group creation permissions to ordinary members when enabled is %s',
     async (enabled) => {
       setDefaultPermissionsEnabled(enabled);
-      const owner = await MongoUser.create({ username: 'fallback-owner', password: 'password' });
-      const user = await MongoUser.create({ username: 'fallback-member', password: 'password' });
+      const userRepo = injectRepo(UserRepoToken);
+      const owner = await userRepo.create({
+        data: { username: 'fallback-owner', password: 'password' }
+      });
+      const user = await userRepo.create({
+        data: { username: 'fallback-member', password: 'password' }
+      });
 
-      const ownerTmbId = await mongoSessionRun((session) =>
-        createUserLoginTeam({ userId: String(owner._id), username: owner.username, session })
+      const ownerTmbId = await runInTransaction((tx) =>
+        createUserLoginTeam({ userId: String(owner._id), username: owner.username, tx })
       );
-      const ownerTmb = await MongoTeamMember.findById(ownerTmbId).orFail().lean();
-      const teamId = String(ownerTmb.teamId);
-      const group = await MongoMemberGroupModel.findOne({ teamId, name: DefaultGroupName })
-        .orFail()
-        .lean();
-      const acl = await MongoResourcePermission.findOne({
+      const ownerTmb = await injectRepo(TeamMemberRepoToken).findTeamIdById({ id: ownerTmbId });
+      expect(ownerTmb).not.toBeNull();
+      const teamId = ownerTmb!.teamId;
+      const groupId = await injectRepo(MemberGroupRepoToken).findIdByTeamAndName({
         teamId,
-        groupId: group._id,
+        name: DefaultGroupName
+      });
+      expect(groupId).not.toBeNull();
+      const acl = await findOneResourcePermissionDoc({
+        teamId,
+        groupId: groupId!,
         resourceType: 'team',
         resourceId: null
-      }).lean();
-      const member = await MongoTeamMember.create({
-        teamId,
-        userId: user._id,
-        name: 'Member',
-        status: 'active'
       });
-      const { permission } = await getTmbInfoByTmbId({ tmbId: String(member._id) });
+      const member = await injectRepo(TeamMemberRepoToken).create({
+        data: {
+          teamId,
+          userId: String(user._id),
+          name: 'Member',
+          nameSortKey: buildTeamMemberNameSortKey('Member'),
+          status: TeamMemberStatusEnum.active
+        }
+      });
+      const { permission } = await getTmbInfoByTmbId({ tmbId: member._id });
 
       expect(acl?.permission ?? null).toBe(enabled ? defaultBasicRole : null);
       expect(permission).toMatchObject({
@@ -172,94 +235,159 @@ describe('createUserLoginTeam', () => {
 
   it('rolls back the fallback team and default permissions with the caller transaction', async () => {
     setDefaultPermissionsEnabled(true);
-    const owner = await MongoUser.create({ username: 'fallback-rollback', password: 'password' });
+    const owner = await injectRepo(UserRepoToken).create({
+      data: { username: 'fallback-rollback', password: 'password' }
+    });
 
     await expect(
-      mongoSessionRun(async (session) => {
-        await createUserLoginTeam({ userId: String(owner._id), username: owner.username, session });
+      runInTransaction(async (tx) => {
+        await createUserLoginTeam({ userId: String(owner._id), username: owner.username, tx });
         throw new Error('caller transaction failed');
       })
     ).rejects.toThrow('caller transaction failed');
 
     await expect(
       Promise.all([
-        MongoTeam.findOne({ ownerId: owner._id }).lean(),
-        MongoTeamMember.findOne({ userId: owner._id }).lean(),
-        MongoMemberGroupModel.findOne({}).lean(),
-        MongoResourcePermission.findOne({}).lean(),
-        MongoOrgModel.findOne({}).lean(),
-        MongoTeamSub.findOne({}).lean()
+        injectRepo(TeamRepoToken).findOldestByOwner({ ownerId: String(owner._id) }),
+        injectRepo(TeamMemberRepoToken).findFirstByUser({ userId: String(owner._id) }),
+        connectionMongo.connection.collection('team_member_groups').findOne({}),
+        findOneResourcePermissionDoc({}),
+        connectionMongo.connection.collection('team_orgs').findOne({}),
+        connectionMongo.connection.collection('team_subscriptions').findOne({})
       ])
     ).resolves.toEqual([null, null, null, null, null, null]);
   });
 });
 
 describe('updateTeam', () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    resetDalRepoOverrides(teamRepoOverrides);
+    resetDalRepoOverrides(userRepoOverrides);
+    vi.restoreAllMocks();
+  });
+
+  it('rejects a restricted OpenAI address before checking the key or saving settings', async () => {
+    const config = await import('@fastgpt/service/core/ai/config');
+    const getAIApi = vi.spyOn(config, 'getAIApi').mockImplementation(() => {
+      throw new Error('Unexpected OpenAI request');
+    });
+    const update = vi.fn();
+    teamRepoOverrides.updateSettingsAndReturnPreviousAvatarById = update;
+
+    await expect(
+      updateTeam({
+        teamId: '507f1f77bcf86cd799439011',
+        openaiAccount: { key: 'user-key', baseUrl: 'http://127.0.0.1/v1' }
+      })
+    ).rejects.toMatchObject({
+      name: 'UserConfigError',
+      message: `openaiAccount.baseUrl: ${PRIVATE_URL_TEXT}`
+    });
+    expect(getAIApi).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
 
   it('clears the AI account without an empty $set', async () => {
-    const team = await MongoTeam.create({
-      name: 'AI account team',
-      openaiAccount: { key: 'existing-key', baseUrl: 'https://api.openai.com/v1' }
+    const teamRepo = injectRepo(TeamRepoToken);
+    const team = await teamRepo.create({
+      data: {
+        name: 'AI account team',
+        openaiAccount: { key: 'existing-key', baseUrl: 'https://api.openai.com/v1' }
+      }
     });
-    const update = vi.spyOn(MongoTeam, 'findByIdAndUpdate');
-
-    await updateTeam({ teamId: String(team._id), openaiAccount: { key: '', baseUrl: '' } });
-
-    expect(update).toHaveBeenCalledExactlyOnceWith(
-      String(team._id),
-      { $unset: { openaiAccount: 1 } },
-      { session: expect.anything() }
+    const actualContainer = await vi.importActual<typeof import('@fastgpt/dal/db/container')>(
+      '@fastgpt/dal/db/container'
     );
-    expect((await MongoTeam.findById(team._id).lean())?.openaiAccount).toBeUndefined();
+    const update = vi.fn(
+      (params: Parameters<TeamRepository['updateSettingsAndReturnPreviousAvatarById']>[0]) =>
+        actualContainer.injectRepo(TeamRepoToken).updateSettingsAndReturnPreviousAvatarById(params)
+    );
+    teamRepoOverrides.updateSettingsAndReturnPreviousAvatarById = update;
+
+    await updateTeam({ teamId: team._id, openaiAccount: { key: '', baseUrl: '' } });
+
+    expect(update).toHaveBeenCalledExactlyOnceWith({
+      id: team._id,
+      data: { openaiAccount: { key: '', baseUrl: '' } },
+      tx: expect.anything()
+    });
+    expect((await teamRepo.findById({ id: team._id }))?.openaiAccount).toBeUndefined();
   });
 
   it('clears a workflow variable without an empty $set', async () => {
-    const team = await MongoTeam.create({
-      name: 'Workflow variable team',
-      externalWorkflowVariables: { testVar: 'existing-value' }
+    const teamRepo = injectRepo(TeamRepoToken);
+    const team = await teamRepo.create({
+      data: {
+        name: 'Workflow variable team',
+        externalWorkflowVariables: { testVar: 'existing-value' }
+      }
     });
-    const update = vi.spyOn(MongoTeam, 'findByIdAndUpdate');
+    const actualContainer = await vi.importActual<typeof import('@fastgpt/dal/db/container')>(
+      '@fastgpt/dal/db/container'
+    );
+    const update = vi.fn(
+      (params: Parameters<TeamRepository['updateSettingsAndReturnPreviousAvatarById']>[0]) =>
+        actualContainer.injectRepo(TeamRepoToken).updateSettingsAndReturnPreviousAvatarById(params)
+    );
+    teamRepoOverrides.updateSettingsAndReturnPreviousAvatarById = update;
 
     await updateTeam({
-      teamId: String(team._id),
+      teamId: team._id,
       externalWorkflowVariable: { key: 'testVar', value: '' }
     });
 
-    expect(update).toHaveBeenCalledExactlyOnceWith(
-      String(team._id),
-      { $unset: { 'externalWorkflowVariables.testVar': 1 } },
-      { session: expect.anything() }
-    );
+    expect(update).toHaveBeenCalledExactlyOnceWith({
+      id: team._id,
+      data: { externalWorkflowVariable: { key: 'testVar', value: '' } },
+      tx: expect.anything()
+    });
     expect(
-      (await MongoTeam.findById(team._id).lean())?.externalWorkflowVariables
+      (await teamRepo.findById({ id: team._id }))?.externalWorkflowVariables
     ).not.toHaveProperty('testVar');
   });
 
   it('reads the team without issuing an empty update', async () => {
-    const team = await MongoTeam.create({ name: 'Unchanged team' });
-    const update = vi.spyOn(MongoTeam, 'findByIdAndUpdate');
-    const read = vi.spyOn(MongoTeam, 'findById');
+    const teamRepo = injectRepo(TeamRepoToken);
+    const team = await teamRepo.create({ data: { name: 'Unchanged team' } });
+    const actualContainer = await vi.importActual<typeof import('@fastgpt/dal/db/container')>(
+      '@fastgpt/dal/db/container'
+    );
+    const update = vi.fn(
+      (params: Parameters<TeamRepository['updateSettingsAndReturnPreviousAvatarById']>[0]) =>
+        actualContainer.injectRepo(TeamRepoToken).updateSettingsAndReturnPreviousAvatarById(params)
+    );
+    teamRepoOverrides.updateSettingsAndReturnPreviousAvatarById = update;
 
-    await updateTeam({ teamId: String(team._id) });
+    await updateTeam({ teamId: team._id });
 
-    expect(update).not.toHaveBeenCalled();
-    expect(read).toHaveBeenCalledExactlyOnceWith(String(team._id));
-    expect((await MongoTeam.findById(team._id).lean())?.name).toBe('Unchanged team');
+    expect(update).toHaveBeenCalledExactlyOnceWith({
+      id: team._id,
+      data: {},
+      tx: expect.anything()
+    });
+    expect((await teamRepo.findById({ id: team._id }))?.name).toBe('Unchanged team');
   });
 
   it('preserves non-empty team updates', async () => {
-    const team = await MongoTeam.create({ name: 'Original team' });
-    const update = vi.spyOn(MongoTeam, 'findByIdAndUpdate');
-
-    await updateTeam({ teamId: String(team._id), name: 'Renamed team' });
-
-    expect(update).toHaveBeenCalledExactlyOnceWith(
-      String(team._id),
-      { $set: { name: 'Renamed team' } },
-      { session: expect.anything() }
+    const teamRepo = injectRepo(TeamRepoToken);
+    const team = await teamRepo.create({ data: { name: 'Original team' } });
+    const actualContainer = await vi.importActual<typeof import('@fastgpt/dal/db/container')>(
+      '@fastgpt/dal/db/container'
     );
-    expect((await MongoTeam.findById(team._id).lean())?.name).toBe('Renamed team');
+    const update = vi.fn(
+      (params: Parameters<TeamRepository['updateSettingsAndReturnPreviousAvatarById']>[0]) =>
+        actualContainer.injectRepo(TeamRepoToken).updateSettingsAndReturnPreviousAvatarById(params)
+    );
+    teamRepoOverrides.updateSettingsAndReturnPreviousAvatarById = update;
+
+    await updateTeam({ teamId: team._id, name: 'Renamed team' });
+
+    expect(update).toHaveBeenCalledExactlyOnceWith({
+      id: team._id,
+      data: { name: 'Renamed team' },
+      tx: expect.anything()
+    });
+    expect((await teamRepo.findById({ id: team._id }))?.name).toBe('Renamed team');
   });
 });
 
@@ -269,21 +397,28 @@ describe('root cross-team member helpers', () => {
   });
 
   it('provisions a persistent JIT root member without overwriting tenant team owner', async () => {
-    const [rootUser, tenantOwner] = await MongoUser.create([
-      { username: 'root', password: 'password' },
-      { username: 'tenant-alice', password: 'password' }
-    ]);
-    const tenantTeam = await MongoTeam.create({
-      ownerId: tenantOwner._id,
-      name: 'Alice Tenant Team'
+    const [rootUser, tenantOwner] = await injectRepo(UserRepoToken).createMany({
+      items: [
+        { username: 'root', password: 'password' },
+        { username: 'tenant-alice', password: 'password' }
+      ]
     });
-    const tenantOwnerTmb = await MongoTeamMember.create({
-      teamId: tenantTeam._id,
-      userId: tenantOwner._id,
-      name: 'Alice',
-      role: TeamMemberRoleEnum.owner,
-      status: TeamMemberStatusEnum.active,
-      isSetMemberName: true
+    const tenantTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        ownerId: tenantOwner._id,
+        name: 'Alice Tenant Team'
+      }
+    });
+    const tenantOwnerTmb = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(tenantTeam._id),
+        userId: String(tenantOwner._id),
+        name: 'Alice',
+        nameSortKey: buildTeamMemberNameSortKey('Alice'),
+        role: TeamMemberRoleEnum.owner,
+        status: TeamMemberStatusEnum.active,
+        isSetMemberName: true
+      }
     });
 
     const { team, tmb } = await ensureRootTeamMember({
@@ -295,6 +430,7 @@ describe('root cross-team member helpers', () => {
     expect(tmb.status).toBe(TeamMemberStatusEnum.active);
     expect(tmb.name).toBe('root');
     expect(tmb.isSetMemberName).toBe(true);
+    expect(tmb.lastSwitchTime).toBeInstanceOf(Date);
     // 跨租户团队不应持久化写入 role='owner'，保证真实 owner 唯一
     expect(tmb.role).toBeUndefined();
 
@@ -304,21 +440,36 @@ describe('root cross-team member helpers', () => {
     const rootTmbInfo = await getTmbInfoByTmbId({ tmbId: String(tmb._id) });
     expect(rootTmbInfo.permission.isOwner).toBe(true);
     expect(rootTmbInfo.permission.hasManagePer).toBe(true);
+
+    // 真实事务内传入 tx 读取 tmb 信息（串行执行）结果一致
+    const txRootTmbInfo = await runInTransaction((tx) =>
+      getTmbInfoByTmbId({ tmbId: String(tmb._id), tx })
+    );
+    expect(txRootTmbInfo.permission.isOwner).toBe(true);
+    expect(txRootTmbInfo.permission.hasManagePer).toBe(true);
+    expect(txRootTmbInfo.teamId).toBe(String(tenantTeam._id));
   });
 
   it('reactivates non-active root member and preserves owner role on root own team', async () => {
-    const rootUser = await MongoUser.create({ username: 'root', password: 'password' });
-    const rootOwnTeam = await MongoTeam.create({
-      ownerId: rootUser._id,
-      name: 'Root Own Team'
+    const rootUser = await injectRepo(UserRepoToken).create({
+      data: { username: 'root', password: 'password' }
     });
-    await MongoTeamMember.create({
-      teamId: rootOwnTeam._id,
-      userId: rootUser._id,
-      name: 'Owner',
-      role: TeamMemberRoleEnum.owner,
-      status: TeamMemberStatusEnum.forbidden,
-      isSetMemberName: true
+    const rootOwnTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        ownerId: rootUser._id,
+        name: 'Root Own Team'
+      }
+    });
+    await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(rootOwnTeam._id),
+        userId: String(rootUser._id),
+        name: 'Owner',
+        nameSortKey: buildTeamMemberNameSortKey('Owner'),
+        role: TeamMemberRoleEnum.owner,
+        status: TeamMemberStatusEnum.forbidden,
+        isSetMemberName: true
+      }
     });
 
     const { tmb } = await ensureRootTeamMember({
@@ -331,14 +482,18 @@ describe('root cross-team member helpers', () => {
   });
 
   it('rejects deleted or missing teams and recovers from duplicate-key race', async () => {
-    const [rootUser, tenantOwner] = await MongoUser.create([
-      { username: 'root', password: 'password' },
-      { username: 'race-owner', password: 'password' }
-    ]);
-    const deletedTeam = await MongoTeam.create({
-      ownerId: tenantOwner._id,
-      name: 'Deleted Team',
-      deleteTime: new Date()
+    const [rootUser, tenantOwner] = await injectRepo(UserRepoToken).createMany({
+      items: [
+        { username: 'root', password: 'password' },
+        { username: 'race-owner', password: 'password' }
+      ]
+    });
+    const deletedTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        ownerId: tenantOwner._id,
+        name: 'Deleted Team',
+        deleteTime: new Date()
+      }
     });
 
     await expect(
@@ -348,20 +503,26 @@ describe('root cross-team member helpers', () => {
       })
     ).rejects.toBe(CommonErrEnum.invalidResource);
 
-    const activeTeam = await MongoTeam.create({
-      ownerId: tenantOwner._id,
-      name: 'Race Team'
+    const activeTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        ownerId: tenantOwner._id,
+        name: 'Race Team'
+      }
     });
-    await MongoTeamMember.create({
-      teamId: activeTeam._id,
-      userId: rootUser._id,
-      name: 'root',
-      status: TeamMemberStatusEnum.leave,
-      isSetMemberName: true
+    await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(activeTeam._id),
+        userId: String(rootUser._id),
+        name: 'root',
+        nameSortKey: buildTeamMemberNameSortKey('root'),
+        status: TeamMemberStatusEnum.leave,
+        isSetMemberName: true
+      }
     });
 
-    const origFindOneAndUpdate = MongoTeamMember.findOneAndUpdate.bind(MongoTeamMember);
-    vi.spyOn(MongoTeamMember, 'findOneAndUpdate')
+    const teamMemberModel = connectionMongo.connection.models[TeamMemberCollectionName];
+    const origFindOneAndUpdate = teamMemberModel.findOneAndUpdate.bind(teamMemberModel);
+    vi.spyOn(teamMemberModel, 'findOneAndUpdate')
       .mockImplementationOnce((() => ({
         lean: () => Promise.reject(Object.assign(new Error('dup key'), { code: 11000 }))
       })) as any)
@@ -374,33 +535,59 @@ describe('root cross-team member helpers', () => {
     expect(recovered.tmb.status).toBe(TeamMemberStatusEnum.active);
   });
 
-  it('excludes foreign root JIT member from seat counts and quota limits', async () => {
-    const [rootUser, tenantOwner, memberB] = await MongoUser.create([
-      { username: 'root', password: 'password' },
-      { username: 'quota-owner', password: 'password' },
-      { username: 'quota-member', password: 'password' }
-    ]);
-    const tenantTeam = await MongoTeam.create({
-      ownerId: tenantOwner._id,
-      name: 'Quota Team'
+  it('excludes foreign root JIT, pendingLeave, and leave members from seat counts while counting active and forbidden', async () => {
+    const [rootUser, tenantOwner, forbiddenUser, pendingLeaveUser, leftUser] = await injectRepo(
+      UserRepoToken
+    ).createMany({
+      items: [
+        { username: 'root', password: 'password' },
+        { username: 'quota-owner', password: 'password' },
+        { username: 'quota-forbidden', password: 'password' },
+        { username: 'quota-pending-leave', password: 'password' },
+        { username: 'quota-left', password: 'password' }
+      ]
     });
-    await MongoTeamMember.create([
-      {
-        teamId: tenantTeam._id,
-        userId: tenantOwner._id,
-        name: 'Owner',
-        role: TeamMemberRoleEnum.owner,
-        status: TeamMemberStatusEnum.active
-      },
-      {
-        teamId: tenantTeam._id,
-        userId: memberB._id,
-        name: 'Bob',
-        status: TeamMemberStatusEnum.active
+    const tenantTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        ownerId: tenantOwner._id,
+        name: 'Quota Team'
       }
-    ]);
+    });
+    await injectRepo(TeamMemberRepoToken).createMany({
+      items: [
+        {
+          teamId: String(tenantTeam._id),
+          userId: String(tenantOwner._id),
+          name: 'Owner',
+          nameSortKey: buildTeamMemberNameSortKey('Owner'),
+          role: TeamMemberRoleEnum.owner,
+          status: TeamMemberStatusEnum.active
+        },
+        {
+          teamId: String(tenantTeam._id),
+          userId: String(forbiddenUser._id),
+          name: 'Bob',
+          nameSortKey: buildTeamMemberNameSortKey('Bob'),
+          status: TeamMemberStatusEnum.forbidden
+        },
+        {
+          teamId: String(tenantTeam._id),
+          userId: String(pendingLeaveUser._id),
+          name: 'Pending',
+          nameSortKey: buildTeamMemberNameSortKey('Pending'),
+          status: TeamMemberStatusEnum.pendingLeave
+        },
+        {
+          teamId: String(tenantTeam._id),
+          userId: String(leftUser._id),
+          name: 'Left',
+          nameSortKey: buildTeamMemberNameSortKey('Left'),
+          status: TeamMemberStatusEnum.leave
+        }
+      ]
+    });
 
-    // 即使团队套餐上限为 2（已满员），root 仍可进入，且有效席位数仍为 2
+    // 即使团队套餐上限为 2（已满员），root 仍可进入，且有效席位数仅计 active + forbidden（共 2）
     vi.spyOn(walletSubUtils, 'getTeamStandPlan').mockResolvedValue({
       standard: { maxTeamMember: 2 }
     } as any);
@@ -418,20 +605,26 @@ describe('root cross-team member helpers', () => {
   });
 
   it('protects root member from mutation and identifies foreign root info accurately', async () => {
-    const [rootUser, tenantOwner] = await MongoUser.create([
-      { username: 'root', password: 'password' },
-      { username: 'guard-owner', password: 'password' }
+    const [rootUser, tenantOwner] = await injectRepo(UserRepoToken).createMany({
+      items: [
+        { username: 'root', password: 'password' },
+        { username: 'guard-owner', password: 'password' }
+      ]
+    });
+    const teamRepo = injectRepo(TeamRepoToken);
+    const [rootTeam, tenantTeam] = await Promise.all([
+      teamRepo.create({ data: { ownerId: rootUser._id, name: 'Root Team' } }),
+      teamRepo.create({ data: { ownerId: tenantOwner._id, name: 'Guard Tenant Team' } })
     ]);
-    const [rootTeam, tenantTeam] = await MongoTeam.create([
-      { ownerId: rootUser._id, name: 'Root Team' },
-      { ownerId: tenantOwner._id, name: 'Guard Tenant Team' }
-    ]);
-    const tenantOwnerTmb = await MongoTeamMember.create({
-      teamId: tenantTeam._id,
-      userId: tenantOwner._id,
-      name: 'Guard Owner',
-      role: TeamMemberRoleEnum.owner,
-      status: TeamMemberStatusEnum.active
+    const tenantOwnerTmb = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(tenantTeam._id),
+        userId: String(tenantOwner._id),
+        name: 'Guard Owner',
+        nameSortKey: buildTeamMemberNameSortKey('Guard Owner'),
+        role: TeamMemberRoleEnum.owner,
+        status: TeamMemberStatusEnum.active
+      }
     });
     const { tmb: rootTmb } = await ensureRootTeamMember({
       targetTeamId: String(tenantTeam._id),
@@ -454,5 +647,69 @@ describe('root cross-team member helpers', () => {
     await expect(assertTargetMemberNotRoot({ userIds: [String(rootUser._id)] })).rejects.toBe(
       TeamErrEnum.unPermission
     );
+  });
+});
+
+describe('getTmbInfoByTmbId concurrent and transactional reads', () => {
+  afterEach(() => {
+    resetDalRepoOverrides(teamRepoOverrides);
+    resetDalRepoOverrides(userRepoOverrides);
+    vi.restoreAllMocks();
+  });
+
+  it('prevents unhandledRejection when a concurrent read throws synchronously without tx and serializes reads inside runInTransaction', async () => {
+    const user = await injectRepo(UserRepoToken).create({
+      data: { username: 'tmb-info-owner', password: 'password' }
+    });
+    const team = await injectRepo(TeamRepoToken).create({
+      data: { ownerId: user._id, name: 'Tmb Info Team' }
+    });
+    const member = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(team._id),
+        userId: String(user._id),
+        name: 'Tmb Owner',
+        nameSortKey: buildTeamMemberNameSortKey('Tmb Owner'),
+        role: TeamMemberRoleEnum.owner,
+        status: TeamMemberStatusEnum.active
+      }
+    });
+
+    // 1. 实库事务内串行读取未提交修改，无单会话并发竞态
+    const inTxInfo = await runInTransaction(async (tx) => {
+      await injectRepo(TeamRepoToken).updateProfileById({
+        id: String(team._id),
+        data: { name: 'Tmb Info Team Updated In Tx' },
+        tx
+      });
+      return getTmbInfoByTmbId({ tmbId: String(member._id), tx });
+    });
+    expect(inTxInfo.teamName).toBe('Tmb Info Team Updated In Tx');
+
+    // 2. 无 tx 并发读时：先发查询异步 reject、后发查询同步 throw，不得遗留 unhandledRejection
+    teamRepoOverrides.listOwnersByIds = vi.fn<TeamRepository['listOwnersByIds']>(
+      () =>
+        new Promise((_, reject) => {
+          setTimeout(() => reject(new Error('async-cancellation-read-failed')), 5);
+        })
+    );
+    userRepoOverrides.findUsernameById = vi.fn<UserRepository['findUsernameById']>(() => {
+      throw new Error('sync-user-read-failed');
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await expect(getTmbInfoByTmbId({ tmbId: String(member._id) })).rejects.toThrow(
+        'sync-user-read-failed'
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

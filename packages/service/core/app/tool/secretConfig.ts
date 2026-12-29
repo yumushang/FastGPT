@@ -1,10 +1,13 @@
-import { WorkflowIOValueTypeEnum } from '@fastgpt/global/core/workflow/constants';
 import type { FlowNodeInputItemType, InputConfigType } from '@fastgpt/global/core/workflow/type/io';
 import {
   FlowNodeInputTypeEnum,
   type FlowNodeTypeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
 import { SystemToolSecretInputTypeEnum } from '@fastgpt/global/core/app/tool/systemTool/constants';
+import {
+  createUnconfiguredSystemToolInputConfig,
+  isUnconfiguredSystemToolInputConfig
+} from '@fastgpt/global/core/app/tool/systemTool/secret';
 import {
   encryptSecretValue,
   resolveSecretValue,
@@ -17,16 +20,11 @@ import {
 } from '@fastgpt/global/common/secret/utils';
 import { valueTypeFormat } from '@fastgpt/global/core/workflow/runtime/utils';
 import { normalizeToolInputValue } from '@fastgpt/global/core/app/tool/systemTool/codec';
-import { getWorkflowSecretInputKind } from '@fastgpt/global/common/workflow/input';
+import {
+  getWorkflowSecretInputKind,
+  inputTypeValueTypeMap
+} from '@fastgpt/global/common/workflow/input';
 import { StoreSecretValueTypeSchema } from '@fastgpt/global/common/secret/type';
-
-const inputTypeValueTypeMap: Record<InputConfigType['inputType'], WorkflowIOValueTypeEnum> = {
-  input: WorkflowIOValueTypeEnum.string,
-  numberInput: WorkflowIOValueTypeEnum.number,
-  secret: WorkflowIOValueTypeEnum.string,
-  switch: WorkflowIOValueTypeEnum.boolean,
-  select: WorkflowIOValueTypeEnum.string
-};
 
 /**
  * 保护工具专用配置中的鉴权头，包括工具集与历史子工具的配置。
@@ -98,7 +96,7 @@ export const resolveToolInputValues = ({
           ? resolvedValue === 'true'
           : resolvedValue;
 
-      return [[key, valueTypeFormat(valueForFormatting, valueType)]];
+      return [[key, valueTypeFormat({ value: valueForFormatting, valueType })]];
     })
   );
 };
@@ -122,18 +120,29 @@ export const formatToolInputSecrets = ({
       typeof input.value === 'object' &&
       input.value !== null
     ) {
-      if (input.value.type !== SystemToolSecretInputTypeEnum.manual) {
+      if (isUnconfiguredSystemToolInputConfig(input.value)) {
+        input.value = createUnconfiguredSystemToolInputConfig();
+      } else if (input.value.type === SystemToolSecretInputTypeEnum.team) {
         delete input.value.value;
-      } else if (
-        input.value.value &&
-        typeof input.value.value === 'object' &&
-        !Array.isArray(input.value.value)
-      ) {
-        input.inputList?.forEach((inputItem) => {
-          if (inputItem.inputType !== 'secret') return;
-          const value = input.value.value?.[inputItem.key];
-          input.value.value[inputItem.key] = encryptSecretValue(value);
-        });
+        if (typeof input.value.secretId === 'string') {
+          input.value.secretId = input.value.secretId.trim();
+        }
+      } else if (input.value.type !== SystemToolSecretInputTypeEnum.manual) {
+        delete input.value.value;
+        delete input.value.secretId;
+      } else {
+        delete input.value.secretId;
+        if (
+          input.value.value &&
+          typeof input.value.value === 'object' &&
+          !Array.isArray(input.value.value)
+        ) {
+          input.inputList?.forEach((inputItem) => {
+            if (inputItem.inputType !== 'secret') return;
+            const value = input.value.value?.[inputItem.key];
+            input.value.value[inputItem.key] = encryptSecretValue(value);
+          });
+        }
       }
     }
 

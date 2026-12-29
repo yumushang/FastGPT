@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Types } from '@fastgpt/service/common/mongo';
-import { MongoIndexManager } from '@fastgpt/service/common/mongo/indexManager';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
-import { MongoDatasetCollectionTagsV2 } from '@fastgpt/service/core/dataset/tag/schemaV2';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { syncMongoCollectionIndexes } from '@fastgpt/dal/db/mongo/indexSync';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { coreMongoCollections } from '@fastgpt/dal/db/repos/registry';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
+import { getDatasetCollectionTagV2Collection } from '@test/utils/datasetCollectionTagV2Fixture';
 import {
   checkValue,
   filterCollectionByKeyValueTags,
@@ -42,7 +44,12 @@ const expectedIds = ({ docs, and, or }: { docs: any[]; and: any[]; or: any[] }) 
     const tag = definitions.get(name)!;
     const entry = doc.tags.find((item: any) => item.tagId === String(tag._id));
     return entry
-      ? checkValue(op as any, condition[name][op], entry.value, tag.tagType)
+      ? checkValue({
+          op: op as any,
+          target: condition[name][op],
+          storedVal: entry.value,
+          tagType: tag.tagType
+        })
       : isAbsentAllowedOp(op);
   };
   return docs
@@ -55,13 +62,22 @@ const expectedIds = ({ docs, and, or }: { docs: any[]; and: any[]; or: any[] }) 
 };
 
 describe('collection filters with consolidated indexes', () => {
+  const rawCollection = () => connectionMongo.connection.db!.collection('dataset_collections');
+
   beforeEach(async () => {
-    await MongoIndexManager.syncModelIndexes({ model: MongoDatasetCollection });
+    const datasetCollectionDef = coreMongoCollections.find(
+      (col) => col.name === 'dataset_collections'
+    );
+    expect(datasetCollectionDef).toBeDefined();
+    await syncMongoCollectionIndexes({
+      client: connectionMongo,
+      collections: [datasetCollectionDef!]
+    });
   });
   afterEach(() => vi.restoreAllMocks());
 
   it('preserves legacy values, OR/negative and empty-array semantics while narrowing positive candidates', async () => {
-    await MongoDatasetCollectionTagsV2.collection.insertMany(
+    await getDatasetCollectionTagV2Collection().insertMany(
       tagDefinitions.map((tag) => ({ ...tag, teamId, datasetId }))
     );
     const docs = Array.from({ length: 2000 }, (_, i) => ({
@@ -96,12 +112,16 @@ describe('collection filters with consolidated indexes', () => {
       },
       { ...docs[0], _id: new Types.ObjectId(), tags: [] }
     );
-    await MongoDatasetCollection.collection.insertMany(docs);
-    await MongoDatasetCollection.collection.insertOne({
+    await rawCollection().insertMany(docs);
+    await rawCollection().insertOne({
       ...docs[0],
       _id: new Types.ObjectId(),
       teamId: new Types.ObjectId()
     });
+
+    await injectRepo(DatasetCollectionRepoToken).existsById({ id: String(docs[0]._id) });
+    const model = connectionMongo.models.dataset_collections;
+    expect(model).toBeDefined();
 
     for (const [and, or] of [
       [[{ score: { $eq: 999 } }], []],
@@ -115,19 +135,22 @@ describe('collection filters with consolidated indexes', () => {
       [[], [{ multi: { $contains: 'rare' } }, { text: { $empty: true } }]],
       [[], [{ score: { $ne: 0 } }, { multi: { $contains: 'rare' } }]]
     ] as [any[], any[]][]) {
-      const find = vi.spyOn(MongoDatasetCollection, 'find');
+      const find = vi.spyOn(model, 'find');
       const actual = await filterCollectionByKeyValueTags({
         teamId: String(teamId),
         datasetIds: [String(datasetId)],
         $and: and,
         $or: or
       });
-      const query = find.mock.calls.at(-1)![0];
+      const query = (find.mock.calls.at(-1) as unknown[] | undefined)?.[0] as Record<
+        string,
+        unknown
+      >;
       expect(actual?.sort()).toEqual(expectedIds({ docs, and, or }));
       if (and[0]?.score?.$eq === 999 || and[0]?.multi?.$contains) {
-        const explain = await MongoDatasetCollection.find(query, '_id tags').explain(
-          'executionStats'
-        );
+        const explain = await model.collection
+          .find(query, { projection: { _id: 1, tags: 1 } })
+          .explain('executionStats');
         expect(explain.executionStats.totalDocsExamined).toBeLessThan(20);
       }
       find.mockRestore();
@@ -145,7 +168,7 @@ describe('collection filters with consolidated indexes', () => {
       inheritPermission: i % 3 !== 0,
       forbid: i % 1000 === 0
     }));
-    await MongoDatasetCollection.collection.insertMany(docs);
+    await rawCollection().insertMany(docs);
     expect(
       (
         await getForbidCollectionIdList({ teamId: String(teamId), datasetIds: [String(datasetId)] })
@@ -164,7 +187,7 @@ describe('collection filters with consolidated indexes', () => {
         })
       ).get(String(datasetId))
     ).toBe(1980);
-    const raw = MongoDatasetCollection.collection;
+    const raw = rawCollection();
     const forbidden = await raw
       .find({ teamId, datasetId: { $in: [datasetId] }, forbid: true }, { projection: { _id: 1 } })
       .explain('executionStats');

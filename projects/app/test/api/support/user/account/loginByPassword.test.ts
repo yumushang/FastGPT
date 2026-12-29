@@ -1,16 +1,30 @@
 import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
 import { getSystemInstanceConfig } from '@fastgpt/service/common/system/systemInstanceConfig/runtime';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import * as loginApi from '@/pages/api/support/user/account/loginByPassword';
-import { MongoUser } from '@fastgpt/service/support/user/schema';
-import { UserStatusEnum } from '@fastgpt/global/support/user/constant';
-import { MongoTeam } from '@fastgpt/service/support/user/team/teamSchema';
-import { MongoTeamMember } from '@fastgpt/service/support/user/team/teamMemberSchema';
-import { MongoMemberGroupModel } from '@fastgpt/service/support/permission/memberGroup/memberGroupSchema';
-import { MongoOrgModel } from '@fastgpt/service/support/permission/org/orgSchema';
+import * as loginApi from '@/pages/api/support/user/account/session/loginByPassword';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
 import { DefaultGroupName } from '@fastgpt/global/support/user/team/group/constant';
-import { MongoTmpData } from '@fastgpt/service/support/tmpData/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { withHybridOceanBaseMongoRuntime } from '@test/utils/hybridOceanBaseMongoFixture';
+import { AccountCancellationRepoToken } from '@fastgpt/dal/db/repos/accountCancellation/repo';
+import { MemberGroupRepoToken } from '@fastgpt/dal/db/repos/memberGroup/repo';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
+import { TmpDataRepoToken } from '@fastgpt/dal/db/repos/tmpData/repo';
+import { UserAccountRepoToken } from '@fastgpt/dal/db/repos/userAccount/repo';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
 import { getDataId } from '@fastgpt/service/support/tmpData/verification';
+import { UserStatusEnum } from '@fastgpt/global/support/user/constant';
+import {
+  TeamMemberCollectionName,
+  TeamMemberRoleEnum,
+  TeamMemberStatusEnum
+} from '@fastgpt/global/support/user/team/constant';
+import {
+  clearTmpDataCollection,
+  getTmpDataCollection,
+  withTmpDataRepoOverride
+} from '@test/utils/tmpDataFixture';
 import { setCookie } from '@fastgpt/service/support/permission/auth/common';
 import { pushTrack } from '@fastgpt/service/common/middle/tracks/utils';
 import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
@@ -19,21 +33,25 @@ import type { LoginByPasswordBodyType } from '@fastgpt/global/openapi/support/us
 import { ApiRequestInputParseError } from '@fastgpt/service/common/zod/requestParseError';
 import { Call } from '@test/utils/request';
 import { initTeamFreePlan } from '@fastgpt/service/support/wallet/sub/utils';
-import { MongoAccountCancellation } from '@fastgpt/service/support/user/account/cancellation/schema';
 import { AccountCancellationStatus } from '@fastgpt/global/support/user/account/cancellation/constants';
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const { createTmpDataContainerMock } = await import('@test/utils/tmpDataFixture');
+  return createTmpDataContainerMock(
+    await importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  );
+});
 
 vi.unmock(import('@fastgpt/service/common/mongo/sessionRun'));
 
 const saveLoginCode = (username: string, code = '123456') =>
-  MongoTmpData.updateOne(
-    { dataId: getDataId({ scene: 'login', type: 'password', key: username }) },
-    {
+  injectRepo(TmpDataRepoToken).upsert({
+    data: {
       dataId: getDataId({ scene: 'login', type: 'password', key: username }),
       data: { preLoginCode: code },
-      expireAt: new Date(Date.now() + 30_000)
-    },
-    { upsert: true }
-  );
+      ttlMs: 30_000
+    }
+  });
 
 describe('loginByPassword API', () => {
   const originalFeConfigs = global.feConfigs;
@@ -42,31 +60,39 @@ describe('loginByPassword API', () => {
   let testTmb: any;
 
   beforeEach(async () => {
-    await MongoTmpData.deleteMany({});
-    testUser = await MongoUser.create({
-      username: 'testuser',
-      password: 'testpassword',
-      status: UserStatusEnum.active
+    await clearTmpDataCollection();
+    const userRepo = injectRepo(UserRepoToken);
+    testUser = await userRepo.create({
+      data: {
+        username: 'testuser',
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
     });
 
-    testTeam = await MongoTeam.create({
-      name: 'Test Team',
-      ownerId: testUser._id
+    testTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        name: 'Test Team',
+        ownerId: testUser._id
+      }
     });
 
     await initTeamFreePlan({
       teamId: String(testTeam._id)
     });
 
-    testTmb = await MongoTeamMember.create({
-      teamId: testTeam._id,
-      userId: testUser._id,
-      status: 'active',
-      role: 'owner'
+    testTmb = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(testTeam._id),
+        userId: String(testUser._id),
+        status: TeamMemberStatusEnum.active,
+        role: TeamMemberRoleEnum.owner
+      }
     });
 
-    await MongoUser.findByIdAndUpdate(testUser._id, {
-      lastLoginTmbId: testTmb._id
+    await userRepo.updateProfileById({
+      id: testUser._id,
+      data: { lastLoginTmbId: String(testTmb._id) }
     });
 
     await saveLoginCode('testuser');
@@ -100,14 +126,14 @@ describe('loginByPassword API', () => {
     expect(res.data.token.length).toBeGreaterThan(0);
 
     await expect(
-      MongoTmpData.findOne({
+      getTmpDataCollection().findOne({
         dataId: getDataId({ scene: 'login', type: 'password', key: 'testuser' })
       })
     ).resolves.toBeNull();
     expect(setCookie).toHaveBeenCalled();
     expect(pushTrack.login).toHaveBeenCalledWith({
       type: 'password',
-      uid: testUser._id
+      uid: String(testUser._id)
     });
     expect(addAuditLog).toHaveBeenCalled();
   });
@@ -171,8 +197,9 @@ describe('loginByPassword API', () => {
   });
 
   it('should reject login when user is forbidden', async () => {
-    await MongoUser.findByIdAndUpdate(testUser._id, {
-      status: UserStatusEnum.forbidden
+    await injectRepo(UserRepoToken).updateProfileById({
+      id: testUser._id,
+      data: { status: UserStatusEnum.forbidden }
     });
 
     const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(loginApi.default, {
@@ -191,9 +218,12 @@ describe('loginByPassword API', () => {
   it('allows an inactive user to log in and reach the account activation prompt', async () => {
     // 独立账号避免消耗其他用例共用的账号级登录限流配额。
     const username = 'inactiveuser';
-    await MongoUser.findByIdAndUpdate(testUser._id, {
-      username,
-      status: UserStatusEnum.inactive
+    await injectRepo(UserRepoToken).updateProfileById({
+      id: testUser._id,
+      data: {
+        username,
+        status: UserStatusEnum.inactive
+      }
     });
     await saveLoginCode(username);
 
@@ -211,12 +241,137 @@ describe('loginByPassword API', () => {
     expect(res.data.token).toBeDefined();
   });
 
+  it.each([
+    { label: 'null', username: 'legacy-null-status-user', persistedStatus: null },
+    {
+      label: 'legacy_invalid_status',
+      username: 'legacy-invalid-status-user',
+      persistedStatus: 'legacy_invalid_status'
+    }
+  ])(
+    'rejects login fail-closed when persisted status is $label',
+    async ({ username, persistedStatus }) => {
+      // 独立账号避免触发同账号限流配额，显式无效/未知 status 按 fail-closed 拒绝登录。
+      const userRepo = injectRepo(UserRepoToken);
+      const legacyUser = await userRepo.create({
+        data: {
+          username,
+          password: 'testpassword',
+          status: UserStatusEnum.active
+        }
+      });
+      const legacyTeam = await injectRepo(TeamRepoToken).create({
+        data: {
+          name: `Team ${username}`,
+          ownerId: legacyUser._id
+        }
+      });
+      await initTeamFreePlan({
+        teamId: String(legacyTeam._id)
+      });
+      const legacyTmb = await injectRepo(TeamMemberRepoToken).create({
+        data: {
+          teamId: String(legacyTeam._id),
+          userId: String(legacyUser._id),
+          status: TeamMemberStatusEnum.active,
+          role: TeamMemberRoleEnum.owner
+        }
+      });
+      await userRepo.updateProfileById({
+        id: legacyUser._id,
+        data: { lastLoginTmbId: String(legacyTmb._id) }
+      });
+      await connectionMongo.connection
+        .collection('users')
+        .updateOne(
+          { _id: new Types.ObjectId(legacyUser._id) },
+          { $set: { status: persistedStatus } }
+        );
+      await saveLoginCode(username);
+      vi.clearAllMocks();
+
+      const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+        loginApi.default,
+        {
+          body: {
+            username,
+            password: 'testpassword',
+            code: '123456',
+            language: 'zh-CN'
+          }
+        }
+      );
+
+      expect(res.code).toBe(500);
+      expect(res.error).toBe('Invalid account!');
+      expect(setCookie).not.toHaveBeenCalled();
+      expect(pushTrack.login).not.toHaveBeenCalled();
+      expect(addAuditLog).not.toHaveBeenCalled();
+    }
+  );
+
+  it('allows login when persisted status is omitted (legacy default active)', async () => {
+    const username = 'legacy-omitted-status-user';
+    const userRepo = injectRepo(UserRepoToken);
+    const legacyUser = await userRepo.create({
+      data: {
+        username,
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
+    });
+    const legacyTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        name: `Team ${username}`,
+        ownerId: legacyUser._id
+      }
+    });
+    await initTeamFreePlan({
+      teamId: String(legacyTeam._id)
+    });
+    const legacyTmb = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(legacyTeam._id),
+        userId: String(legacyUser._id),
+        status: TeamMemberStatusEnum.active,
+        role: TeamMemberRoleEnum.owner
+      }
+    });
+    await userRepo.updateProfileById({
+      id: legacyUser._id,
+      data: { lastLoginTmbId: String(legacyTmb._id) }
+    });
+    await connectionMongo.connection
+      .collection('users')
+      .updateOne({ _id: new Types.ObjectId(legacyUser._id) }, { $unset: { status: '' } });
+    await saveLoginCode(username);
+    vi.clearAllMocks();
+
+    const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(loginApi.default, {
+      body: {
+        username,
+        password: 'testpassword',
+        code: '123456',
+        language: 'zh-CN'
+      }
+    });
+
+    expect(res.code).toBe(200);
+    expect(res.error).toBeUndefined();
+    expect(res.data.user.status).toBe(UserStatusEnum.active);
+    expect(setCookie).toHaveBeenCalled();
+  });
+
   it('should allow a pending cancellation user to recover a login session', async () => {
-    await MongoUser.findByIdAndUpdate(testUser._id, { $unset: { lastLoginTmbId: 1 } });
-    await MongoAccountCancellation.create({
-      userId: testUser._id,
-      status: AccountCancellationStatus.pending,
-      requestedAt: new Date()
+    await connectionMongo.connection
+      .collection('users')
+      .updateOne({ _id: new Types.ObjectId(testUser._id) }, { $unset: { lastLoginTmbId: 1 } });
+    await injectRepo(AccountCancellationRepoToken).create({
+      data: {
+        userId: String(testUser._id),
+        status: AccountCancellationStatus.pending,
+        requestedAt: new Date()
+      }
     });
 
     const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(loginApi.default, {
@@ -235,10 +390,12 @@ describe('loginByPassword API', () => {
 
   it('should create and use a personal team when multi-team login has no usable team', async () => {
     getTestInstanceConfig().proEnv.teamMode = 'multi';
-    const loginUser = await MongoUser.create({
-      username: 'multi-orphan-user',
-      password: 'testpassword',
-      status: UserStatusEnum.active
+    const loginUser = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'multi-orphan-user',
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
     });
     await saveLoginCode(loginUser.username);
 
@@ -252,26 +409,35 @@ describe('loginByPassword API', () => {
     });
 
     expect(res.code).toBe(200);
-    expect(res.data.user.team.teamName).toBe('orphan-use Team');
+    expect(res.data.user.team.teamName).toBe('multi-orph Team');
     expect(res.data.user.team.role).toBe('owner');
-    await expect(MongoTeam.countDocuments({ ownerId: loginUser._id })).resolves.toBe(1);
     await expect(
-      MongoTeamMember.countDocuments({ userId: loginUser._id, status: 'active' })
+      connectionMongo.connection
+        .collection('teams')
+        .countDocuments({ ownerId: new Types.ObjectId(loginUser._id) })
     ).resolves.toBe(1);
     await expect(
-      MongoMemberGroupModel.countDocuments({
+      injectRepo(TeamMemberRepoToken).countByUserAndStatuses({
+        userId: String(loginUser._id),
+        statuses: [TeamMemberStatusEnum.active]
+      })
+    ).resolves.toBe(1);
+    await expect(
+      injectRepo(MemberGroupRepoToken).findIdByTeamAndName({
         teamId: res.data.user.team.teamId,
         name: DefaultGroupName
       })
-    ).resolves.toBe(1);
+    ).resolves.not.toBeNull();
   });
 
   it('should keep the user lock until a fallback login consumes its verification material', async () => {
     getTestInstanceConfig().proEnv.teamMode = 'multi';
-    const loginUser = await MongoUser.create({
-      username: 'concurrent-orphan-user',
-      password: 'testpassword',
-      status: UserStatusEnum.active
+    const loginUser = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'concurrent-orphan-user',
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
     });
     await saveLoginCode(loginUser.username);
 
@@ -283,124 +449,148 @@ describe('loginByPassword API', () => {
     const consumeGate = new Promise<void>((resolve) => {
       releaseFirstConsume = resolve;
     });
-    const originalDeleteOne = MongoTmpData.deleteOne.bind(MongoTmpData);
     let blockedFirstConsume = false;
-    const deleteOneSpy = vi.spyOn(MongoTmpData, 'deleteOne').mockImplementation((...args) => {
-      const query = originalDeleteOne(...args);
-      if (
-        !blockedFirstConsume &&
-        query.getFilter().dataId ===
-          getDataId({ scene: 'login', type: 'password', key: loginUser.username })
-      ) {
-        blockedFirstConsume = true;
-        const execute = query.exec.bind(query);
-        query.exec = async () => {
+    await withTmpDataRepoOverride({
+      method: 'deleteActiveByDataId',
+      override: async (params, original) => {
+        if (
+          !blockedFirstConsume &&
+          params.dataId === getDataId({ scene: 'login', type: 'password', key: loginUser.username })
+        ) {
+          blockedFirstConsume = true;
           firstConsumeReached();
           await consumeGate;
-          return execute();
-        };
+        }
+        return original(params);
+      },
+      run: async () => {
+        try {
+          const firstLogin = Call<LoginByPasswordBodyType, Record<string, never>, any>(
+            loginApi.default,
+            {
+              body: {
+                username: loginUser.username,
+                password: 'testpassword',
+                code: '123456',
+                language: 'zh-CN'
+              }
+            }
+          );
+          await firstConsume;
+
+          const secondLogin = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+            loginApi.default,
+            {
+              body: {
+                username: loginUser.username,
+                password: 'testpassword',
+                code: '123456',
+                language: 'zh-CN'
+              }
+            }
+          );
+
+          expect(secondLogin.code).not.toBe(200);
+          // 验证材料消费前事务尚未提交，其他请求不应看到兜底创建的团队。
+          await expect(
+            connectionMongo.connection
+              .collection('teams')
+              .countDocuments({ ownerId: new Types.ObjectId(loginUser._id) })
+          ).resolves.toBe(0);
+
+          releaseFirstConsume();
+          await expect(firstLogin).resolves.toMatchObject({ code: 200 });
+          await expect(
+            connectionMongo.connection
+              .collection('teams')
+              .countDocuments({ ownerId: new Types.ObjectId(loginUser._id) })
+          ).resolves.toBe(1);
+        } finally {
+          releaseFirstConsume();
+        }
       }
-      return query;
     });
-
-    try {
-      const firstLogin = Call<LoginByPasswordBodyType, Record<string, never>, any>(
-        loginApi.default,
-        {
-          body: {
-            username: loginUser.username,
-            password: 'testpassword',
-            code: '123456',
-            language: 'zh-CN'
-          }
-        }
-      );
-      await firstConsume;
-
-      const secondLogin = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
-        loginApi.default,
-        {
-          body: {
-            username: loginUser.username,
-            password: 'testpassword',
-            code: '123456',
-            language: 'zh-CN'
-          }
-        }
-      );
-
-      expect(secondLogin.code).not.toBe(200);
-      // 验证材料消费前事务尚未提交，其他请求不应看到兜底创建的团队。
-      await expect(MongoTeam.countDocuments({ ownerId: loginUser._id })).resolves.toBe(0);
-
-      releaseFirstConsume();
-      await expect(firstLogin).resolves.toMatchObject({ code: 200 });
-      await expect(MongoTeam.countDocuments({ ownerId: loginUser._id })).resolves.toBe(1);
-    } finally {
-      releaseFirstConsume();
-      deleteOneSpy.mockRestore();
-    }
   });
 
   it('should roll back fallback team creation and profile updates when verification consumption fails', async () => {
     getTestInstanceConfig().proEnv.teamMode = 'multi';
-    const loginUser = await MongoUser.create({
-      username: 'rollback-orphan-user',
-      password: 'testpassword',
-      status: UserStatusEnum.active
+    const loginUser = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'rollback-orphan-user',
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
     });
     await saveLoginCode(loginUser.username);
 
     // 在业务写入完成后制造材料消费失败，验证团队与登录数据仍属于同一事务。
     const consumeError = new Error('verification consumption failed');
-    const deleteOneSpy = vi.spyOn(MongoTmpData, 'deleteOne').mockImplementationOnce(() => {
-      throw consumeError;
-    });
-
-    try {
-      const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
-        loginApi.default,
-        {
-          body: {
-            username: loginUser.username,
-            password: 'testpassword',
-            code: '123456',
-            language: 'en'
+    await withTmpDataRepoOverride({
+      method: 'deleteActiveByDataId',
+      override: async () => {
+        throw consumeError;
+      },
+      run: async () => {
+        const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+          loginApi.default,
+          {
+            body: {
+              username: loginUser.username,
+              password: 'testpassword',
+              code: '123456',
+              language: 'en'
+            }
           }
-        }
-      );
+        );
 
-      expect(res.code).toBe(500);
-      expect(res.error).toBe(consumeError);
-      await expect(MongoTeam.countDocuments({ ownerId: loginUser._id })).resolves.toBe(0);
-      await expect(MongoTeamMember.countDocuments({ userId: loginUser._id })).resolves.toBe(0);
-      await expect(MongoMemberGroupModel.countDocuments({})).resolves.toBe(0);
-      await expect(MongoOrgModel.countDocuments({})).resolves.toBe(0);
-      const userAfterFailedLogin = await MongoUser.findById(loginUser._id).lean();
-      expect(userAfterFailedLogin?.language).toBe(loginUser.language);
-      expect(userAfterFailedLogin?.lastLoginTmbId).toBeUndefined();
-      await expect(
-        MongoTmpData.findOne({
-          dataId: getDataId({ scene: 'login', type: 'password', key: loginUser.username })
-        }).lean()
-      ).resolves.toMatchObject({ data: { preLoginCode: '123456' } });
-      expect(setCookie).not.toHaveBeenCalled();
-    } finally {
-      deleteOneSpy.mockRestore();
-    }
+        expect(res.code).toBe(500);
+        expect(res.error).toBe(consumeError);
+        await expect(
+          connectionMongo.connection
+            .collection('teams')
+            .countDocuments({ ownerId: new Types.ObjectId(loginUser._id) })
+        ).resolves.toBe(0);
+        await expect(
+          connectionMongo.connection
+            .collection(TeamMemberCollectionName)
+            .countDocuments({ userId: new Types.ObjectId(loginUser._id) })
+        ).resolves.toBe(0);
+        await expect(
+          connectionMongo.connection.collection('team_member_groups').countDocuments({})
+        ).resolves.toBe(0);
+        await expect(
+          connectionMongo.connection.collection('team_orgs').countDocuments({})
+        ).resolves.toBe(0);
+        const userAfterFailedLogin = await injectRepo(UserRepoToken).findLoginById({
+          id: loginUser._id
+        });
+        expect(userAfterFailedLogin?.language).toBe(loginUser.language);
+        expect(userAfterFailedLogin?.lastLoginTmbId).toBeUndefined();
+        await expect(
+          getTmpDataCollection().findOne({
+            dataId: getDataId({ scene: 'login', type: 'password', key: loginUser.username })
+          })
+        ).resolves.toMatchObject({ data: { preLoginCode: '123456' } });
+        expect(setCookie).not.toHaveBeenCalled();
+      }
+    });
   });
 
   it('should not create a team for a pending cancellation user without a usable team', async () => {
     getTestInstanceConfig().proEnv.teamMode = 'multi';
-    const loginUser = await MongoUser.create({
-      username: 'pending-orphan-user',
-      password: 'testpassword',
-      status: UserStatusEnum.active
+    const loginUser = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'pending-orphan-user',
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
     });
-    await MongoAccountCancellation.create({
-      userId: loginUser._id,
-      status: AccountCancellationStatus.pending,
-      requestedAt: new Date()
+    await injectRepo(AccountCancellationRepoToken).create({
+      data: {
+        userId: String(loginUser._id),
+        status: AccountCancellationStatus.pending,
+        requestedAt: new Date()
+      }
     });
     await saveLoginCode(loginUser.username);
 
@@ -414,15 +604,21 @@ describe('loginByPassword API', () => {
     });
 
     expect(res.code).toBe(500);
-    await expect(MongoTeam.countDocuments({ ownerId: loginUser._id })).resolves.toBe(0);
+    await expect(
+      connectionMongo.connection
+        .collection('teams')
+        .countDocuments({ ownerId: new Types.ObjectId(loginUser._id) })
+    ).resolves.toBe(0);
   });
 
   it('should keep single-team login failure when the user has no usable team', async () => {
     getTestInstanceConfig().proEnv.teamMode = 'single';
-    const loginUser = await MongoUser.create({
-      username: 'single-orphan-user',
-      password: 'testpassword',
-      status: UserStatusEnum.active
+    const loginUser = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'single-orphan-user',
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
     });
     await saveLoginCode(loginUser.username);
 
@@ -436,14 +632,20 @@ describe('loginByPassword API', () => {
     });
 
     expect(res.code).toBe(500);
-    await expect(MongoTeam.countDocuments({ ownerId: loginUser._id })).resolves.toBe(0);
+    await expect(
+      connectionMongo.connection
+        .collection('teams')
+        .countDocuments({ ownerId: new Types.ObjectId(loginUser._id) })
+    ).resolves.toBe(0);
   });
 
   it('should reject a finalizing user before profile updates and session creation', async () => {
-    await MongoAccountCancellation.create({
-      userId: testUser._id,
-      status: AccountCancellationStatus.finalizing,
-      requestedAt: new Date()
+    await injectRepo(AccountCancellationRepoToken).create({
+      data: {
+        userId: String(testUser._id),
+        status: AccountCancellationStatus.finalizing,
+        requestedAt: new Date()
+      }
     });
 
     const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(loginApi.default, {
@@ -459,7 +661,9 @@ describe('loginByPassword API', () => {
     expect(res.error).toEqual(
       expect.objectContaining({ message: UserErrEnum.accountCancellationPending })
     );
-    await expect(MongoUser.findById(testUser._id).lean()).resolves.not.toMatchObject({
+    await expect(
+      injectRepo(UserRepoToken).findLoginById({ id: testUser._id })
+    ).resolves.not.toMatchObject({
       language: 'en'
     });
     expect(setCookie).not.toHaveBeenCalled();
@@ -491,9 +695,9 @@ describe('loginByPassword API', () => {
 
     expect(res.code).toBe(200);
 
-    const updatedUser = await MongoUser.findById(testUser._id);
+    const updatedUser = await injectRepo(UserRepoToken).findLoginById({ id: testUser._id });
     expect(updatedUser?.language).toBe('en');
-    expect(updatedUser?.lastLoginTmbId).toEqual(testTmb._id);
+    expect(updatedUser?.lastLoginTmbId).toBe(testTmb._id);
   });
 
   it('should persist visitor_id on successful login', async () => {
@@ -511,13 +715,14 @@ describe('loginByPassword API', () => {
 
     expect(res.code).toBe(200);
 
-    const updatedUser = await MongoUser.findById(testUser._id).lean();
+    const updatedUser = await injectRepo(UserRepoToken).findLoginById({ id: testUser._id });
     expect(updatedUser?.fastgpt_sem).toMatchObject({ visitor_id: 'visitor-1' });
   });
 
   it('should keep the stored visitor_id when login carries a different one', async () => {
-    await MongoUser.findByIdAndUpdate(testUser._id, {
-      fastgpt_sem: { visitor_id: 'stored-visitor' }
+    await injectRepo(UserRepoToken).updateProfileById({
+      id: testUser._id,
+      data: { fastgpt_sem: { visitor_id: 'stored-visitor' } }
     });
 
     const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(loginApi.default, {
@@ -534,35 +739,43 @@ describe('loginByPassword API', () => {
 
     expect(res.code).toBe(200);
 
-    const updatedUser = await MongoUser.findById(testUser._id).lean();
+    const updatedUser = await injectRepo(UserRepoToken).findLoginById({ id: testUser._id });
     expect(updatedUser?.fastgpt_sem).toMatchObject({ visitor_id: 'stored-visitor' });
   });
 
   it('should handle root user login correctly', async () => {
-    const rootUser = await MongoUser.create({
-      username: 'root',
-      password: 'rootpassword',
-      status: UserStatusEnum.active
+    const userRepo = injectRepo(UserRepoToken);
+    const rootUser = await userRepo.create({
+      data: {
+        username: 'root',
+        password: 'rootpassword',
+        status: UserStatusEnum.active
+      }
     });
 
-    const rootTeam = await MongoTeam.create({
-      name: 'Root Team',
-      ownerId: rootUser._id
+    const rootTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        name: 'Root Team',
+        ownerId: rootUser._id
+      }
     });
 
     await initTeamFreePlan({
       teamId: String(rootTeam._id)
     });
 
-    const rootTmb = await MongoTeamMember.create({
-      teamId: rootTeam._id,
-      userId: rootUser._id,
-      status: 'active',
-      role: 'owner'
+    const rootTmb = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(rootTeam._id),
+        userId: String(rootUser._id),
+        status: TeamMemberStatusEnum.active,
+        role: TeamMemberRoleEnum.owner
+      }
     });
 
-    await MongoUser.findByIdAndUpdate(rootUser._id, {
-      lastLoginTmbId: rootTmb._id
+    await userRepo.updateProfileById({
+      id: rootUser._id,
+      data: { lastLoginTmbId: String(rootTmb._id) }
     });
     await saveLoginCode('root');
 
@@ -609,10 +822,20 @@ describe('loginByPassword API', () => {
     it('should reject password login for a restricted SSO user even with valid credentials', async () => {
       enableSsoPasswordPolicy();
 
-      const ssoUser = await MongoUser.create({
-        username: 'tenant-user',
-        password: 'testpassword',
-        status: UserStatusEnum.active
+      const ssoUser = await injectRepo(UserRepoToken).create({
+        data: {
+          username: 'tenant-user',
+          password: 'testpassword',
+          status: UserStatusEnum.active
+        }
+      });
+      await injectRepo(UserAccountRepoToken).bind({
+        data: {
+          userId: String(ssoUser._id),
+          type: 'sso',
+          externalId: 'tenant-user',
+          rawUsername: 'tenant-user'
+        }
       });
 
       await saveLoginCode('tenant-user');
@@ -637,7 +860,10 @@ describe('loginByPassword API', () => {
       // 不应签发会话
       expect(setCookie).not.toHaveBeenCalled();
 
-      await MongoUser.findByIdAndDelete(ssoUser._id);
+      await injectRepo(UserAccountRepoToken).deleteByUserId({ userId: String(ssoUser._id) });
+      await connectionMongo.connection
+        .collection('users')
+        .deleteOne({ _id: new Types.ObjectId(ssoUser._id) });
     });
 
     // 策略开启时,SSO 策略检查必须发生在密码比对之前:即使密码错误,
@@ -645,10 +871,20 @@ describe('loginByPassword API', () => {
     it('should return the same error for a restricted SSO user with wrong password (no side channel)', async () => {
       enableSsoPasswordPolicy();
 
-      const ssoUser = await MongoUser.create({
-        username: 'tenant-user',
-        password: 'testpassword',
-        status: UserStatusEnum.active
+      const ssoUser = await injectRepo(UserRepoToken).create({
+        data: {
+          username: 'tenant-user',
+          password: 'testpassword',
+          status: UserStatusEnum.active
+        }
+      });
+      await injectRepo(UserAccountRepoToken).bind({
+        data: {
+          userId: String(ssoUser._id),
+          type: 'sso',
+          externalId: 'tenant-user',
+          rawUsername: 'tenant-user'
+        }
       });
 
       await saveLoginCode('tenant-user');
@@ -671,16 +907,29 @@ describe('loginByPassword API', () => {
       );
       expect(setCookie).not.toHaveBeenCalled();
 
-      await MongoUser.findByIdAndDelete(ssoUser._id);
+      await injectRepo(UserAccountRepoToken).deleteByUserId({ userId: String(ssoUser._id) });
+      await connectionMongo.connection
+        .collection('users')
+        .deleteOne({ _id: new Types.ObjectId(ssoUser._id) });
     });
 
     it('should require verification material before revealing the SSO password policy', async () => {
       enableSsoPasswordPolicy();
 
-      const ssoUser = await MongoUser.create({
-        username: 'tenant-user',
-        password: 'testpassword',
-        status: UserStatusEnum.active
+      const ssoUser = await injectRepo(UserRepoToken).create({
+        data: {
+          username: 'tenant-user',
+          password: 'testpassword',
+          status: UserStatusEnum.active
+        }
+      });
+      await injectRepo(UserAccountRepoToken).bind({
+        data: {
+          userId: String(ssoUser._id),
+          type: 'sso',
+          externalId: 'tenant-user',
+          rawUsername: 'tenant-user'
+        }
       });
 
       const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
@@ -701,7 +950,10 @@ describe('loginByPassword API', () => {
       );
       expect(setCookie).not.toHaveBeenCalled();
 
-      await MongoUser.findByIdAndDelete(ssoUser._id);
+      await injectRepo(UserAccountRepoToken).deleteByUserId({ userId: String(ssoUser._id) });
+      await connectionMongo.connection
+        .collection('users')
+        .deleteOne({ _id: new Types.ObjectId(ssoUser._id) });
     });
 
     it('fails closed without exposing Pro request details when SSO state is unavailable', async () => {
@@ -709,7 +961,17 @@ describe('loginByPassword API', () => {
       global.getSsoConfiguredHandler = () => {
         throw new Error('synthetic-private-token');
       };
-      await MongoUser.create({ username: 'tenant-user', password: 'testpassword' });
+      const ssoUser = await injectRepo(UserRepoToken).create({
+        data: { username: 'tenant-user', password: 'testpassword' }
+      });
+      await injectRepo(UserAccountRepoToken).bind({
+        data: {
+          userId: String(ssoUser._id),
+          type: 'sso',
+          externalId: 'tenant-user',
+          rawUsername: 'tenant-user'
+        }
+      });
       await saveLoginCode('tenant-user');
 
       const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
@@ -730,6 +992,36 @@ describe('loginByPassword API', () => {
       );
       expect(JSON.stringify(res.error)).not.toContain('synthetic-private-token');
       expect(setCookie).not.toHaveBeenCalled();
+
+      await injectRepo(UserAccountRepoToken).deleteByUserId({ userId: String(ssoUser._id) });
+      await connectionMongo.connection
+        .collection('users')
+        .deleteOne({ _id: new Types.ObjectId(ssoUser._id) });
+    });
+
+    it('should still allow an unbound hyphenated user to login when the policy is enabled', async () => {
+      enableSsoPasswordPolicy();
+
+      await injectRepo(UserRepoToken).updateProfileById({
+        id: testUser._id,
+        data: { username: 'tenant-user' }
+      });
+      await saveLoginCode('tenant-user');
+
+      const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+        loginApi.default,
+        {
+          body: {
+            username: 'tenant-user',
+            password: 'testpassword',
+            code: '123456',
+            language: 'zh-CN'
+          }
+        }
+      );
+
+      expect(res.code).toBe(200);
+      expect(res.data.token).toBeDefined();
     });
 
     it('should still allow a non-SSO user to login when the policy is enabled', async () => {
@@ -858,5 +1150,60 @@ describe('loginByPassword API', () => {
       });
       expect(numberRes.code).toBe(500);
     });
+  });
+
+  it('routes login transaction to OceanBase in hybrid mode and fails closed without consuming pre-login material or writing data when verification material is absent', async () => {
+    // 独立账号避免消耗其他用例共用的账号级登录限流配额。
+    const username = 'hybrid-login-user';
+    const hybridUser = await injectRepo(UserRepoToken).create({
+      data: {
+        username,
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
+    });
+    await saveLoginCode(username);
+
+    await withHybridOceanBaseMongoRuntime(
+      async ({ mockOb, oceanBaseTxSpy, mongoStartSessionSpy }) => {
+        const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+          loginApi.default,
+          {
+            body: {
+              username: hybridUser.username,
+              password: 'testpassword',
+              code: '123456',
+              language: 'en'
+            }
+          }
+        );
+
+        expect(res.code).toBe(500);
+        expect(String(res.error?.message)).toBe(UserErrEnum.invalidVerificationCode);
+        expect(oceanBaseTxSpy).toHaveBeenCalledTimes(1);
+        expect(mongoStartSessionSpy).not.toHaveBeenCalled();
+        expect(mockOb.queries.length).toBeGreaterThan(0);
+        expect(mockOb.queries.every((q) => q.sql.toLowerCase().startsWith('select'))).toBe(true);
+        expect(setCookie).not.toHaveBeenCalled();
+      },
+      {
+        onQuery: (query) => {
+          const lower = query.sql.toLowerCase();
+          if (lower.startsWith('select') && lower.includes('from `users`')) {
+            return { rows: [{ _id: String(hybridUser._id), username: hybridUser.username }] };
+          }
+          return { rows: [] };
+        }
+      }
+    );
+
+    await expect(
+      getTmpDataCollection().findOne({
+        dataId: getDataId({ scene: 'login', type: 'password', key: hybridUser.username })
+      })
+    ).resolves.toMatchObject({ data: { preLoginCode: '123456' } });
+    await expect(
+      injectRepo(UserRepoToken).findLoginById({ id: hybridUser._id })
+    ).resolves.not.toMatchObject({ language: 'en' });
   });
 });

@@ -7,25 +7,22 @@ import {
 import { chatValue2RuntimePrompt } from '@fastgpt/global/core/chat/adapt';
 import { SANDBOX_USER_FILES_PATH } from '@fastgpt/global/core/ai/sandbox/constants';
 import {
-  runWithContext,
-  type WorkflowSandboxContext
-} from '@fastgpt/service/core/workflow/utils/context';
+  runWithTestWorkflowContext as runWithContext,
+  createTestWorkflowFileContext
+} from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
+import { type WorkflowSandboxContext } from '@fastgpt/service/core/workflow/dispatch/context';
 import { useToolMessages as useToolMessagesWithoutContext } from '@fastgpt/service/core/workflow/dispatch/ai/toolcall/hooks/useToolMessages';
 
-const useToolMessages = (
+const useToolMessages = async (
   props: Parameters<typeof useToolMessagesWithoutContext>[0],
   sandboxContext?: WorkflowSandboxContext
 ) =>
   runWithContext(
     {
+      checkIsStopping: () => false,
       mcpClientMemory: {},
       sandboxContext,
-      fileContext: {
-        limits: { maxFileAmount: 20, maxBytesPerFile: 1024 },
-        resolve: () => undefined,
-        resolveChatFile: () => undefined,
-        getIdentity: () => undefined
-      } as any
+      fileContext: await createTestWorkflowFileContext()
     },
     () => useToolMessagesWithoutContext(props)
   );
@@ -45,8 +42,7 @@ describe('useToolMessages', () => {
       userChatInput: 'question',
       fileLinks: ['https://files.example.com/report.pdf'],
       parseHistoryFiles: true,
-      lastInteractive: undefined,
-      isEntry: true,
+      isInteractiveResume: false,
       chatConfig: {
         fileSelectConfig: {
           maxFiles: 1
@@ -96,8 +92,7 @@ describe('useToolMessages', () => {
         'https://files.example.com/demo.mp4'
       ],
       parseHistoryFiles: true,
-      lastInteractive: undefined,
-      isEntry: true,
+      isInteractiveResume: false,
       chatConfig: {},
       useSandbox: false
     });
@@ -160,10 +155,7 @@ describe('useToolMessages', () => {
       userChatInput: 'new question',
       fileLinks: [],
       parseHistoryFiles: false,
-      lastInteractive: {
-        toolCallId: 'call_1'
-      } as any,
-      isEntry: true,
+      isInteractiveResume: true,
       chatConfig: {},
       useSandbox: false
     });
@@ -200,8 +192,7 @@ describe('useToolMessages', () => {
       userChatInput: 'current question',
       fileLinks: ['https://files.example.com/current.pdf'],
       parseHistoryFiles: false,
-      lastInteractive: undefined,
-      isEntry: true,
+      isInteractiveResume: false,
       chatConfig: {},
       useSandbox: false
     });
@@ -244,8 +235,7 @@ describe('useToolMessages', () => {
       userChatInput: 'current question',
       fileLinks: [],
       parseHistoryFiles: true,
-      lastInteractive: undefined,
-      isEntry: true,
+      isInteractiveResume: false,
       chatConfig: {},
       useSandbox: false
     });
@@ -277,7 +267,6 @@ describe('useToolMessages', () => {
           userChatInput: 'analyze csv',
           fileLinks: [fileUrl],
           parseHistoryFiles: false,
-          lastInteractive: undefined,
           isEntry: true,
           chatConfig: {},
           useSandbox: true

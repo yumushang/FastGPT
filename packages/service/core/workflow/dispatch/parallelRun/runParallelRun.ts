@@ -1,3 +1,5 @@
+import { isDbTransactionOutcomeUnknownError } from '@fastgpt/dal/db/errors';
+import { createWorkflowRuntimeSummary } from '../utils/summary';
 import { batchRun } from '@fastgpt/global/common/system/utils';
 import type { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
@@ -18,9 +20,16 @@ import {
   type ParallelFullResultItem
 } from './service';
 import { pushSubWorkflowUsage } from '../utils';
-import { createContainerRunStateSnapshot, syncContainerRunState } from '../utils/containerRunState';
-import { WorkflowMemoryState } from '../../memory/state';
 import { getErrText } from '@fastgpt/global/common/error/utils';
+import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import { WorkflowRunStateSnapshot } from '../utils/containerRunState';
+import {
+  getWorkflowContext,
+  isWorkflowStopping,
+  pushWorkflowCallFrame,
+  runWithContext
+} from '../context';
+import { createWorkflowCheckpointContext } from '../../checkpoint/context';
 
 type Props = ModuleDispatchProps<{
   [NodeInputKeyEnum.nestedInputArray]: Array<any>;
@@ -36,7 +45,13 @@ type Response = DispatchNodeResultType<{
 }>;
 
 export const dispatchParallelRun = async (props: Props): Promise<Response> => {
-  const { params, runtimeNodes, runtimeEdges, node, checkIsStopping } = props;
+  const workflowContext = getWorkflowContext();
+  const {
+    variableContext: parentVariableContext,
+    workflowStreamResponse,
+    nodeResponseSink
+  } = workflowContext;
+  const { params, runtimeNodes, runtimeEdges, node } = props;
   const { name } = node;
   const {
     loopInputArray = [],
@@ -61,22 +76,23 @@ export const dispatchParallelRun = async (props: Props): Promise<Response> => {
 
   const maxRetryAttempts = clampParallelRetryTimes(userRetryTimes);
   const attemptResults: ParallelTaskResult[] = [];
-  const parentMemoryState = WorkflowMemoryState.fromWorkflow(props);
+  const parentMemoryContext = getWorkflowContext().memoryContext;
   const successfulTaskMemories: Array<Record<string, any> | undefined> = [];
   // 仅保留并行节点自身未恢复的异常；子流程失败只参与任务结果汇总。
   let parallelFailure: { rawError: unknown } | undefined;
   const taskResponseIdPrefix = props.nodeResponseParentId || node.nodeId;
 
-  const taskResults = await batchRun(
-    loopInputArray,
-    async (item: any, index: number) => {
+  const taskResults = await batchRun({
+    arr: loopInputArray,
+    fn: async (item: any, index: number) => {
       let lastResult: Awaited<ReturnType<typeof parseTaskResponse>> | undefined;
       // 业务汇总仍需要保留每次 retry 的积分，nodeResponse 本身不再缓存 child points。
       let accumulatedPoints = 0;
 
       for (let attempt = 0; attempt < maxRetryAttempts + 1; attempt++) {
-        if (checkIsStopping()) {
-          return;
+        if (isWorkflowStopping(workflowContext)) {
+          // 停止不能丢弃输入位置，也不能丢失上次尝试的失败信息和已累计积分。
+          return lastResult ?? parseTaskError(index, i18nT('workflow:parallel_task_not_reach_end'));
         }
         const { taskRuntimeNodes, taskRuntimeEdges } = buildTaskRuntimeContext({
           runtimeNodes,
@@ -93,21 +109,45 @@ export const dispatchParallelRun = async (props: Props): Promise<Response> => {
         const getRunningTime = () => +((Date.now() - startTime) / 1000).toFixed(2);
 
         try {
-          const taskVariableState = props.variableState.clone();
-          const taskMemoryState = parentMemoryState.fork();
-          const taskStateSnapshot = createContainerRunStateSnapshot({
-            nodes: taskRuntimeNodes,
-            childrenNodeIdList,
-            variableState: taskVariableState
+          const taskMemoryContext = parentMemoryContext.fork();
+          const taskStateSnapshot = new WorkflowRunStateSnapshot({
+            variableContext: parentVariableContext,
+            workflowStreamResponse,
+            nodeOutputs: {
+              sourceNodes: taskRuntimeNodes,
+              targetNodes: runtimeNodes,
+              childrenNodeIdList
+            }
           });
-          const response = await runWorkflow({
-            ...props,
-            variableState: taskVariableState,
-            memoryState: taskMemoryState,
-            nodeResponseParentId: taskResponseId,
-            runtimeNodes: taskRuntimeNodes,
-            runtimeEdges: taskRuntimeEdges
+          const taskCheckpointContext = createWorkflowCheckpointContext();
+          const currentWorkflowContext = getWorkflowContext();
+          const taskContext = currentWorkflowContext.getChildContext({
+            workflowStreamResponse: taskStateSnapshot.workflowStreamResponse,
+            memoryContext: taskMemoryContext,
+            variableContext: taskStateSnapshot.variableContext,
+            checkpointContext: taskCheckpointContext,
+            stepMemoContext: currentWorkflowContext.stepMemoContext?.forkScope(
+              maxRetryAttempts > 0 ? `task:${index}:attempt:${attempt}` : `task:${index}`
+            ),
+            runtimeControl: {
+              callStack: pushWorkflowCallFrame(currentWorkflowContext.runtimeControl, {
+                kind: 'container'
+              })
+            },
+            nodeResponseSink: currentWorkflowContext.nodeResponseSink.getChildContext({
+              workflowRuntimeSummary: createWorkflowRuntimeSummary(),
+              defaultParentId: taskResponseId
+            })
           });
+          const response = await runWithContext(taskContext, () =>
+            runWorkflow({
+              ...props,
+              checkpointContext: taskCheckpointContext,
+              nodeResponseParentId: taskResponseId,
+              runtimeNodes: taskRuntimeNodes,
+              runtimeEdges: taskRuntimeEdges
+            })
+          );
           const runningTime = getRunningTime();
 
           // Push usage per attempt (resources were consumed regardless of success)
@@ -117,54 +157,61 @@ export const dispatchParallelRun = async (props: Props): Promise<Response> => {
             name,
             iteration: index
           });
-          accumulatedPoints += attemptPoints;
+          const attemptSummaryPoints = Math.max(
+            response.workflowRuntimeSummary.totalPoints ?? 0,
+            attemptPoints
+          );
+          accumulatedPoints += attemptSummaryPoints;
           props.nodeSummary.mergeNodeSummary({
             llmInputTokens: response.workflowRuntimeSummary.llmInputTokens,
             llmOutputTokens: response.workflowRuntimeSummary.llmOutputTokens,
-            totalPoints: attemptPoints,
-            citeCollectionIds: response.workflowRuntimeSummary.citeCollectionIds,
-            hasAgentSandbox: response.workflowRuntimeSummary.hasAgentSandbox
+            totalPoints: attemptSummaryPoints,
+            citeCollectionIds: response.workflowRuntimeSummary.citeCollectionIds
           });
 
           const result = parseTaskResponse({ index, response });
-          if (result.success) {
-            successfulTaskMemories[index] = response[DispatchNodeResponseKeyEnum.memories];
-            await syncContainerRunState({
-              sourceNodes: taskRuntimeNodes,
-              targetNodes: runtimeNodes,
-              childrenNodeIdList,
-              stateSnapshot: taskStateSnapshot,
-              childVariableState: taskVariableState,
-              parentVariableState: props.variableState
-            });
-          }
           const attemptResult = {
             ...result,
             taskResponseId,
             runningTime,
-            totalPoints: attemptPoints
+            totalPoints: attemptSummaryPoints
           };
-          attemptResults.push(attemptResult);
-          if (result.success) {
-            return {
-              ...result,
-              taskResponseId,
-              runningTime,
-              totalPoints: accumulatedPoints
-            };
-          }
-
-          // Non-retryable: interactive response will never succeed on retry
-          if (response.workflowInteractiveResponse)
-            return { ...result, taskResponseId, runningTime, totalPoints: accumulatedPoints };
-
-          lastResult = {
-            ...result,
-            taskResponseId,
-            runningTime,
+          const taskResult = {
+            ...attemptResult,
             totalPoints: accumulatedPoints
           };
+          if (isWorkflowStopping(workflowContext)) {
+            taskStateSnapshot.discard();
+            attemptResults.push(attemptResult);
+            return taskResult;
+          }
+          if (result.success) {
+            successfulTaskMemories[index] = response[DispatchNodeResponseKeyEnum.memories];
+            await taskStateSnapshot.commit();
+          } else {
+            taskStateSnapshot.discard();
+          }
+          attemptResults.push(attemptResult);
+          if (result.success) {
+            return taskResult;
+          }
+
+          // Non-retryable: interactive / payment pause response will never succeed on retry
+          if (response.workflowSuspendResult || response.workflowInteractiveResponse) {
+            return taskResult;
+          }
+
+          lastResult = taskResult;
         } catch (err) {
+          // DAL I3 提交结果未知异常（如 OB 6225）严禁重试，避免新 attempt / memoKey 下重复执行外部写操作。
+          if (isDbTransactionOutcomeUnknownError(err)) {
+            throw err;
+          }
+          if (isWorkflowStopping(workflowContext)) {
+            return (
+              lastResult ?? parseTaskError(index, i18nT('workflow:parallel_task_not_reach_end'))
+            );
+          }
           // 重试成功不遗留本节点的失败状态；最终异常由外层调度统一记录。
           if (attempt === maxRetryAttempts) parallelFailure = { rawError: err };
           const attemptResult = {
@@ -181,8 +228,8 @@ export const dispatchParallelRun = async (props: Props): Promise<Response> => {
 
       return lastResult;
     },
-    concurrency
-  );
+    batchSize: concurrency
+  });
 
   const {
     filteredArray,
@@ -202,18 +249,16 @@ export const dispatchParallelRun = async (props: Props): Promise<Response> => {
   );
   // 任务包装节点只通过 sink 输出；父 parallelRun 只保留轻量统计和业务摘要。
   const rootChildResponseCount = getNodeResponseChildResponseCount(attemptResponseDetails);
-  if (props.nodeResponseSink) {
-    for (const detail of attemptResponseDetails) {
-      await props.nodeResponseSink.publish([
-        {
-          response: {
-            ...detail,
-            childrenResponses: undefined
-          },
-          parentId: props.nodeResponseParentId
-        }
-      ]);
-    }
+  for (const detail of attemptResponseDetails) {
+    await nodeResponseSink.publish([
+      {
+        response: {
+          ...detail,
+          childrenResponses: undefined
+        },
+        parentId: props.nodeResponseParentId
+      }
+    ]);
   }
 
   const parallelMemories: Record<string, any> = {};

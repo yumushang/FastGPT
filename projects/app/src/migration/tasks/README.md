@@ -1,42 +1,57 @@
 # 系统升级任务
 
-任务按首次发布版本与稳定任务 ID 组织。4.18 配置相关任务尚未发布，已统一为 `4180/20261116_migrate_system_configs`（系统配置迁移），注册表中仅保留一个配置任务。
+任务按首次发布版本与稳定任务 ID 组织，目录规范为 `projects/app/src/migration/tasks/<version>/<YYYYMMDD>_<name>/`，并在 `projects/app/src/migration/registry.ts` 注册。
+
+> 注：v4.18.0 升级任务已随版本线清理；v4.19+ 仅通过升级注册表追加新版本任务。冷启动空实例首次读取 `defaultConfig.json` 初始化配置域的能力保留于 `packages/service/common/system/systemInstanceConfig/defaultConfig.ts`，在 App 启动阶段执行。
+
+### v4.19.0
 
 | 任务 | 调度 | 职责 |
 | --- | --- | --- |
-| `20261022_initialize_dataset_vector_indexes` | 普通自动 | 初始化知识库向量索引 |
-| `20261104_backfill_chat_publish_source` | 独立执行 | 回填聊天发布来源 |
-| `20261104_backfill_openapi_key_type` | 独立执行 | 回填 OpenAPI Key 类型 |
-| `20261112_backfill_stt_pricing_type` | 普通自动 | 回填 STT 计价类型 |
-| `20261116_migrate_system_configs` | 启动阻塞 | 统一导入、清理、补齐并校验系统配置 |
+| `20261210_migrate_chat_interactive_checkpoints` | 管理员手动（`manual`） | 支持在线执行。确认旧版本（< 4.19）节点退出后按需手动启动；单遍按 `_id` 上界分批将 `chatitems` 历史旧交互卡片瘦身为纯展示结构（未回答旧卡统一落盘为 `expired`，不向 `chat_checkpoints` 重建活跃断点），并按 `__v` 版本校验清理旧断点与暂停 Agent 记忆以释放存储空间（若在线续跑在提交前读入旧记忆并于提交后写回，新增记忆保留、仅可能残余旧记忆键）。 |
+| `20261213_reconcile_dataset_storage` | 管理员手动（`manual`） | 支持在线执行。备份后确认旧节点退出、向量表及公私桶均由当前 Mongo 实例独占。逐项补建已完成分块中缺失的文本向量，不计入团队用量、不扣积分。按范围核对并登记孤儿向量删除。无匹配引用或有在途写入时保护向量。文件按页复查后按完整键批量补删，不可自动回滚。成功表示向量补写和文件补删已完成，孤儿向量已登记，由现有任务异步删除。 |
+| `20261203_backfill_user_external_accounts` | 独立自动（`independent`） | 启动后在后台独立分批扫描存量外部认证用户（微信、GitHub、Google、Microsoft 及可明确归属的企业微信），按历史规则回填至 `user_external_accounts` 绑定表；不改写原 `username`，跳过通用带连字符用户名与无权威标签的 `wecom-` 前缀以免误伤本地账号，结束后全量校验绑定完整性 |
 
-## 系统配置迁移
+#### 向量修复范围
 
-本任务追加在 v4.18.0 注册表末尾，由启动计划按 `blockStartup` 提取并优先执行，不依赖注册项排在首位。所有 App 节点等待迁移成功后重新加载配置与模型，再启动业务和其他后台迁移。迁移失败时不放行业务启动，修复原因并重启迁移 owner 后接管重试。
+- 迁移使用知识库原有的向量模型，仅为缺失的文本索引生成向量，不进入普通文档训练，不创建或复用训练账单。同一分块的缺失文本项合批补建，仅替换对应位置的 ID。已补建和待核查均按分块计数，部分补建的分块同时计入两项。外部模型服务商仍可能按请求收费。
+- 事务提交时核对归属、模型、词表版本和索引快照，仅更新缺失项的向量 ID。已有向量保持不变。缺失的图片向量、无法解析的缺失项、空文本和无 ID 项留待核查，不影响其余文本补建。训练中、模型不可用或词表版本不符时跳过整个分块。非空非法 ID 或归属冲突仍会中止迁移。写入未获回执时保留登记供回收。Mongo 提交回执丢失时从主库复查已提交的断点与实际引用，仍不能确认时报告结果未知，停止并等待人工核查。
+- 每个补建分块的新向量 ID、扫描位置和累计数量在同一笔 Mongo 事务内提交。中途退出后从最后一次提交的位置继续，未补建的范围仍按批保存进度。沿用原断点结构，无法追溯旧代码已经漏记的数量。
+- 管理员启动或失败重试时统一确认。成功入队后在系统审计中记录操作人、动作和迁移 ID。按页将新增删除登记与扫描位置、累计数量一起提交，即使消费者立即删除也能恢复计数。登记前先排除在途写入并核对主库引用，删除任务执行前再次按团队、知识库、集合和向量 ID 复查，已恢复引用的向量保留。
 
-同一个任务、同一个 lease/runId，依次执行以下阶段，任一阶段失败均不得标记任务成功：
+#### 文件补删范围
 
-1. `inspect`：检查旧 Mongo 配置与历史 ENV；仅当实例集合为空时读取 App 工作目录下可选的 `defaultConfig.json`。异常配置只记录字段路径，保留脱敏跳过项统计。
-2. `migrate`：按域创建缺失文档或补充缺失叶子，保留管理员已有值和显式默认意图。文件使用当前实例配置域格式，仅参与首次初始化。
-3. `cleanup`：清理当前 Schema 明确废弃的字段及相应默认值标记。现行字段不得登记为废弃项。
-4. `backfill`：先将旧套餐合入 `commercial.subPlans`，公告及两类广告合入 `operations`，迁入其他辅助 scope；再补齐外链检查、模型下架短信、Code Sandbox/MCP SSE、Agent Sandbox 代理及超卖系数、文件域名、HTTP/Cookie 策略、自定义域名部署参数。先校验再按 revision CAS 写入，保留已有值与显式清空。
-   最后按 secret 注册表将已有非空明文加密为 `{ secret: 密文 }`，所有回填读写统一通过解密/加密边界；revision CAS 保留并发修改，已有密文复用，重复执行不改变 revision。
-5. `validate`：重新检查全部域、旧值缺口、废弃字段及各补齐目标的持久化依据。Schema 默认值本身不等于迁移完成。
+- 每页先筛选，再从主库重新核对整页候选的引用与 S3 任务。出现引用、归属状态变化或已有上传、删除登记的对象均保留。仅按复核通过的完整键交给存储 SDK 批删。复查与对象删除分属两个系统，复查后并发重新引用旧永久对象仍有时间窗口。
 
-旧配置中的数值字段先通过 `NumSchema` 兼容数字字符串（如 `"4"` → `4`），再执行目标域的整数、范围等校验；空值、非数字类型与非有限值不强制转成 `0`。已有实例值和显式默认意图仍优先。
+- 私有桶按 `dataset/` 读取。知识库不存在的对象单独计数。仍存在的库保留集合的 `fileId`、其派生解析目录、独立图片 `imageId`，以及正文、历史版本、索引、草稿和 QA 训练中的图片引用。源文件与独立图片共用文件路径，未引用的独立图片归入源文件。未知子目录不判断。
+- 两个桶按 `chat/` 读取，兼容历史应用路径。对于先拼接后编码的旧会话路径，按可能跨段的 UID 核对原始和解码后的会话 ID，任一匹配就保留。按来源类型、来源 ID 和 chatId 检查会话是否存在，保留软删会话、不同用户目录及仍存在的会话下所有附件，不逐条查消息。结果按对象数计，排除已登记上传或删除的对象。最多展示 10 个知识库和 5 个会话范围，特殊或过长的 chatId 用摘要代替。
+- 私桶的 `dataset/`、私桶及公桶的 `chat/` 各自独立判断，至少有一个对象能匹配 Mongo 才允许补删。缺少匹配证据、无法确认归属或修改时间、任务开始前 24 小时内修改的对象均保留。时间依据为存储服务返回的最后修改时间，重试沿用首次启动的截止时间。此任务不会定期重跑。
+- 删除成功后清理对应的下载别名。通用队列还会删除源文件的解析目录，可能波及同名文件或分块仍在使用的图片，因此这次存量迁移使用精确批删。恢复已删文件需要备份或存储版本。
+- 部分删除失败会中断任务。分页标记可能含文件名，重试时从文件阶段起点重新检查，已删除的对象自动跳过，结果只统计最后一次文件扫描。候选按原因分类，同时展示实际删除数和保留数。
 
-Pro 启动及轮询始终按已有 scope 与 Schema 默认值合成完整快照，不以迁移状态阻塞读取；本任务写入后由版本变化驱动刷新。Pro ENV 独立按差异发布，实例 ID 首建及授权变更等写入保留必要迁移检查。刷新失败保留上一有效快照并重试。旧 Mongo 配置统一按类型筛选、`_id` 倒序选取，不以 `createTime` 决定迁移来源。
+## 4.19.0 模型迁移
 
-旧 `EVAL_CONCURRENCY` 不导入，评估并发的新配置默认 `3`；Cookie Secure、共享 HTTP 响应上限和 Sandbox 两个超卖系数只从 App 进程 ENV 导入，Pro 同名 ENV 不参与。已有实例值和显式默认意图仍优先。
+| 任务 | 执行方式 | 作用 |
+| --- | --- | --- |
+| `20261208_cleanup_invalid_models_and_init_issues` | 独立执行 | 修复存量模型引用并初始化问题标记，失效索引模型统一指向已软删除的占位模型 |
+| `20261209_cleanup_mongo_indexes` | 启动阻塞 | 补建未删除模型的唯一索引，退役两条旧唯一索引 |
 
-采用幂等全量重跑，不保存 checkpoint。失败后由框架使用新 runId 从检查阶段重试；成功步骤可安全重复执行，已写入配置不被重放覆盖。开发期已有成功记录不会自动重跑新增的加密步骤，需在备份后重跑本任务。成功后 Runner 跳过整个任务，不在后续启动重新导入旧 ENV，也不保留开发期拆分任务的注册或状态兼容层。未来已发布后的变更应追加新任务。
+App 等待索引切换完成，重新加载模型并启动业务服务。随后，存量模型引用回填进入独立后台队列。
 
-实现均归属同一目录：`index.ts` 编排五阶段，`service.ts` 处理旧值转换与域迁移，`cleanup.ts` 清理废弃字段，`subservices.ts` / `backfill.ts` 处理域内补缺，`env.ts` 读取历史环境变量，`defaultConfig.ts` 负责首次文件初始化。对应测试在 `projects/app/test/migration/tasks/4180/20261116_migrate_system_configs/`。
+## 废弃 MongoDB 索引按版本清理约定
 
-配置权威边界与字段说明见 [Admin 实例配置与环境变量边界](../../../../../.agents/design/common/admin-instance-config-env-boundary.md)。状态、进度和错误数据由 Runner/Context 管理，开发约定见[系统升级脚本技能](../../../../../.agents/skills/system/system-migration-development/SKILL.md)。
+- 后续任意版本需要退役 MongoDB 索引时，统一按 Expand-Contract 两版本收缩：N 版移除 Schema/DAL 索引声明与查询依赖，N+1 版在 `projects/app/src/migration/tasks/<version>/<YYYYMMDD>_cleanup_mongo_indexes/` 新增独立迁移任务并追加至 `systemMigrations` 末尾。
+- 所有版本复用 `projects/app/src/migration/mongoIndexCleanup.ts` 的 `createMongoIndexCleanupMigration`，固定包含 `cleanup` 与 `validation` 两阶段、采用幂等全量重跑，并严格按 `name + key + 完整 options` 匹配删除，同时遵循 `MONGO_DEPRECATE_INDEX` 开关。
+- 凡由新索引替代的退役项必须声明 `requiredIndexes`：迁移在删除前会通过 `hasMatchingMongoIndex` 持续轮询确认前置替代索引已提交完成、非隐藏且可供查询规划器使用（排除构建中与隐藏索引），未就绪或超时时保守保留旧索引并报错待重试，避免大表异步建索引期间回退全表扫描。
 
-`proEnv` 是同集合中的特殊 scope，仅由 Pro 启动根据 ENV 发布；不属于 11 个可配置业务域，defaultConfig.json 和管理 API 不允许写入。Pro 先发布不会影响 App 业务域的首次初始化或迁移完成判断。
+本次模型唯一索引按确认的维护窗口一次性切换。先停止所有能写入 `ai_models` 或补建旧索引的旧版节点，再启动新版 App。`20261209_cleanup_mongo_indexes` 补建 `fg_ai_model_system_name` 和 `fg_ai_model_member_name`，确认就绪后精确退役 `scope_1_model_1` 和 `scope_1_tmbId_1_model_1`。旧索引仍存在且 `MONGO_DEPRECATE_INDEX=false`，或旧索引签名与预期不符时，迁移保留索引并等待运维修复。软删除后可重建同名模型。若需回滚到旧版唯一约束，使用升级前的数据库备份。
 
-`system_instance_configs` 共 17 个 scope：上述 11 个业务域，以及 proEnv、license、instanceId、modelStatusProbe、moderationPolicy、operations 六个辅助 scope。套餐保存为 `commercial.subPlans`，与商业配置共用 revision；`operations` 包含 systemMsgModal、operationalAd、activityAd 三个子对象，局部保存不会覆盖其他子项。license 保持独立，proEnv 仍只由 ENV 发布。
+## 手动触发任务
 
-合并迁移优先保留新目标，其次读取开发期旧 `system_instance_configs` scope，最后读取旧 `systemconfigs`；完整校验后，在同一事务中迁入并删除四个开发期旧 scope，保留原始 `systemconfigs` 作为迁移来源。配置更新只轮询 `domain/_id/revision`，不保留配置 Change Stream 监听。
+需要管理员确认升级前提的任务可声明 `manual: true`。存在执行依赖时，通过 `dependsOn` 声明注册表中更早的前置任务 ID；启动、重试和 runner 执行均要求前置任务已成功。默认自动任务不受影响。
+
+- 首次原子初始化为 `waiting`，管理端显示“待手动执行”；runner 跳过该任务继续后续自动任务，不占用 lease、不阻塞 readiness。
+- 管理员确认任务说明中的前提后点击“执行迁移”，API 原子把 `waiting` 改为 `pending` 并唤醒 runner。重复点击不会重置执行中的任务。
+- 首次入队后复用标准 lease、checkpoint 和进度机制；进程中断自动接管，明确失败由管理员修复后使用“重试”。
+- `manual` 不得与 `independent` 或 `delay` 同时启用。后续自动任务不得依赖尚未手动执行的任务。
+- 手动触发不会自动检测集群升级完成，执行前需按任务说明确认升级前提。

@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  getAgentToolSource,
+  getSystemToolSecretToolId,
   getTeamPluginSource,
   getToolIdentityKey,
   getToolNameCandidates,
   getToolRawId,
   getToolSetChildDescription,
-  hasDebugToolInNodes,
   hasDebugToolInSelectedTools,
   isTeamPluginSource,
   mergeToolSetChildDescriptions,
@@ -16,8 +17,10 @@ import {
   splitCombineToolId,
   splitToolsetToolPluginId
 } from '@fastgpt/global/core/app/tool/utils';
+import { hasDebugToolInNodes } from '@fastgpt/global/core/app/utils';
 import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 
 describe('tool set child descriptions', () => {
   it('uses definitions for falsy values except an explicitly empty description', () => {
@@ -286,27 +289,47 @@ describe('getToolIdentityKey', () => {
 });
 
 describe('debug tool detection', () => {
-  it('detects explicit debug source in selected tools', () => {
-    expect(
-      hasDebugToolInSelectedTools([
-        {
-          id: 'node-id',
-          pluginId: 'systemTool-weather',
-          source: 'debug:tmbId:tmb-1'
-        } as any
-      ])
-    ).toBe(true);
-  });
+  const source = 'debug:tmbId:tmb-1';
+  const toolId = 'systemTool-weather';
 
-  it('ignores debug-looking ids without explicit debug source', () => {
+  it.each([
+    { name: 'explicit debug', tool: { source }, expected: true },
+    {
+      name: 'nested system tool',
+      tool: { toolConfig: { systemTool: { toolId, source } } },
+      expected: true
+    },
+    {
+      name: 'nested toolset',
+      tool: { toolConfig: { systemToolSet: { toolId, source, toolList: [] } } },
+      expected: true
+    },
+    {
+      name: 'explicit source wins',
+      tool: { source: 'system', toolConfig: { systemTool: { toolId, source } } },
+      expected: false
+    },
+    { name: 'debug-looking ID', tool: { pluginId: source + '|weather' }, expected: false }
+  ])('checks selected tools at publish for $name', ({ tool, expected }) => {
+    const selectedTools = [
+      {
+        id: toolId,
+        name: 'Weather',
+        flowNodeType: FlowNodeTypeEnum.tool,
+        inputs: [],
+        outputs: [],
+        ...tool
+      }
+    ];
+    expect(hasDebugToolInSelectedTools(selectedTools)).toBe(expected);
     expect(
-      hasDebugToolInSelectedTools([
+      hasDebugToolInNodes([
         {
-          id: 'debug:tmbId:tmb-1|node-id',
-          pluginId: 'debug:tmbId:tmb-1|weather'
-        } as any
-      ])
-    ).toBe(false);
+          flowNodeType: FlowNodeTypeEnum.agent,
+          inputs: [{ key: NodeInputKeyEnum.selectedTools, value: selectedTools }]
+        }
+      ] as any)
+    ).toBe(expected);
   });
 
   it('detects explicit debug source in workflow nodes', () => {
@@ -319,6 +342,50 @@ describe('debug tool detection', () => {
         } as any
       ])
     ).toBe(true);
+  });
+
+  it('detects debug tool references in Agent aiSystemPrompt for both V2 and legacy formats', () => {
+    expect(
+      hasDebugToolInNodes([
+        {
+          flowNodeType: FlowNodeTypeEnum.agent,
+          inputs: [
+            {
+              key: NodeInputKeyEnum.aiSystemPrompt,
+              value: '调试请用 {{@plugin:debug:tmb1:local_calc@}}'
+            }
+          ]
+        }
+      ] as any)
+    ).toBe(true);
+
+    expect(
+      hasDebugToolInNodes([
+        {
+          flowNodeType: FlowNodeTypeEnum.agent,
+          inputs: [
+            {
+              key: NodeInputKeyEnum.aiSystemPrompt,
+              value: '调试请用 {{@debug:tmbId:tmb1:systemTool-local_calc@}}'
+            }
+          ]
+        }
+      ] as any)
+    ).toBe(true);
+
+    expect(
+      hasDebugToolInNodes([
+        {
+          flowNodeType: FlowNodeTypeEnum.agent,
+          inputs: [
+            {
+              key: NodeInputKeyEnum.aiSystemPrompt,
+              value: '正式请用 {{@plugin:system:metaso@}}'
+            }
+          ]
+        }
+      ] as any)
+    ).toBe(false);
   });
 });
 
@@ -397,5 +464,56 @@ describe('getToolNameCandidates', () => {
 
   it('should preserve leading slash name before fallback', () => {
     expect(getToolNameCandidates('/test')).toEqual(['/test', 'test']);
+  });
+});
+
+describe('getSystemToolSecretToolId and getAgentToolSource', () => {
+  it('resolves toolId from toolConfig before falling back to pluginId or id', () => {
+    expect(
+      getSystemToolSecretToolId({
+        pluginId: 'fallback-plugin',
+        id: 'fallback-id',
+        toolConfig: {
+          systemTool: { toolId: 'systemTool-dalle3', source: 'teamId:t1' }
+        }
+      })
+    ).toBe('systemTool-dalle3');
+
+    expect(
+      getSystemToolSecretToolId({
+        id: 'fallback-id',
+        toolConfig: {
+          systemToolSet: { toolId: 'systemTool-github', source: 'system' }
+        }
+      })
+    ).toBe('systemTool-github');
+
+    expect(getSystemToolSecretToolId({ pluginId: 'systemTool-search', id: 'node-id' })).toBe(
+      'systemTool-search'
+    );
+    expect(getSystemToolSecretToolId({ id: 'systemTool-legacy' })).toBe('systemTool-legacy');
+  });
+
+  it('resolves source from top-level source or toolConfig fallback', () => {
+    expect(
+      getAgentToolSource({
+        source: 'teamId:top',
+        toolConfig: { systemTool: { toolId: 'systemTool-a', source: 'teamId:nested' } }
+      })
+    ).toBe('teamId:top');
+
+    expect(
+      getAgentToolSource({
+        toolConfig: { systemTool: { toolId: 'systemTool-a', source: 'teamId:nested' } }
+      })
+    ).toBe('teamId:nested');
+
+    expect(
+      getAgentToolSource({
+        toolConfig: {
+          systemToolSet: { toolId: 'systemTool-set', source: 'teamId:set' }
+        }
+      })
+    ).toBe('teamId:set');
   });
 });

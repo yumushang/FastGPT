@@ -1,7 +1,8 @@
 import { getSystemInstanceConfig } from '@fastgpt/service/common/system/systemInstanceConfig/runtime';
 import {
   assertAppDatasetIndexModelsAvailable,
-  getAssertedDatasetEmbeddingModel
+  getAssertedDatasetEmbeddingModel,
+  getDatasetModelReference
 } from '@fastgpt/service/core/dataset/model';
 import { getFileUploadLimits } from '@fastgpt/global/common/file/limit';
 import { NextAPI } from '@/service/middleware/entry';
@@ -17,13 +18,13 @@ import {
 } from '@fastgpt/global/openapi/core/dataset/collection/createApi';
 import { type ApiRequestProps } from '@fastgpt/next/type';
 import { multer } from '@fastgpt/service/common/file/multer';
+import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { decodeMultipartFilename } from '@fastgpt/service/common/s3/filename';
 import { getFileS3Key, uploadImage2S3Bucket } from '@fastgpt/service/common/s3/utils';
 import { parseAllowedExtensions } from '@fastgpt/service/common/s3/utils/uploadConstraints';
 import { validateUploadFile } from '@fastgpt/service/common/s3/validation/upload';
 import { getTeamModelHandle } from '@fastgpt/service/core/ai/model/catalog/service';
 import { createCollectionAndInsertData } from '@fastgpt/service/core/dataset/collection/controller';
-import { getDatasetModelReference } from '@fastgpt/service/core/dataset/model';
 import { authDatasetCollectionCreate } from '@fastgpt/service/support/permission/dataset/auth';
 import { getAuthorizedModelIds } from '@fastgpt/service/support/permission/model/auth';
 import { checkDatasetIndexLimit } from '@fastgpt/service/support/permission/teamLimit';
@@ -34,6 +35,8 @@ import path from 'node:path';
 import { assertUploadRateLimit } from '@fastgpt/service/common/rateLimit/interface/upload';
 import { getDatasetImageIndexCapability } from '@fastgpt/service/core/dataset/utils';
 import { getTeamPlanStatus } from '@fastgpt/service/support/wallet/sub/utils';
+import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
+import { buildCollectionCreateAuditLog } from '@fastgpt/service/core/dataset/audit/collection';
 
 async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResultResponseType> {
   const filepaths: string[] = [];
@@ -45,9 +48,10 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
       allowedExtensions: parseAllowedExtensions(datasetImageCollectionFileType)
     });
     filepaths.push(...result.fileMetadata.map((item) => item.path));
-    const { parentId, datasetId, collectionName, tags } = CreateImageCollectionFormSchema.parse(
-      result.data
-    );
+    const { parentId, datasetId, collectionName, tags } = parseApiInput({
+      req: { body: result.data },
+      bodySchema: CreateImageCollectionFormSchema
+    }).body;
 
     const { dataset, teamId, tmbId, isRoot } = await authDatasetCollectionCreate({
       datasetId,
@@ -119,7 +123,8 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
       })
     );
 
-    return createCollectionAndInsertData({
+    const collectionType = DatasetCollectionTypeEnum.images;
+    const collectionResult = await createCollectionAndInsertData({
       dataset,
       imageIds,
       modelAuthContext: { modelHandle, authorizedIds },
@@ -128,7 +133,7 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
         teamId,
         tmbId,
         datasetId,
-        type: DatasetCollectionTypeEnum.images,
+        type: collectionType,
         name: collectionName,
         tags,
         trainingType: supportVlm
@@ -136,6 +141,22 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
           : DatasetCollectionDataProcessModeEnum.chunk
       }
     });
+
+    void addAuditLog(
+      await buildCollectionCreateAuditLog({
+        teamId,
+        tmbId,
+        dataset,
+        collection: {
+          _id: collectionResult.collectionId,
+          name: collectionName,
+          type: collectionType,
+          parentId
+        }
+      })
+    );
+
+    return collectionResult;
   } catch (error) {
     return Promise.reject(error);
   } finally {

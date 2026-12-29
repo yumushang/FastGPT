@@ -14,13 +14,13 @@ import { useBeforeunload } from '@fastgpt/web/hooks/useBeforeunload';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import { useToast } from '@fastgpt/web/hooks/useToast';
-import { useBoolean, useDebounceEffect, useLockFn } from 'ahooks';
+import { useBoolean, useLockFn, useMemoizedFn } from 'ahooks';
 import { useTranslation } from 'next-i18next';
 import { useRouter } from 'next/router';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useContextSelector } from 'use-context-selector';
 import { publishStatusStyle } from '../../constants';
-import { AppContext, TabEnum } from '../../context';
+import { AppContext, TabEnum, usePublishedVersionToast } from '../../context';
 import PublishHistories from '../../PublishHistoriesSlider';
 import RouteTab from '../../RouteTab';
 import SaveButton from '../../Workflow/components/SaveButton';
@@ -37,7 +37,6 @@ const Header = ({
   appForm,
   setAppForm,
   past,
-  setPast,
   saveSnapshot,
   form2WorkflowFn,
   form2AppWorkflowFn
@@ -46,17 +45,22 @@ const Header = ({
   appForm: AppFormEditFormType;
   setAppForm: (form: AppFormEditFormType) => void;
   past: SimpleAppSnapshotType[];
-  setPast: (value: React.SetStateAction<SimpleAppSnapshotType[]>) => void;
   saveSnapshot: onSaveSnapshotFnType;
   form2AppWorkflowFn: AppForm2WorkflowFnType;
   form2WorkflowFn: Form2WorkflowFnType;
 }) => {
+  usePublishedVersionToast();
   const { t } = useTranslation();
   const { isPc } = useSystem();
   const { toast } = useToast();
   const router = useRouter();
   const appId = useContextSelector(AppContext, (v) => v.appId);
+  const appName = useContextSelector(AppContext, (v) => v.appDetail?.name);
   const onSaveApp = useContextSelector(AppContext, (v) => v.onSaveApp);
+  const setDocumentSourceVersion = useContextSelector(
+    AppContext,
+    (v) => v.setDocumentSourceVersion
+  );
   const currentTab = useContextSelector(AppContext, (v) => v.currentTab);
 
   const { lastAppListRouteType, feConfigs } = useSystemStore();
@@ -84,6 +88,7 @@ const Header = ({
     [router, lastAppListRouteType]
   );
 
+  const [lastSavedForm, setLastSavedForm] = useState<AppFormEditFormType>();
   const { runAsync: onClickSave, loading } = useRequest(
     async ({
       isPublish,
@@ -94,25 +99,19 @@ const Header = ({
       versionName?: string;
       autoSave?: boolean;
     }) => {
-      const { nodes, edges } = form2WorkflowFn(appForm, t);
-      await onSaveApp({
+      const submittedForm = appForm;
+      const { nodes, edges } = form2WorkflowFn(submittedForm, t);
+      const saved = await onSaveApp({
         nodes,
         edges,
-        chatConfig: appForm.chatConfig,
+        chatConfig: submittedForm.chatConfig,
         isPublish,
         versionName,
         autoSave
       });
-      setPast((prevPast) =>
-        prevPast.map((item, index) =>
-          index === 0
-            ? {
-                ...item,
-                isSaved: true
-              }
-            : item
-        )
-      );
+      // 表单历史在保存期间还会变化，回执只确认本次提交的内容。
+      if (saved) setLastSavedForm(submittedForm);
+      return saved;
     }
   );
 
@@ -121,7 +120,10 @@ const Header = ({
 
   const onSwitchTmpVersion = useCallback(
     (data: SimpleAppSnapshotType, customTitle: string) => {
+      // 显式切换历史快照不能被上一次云端切换遗留的防抖抑制标记吞掉。
+      forbiddenSaveSnapshotRef.current = false;
       setAppForm(data.appForm);
+      setDocumentSourceVersion?.(data.sourceVersionId);
 
       // Remove multiple "copy-"
       const copyText = t('app:version_copy');
@@ -130,21 +132,25 @@ const Header = ({
 
       return saveSnapshot({
         appForm: data.appForm,
-        title
+        title,
+        sourceVersionId: data.sourceVersionId
       });
     },
-    [saveSnapshot, setAppForm, t]
+    [forbiddenSaveSnapshotRef, saveSnapshot, setAppForm, setDocumentSourceVersion, t]
   );
   const onSwitchCloudVersion = useCallback(
-    (appVersion: AppVersionSchemaType) => {
+    async (appVersion: AppVersionSchemaType) => {
       const appForm = form2AppWorkflowFn({
         nodes: appVersion.nodes,
         chatConfig: appVersion.chatConfig
       });
 
-      const res = saveSnapshot({
+      forbiddenSaveSnapshotRef.current = false;
+      setDocumentSourceVersion?.(appVersion._id);
+      const res = await saveSnapshot({
         appForm,
-        title: `${t('app:version_copy')}-${appVersion.versionName}`
+        title: `${t('app:version_copy')}-${appVersion.versionName}`,
+        sourceVersionId: appVersion._id
       });
       forbiddenSaveSnapshotRef.current = true;
 
@@ -152,37 +158,37 @@ const Header = ({
 
       return res;
     },
-    [forbiddenSaveSnapshotRef, saveSnapshot, setAppForm, t]
+    [
+      forbiddenSaveSnapshotRef,
+      form2AppWorkflowFn,
+      saveSnapshot,
+      setAppForm,
+      setDocumentSourceVersion,
+      t
+    ]
   );
 
-  // Check if the workflow is published
-  const [isSaved, setIsSaved] = useState(false);
-  useDebounceEffect(
-    () => {
-      const savedSnapshot = past.find((snapshot) => snapshot.isSaved);
-      const val = compareSimpleAppSnapshot(savedSnapshot?.appForm, appForm);
-      setIsSaved(val);
-    },
-    [past],
-    { wait: 500 }
-  );
+  const initialSavedForm = past.find((snapshot) => snapshot.isSaved)?.appForm;
+  const savedForm = lastSavedForm ?? initialSavedForm;
+  const isSaved = useMemo(() => compareSimpleAppSnapshot(savedForm, appForm), [savedForm, appForm]);
 
-  const onLeaveAutoSave = useLockFn(async () => {
-    if (isSaved) return;
-    try {
-      console.log('Leave auto save');
-      return onClickSave({ isPublish: false, autoSave: true });
-    } catch (error) {
-      console.error(error);
-    }
-  });
+  const onLeaveAutoSave = useMemoizedFn(
+    useLockFn(async () => {
+      if (isSaved) return;
+      try {
+        return await onClickSave({ isPublish: false, autoSave: true });
+      } catch (error) {
+        console.error(error);
+      }
+    })
+  );
   useEffect(() => {
     return () => {
       if (isProduction) {
-        onLeaveAutoSave();
+        void onLeaveAutoSave();
       }
     };
-  }, []);
+  }, [onLeaveAutoSave]);
   useBeforeunload({
     tip: t('common:core.tip.leave page'),
     callback: onLeaveAutoSave
@@ -195,23 +201,31 @@ const Header = ({
           <RouteTab />
         </Flex>
       )}
-      <Flex w={'full'} alignItems={'center'} position={'relative'} h={'full'}>
-        <Box flex={'1'} ml={'16px'}>
+      <Box
+        w={'full'}
+        h={'full'}
+        display={isPc ? 'grid' : 'flex'}
+        gridTemplateColumns={isPc ? 'minmax(0, 1fr) auto minmax(0, 1fr)' : undefined}
+        alignItems={'center'}
+        gap={3}
+      >
+        <Box flex={isPc ? undefined : '1'} minW={0} ml={'16px'} overflow={'hidden'}>
           <FolderPath
-            rootName={t('common:All')}
+            rootName={t('common:navbar.Agent')}
             paths={paths}
+            currentName={appName}
             hoverStyle={{ color: 'primary.600' }}
             onClick={onClickRoute}
             fontSize={'14px'}
           />
         </Box>
         {isPc && (
-          <Box position={'absolute'} left={'50%'} transform={'translateX(-50%)'}>
+          <Box justifySelf={'center'}>
             <RouteTab />
           </Box>
         )}
-        {currentTab === TabEnum.appEdit && (
-          <Flex alignItems={'center'}>
+        {currentTab === TabEnum.appEdit ? (
+          <Flex alignItems={'center'} justifySelf={'end'} flexShrink={0}>
             {!isShowHistories && isPc && (
               <MyTag
                 mr={3}
@@ -223,7 +237,9 @@ const Header = ({
                     : publishStatusStyle.unPublish.colorSchema
                 }
               >
-                {t(isSaved ? publishStatusStyle.published.text : publishStatusStyle.unPublish.text)}
+                {isSaved
+                  ? t(publishStatusStyle.published.text)
+                  : t(publishStatusStyle.unPublish.text)}
               </MyTag>
             )}
 
@@ -240,8 +256,8 @@ const Header = ({
               isLoading={loading}
               isDisabled={isShowHistories}
               onClickSave={onClickSave}
-              checkData={async () => {
-                const error = await checkAppFormBeforePublish({
+              checkPublish={async () => {
+                const result = await checkAppFormBeforePublish({
                   appId,
                   appForm,
                   form2WorkflowFn,
@@ -250,20 +266,22 @@ const Header = ({
                   t
                 });
 
-                if (error) {
+                if ('error' in result) {
                   toast({
-                    title: error,
+                    title: result.error,
                     status: 'warning'
                   });
-                  return false;
+                  return;
                 }
 
-                return true;
+                return result;
               }}
             />
           </Flex>
+        ) : (
+          isPc && <Box />
         )}
-      </Flex>
+      </Box>
 
       <PublishHistories<SimpleAppSnapshotType>
         isOpen={isShowHistories && currentTab === TabEnum.appEdit}

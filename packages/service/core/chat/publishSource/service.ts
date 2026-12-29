@@ -1,18 +1,22 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { isDbUniqueConflictError } from '@fastgpt/dal/db/errors';
+import { ChatRepoToken } from '@fastgpt/dal/db/repos/chat/repo';
 import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
 import {
   getChatPublishSourceName,
   getChatPublishSourceType
 } from '@fastgpt/global/common/chat/publishSource';
 import { ChatSourceEnum } from '@fastgpt/global/core/chat/constants';
-import { ChatSourceSchema } from '@fastgpt/global/core/chat/schema';
+import { ChatSourceReadSchema } from '@fastgpt/global/core/chat/schema';
 import type {
   ChatPublishSourceType,
   ChatPublishSourceResponseType
 } from '@fastgpt/global/core/chat/publishSource/type';
-import { MongoChat } from '../chatSchema';
-import { buildChatSourceQuery, buildChatSourceWriteFields, type ChatSourceParams } from '../source';
+import type { ChatSourceParams } from '../source';
 import { assertChatPublishSource, resolveCurrentChatPublishSource } from './utils';
 import { getChatPublishSourceNames } from './entity';
+
+export type PublishSourceOwnershipState = 'owned' | 'unconfirmed' | 'lost';
 
 /**
  * preChat 的唯一来源写入点，调用方须先获取运行租约并完成资源鉴权。
@@ -28,16 +32,28 @@ export const updateChatPublishSource = async (
     publishSource?: ChatPublishSourceType;
     sourceName?: string;
     outLinkUid?: string;
+    appSandboxEnabled?: boolean;
+    /** 可选：preChatRound 持租预锚定的本轮运行 ID（写入 chats `{ genRunId, genEpoch: 0, genFinalized: false }`）。 */
+    genRunId?: string;
+    /** 可选：读快照后、写入与 CAS 冲突重试前复核调用方仍持有本轮生成租约，失租或降级未确认遇他轮未终结锚点时中止。 */
+    verifyOwnership?: () => Promise<PublishSourceOwnershipState> | PublishSourceOwnershipState;
   }
 ) => {
   const current = resolveCurrentChatPublishSource(params);
   const name = current.id ? getChatPublishSourceName({ name: params.sourceName }) : undefined;
-  const guarded = current.type === ChatSourceEnum.share || current.type === ChatSourceEnum.mcp;
+  const guarded =
+    current.type === ChatSourceEnum.share ||
+    current.type === ChatSourceEnum.mcp ||
+    current.type === ChatSourceEnum.mcpPublish;
   const apiRequest = current.type === ChatSourceEnum.api;
-  const sourceQuery = { ...buildChatSourceQuery(params), chatId: params.chatId };
+  const hasTestSandboxEnabled =
+    current.type === ChatSourceEnum.test && typeof params.appSandboxEnabled === 'boolean';
+  const sourceId = String(params.sourceId);
+  const chatRepo = injectRepo(ChatRepoToken);
   const now = new Date();
-  const $set = {
-    ...buildChatSourceWriteFields(params),
+  const baseWriteData = {
+    sourceType: params.sourceType,
+    sourceId,
     chatId: params.chatId,
     teamId: params.teamId,
     tmbId: params.tmbId,
@@ -45,20 +61,61 @@ export const updateChatPublishSource = async (
     source: current.type,
     ...(name ? { sourceName: name } : {}),
     ...(params.outLinkUid !== undefined ? { outLinkUid: params.outLinkUid } : {}),
-    updateTime: now,
-    hasBeenRead: false
+    ...(hasTestSandboxEnabled ? { appSandboxEnabled: params.appSandboxEnabled } : {}),
+    ...(params.genRunId !== undefined ? { genRunId: params.genRunId } : {}),
+    now
   };
-  const $unset = {
-    ...(!name ? { sourceName: '' } : {}),
-    ...(params.outLinkUid === undefined ? { outLinkUid: '' } : {})
+
+  type ChatGenGuard = { genRunId?: string; genEpoch?: number; genFinalized?: boolean };
+
+  let previousGenerationSnapshot:
+    | { seen: true; genRunId?: string; genEpoch?: number }
+    | { seen: false } = { seen: false };
+
+  const hasOtherUnfinalizedRun = (chat: ChatGenGuard | null | undefined): boolean =>
+    Boolean(
+      params.genRunId !== undefined &&
+      chat?.genFinalized === false &&
+      chat.genRunId &&
+      chat.genRunId !== params.genRunId
+    );
+
+  const isConflictingActiveRun = (chat: ChatGenGuard): boolean =>
+    Boolean(
+      hasOtherUnfinalizedRun(chat) &&
+      previousGenerationSnapshot.seen &&
+      (chat.genRunId !== previousGenerationSnapshot.genRunId ||
+        chat.genEpoch !== previousGenerationSnapshot.genEpoch)
+    );
+
+  const assertStillOwned = async (chat: ChatGenGuard | null | undefined) => {
+    if (!params.verifyOwnership) return;
+    const ownership = await params.verifyOwnership();
+    // 失租立即中止；Redis 降级未确认租约（unconfirmed）绝不覆盖他轮未终结锚点（含 attempt 0）。
+    if (ownership === 'lost' || (ownership === 'unconfirmed' && hasOtherUnfinalizedRun(chat))) {
+      throw ChatErrEnum.chatIsGenerating;
+    }
+  };
+
+  const verifyPostConflictLatest = async () => {
+    const latest = await chatRepo.findPublishSourceGuardBySourceChatId({
+      sourceType: params.sourceType,
+      sourceId,
+      chatId: params.chatId
+    });
+    if (latest && latest.teamId !== params.teamId) throw ChatErrEnum.unAuthChat;
+    await assertStillOwned(latest);
+    if (latest && isConflictingActiveRun(latest)) throw ChatErrEnum.chatIsGenerating;
   };
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    const chat = await MongoChat.findOne(sourceQuery)
-      .select('_id teamId publishSource outLinkUid')
-      .lean();
+    const chat = await chatRepo.findPublishSourceGuardBySourceChatId({
+      sourceType: params.sourceType,
+      sourceId,
+      chatId: params.chatId
+    });
     if (chat) {
-      if (String(chat.teamId) !== params.teamId) throw ChatErrEnum.unAuthChat;
+      if (chat.teamId !== params.teamId) throw ChatErrEnum.unAuthChat;
       assertChatPublishSource({ previous: chat.publishSource, current });
       // API 会话使用者首次绑定后不可更换；即使漏传或换入口，也不能清除已有绑定。
       const userGuarded = apiRequest || chat.publishSource?.type === ChatSourceEnum.api;
@@ -69,31 +126,57 @@ export const updateChatPublishSource = async (
       ) {
         throw ChatErrEnum.unAuthChat;
       }
-      const result = await MongoChat.updateOne(
-        {
-          _id: chat._id,
-          teamId: params.teamId,
+      // 长会话硬删期间保留旧逻辑键，避免新一轮消息写入正在清理的子表。
+      if (chat.cleanupId) throw ChatErrEnum.chatIsGenerating;
+      if (isConflictingActiveRun(chat)) throw ChatErrEnum.chatIsGenerating;
+
+      // 读快照之后、CAS 写入之前复核租约归属；确认持租（owned）在首轮仍允许接管历史已失租遗留会话。
+      await assertStillOwned(chat);
+
+      previousGenerationSnapshot = {
+        seen: true,
+        genRunId: chat.genRunId,
+        genEpoch: chat.genEpoch
+      };
+      const expectedGeneration =
+        params.genRunId !== undefined
+          ? {
+              ...(chat.genRunId !== undefined ? { genRunId: chat.genRunId } : {}),
+              ...(chat.genEpoch !== undefined ? { genEpoch: chat.genEpoch } : {}),
+              ...(chat.genFinalized !== undefined ? { genFinalized: chat.genFinalized } : {})
+            }
+          : undefined;
+      const matched = await chatRepo.compareAndSetPublishSource({
+        data: {
+          ...baseWriteData,
+          id: chat._id,
+          guardMode: guarded ? 'publishSourceAndUser' : userGuarded ? 'userOnly' : 'none',
           ...(guarded
             ? {
-                'publishSource.type': chat.publishSource?.type ?? null,
-                'publishSource.id': chat.publishSource?.id ?? null,
-                outLinkUid: chat.outLinkUid ?? null
+                expectedPublishSource: chat.publishSource,
+                expectedOutLinkUid: chat.outLinkUid
               }
             : userGuarded
-              ? { outLinkUid: chat.outLinkUid ?? null }
-              : {})
-        },
-        { $set, $unset }
-      );
-      if (result.matchedCount) return current;
+              ? { expectedOutLinkUid: chat.outLinkUid }
+              : {}),
+          ...(expectedGeneration !== undefined ? { expectedGeneration } : {})
+        }
+      });
+      if (matched) return current;
+      if (params.genRunId !== undefined) await verifyPostConflictLatest();
       continue;
     }
 
+    await assertStillOwned(null);
     try {
-      await MongoChat.create({ ...$set, createTime: now });
+      await chatRepo.createPublishSourceChat({ data: baseWriteData });
       return current;
     } catch (error) {
-      if ((error as { code?: number }).code !== 11000) throw error;
+      if (!isDbUniqueConflictError(error)) throw error;
+      if (params.genRunId !== undefined) {
+        previousGenerationSnapshot = { seen: true };
+        await verifyPostConflictLatest();
+      }
       // 新会话在读与创建之间已被另一请求写入，下一轮须按真实旧来源重新检查。
     }
   }
@@ -125,10 +208,10 @@ export const extendChatPublishSources = async <
     const source = item.publishSource;
     const type = (() => {
       if (source?.type !== undefined && source?.type !== null) {
-        return ChatSourceSchema.parse(source.type);
+        return ChatSourceReadSchema.parse(source.type);
       }
       // 合法旧分类只用于兼容查询；无法识别的旧值则明确展示“未知”，不推断真实渠道。
-      if (ChatSourceSchema.parse(item.source) === ChatSourceEnum.unknown) {
+      if (ChatSourceReadSchema.parse(item.source) === ChatSourceEnum.unknown) {
         return ChatSourceEnum.unknown;
       }
     })();

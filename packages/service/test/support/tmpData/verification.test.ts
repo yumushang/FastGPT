@@ -1,18 +1,47 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.unmock(import('@fastgpt/service/common/mongo/sessionRun'));
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineRepoToken, injectRepo } from '@fastgpt/dal/db/container';
+import { DbConfigurationError } from '@fastgpt/dal/db/errors';
+import { getOceanBaseExecutor } from '@fastgpt/dal/db/oceanbase/base';
+import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
+import { TmpDataRepoToken } from '@fastgpt/dal/db/repos/tmpData/repo';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
+import { UserAccountRepoToken } from '@fastgpt/dal/db/repos/userAccount/repo';
+import { closeDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import { createOceanBaseTestHarness, getMongoServerTime } from '@fastgpt/dal/db/testing';
+import { extractOceanBaseCreateTableNames } from '@fastgpt/dal/testing/schemaGuard';
+import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { VerificationTtlSeconds } from '@fastgpt/global/support/user/account/verification/type';
-import { MongoTmpData } from '@fastgpt/service/support/tmpData/schema';
+import { connectionMongo } from '@fastgpt/service/common/mongo';
+import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
+import { withHybridOceanBaseMongoRuntime } from '@test/utils/hybridOceanBaseMongoFixture';
 import {
   getCodeVerificationKey,
   getDataId,
   verification,
   VerificationMaterialError
 } from '@fastgpt/service/support/tmpData/verification';
+import {
+  clearTmpDataCollection,
+  expireTmpDataByFilter,
+  getTmpDataCollection,
+  withTmpDataRepoOverride
+} from '@test/utils/tmpDataFixture';
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const { createTmpDataContainerMock } = await import('@test/utils/tmpDataFixture');
+  return createTmpDataContainerMock(
+    await importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  );
+});
 
 describe('tmp data verification wrapper', () => {
   beforeEach(async () => {
-    await MongoTmpData.deleteMany({});
+    await clearTmpDataCollection();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('builds a scene and type scoped data id', () => {
@@ -48,7 +77,7 @@ describe('tmp data verification wrapper', () => {
   });
 
   it('upserts the complete material and refreshes its expiration', async () => {
-    const firstStartedAt = Date.now();
+    const firstServerNow = await getMongoServerTime(connectionMongo);
 
     await verification.upsert({
       scene: 'register',
@@ -57,7 +86,7 @@ describe('tmp data verification wrapper', () => {
       data: { code: '111111' },
       ttlPreset: 'short'
     });
-    const secondStartedAt = Date.now();
+    const secondServerNow = await getMongoServerTime(connectionMongo);
     await verification.upsert({
       scene: 'register',
       type: 'code',
@@ -65,19 +94,40 @@ describe('tmp data verification wrapper', () => {
       data: { code: '222222' },
       ttlPreset: 'medium'
     });
+    const afterServerNow = await getMongoServerTime(connectionMongo);
 
-    const record = await MongoTmpData.findOne({}).lean();
+    const record = await getTmpDataCollection().findOne({});
     expect(record).toMatchObject({
       dataId: 'verification:v1:register:code:user@example.com',
       data: { code: '222222' }
     });
     expect(record?.expireAt.getTime()).toBeGreaterThanOrEqual(
-      secondStartedAt + VerificationTtlSeconds.medium * 1000
+      secondServerNow.getTime() + VerificationTtlSeconds.medium * 1000
     );
     expect(record?.expireAt.getTime()).toBeLessThanOrEqual(
-      Date.now() + VerificationTtlSeconds.medium * 1000
+      afterServerNow.getTime() + VerificationTtlSeconds.medium * 1000
     );
-    expect(record?.expireAt.getTime()).toBeGreaterThan(firstStartedAt + 30_000);
+    expect(record?.expireAt.getTime()).toBeGreaterThan(firstServerNow.getTime() + 30_000);
+  });
+
+  it('keeps newly upserted short-TTL material active when application clock lags 40s behind MongoDB', async () => {
+    const serverNow = await getMongoServerTime(connectionMongo);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(serverNow.getTime() - 40_000);
+
+    const key = 'clock-skew-short';
+    const upserted = await verification.upsert({
+      scene: 'login',
+      type: 'captcha',
+      key,
+      data: { code: 'd'.repeat(64) },
+      ttlPreset: 'short'
+    });
+
+    expect(upserted.expireAt.getTime()).toBeGreaterThanOrEqual(serverNow.getTime() + 25_000);
+    await expect(verification.hasActive({ scene: 'login', type: 'captcha', key })).resolves.toBe(
+      true
+    );
   });
 
   it('keeps independently issued account codes active and consumes only the matched code', async () => {
@@ -95,7 +145,7 @@ describe('tmp data verification wrapper', () => {
         data: { code: firstCode, issueId: 'issue-1' },
         ttlPreset: 'medium'
       })
-    ).resolves.toBe(true);
+    ).resolves.toMatchObject({ data: { code: firstCode, issueId: 'issue-1' } });
     await expect(
       verification.createIfInactive({
         scene: 'register',
@@ -104,7 +154,7 @@ describe('tmp data verification wrapper', () => {
         data: { code: firstCode, issueId: 'collision' },
         ttlPreset: 'medium'
       })
-    ).resolves.toBe(false);
+    ).resolves.toBeNull();
     await expect(
       verification.createIfInactive({
         scene: 'register',
@@ -113,9 +163,9 @@ describe('tmp data verification wrapper', () => {
         data: { code: secondCode, issueId: 'issue-2' },
         ttlPreset: 'medium'
       })
-    ).resolves.toBe(true);
+    ).resolves.toMatchObject({ data: { code: secondCode, issueId: 'issue-2' } });
 
-    await expect(MongoTmpData.countDocuments({})).resolves.toBe(2);
+    await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(2);
     await verification.consumeInTransaction(
       {
         scene: 'register',
@@ -141,10 +191,10 @@ describe('tmp data verification wrapper', () => {
     const key = getCodeVerificationKey({ account, code });
     const dataId = getDataId({ scene: 'register', type: 'code', key });
 
-    await MongoTmpData.create({
+    await getTmpDataCollection().insertOne({
       dataId,
       data: { code, issueId: 'expired-issue' },
-      expireAt: new Date(Date.now() - 1000)
+      expireAt: new Date(Date.now() - 10_000)
     });
 
     await expect(
@@ -155,8 +205,8 @@ describe('tmp data verification wrapper', () => {
         data: { code, issueId: 'new-issue' },
         ttlPreset: 'medium'
       })
-    ).resolves.toBe(true);
-    await expect(MongoTmpData.findOne({ dataId }).lean()).resolves.toMatchObject({
+    ).resolves.toMatchObject({ data: { code, issueId: 'new-issue' } });
+    await expect(getTmpDataCollection().findOne({ dataId })).resolves.toMatchObject({
       data: { code, issueId: 'new-issue' },
       expireAt: expect.any(Date)
     });
@@ -176,10 +226,9 @@ describe('tmp data verification wrapper', () => {
       true
     );
 
-    await MongoTmpData.updateOne(
-      { dataId: getDataId({ scene: 'login', type: 'wechat', key }) },
-      { $set: { expireAt: new Date(Date.now() - 1000) } }
-    );
+    await expireTmpDataByFilter({
+      filter: { dataId: getDataId({ scene: 'login', type: 'wechat', key }) }
+    });
 
     await expect(verification.hasActive({ scene: 'login', type: 'wechat', key })).resolves.toBe(
       false
@@ -199,7 +248,7 @@ describe('tmp data verification wrapper', () => {
       data: null,
       ttlPreset: 'long'
     });
-    const updateStartedAt = Date.now();
+    const updateStartedAt = await getMongoServerTime(connectionMongo);
     await verification.updateIfActive({
       scene: 'login',
       type: 'wechat',
@@ -208,13 +257,13 @@ describe('tmp data verification wrapper', () => {
       ttlPreset: 'medium'
     });
 
-    const record = await MongoTmpData.findOne({}).lean();
+    const record = await getTmpDataCollection().findOne({});
     expect(record).toMatchObject({
       dataId: getDataId({ scene: 'login', type: 'wechat', key }),
       data: { openId: 'openid-1' }
     });
     expect(record?.expireAt.getTime()).toBeGreaterThanOrEqual(
-      updateStartedAt + VerificationTtlSeconds.medium * 1000
+      updateStartedAt.getTime() + VerificationTtlSeconds.medium * 1000
     );
   });
 
@@ -229,7 +278,7 @@ describe('tmp data verification wrapper', () => {
       ttlPreset: 'medium'
     });
     await expect(
-      MongoTmpData.countDocuments({
+      getTmpDataCollection().countDocuments({
         dataId: getDataId({ scene: 'login', type: 'wechat', key })
       })
     ).resolves.toBe(0);
@@ -241,11 +290,9 @@ describe('tmp data verification wrapper', () => {
       data: null,
       ttlPreset: 'short'
     });
-    const expiredAt = new Date(Date.now() - 1000);
-    await MongoTmpData.updateOne(
-      { dataId: getDataId({ scene: 'login', type: 'wechat', key }) },
-      { $set: { expireAt: expiredAt } }
-    );
+    const expiredAt = await expireTmpDataByFilter({
+      filter: { dataId: getDataId({ scene: 'login', type: 'wechat', key }) }
+    });
     await verification.updateIfActive({
       scene: 'login',
       type: 'wechat',
@@ -255,9 +302,9 @@ describe('tmp data verification wrapper', () => {
     });
 
     await expect(
-      MongoTmpData.findOne({
+      getTmpDataCollection().findOne({
         dataId: getDataId({ scene: 'login', type: 'wechat', key })
-      }).lean()
+      })
     ).resolves.toMatchObject({
       data: null,
       expireAt: expiredAt
@@ -283,18 +330,18 @@ describe('tmp data verification wrapper', () => {
           key,
           match: { state: 'state-value' }
         },
-        async ({ material, session }) => {
+        async ({ material, tx }) => {
           expect(material).toEqual({ provider: 'github', state: 'state-value' });
-          expect(session).toBeDefined();
+          expect(tx).toBeDefined();
           return 'completed';
         }
       )
     ).resolves.toBe('completed');
 
     await expect(
-      MongoTmpData.findOne({
+      getTmpDataCollection().findOne({
         dataId: getDataId({ scene: 'login', type: 'oauth', key })
-      }).lean()
+      })
     ).resolves.toBeNull();
   });
 
@@ -345,7 +392,7 @@ describe('tmp data verification wrapper', () => {
     ).resolves.toBe('completed');
 
     expect(handler).toHaveBeenCalledTimes(1);
-    await expect(MongoTmpData.countDocuments({})).resolves.toBe(0);
+    await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(0);
   });
 
   it('keeps every material when one bound material is invalid', async () => {
@@ -391,41 +438,32 @@ describe('tmp data verification wrapper', () => {
     ).rejects.toBeInstanceOf(VerificationMaterialError);
 
     expect(handler).not.toHaveBeenCalled();
-    await expect(MongoTmpData.countDocuments({})).resolves.toBe(2);
+    await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(2);
   });
 
   it('rolls back when the storage layer returns material bound to another data id', async () => {
     // dataId 逐位比对是批量消费对存储层的信任边界：返回的记录若不属于请求的 scene/type/key，
     // 就不能按位置把材料交给回调，否则回调会拿到类型错位的材料。
-    type FakeTmpDataQuery = {
-      session: () => FakeTmpDataQuery;
-      lean: () => Promise<{ dataId: string; data: unknown }>;
-    };
-
     const handler = vi.fn();
     const foreignDataId = getDataId({ scene: 'login', type: 'code', key: 'another-key' });
-    const findOneSpy = vi.spyOn(MongoTmpData, 'findOne').mockImplementation(() => {
-      // mongoose 的 query.session() 返回自身，这里保持同样的链式调用语义
-      const query: FakeTmpDataQuery = {
-        session: () => query,
-        lean: async () => ({ dataId: foreignDataId, data: { code: '123456' } })
-      };
-
-      return query as never;
+    await withTmpDataRepoOverride({
+      method: 'findActiveByDataId',
+      override: async () => ({
+        _id: '507f1f77bcf86cd799439011',
+        dataId: foreignDataId,
+        data: { code: '123456' },
+        expireAt: new Date(Date.now() + 60_000)
+      }),
+      run: () =>
+        expect(
+          verification.consumeManyInTransaction(
+            [{ scene: 'login', type: 'loginChallenge', key: 'challenge-key' }],
+            handler
+          )
+        ).rejects.toBeInstanceOf(VerificationMaterialError)
     });
 
-    try {
-      await expect(
-        verification.consumeManyInTransaction(
-          [{ scene: 'login', type: 'loginChallenge', key: 'challenge-key' }],
-          handler
-        )
-      ).rejects.toBeInstanceOf(VerificationMaterialError);
-
-      expect(handler).not.toHaveBeenCalled();
-    } finally {
-      findOneSpy.mockRestore();
-    }
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it('rejects expired material that is still waiting for TTL cleanup', async () => {
@@ -440,7 +478,7 @@ describe('tmp data verification wrapper', () => {
       data: { provider: 'github', state: 'expired-state' },
       ttlPreset: 'medium'
     });
-    await MongoTmpData.updateOne({ dataId }, { $set: { expireAt: new Date(Date.now() - 1000) } });
+    await expireTmpDataByFilter({ filter: { dataId } });
 
     await expect(
       verification.consumeInTransaction(
@@ -454,7 +492,7 @@ describe('tmp data verification wrapper', () => {
       )
     ).rejects.toBeInstanceOf(VerificationMaterialError);
     expect(handler).not.toHaveBeenCalled();
-    await expect(MongoTmpData.countDocuments({ dataId })).resolves.toBe(1);
+    await expect(getTmpDataCollection().countDocuments({ dataId })).resolves.toBe(1);
   });
 
   it('rolls back both business writes and material consumption when the callback fails', async () => {
@@ -477,12 +515,15 @@ describe('tmp data verification wrapper', () => {
       ttlPreset: 'medium'
     });
 
-    const handler = vi.fn(async ({ session }: { session: any }) => {
-      await MongoTmpData.updateOne(
-        { dataId: getDataId({ scene: 'login', type: 'oauth', key: businessKey }) },
-        { $set: { 'data.provider': 'changed' } },
-        { session }
-      );
+    const handler = vi.fn(async ({ tx }: { tx: DbSession }) => {
+      await injectRepo(TmpDataRepoToken).upsert({
+        data: {
+          dataId: getDataId({ scene: 'login', type: 'oauth', key: businessKey }),
+          data: { provider: 'changed' },
+          ttlMs: 300_000
+        },
+        tx
+      });
       throw error;
     });
     await expect(
@@ -499,16 +540,16 @@ describe('tmp data verification wrapper', () => {
     expect(handler).toHaveBeenCalledTimes(1);
 
     await expect(
-      MongoTmpData.findOne({
+      getTmpDataCollection().findOne({
         dataId: getDataId({ scene: 'login', type: 'oauth', key: materialKey })
-      }).lean()
+      })
     ).resolves.toMatchObject({
       data: { provider: 'github', state: 'state-value' }
     });
     await expect(
-      MongoTmpData.findOne({
+      getTmpDataCollection().findOne({
         dataId: getDataId({ scene: 'login', type: 'oauth', key: businessKey })
-      }).lean()
+      })
     ).resolves.toMatchObject({ data: { provider: 'initial' } });
   });
 
@@ -529,10 +570,9 @@ describe('tmp data verification wrapper', () => {
       data: null,
       ttlPreset: 'short'
     });
-    await MongoTmpData.updateOne(
-      { dataId: getDataId({ scene: 'login', type: 'wechat', key }) },
-      { $set: { expireAt: new Date(Date.now() - 1) } }
-    );
+    await expireTmpDataByFilter({
+      filter: { dataId: getDataId({ scene: 'login', type: 'wechat', key }) }
+    });
 
     const candidateDataIds = [
       getDataId({ scene: 'register', type: 'wechat', key }),
@@ -591,7 +631,7 @@ describe('tmp data verification wrapper', () => {
       match: { code: '222222' }
     });
     await expect(
-      MongoTmpData.countDocuments({
+      getTmpDataCollection().countDocuments({
         dataId: getDataId({ scene: 'register', type: 'code', key: 'user@example.com' })
       })
     ).resolves.toBe(1);
@@ -603,9 +643,364 @@ describe('tmp data verification wrapper', () => {
       match: { code: '111111' }
     });
     await expect(
-      MongoTmpData.countDocuments({
+      getTmpDataCollection().countDocuments({
         dataId: getDataId({ scene: 'register', type: 'code', key: 'user@example.com' })
       })
     ).resolves.toBe(0);
   });
+
+  it('routes OB-capable material consumption (pure, +User, +UserAccount) to OceanBase and fails closed before callback when mixing Mongo-only repos in hybrid mode', async () => {
+    const mongoOnlyTestRepoToken = defineRepoToken('TestMongoOnlyRepo', { mongo: () => ({}) });
+    const pureKey = 'hybrid-pure-material';
+    const userKey = 'hybrid-user-material';
+    const accountKey = 'hybrid-account-material';
+    const singleMixKey = 'hybrid-single-mix';
+    const manyMixKey = 'hybrid-many-mix';
+    const mockObRows = new Map<string, { id: string; dataId: string; data: unknown }>();
+    const mockObRowsById = new Map<string, { id: string; dataId: string; data: unknown }>();
+
+    // 1. 内存替身验证路由（无 SeekDB 依赖，覆盖所有 CI 分片）
+    await withHybridOceanBaseMongoRuntime(
+      async ({ oceanBaseTxSpy, mongoStartSessionSpy, hasCallbackExecuted }) => {
+        await verification.upsert({
+          scene: 'login',
+          type: 'captcha',
+          key: pureKey,
+          data: { code: 'a'.repeat(64) },
+          ttlPreset: 'medium'
+        });
+        await verification.upsert({
+          scene: 'login',
+          type: 'code',
+          key: userKey,
+          data: { code: '123456', issueId: 'issue-user' },
+          ttlPreset: 'medium'
+        });
+        await verification.upsert({
+          scene: 'login',
+          type: 'code',
+          key: accountKey,
+          data: { code: '654321', issueId: 'issue-account' },
+          ttlPreset: 'medium'
+        });
+        await verification.upsert({
+          scene: 'login',
+          type: 'code',
+          key: singleMixKey,
+          data: { code: '111111', issueId: 'issue-single' },
+          ttlPreset: 'medium'
+        });
+        await verification.upsert({
+          scene: 'login',
+          type: 'code',
+          key: manyMixKey,
+          data: { code: '222222', issueId: 'issue-many' },
+          ttlPreset: 'medium'
+        });
+
+        oceanBaseTxSpy.mockClear();
+        mongoStartSessionSpy.mockClear();
+
+        const pureHandler = vi.fn(async ({ tx }: { tx: DbSession }) => {
+          expect(tx.dialect).toBe('oceanbase');
+          return 'pure-ok';
+        });
+        await expect(
+          verification.consumeInTransaction(
+            { scene: 'login', type: 'captcha', key: pureKey, match: { code: 'a'.repeat(64) } },
+            pureHandler
+          )
+        ).resolves.toBe('pure-ok');
+        expect(pureHandler).toHaveBeenCalledTimes(1);
+
+        const userHandler = vi.fn(async ({ tx }: { tx: DbSession }) => {
+          expect(tx.dialect).toBe('oceanbase');
+          return 'user-ok';
+        });
+        await expect(
+          verification.consumeInTransaction(
+            { scene: 'login', type: 'code', key: userKey, match: { code: '123456' } },
+            userHandler,
+            { repos: [UserRepoToken] }
+          )
+        ).resolves.toBe('user-ok');
+        expect(userHandler).toHaveBeenCalledTimes(1);
+
+        const accountHandler = vi.fn(async ({ tx }: { tx: DbSession }) => {
+          expect(tx.dialect).toBe('oceanbase');
+          return 'account-ok';
+        });
+        await expect(
+          verification.consumeManyInTransaction(
+            [{ scene: 'login', type: 'code', key: accountKey, match: { code: '654321' } }],
+            accountHandler,
+            { repos: [UserAccountRepoToken] }
+          )
+        ).resolves.toBe('account-ok');
+        expect(accountHandler).toHaveBeenCalledTimes(1);
+
+        expect(oceanBaseTxSpy).toHaveBeenCalledTimes(3);
+        expect(mongoStartSessionSpy).not.toHaveBeenCalled();
+
+        const singleHandler = vi.fn(async () => 'unreachable');
+        const singleAttempt = verification.consumeInTransaction(
+          { scene: 'login', type: 'code', key: singleMixKey, match: { code: '111111' } },
+          singleHandler,
+          { repos: [mongoOnlyTestRepoToken] }
+        );
+        await expect(singleAttempt).rejects.toThrow(DbConfigurationError);
+        await expect(singleAttempt).rejects.toThrow(
+          'Cannot mix oceanbase-capable and mongo-only repositories'
+        );
+        expect(singleHandler).not.toHaveBeenCalled();
+
+        const manyHandler = vi.fn(async () => 'unreachable');
+        const manyAttempt = verification.consumeManyInTransaction(
+          [{ scene: 'login', type: 'code', key: manyMixKey, match: { code: '222222' } }],
+          manyHandler,
+          { repos: [mongoOnlyTestRepoToken] }
+        );
+        await expect(manyAttempt).rejects.toThrow(DbConfigurationError);
+        await expect(manyAttempt).rejects.toThrow(
+          'Cannot mix oceanbase-capable and mongo-only repositories'
+        );
+        expect(manyHandler).not.toHaveBeenCalled();
+
+        expect(
+          hasCallbackExecuted((call) => call.repos.some((r) => r === mongoOnlyTestRepoToken))
+        ).toBe(false);
+        expect(oceanBaseTxSpy).toHaveBeenCalledTimes(3);
+        expect(mongoStartSessionSpy).not.toHaveBeenCalled();
+        expect(mockObRows.has(getDataId({ scene: 'login', type: 'captcha', key: pureKey }))).toBe(
+          false
+        );
+        expect(mockObRows.has(getDataId({ scene: 'login', type: 'code', key: userKey }))).toBe(
+          false
+        );
+        expect(mockObRows.has(getDataId({ scene: 'login', type: 'code', key: accountKey }))).toBe(
+          false
+        );
+        expect(mockObRows.has(getDataId({ scene: 'login', type: 'code', key: singleMixKey }))).toBe(
+          true
+        );
+        expect(mockObRows.has(getDataId({ scene: 'login', type: 'code', key: manyMixKey }))).toBe(
+          true
+        );
+      },
+      {
+        onQuery: (query) => {
+          const lowerSql = query.sql.toLowerCase();
+          if (lowerSql.startsWith('insert into `tmp_datas`')) {
+            const id = String(query.parameters[0]);
+            const dataId = Buffer.isBuffer(query.parameters[1])
+              ? query.parameters[1].toString('utf8')
+              : String(query.parameters[1]);
+            const rawJson = query.parameters[2];
+            const parsed = Buffer.isBuffer(rawJson)
+              ? JSON.parse(rawJson.toString('utf8'))
+              : rawJson;
+            const entry = { id, dataId, data: parsed };
+            mockObRows.set(dataId, entry);
+            mockObRowsById.set(id, entry);
+            return { rows: [], numAffectedRows: 1n };
+          }
+          if (lowerSql.startsWith('select ') && lowerSql.includes('from `tmp_datas`')) {
+            if (lowerSql.includes('for update')) {
+              return { rows: [] };
+            }
+            const row = lowerSql.includes('where `_id` = ?')
+              ? mockObRowsById.get(String(query.parameters[0]))
+              : (() => {
+                  const targetBuffer = query.parameters.find((p): p is Buffer =>
+                    Buffer.isBuffer(p)
+                  );
+                  return targetBuffer ? mockObRows.get(targetBuffer.toString('utf8')) : undefined;
+                })();
+            if (!row) {
+              return { rows: [] };
+            }
+            return {
+              rows: [
+                {
+                  _id: row.id,
+                  data_id: Buffer.from(row.dataId, 'utf8'),
+                  data: JSON.stringify(row.data),
+                  data_is_null: 0,
+                  expire_at: new Date(Date.now() + 300_000)
+                }
+              ]
+            };
+          }
+          if (lowerSql.startsWith('delete from `tmp_datas`')) {
+            const targetBuffer = query.parameters.find((p): p is Buffer => Buffer.isBuffer(p));
+            if (!targetBuffer) {
+              return { rows: [], numAffectedRows: 0n };
+            }
+            const existing = mockObRows.get(targetBuffer.toString('utf8'));
+            if (!existing) {
+              return { rows: [], numAffectedRows: 0n };
+            }
+            mockObRows.delete(existing.dataId);
+            mockObRowsById.delete(existing.id);
+            return { rows: [], numAffectedRows: 1n };
+          }
+          return { rows: [] };
+        }
+      }
+    );
+
+    // 2. 真实 SeekDB 混合模式验证：在目标运行时内准备并消费材料，混用 Mongo-only 仓储回调前拒绝且保留材料
+    const obUri = process.env.FASTGPT_TEST_OCEANBASE_URI?.trim();
+    if (!obUri) {
+      if (process.env.FASTGPT_TEST_REQUIRED_OCEANBASE === '1') {
+        throw new Error(
+          'FASTGPT_TEST_OCEANBASE_URI is required when FASTGPT_TEST_REQUIRED_OCEANBASE=1'
+        );
+      }
+      return;
+    }
+
+    const requiredTableSet = new Set<string>(['tmp_datas']);
+    const requiredDdls = coreOceanBaseDdls.filter((ddl) =>
+      extractOceanBaseCreateTableNames(ddl).some((name) => requiredTableSet.has(name))
+    );
+    const obHarness = await createOceanBaseTestHarness({
+      uri: obUri,
+      tables: ['tmp_datas'],
+      ddls: requiredDdls
+    });
+    const txSpy = spyOnRunInTransaction();
+    const mongoStartSessionSpy = vi.spyOn(connectionMongo, 'startSession');
+
+    try {
+      const dbRow = await obHarness.db
+        .selectNoFrom((eb) => eb.fn<string>('DATABASE', []).as('db'))
+        .executeTakeFirstOrThrow();
+      const parsedUrl = new URL(obUri);
+      parsedUrl.pathname = `/${dbRow.db}`;
+
+      await closeDbRuntime();
+      configureDalRuntime({
+        dialect: 'oceanbase',
+        mainWriteUrl: parsedUrl.toString(),
+        requireLegacyMongo: true
+      });
+      expect(getDbRuntime().dialect).toBe('oceanbase');
+      expect(getDbRuntime('mongo').dialect).toBe('mongo');
+
+      await verification.upsert({
+        scene: 'login',
+        type: 'captcha',
+        key: pureKey,
+        data: { code: 'b'.repeat(64) },
+        ttlPreset: 'medium'
+      });
+      await verification.upsert({
+        scene: 'login',
+        type: 'code',
+        key: userKey,
+        data: { code: '123456', issueId: 'seekdb-user' },
+        ttlPreset: 'medium'
+      });
+      await verification.upsert({
+        scene: 'login',
+        type: 'code',
+        key: accountKey,
+        data: { code: '654321', issueId: 'seekdb-account' },
+        ttlPreset: 'medium'
+      });
+      await verification.upsert({
+        scene: 'login',
+        type: 'code',
+        key: singleMixKey,
+        data: { code: '333333', issueId: 'seekdb-single-mix' },
+        ttlPreset: 'medium'
+      });
+      await verification.upsert({
+        scene: 'login',
+        type: 'code',
+        key: manyMixKey,
+        data: { code: '444444', issueId: 'seekdb-many-mix' },
+        ttlPreset: 'medium'
+      });
+
+      const countSeekDbRow = async (key: string, type: 'captcha' | 'code') => {
+        const dataId = getDataId({ scene: 'login', type, key });
+        const rows = await getOceanBaseExecutor<Record<string, any>>({ datasource: 'main' })
+          .selectFrom('tmp_datas')
+          .select('_id')
+          .where('data_id', '=', Buffer.from(dataId, 'utf8'))
+          .execute();
+        return rows.length;
+      };
+
+      const pureDialects: string[] = [];
+      await expect(
+        verification.consumeInTransaction(
+          { scene: 'login', type: 'captcha', key: pureKey, match: { code: 'b'.repeat(64) } },
+          async ({ tx }) => {
+            pureDialects.push(tx.dialect);
+            return 'seekdb-pure-ok';
+          }
+        )
+      ).resolves.toBe('seekdb-pure-ok');
+      await expect(
+        verification.consumeInTransaction(
+          { scene: 'login', type: 'code', key: userKey, match: { code: '123456' } },
+          async ({ tx }) => {
+            pureDialects.push(tx.dialect);
+            return 'seekdb-user-ok';
+          },
+          { repos: [UserRepoToken] }
+        )
+      ).resolves.toBe('seekdb-user-ok');
+      await expect(
+        verification.consumeManyInTransaction(
+          [{ scene: 'login', type: 'code', key: accountKey, match: { code: '654321' } }],
+          async ({ tx }) => {
+            pureDialects.push(tx.dialect);
+            return 'seekdb-account-ok';
+          },
+          { repos: [UserAccountRepoToken] }
+        )
+      ).resolves.toBe('seekdb-account-ok');
+
+      expect(pureDialects).toEqual(['oceanbase', 'oceanbase', 'oceanbase']);
+      expect(await countSeekDbRow(pureKey, 'captcha')).toBe(0);
+      expect(await countSeekDbRow(userKey, 'code')).toBe(0);
+      expect(await countSeekDbRow(accountKey, 'code')).toBe(0);
+
+      const mixHandler = vi.fn(async () => 'unreachable');
+      await expect(
+        verification.consumeInTransaction(
+          { scene: 'login', type: 'code', key: singleMixKey, match: { code: '333333' } },
+          mixHandler,
+          { repos: [mongoOnlyTestRepoToken] }
+        )
+      ).rejects.toThrow(DbConfigurationError);
+      await expect(
+        verification.consumeManyInTransaction(
+          [{ scene: 'login', type: 'code', key: manyMixKey, match: { code: '444444' } }],
+          mixHandler,
+          { repos: [mongoOnlyTestRepoToken] }
+        )
+      ).rejects.toThrow(DbConfigurationError);
+
+      expect(mixHandler).not.toHaveBeenCalled();
+      expect(
+        txSpy.calls.some(
+          (call) => call.callbackRan && call.repos.some((repo) => repo === mongoOnlyTestRepoToken)
+        )
+      ).toBe(false);
+      expect(mongoStartSessionSpy).not.toHaveBeenCalled();
+      expect(await countSeekDbRow(singleMixKey, 'code')).toBe(1);
+      expect(await countSeekDbRow(manyMixKey, 'code')).toBe(1);
+    } finally {
+      txSpy.restore();
+      mongoStartSessionSpy.mockRestore();
+      await closeDbRuntime();
+      await obHarness.close();
+      configureDalRuntime({ dialect: 'mongo' });
+    }
+  }, 120_000);
 });

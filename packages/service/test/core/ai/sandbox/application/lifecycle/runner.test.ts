@@ -1,31 +1,58 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SandboxApiException } from '@alibaba-group/opensandbox';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
-import { MongoSandboxInstance } from '@fastgpt/service/core/ai/sandbox/infrastructure/instance/schema';
-import * as repository from '@fastgpt/service/core/ai/sandbox/infrastructure/instance/repository';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { SandboxInstanceRepoToken } from '@fastgpt/dal/db/repos/sandboxInstance/repo';
+import type { SandboxInstanceRepository } from '@fastgpt/dal/db/repos/sandboxInstance/repo.type';
+import {
+  ensureSandboxInstanceTestIndexes,
+  findSandboxInstanceBySandboxId,
+  getSandboxInstanceCollection
+} from '@test/utils/sandboxInstanceFixture';
+import { resetDalRepoOverrides } from '@fastgpt/service/test/utils/dalRepoMock';
 import {
   runSandboxLifecycleOperation,
   runSandboxLifecycleDeletion,
   type SandboxLifecycleDefinition
 } from '@fastgpt/service/core/ai/sandbox/application/lifecycle/runner';
-import {
-  SandboxOperationSettledError,
-  SandboxOperationConflictError
-} from '@fastgpt/service/core/ai/sandbox/application/lifecycle/error';
+import { SandboxOperationConflictError } from '@fastgpt/service/core/ai/sandbox/application/lifecycle/error';
+import { ConnectionError } from '@fastgpt/service/core/ai/sandbox/infrastructure/opensandbox/errors';
 import { canResumeSandboxOperation } from '@fastgpt/service/core/ai/sandbox/application/lifecycle/utils';
+import {
+  SANDBOX_CREATE_UNCERTAIN_TIMEOUT_MS,
+  SANDBOX_OPERATION_HEARTBEAT_INTERVAL_MS,
+  SANDBOX_STALE_OPERATION_TIMEOUT_MS
+} from '@fastgpt/service/core/ai/sandbox/constants';
+
+const sandboxRepoOverrides = vi.hoisted((): Partial<SandboxInstanceRepository> => ({}));
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'SandboxInstanceRepository',
+    overrides: sandboxRepoOverrides
+  });
+});
 
 const sandboxId = 'runner-contract-test';
-const lease = { signal: new AbortController().signal, assertValid: vi.fn() };
-const read = () => repository.findSandboxInstanceBySandboxId({ sandboxId });
+const lease = { signal: new AbortController().signal, assertValid: vi.fn<() => void>() };
+const read = () => findSandboxInstanceBySandboxId(sandboxId);
 const create = async () => {
-  await MongoSandboxInstance.create({
+  const now = new Date();
+  await getSandboxInstanceCollection().insertOne({
     sandboxId,
     teamId: 'runner-team',
     sourceType: ChatSourceTypeEnum.app,
     sourceId: sandboxId,
     userId: 'user',
-    provider: 'sealosdevbox',
+    provider: 'opensandbox',
     status: 'running',
-    lastActiveAt: new Date()
+    createdAt: now,
+    lastActiveAt: now
   });
   return (await read())!;
 };
@@ -38,12 +65,13 @@ const definition = (
 });
 
 beforeAll(async () => {
-  await MongoSandboxInstance.init();
+  await ensureSandboxInstanceTestIndexes();
 });
 beforeEach(async () => {
   vi.restoreAllMocks();
+  resetDalRepoOverrides(sandboxRepoOverrides);
   lease.assertValid.mockReset();
-  await MongoSandboxInstance.deleteMany({ sandboxId });
+  await getSandboxInstanceCollection().deleteMany({ sandboxId });
 });
 
 describe('runSandboxLifecycleOperation', () => {
@@ -81,41 +109,156 @@ describe('runSandboxLifecycleOperation', () => {
     expect(result.versionId).toBe('checkpoint-version');
   });
 
-  it.each([true, false])('persists safe retry eligibility for settled=%s', async (settled) => {
+  it('allows immediate retry on deterministic errors, cools down 60s on non-create uncertain errors, and cools down 240s on create-phase uncertain errors', async () => {
     const resource = await create();
-    const error = settled
-      ? new SandboxOperationSettledError('command exited')
-      : new Error('connection interrupted');
+    const deterministicErr = new Error('data-plane restore failed (502)');
     await expect(
       runSandboxLifecycleOperation({
         resource,
         lease,
         definition: definition(async () => {
-          throw error;
+          throw deterministicErr;
         })
       })
-    ).rejects.toBe(error);
-    const failed = (await read())!;
-    expect(failed.status).toBe('stopping');
-    expect(failed.operation?.error).toBe(error.message);
-    expect(canResumeSandboxOperation(failed)).toBe(settled);
-    expect(failed.operation?.retryAfter).toBeInstanceOf(Date);
+    ).rejects.toBe(deterministicErr);
+    const failedDeterministic = (await read())!;
+    expect(canResumeSandboxOperation(failedDeterministic)).toBe(true);
+
+    await getSandboxInstanceCollection().deleteMany({ sandboxId });
+    const second = await create();
+    const uncertainErr = new ConnectionError('Failed to stop sandbox', {
+      cause: new TypeError('fetch failed')
+    });
+    await expect(
+      runSandboxLifecycleOperation({
+        resource: second,
+        lease,
+        definition: definition(async () => {
+          throw uncertainErr;
+        })
+      })
+    ).rejects.toBe(uncertainErr);
+    const failedUncertain = (await read())!;
+    expect(canResumeSandboxOperation(failedUncertain)).toBe(false);
+    expect(
+      canResumeSandboxOperation(
+        failedUncertain,
+        new Date(Date.now() + SANDBOX_STALE_OPERATION_TIMEOUT_MS + 10)
+      )
+    ).toBe(true);
+
+    await getSandboxInstanceCollection().deleteMany({ sandboxId });
+    const archivedAt = new Date();
+    await getSandboxInstanceCollection().insertOne({
+      sandboxId,
+      teamId: 'runner-team',
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: sandboxId,
+      userId: 'user',
+      provider: 'opensandbox',
+      status: 'archived',
+      createdAt: archivedAt,
+      lastActiveAt: archivedAt
+    });
+    const archived = (await read())!;
+    const createUncertainErr = new ConnectionError('Failed to create sandbox', {
+      cause: new TypeError('fetch failed')
+    });
+    await expect(
+      runSandboxLifecycleOperation({
+        resource: archived,
+        lease,
+        definition: {
+          status: 'restoring',
+          steps: [
+            { fromPhase: 'claimed', toPhase: 'volumeAssigned', run: async () => undefined },
+            {
+              fromPhase: 'volumeAssigned',
+              toPhase: 'archiveInstalled',
+              run: async () => {
+                throw createUncertainErr;
+              }
+            }
+          ],
+          finish: { type: 'complete', status: 'running' }
+        }
+      })
+    ).rejects.toBe(createUncertainErr);
+    const failedRestoreCreate = (await read())!;
+    expect(failedRestoreCreate.operation?.phase).toBe('volumeAssigned');
+    expect(
+      canResumeSandboxOperation(
+        failedRestoreCreate,
+        new Date(Date.now() + SANDBOX_STALE_OPERATION_TIMEOUT_MS + 10)
+      )
+    ).toBe(false);
+    expect(
+      canResumeSandboxOperation(
+        failedRestoreCreate,
+        new Date(Date.now() + SANDBOX_CREATE_UNCERTAIN_TIMEOUT_MS + 10)
+      )
+    ).toBe(true);
+  });
+
+  it('refreshes operation.heartbeatAt periodically while a long-running step holds the lease', async () => {
+    const resource = await create();
+    let markStepEntered!: () => void;
+    const stepEntered = new Promise<void>((resolve) => {
+      markStepEntered = resolve;
+    });
+    let finishStep!: () => void;
+    const stepGate = new Promise<void>((resolve) => {
+      finishStep = resolve;
+    });
+
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(new Date('2026-11-16T00:00:00.000Z'));
+    try {
+      const runPromise = runSandboxLifecycleOperation({
+        resource,
+        lease,
+        definition: definition(async () => {
+          markStepEntered();
+          await stepGate;
+        })
+      });
+
+      await stepEntered;
+      const beforeHeartbeat = (await read())!.operation!.heartbeatAt.getTime();
+
+      await vi.advanceTimersByTimeAsync(SANDBOX_OPERATION_HEARTBEAT_INTERVAL_MS + 100);
+      // 后台心跳使用非阻塞 Mongo updateOne，轮询等待真实连接池落盘完成。
+      await vi.waitFor(
+        async () => {
+          const refreshedHeartbeat = (await read())!.operation!.heartbeatAt.getTime();
+          expect(refreshedHeartbeat).toBeGreaterThan(beforeHeartbeat);
+        },
+        { timeout: 2000, interval: 10 }
+      );
+
+      finishStep();
+      const completed = await runPromise;
+      expect(completed.status).toBe('stopped');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('resumes checkpoints without repeating prior steps and clears failure metadata', async () => {
     const resource = await create();
-    const claimed = (await repository.claimSandboxOperation({
+    const sandboxRepo = injectRepo(SandboxInstanceRepoToken);
+    const claimed = (await sandboxRepo.claimOperation({
       resource,
       status: 'stopping',
       type: 'stop'
     }))!;
-    const advanced = (await repository.advanceSandboxOperation({
+    const advanced = (await sandboxRepo.advanceOperation({
       resource: claimed,
       operationId: claimed.operation!.id,
       status: 'stopping',
       phase: 'providerStopped'
     }))!;
-    const step = vi.fn();
+    const step = vi.fn<SandboxLifecycleDefinition['steps'][number]['run']>();
     const result = await runSandboxLifecycleOperation({
       resource: advanced,
       lease,
@@ -127,8 +270,12 @@ describe('runSandboxLifecycleOperation', () => {
 
   it('rejects stale claims without executing side effects', async () => {
     const resource = await create();
-    await repository.claimSandboxOperation({ resource, status: 'stopping', type: 'stop' });
-    const step = vi.fn();
+    await injectRepo(SandboxInstanceRepoToken).claimOperation({
+      resource,
+      status: 'stopping',
+      type: 'stop'
+    });
+    const step = vi.fn<SandboxLifecycleDefinition['steps'][number]['run']>();
     await expect(
       runSandboxLifecycleOperation({ resource, lease, definition: definition(step) })
     ).rejects.toBeInstanceOf(SandboxOperationConflictError);
@@ -136,13 +283,14 @@ describe('runSandboxLifecycleOperation', () => {
   });
 
   it('uses the operation created with the initial record without replacing its token', async () => {
-    const initial = await repository.createSandboxProvisioningInstance({
-      sandboxId,
-      teamId: 'runner-team',
-      sourceType: ChatSourceTypeEnum.app,
-      sourceId: sandboxId,
-      userId: 'user',
-      provider: 'sealosdevbox'
+    const initial = await injectRepo(SandboxInstanceRepoToken).createProvisioning({
+      data: {
+        sandboxId,
+        teamId: 'runner-team',
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: sandboxId,
+        userId: 'user'
+      }
     });
     const token = initial.instance!.operation!.id;
     await runSandboxLifecycleOperation({
@@ -209,7 +357,7 @@ describe('runSandboxLifecycleOperation', () => {
 
   it('rejects unknown persisted phases instead of treating them as claimed', async () => {
     const resource = await create();
-    const claimed = (await repository.claimSandboxOperation({
+    const claimed = (await injectRepo(SandboxInstanceRepoToken).claimOperation({
       resource,
       status: 'stopping',
       type: 'stop',
@@ -226,9 +374,9 @@ describe('runSandboxLifecycleOperation', () => {
 
   it('retains the original failure when error persistence is unavailable', async () => {
     const resource = await create();
-    vi.spyOn(repository, 'markSandboxOperationFailed').mockRejectedValueOnce(
-      new Error('mongo unavailable')
-    );
+    sandboxRepoOverrides.markOperationFailed = async () => {
+      throw new Error('mongo unavailable');
+    };
     await expect(
       runSandboxLifecycleOperation({
         resource,
@@ -238,6 +386,39 @@ describe('runSandboxLifecycleOperation', () => {
         })
       })
     ).rejects.toThrow('original failure');
+  });
+
+  it('persists sanitized cause chain diagnostics into operation.error without leaking rawBody', async () => {
+    const resource = await create();
+    const apiErr = new SandboxApiException({
+      message: 'Gateway Timeout',
+      statusCode: 504,
+      rawBody:
+        '{"code":"KUBERNETES::POD_READY_TIMEOUT","message":"Pod did not become ready within 120s","secret":"raw-body-must-not-persist"}',
+      error: {
+        code: 'KUBERNETES::POD_READY_TIMEOUT',
+        message: 'Pod did not become ready within 120s'
+      }
+    });
+    const wrapped = new ConnectionError('Failed to create sandbox', { cause: apiErr });
+
+    await expect(
+      runSandboxLifecycleOperation({
+        resource,
+        lease,
+        definition: definition(async ({ observeStage }) => {
+          await observeStage('provider_ensure', async () => {
+            throw wrapped;
+          });
+        })
+      })
+    ).rejects.toBe(wrapped);
+
+    const persisted = await read();
+    expect(persisted?.operation?.error).toContain('Failed to create sandbox');
+    expect(persisted?.operation?.error).toContain('[504 KUBERNETES::POD_READY_TIMEOUT]');
+    expect(persisted?.operation?.error).toContain('Pod did not become ready within 120s');
+    expect(persisted?.operation?.error).not.toContain('raw-body-must-not-persist');
   });
 });
 
@@ -252,5 +433,54 @@ describe('runSandboxLifecycleDeletion', () => {
       })
     ).resolves.toBeUndefined();
     expect(await read()).toBeNull();
+  });
+
+  it('rolls back advanceSandboxOperation when onAdvanceTx fails inside the transaction', async () => {
+    const resource = await create();
+    await expect(
+      runSandboxLifecycleOperation({
+        resource,
+        lease,
+        definition: {
+          status: 'stopping',
+          steps: [
+            {
+              fromPhase: 'claimed',
+              toPhase: 'providerStopped',
+              run: async () => ({ versionId: 'should-rollback' }),
+              onAdvanceTx: async () => {
+                throw new Error('tx hook abort');
+              }
+            }
+          ],
+          finish: { type: 'complete', status: 'stopped' }
+        }
+      })
+    ).rejects.toThrow('tx hook abort');
+
+    const latest = await read();
+    expect(latest?.operation?.phase).toBe('claimed');
+    expect(latest?.versionId).toBeUndefined();
+  });
+
+  it('rolls back deleteClaimedSandboxRecord when onDeleteTx fails', async () => {
+    const resource = await create();
+    await expect(
+      runSandboxLifecycleDeletion({
+        resource,
+        lease,
+        definition: {
+          status: 'deleting',
+          steps: [],
+          finish: {
+            type: 'delete',
+            onDeleteTx: async () => {
+              throw new Error('delete tx abort');
+            }
+          }
+        }
+      })
+    ).rejects.toThrow('delete tx abort');
+    expect(await read()).not.toBeNull();
   });
 });

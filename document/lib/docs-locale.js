@@ -3,6 +3,32 @@
  * @typedef {'cn' | 'io' | 'preview'} DocsSiteVariant
  */
 
+const LOCAL_HOME_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
+
+/**
+ * Isolated public IndexNow verification keys for canonical documentation hosts.
+ * Disabled on preview builds and distinct from fastgpt.cn / fastgpt.io main-site keys.
+ */
+const DOCS_INDEXNOW_KEYS = Object.freeze({
+  cn: 'a8e3d94c7b124f6095c1e8b32d4a7f19',
+  io: '6c4b91f2e08a4d37b512c9f7e3a81d64'
+});
+
+/**
+ * Check whether the configured home origin points to a local development host.
+ * Local hosts should stay in multi-locale preview mode unless DOCS_SITE_VARIANT is explicitly set.
+ * @param {string} homeOrigin
+ * @returns {boolean}
+ */
+function isLocalHomeOrigin(homeOrigin) {
+  try {
+    const hostname = new URL(homeOrigin).hostname.toLowerCase();
+    return LOCAL_HOME_HOSTNAMES.has(hostname) || hostname.endsWith('.localhost');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolve the docs locale from the build host used by the documentation image.
  * @param {string} homeOrigin
@@ -58,6 +84,9 @@ function resolveDocsSiteVariant(options = {}) {
   ).trim();
 
   if (rawHomeOrigin !== '') {
+    if (isLocalHomeOrigin(rawHomeOrigin)) {
+      return 'preview';
+    }
     return getFastGPTDocsLocaleFromHomeOrigin(rawHomeOrigin) === 'zh-CN' ? 'cn' : 'io';
   }
 
@@ -104,7 +133,43 @@ function getProductionDocsUrl(locale, rawPath) {
   return `${origin}${path}`;
 }
 
+/**
+ * Attach the current unprefixed documentation pathname as `source_page_path` on a
+ * main-site `/contact` or `/contact/embed` URL unless already explicitly provided.
+ * @param {string} rawUrl
+ * @param {string} currentPathname
+ * @returns {string}
+ */
+function appendSourcePagePathToContactUrl(rawUrl, currentPathname) {
+  const trimmedUrl = String(rawUrl ?? '').trim();
+  const trimmedPath = String(currentPathname ?? '').trim();
+  if (trimmedUrl === '' || trimmedPath === '') {
+    return trimmedUrl;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmedUrl);
+  } catch {
+    return trimmedUrl;
+  }
+
+  if (parsed.searchParams.has('source_page_path')) {
+    return parsed.toString();
+  }
+
+  const normalizedPath = stripDocsLocalePrefix(trimmedPath).pathname.trim();
+  if (normalizedPath.startsWith('//')) {
+    return parsed.toString();
+  }
+
+  parsed.searchParams.set('source_page_path', normalizedPath.slice(0, 2048));
+  return parsed.toString();
+}
+
 module.exports = {
+  DOCS_INDEXNOW_KEYS,
+  appendSourcePagePathToContactUrl,
   getFastGPTDocsLocaleFromHomeOrigin,
   getFastGPTDocsOriginForLocale,
   getProductionDocsUrl,

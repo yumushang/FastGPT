@@ -8,7 +8,7 @@ import type {
 } from '@fastgpt/global/core/chat/type';
 import { getS3RawTextSource } from '../../common/s3/sources/rawText';
 import { isInternalAddress, PRIVATE_URL_TEXT } from '../../common/system/utils';
-import { S3Buckets, getStorageFileUrlExpiredTime } from '../../common/s3/config/constants';
+import { S3Buckets, getStorageFileUrlTtlMs } from '../../common/s3/config/constants';
 import { S3Sources } from '../../common/s3/contracts/type';
 import path from 'path';
 import { getFileS3Key } from '../../common/s3/utils';
@@ -18,14 +18,12 @@ import { addDays } from 'date-fns';
 import { replaceS3KeyToPreviewUrl } from '../../common/s3/utils/preview';
 import { getErrText, UserError } from '@fastgpt/global/common/error/utils';
 import { getUserFilesPrompt, injectUserQueryPrompt } from '../ai/llm/prompt';
-import {
-  S3_ACCESS_LINK_ROUTES,
-  verifyS3DownloadAccess,
-  type VerifiedS3DownloadAccess
-} from '../../common/s3/accessLink';
+import { verifyS3DownloadAccess, type VerifiedS3DownloadAccess } from '../../common/s3/accessLink';
+import { resolveS3DownloadAliasFromUrl } from '../../common/s3/accessLink/url';
 import { getFileMaxSize } from '../../common/file/utils';
 import { validateFileUrlDomain } from '../../common/security/fileUrlValidator';
-import { batchRun } from '@fastgpt/global/common/system/utils';
+import { batchRun, throwIfAborted } from '@fastgpt/global/common/system/utils';
+import { raceWithAbortSignal } from '../../common/system/abort';
 import type { ChatNodeUsageType } from '@fastgpt/global/support/wallet/bill/type';
 import type { FileSource } from '../../common/file/read/source';
 import { createExternalHttpFileSource, createS3FileSource } from '../../common/file/read/source';
@@ -36,7 +34,7 @@ import {
   validateChatFileInput,
   type FilePreparationContext
 } from './file/service';
-import { getFileUrlIdentity, isSignedDownloadAlias, selectFileInputs } from './file/utils';
+import { getFileUrlIdentity, selectFileInputs } from './file/utils';
 
 /** Workflow 等上层业务可显式注入的已授权文件读取能力。 */
 export type FileReadContext = FilePreparationContext & {
@@ -66,35 +64,12 @@ type GetFileProps = {
   tmbId: string;
   usageId?: string;
   fileContext?: FileReadContext;
+  signal?: AbortSignal;
 };
 
-/** 从下载 API 或公开短路径提取 signed alias；访问权限仍由后续签名校验或 HTTP 读取判断。 */
-export const resolveSignedDownloadAliasFromUrl = (url: string) => {
-  try {
-    const parsedUrl = new URL(url, 'http://localhost:3000');
-    const routePrefix = `${S3_ACCESS_LINK_ROUTES.download}/`;
-    const routeIndex = parsedUrl.pathname.indexOf(routePrefix);
-
-    const signedAlias = (() => {
-      if (routeIndex >= 0) {
-        return decodeURIComponent(
-          parsedUrl.pathname.slice(routeIndex + routePrefix.length).split('/')[0] || ''
-        );
-      }
-
-      // 支持 FILE_DOWNLOAD_PUBLIC_URL_PREFIX 暴露的 nginx 短路径:
-      //   /{signedAlias}
-      //   /f/{signedAlias}
-      // 这类 URL 的 path 不是文件名，最后一段只有通过短链格式和 HMAC 校验后才可信。
-      const lastPathSegment = parsedUrl.pathname.split('/').filter(Boolean).at(-1) || '';
-      return decodeURIComponent(lastPathSegment);
-    })();
-
-    return isSignedDownloadAlias(signedAlias) ? signedAlias : '';
-  } catch {
-    return '';
-  }
-};
+/** 从当前实例的下载路由或已配置公开短路径前缀提取 signed alias；普通外链返回空串。 */
+export const resolveSignedDownloadAliasFromUrl = (url: string) =>
+  resolveS3DownloadAliasFromUrl(url);
 
 /**
  * 短链 path 只携带 alias/expiry/signature，不能当作文件名或后缀。
@@ -244,15 +219,21 @@ export const rewriteChatMessagesWithFileContext = async ({
   messages,
   parseHistoryFiles,
   maxFiles,
-  parseFileFn
+  parseFileFn,
+  signal
 }: {
   messages: ChatItemMiniType[];
   parseHistoryFiles: boolean;
   maxFiles?: number;
   parseFileFn: ParseFileFn;
+  signal?: AbortSignal;
 }) => {
+  if (signal?.aborted) {
+    return messages;
+  }
+
   const fileLimit = Math.max(0, Math.floor(maxFiles ?? Number.MAX_SAFE_INTEGER));
-  const preparedMessages = await Promise.all(
+  const preparePromise = Promise.all(
     messages.map(async (message, index): Promise<ChatItemMiniType> => {
       if (message.obj !== ChatRoleEnum.Human) {
         return message;
@@ -272,6 +253,11 @@ export const rewriteChatMessagesWithFileContext = async ({
       };
     })
   );
+  const preparedResult = await raceWithAbortSignal(preparePromise, signal);
+  if (preparedResult.aborted) {
+    return messages;
+  }
+  const preparedMessages = preparedResult.value;
 
   const messageFileUrls = preparedMessages.map((message) =>
     message.obj === ChatRoleEnum.Human
@@ -279,7 +265,14 @@ export const rewriteChatMessagesWithFileContext = async ({
       : []
   );
   const uniqueFileUrls = Array.from(new Set(messageFileUrls.flat()));
-  const parsedFiles = uniqueFileUrls.length > 0 ? await parseFileFn(uniqueFileUrls) : [];
+  let parsedFiles: ParsedFileItem[] = [];
+  if (uniqueFileUrls.length > 0) {
+    const parsedResult = await raceWithAbortSignal(parseFileFn(uniqueFileUrls), signal);
+    if (parsedResult.aborted) {
+      return messages;
+    }
+    parsedFiles = parsedResult.value;
+  }
   const parsedFileMap = new Map(parsedFiles.map((file) => [file.url, file]));
 
   return preparedMessages.map((message, index) => {
@@ -505,7 +498,8 @@ export const getFileContentByUrl = async ({
   usageId,
   fileContext,
   validateExternalUrlDomain,
-  onPdfParseUsage
+  onPdfParseUsage,
+  signal
 }: {
   url: string;
   teamId: string;
@@ -517,7 +511,9 @@ export const getFileContentByUrl = async ({
   onPdfParseUsage?: (usage: ChatNodeUsageType) => void;
   /** 动态工具 URL 可跳过上传文件域名白名单，底层仍执行 HTTP(S)、SSRF 和大小校验。 */
   validateExternalUrlDomain?: boolean;
+  signal?: AbortSignal;
 }) => {
+  throwIfAborted(signal);
   const sourceId = await getAuthorizedFileCacheSourceId({
     url,
     fileContext,
@@ -543,6 +539,7 @@ export const getFileContentByUrl = async ({
   });
 
   const { rawText, sourceMetadata } = await readFileContentBySource({
+    caller: 'chat',
     source,
     teamId,
     tmbId,
@@ -556,10 +553,18 @@ export const getFileContentByUrl = async ({
         }
       : undefined,
     usageId,
-    onPdfParseUsage
+    onPdfParseUsage,
+    signal
   });
 
-  const replacedText = await replaceS3KeyToPreviewUrl(rawText, getStorageFileUrlExpiredTime());
+  throwIfAborted(signal);
+
+  const replacedText = await replaceS3KeyToPreviewUrl({
+    documentQuoteText: rawText,
+    expiry: {
+      ttlMs: getStorageFileUrlTtlMs()
+    }
+  });
   const resolvedFilename = sourceMetadata?.filename || filename;
 
   // Add to buffer
@@ -583,7 +588,8 @@ export const parseFileContentFromUrls = async ({
   tmbId,
   customPdfParse,
   usageId,
-  fileContext
+  fileContext,
+  signal
 }: GetFileProps & {
   urls: string[];
 }): Promise<
@@ -594,6 +600,10 @@ export const parseFileContentFromUrls = async ({
     content: string;
   }[]
 > => {
+  if (signal?.aborted) {
+    return [];
+  }
+
   // 空链接不占额度；数量上限同时约束探测和正文读取，超限文件不产生任何网络请求。
   const candidateUrls = selectFileInputs({
     files: urls.filter((url) => url.trim()),
@@ -601,9 +611,10 @@ export const parseFileContentFromUrls = async ({
     getIdentity: (url) => fileContext?.getIdentity(url.trim()) ?? getFileUrlIdentity(url.trim())
   });
 
-  const readFilesResult = await batchRun(
-    candidateUrls,
-    async (inputUrl) => {
+  const readPromise = batchRun({
+    arr: candidateUrls,
+    fn: async (inputUrl) => {
+      if (signal?.aborted) return;
       try {
         const url = await normalizeReadableFileUrl({ url: inputUrl, fileContext });
         if (!url) return;
@@ -613,11 +624,13 @@ export const parseFileContentFromUrls = async ({
           tmbId,
           customPdfParse,
           usageId,
-          fileContext
+          fileContext,
+          signal
         });
 
         return { success: true, name, url, content };
       } catch (error) {
+        if (signal?.aborted) return;
         return {
           success: false,
           name: '',
@@ -626,8 +639,12 @@ export const parseFileContentFromUrls = async ({
         };
       }
     },
-    5
-  );
+    batchSize: 5
+  });
+  const raceResult = await raceWithAbortSignal(readPromise, signal);
+  if (raceResult.aborted) {
+    return [];
+  }
 
-  return readFilesResult.filter((file): file is NonNullable<typeof file> => file !== undefined);
+  return raceResult.value.filter((file): file is NonNullable<typeof file> => file !== undefined);
 };

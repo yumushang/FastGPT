@@ -1,15 +1,15 @@
 import type { localeType } from '@fastgpt/global/common/i18n/type';
 import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
 import type { ReasoningEffort } from '@fastgpt/global/core/ai/llm/type';
-import type { AiChatQuoteRoleType } from '@fastgpt/global/core/workflow/template/system/aiChat/type';
 import type {
-  InteractiveNodeResponseType,
-  WorkflowInteractiveResponseType
-} from '@fastgpt/global/core/workflow/template/system/interactive/type';
+  AiChatQuoteRoleType,
+  AiChatQuoteSettingsType
+} from '@fastgpt/global/core/workflow/template/system/aiChat/type';
+import type { PendingInterruptEntry } from '@fastgpt/global/core/workflow/checkpoint/type';
+import type { InteractivePromptPayload } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import type { RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import type {
   AIChatItemValueItemType,
-  ChatFileStoreValue,
   ChatItemMiniType,
   ToolRunResponseItemType,
   UserChatItemValueItemType
@@ -17,53 +17,24 @@ import type {
 import type { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import type { OpenaiAccountType } from '@fastgpt/global/support/user/team/type';
 import type { ChatNodeUsageType } from '@fastgpt/global/support/wallet/bill/type';
-import type { NodeHttpResponse } from '../../../types/http';
 import type { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
-import type { WorkflowResponseType } from '@fastgpt/global/core/workflow/runtime/sse';
 import type {
   DispatchNodeResponseType,
   RuntimeNodeItemType
 } from '@fastgpt/global/core/workflow/runtime/type';
 import type { NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
-import type { WorkflowNodeResponseSinkLike } from '../dispatch/nodeResponseSink';
-import type { WorkflowMemoryState } from '../memory/state';
 import type { WorkflowRuntimeSummaryFields } from './summary';
-
-/*
-  1. 输入线分类：普通线(实际上就是从 start 直接过来的分支）和递归线（可以追溯到自身的分支）
-  2. 递归线，会根据最近的一个 target 分支进行分类，同一个分支的属于一组
-  2. 起始线全部非 waiting 执行，或递归线任意一组全部非 waiting 执行
-*/
-// 节点边分组结构（简化版：不再区分 common 和 recursive）
-export type NodeEdgeGroups = RuntimeEdgeItemType[][]; // 二维数组，每组代表一个独立的逻辑路径
-
-// 预构建的 Map
-export type NodeEdgeGroupsMap = Map<string, NodeEdgeGroups>;
+import type { AgentSandboxPrepareAction } from '../dispatch/ai/agent/sub/sandbox/prepare';
 
 export type ExternalProviderType = {
   openaiAccount?: OpenaiAccountType;
   externalWorkflowVariables?: Record<string, string>;
 };
 
-export type WorkflowVariableStateLike = {
-  get: (key: string) => unknown;
-  set: (key: string, value: unknown) => Promise<unknown>;
-  getStoreValue: (key: string) => unknown;
-  getFileStoreValueByRuntimeUrl: (url: string) => ChatFileStoreValue | undefined;
-  toRuntimeRecord: () => Record<string, unknown>;
-  toStoreRecord: () => Record<string, unknown>;
-  clone: () => WorkflowVariableStateLike;
-};
-
 /* workflow props */
-export type ChatDispatchProps = {
-  res?: NodeHttpResponse;
-  checkIsStopping: () => boolean;
+export type WorkflowDispatchProps = {
   lang?: localeType;
   requestOrigin?: string;
-  /** Workflow 服务端读取单个输入文件的最大字节数；缺省使用系统文件大小限制。 */
-  maxBytesPerFile?: number;
-  mode: 'test' | 'chat' | 'debug';
   timezone: string;
   externalProvider: ExternalProviderType;
 
@@ -82,6 +53,10 @@ export type ChatDispatchProps = {
     contact: string;
     teamId: string;
     tmbId: string;
+    /** 显式成员身份校验标记：仅当入口确认调用方代表已鉴权团队成员时为 true（应用 Key 与匿名访客不设置）。 */
+    hasVerifiedMember?: boolean;
+    /** 免登录外链/第三方渠道匿名访客标记：此时 tmbId 仅用于归属与计费，不可作为成员 ACL 身份回退。 */
+    isAnonymousVisitor?: boolean;
     timezone?: string;
     externalProvider?: ExternalProviderType;
   };
@@ -91,37 +66,26 @@ export type ChatDispatchProps = {
   /** 当前 AI 回复 chat item 的 dataId；workflow 运行期必须有值，外部入口缺省时由 dispatchWorkFlow 补齐。 */
   responseChatItemId: string;
   histories: ChatItemMiniType[];
-  variableState: WorkflowVariableStateLike; // global variable state
-  memoryState?: WorkflowMemoryState; // workflow node memories state
   query: UserChatItemValueItemType[]; // trigger query
   chatConfig?: AppChatConfigType;
-  lastInteractive?: WorkflowInteractiveResponseType; // last interactive response
   stream: boolean;
   retainDatasetCite?: boolean;
-  showSkillReferences?: boolean;
-  maxRunTimes: number;
-  isToolCall?: boolean;
-  workflowStreamResponse?: WorkflowResponseType;
-  apiVersion?: 'v1' | 'v2';
 
-  workflowDispatchDeep: number;
-
-  responseAllData?: boolean;
-  responseDetail?: boolean;
   nodeResponseParentId?: string; // 传递给 child，用于设置 nodeResponse 的 parentId
-  /** 当前 workflow 的 response scope；child 创建独立 scope 并共享底层 output。 */
-  nodeResponseSink?: WorkflowNodeResponseSinkLike;
 
-  // TODO: 移除
   usageId?: string;
 };
 
-export type ModuleDispatchProps<T> = ChatDispatchProps & {
+export type ModuleDispatchProps<T> = WorkflowDispatchProps & {
+  /** 入口提供的 Agent 沙盒准备动作；属于显式业务输入，不是 Queue 控制能力。 */
+  agentSandboxPrepareActions?: AgentSandboxPrepareAction[];
   node: RuntimeNodeItemType;
   runtimeNodes: RuntimeNodeItemType[];
   runtimeNodesMap: Map<string, RuntimeNodeItemType>;
   runtimeEdges: RuntimeEdgeItemType[];
   params: T;
+  /** 单步运行使用 test 模式的副作用约定，节点仍需识别用户手填的调试值。 */
+  isDebugMode?: boolean;
 
   usagePush: (usages: ChatNodeUsageType[]) => void;
   nodeSummary: NodeSummaryCollector;
@@ -138,6 +102,14 @@ export type SystemVariablesType = {
 
 /** 当前节点 callback 可向 queue 贡献的运行摘要增量。 */
 export type NodeSummary = Partial<WorkflowRuntimeSummaryFields>;
+
+/** 节点触发交互暂停时的返回载体：叶子节点返回展示载荷，容器节点返回已落草稿的轻量中断列表。 */
+export type NodeInteractiveSuspendResult =
+  | InteractivePromptPayload
+  | {
+      type: 'suspended';
+      pendingInterrupts: PendingInterruptEntry[];
+    };
 
 /** 当前节点执行单元的摘要及其统一增量合并入口。 */
 export type NodeSummaryCollector = Omit<NodeSummary, 'llmInputTokens' | 'llmOutputTokens'> & {
@@ -167,13 +139,10 @@ export type DispatchNodeResultType<
   [DispatchNodeResponseKeyEnum.rewriteHistories]?: ChatItemMiniType[];
   [DispatchNodeResponseKeyEnum.runTimes]?: number;
   [DispatchNodeResponseKeyEnum.memories]?: Record<string, any>;
-  [DispatchNodeResponseKeyEnum.interactive]?: InteractiveNodeResponseType;
+  [DispatchNodeResponseKeyEnum.interactive]?: NodeInteractiveSuspendResult;
   [DispatchNodeResponseKeyEnum.customFeedbacks]?: string[];
 
   data?: T;
-
-  /** @deprecated */
-  [DispatchNodeResponseKeyEnum.nodeDispatchUsages]?: ChatNodeUsageType[]; // Node total usage
 } & (
   | {
       rawError?: never;
@@ -188,8 +157,6 @@ export type DispatchNodeResultType<
 /* Single node props */
 export type AIChatNodeProps = {
   [NodeInputKeyEnum.aiModelId]?: string;
-  /** @deprecated */
-  [NodeInputKeyEnum.aiModel]?: string;
   [NodeInputKeyEnum.aiSystemPrompt]?: string;
   [NodeInputKeyEnum.aiChatTemperature]?: number;
   [NodeInputKeyEnum.aiChatMaxToken]?: number;
@@ -205,9 +172,13 @@ export type AIChatNodeProps = {
   [NodeInputKeyEnum.aiChatResponseFormat]?: string;
   [NodeInputKeyEnum.aiChatJsonSchema]?: string;
 
+  /** @deprecated 仅兼容旧节点。 */
   [NodeInputKeyEnum.aiChatQuoteRole]?: AiChatQuoteRoleType;
+  /** @deprecated 仅兼容旧节点。 */
   [NodeInputKeyEnum.aiChatQuoteTemplate]?: string;
+  /** @deprecated 仅兼容旧节点。 */
   [NodeInputKeyEnum.aiChatQuotePrompt]?: string;
+  [NodeInputKeyEnum.aiChatQuoteSettings]?: AiChatQuoteSettingsType;
 
   [NodeInputKeyEnum.stringQuoteText]?: string;
   [NodeInputKeyEnum.fileUrlList]?: string[];

@@ -38,11 +38,23 @@ export type ProHealthResponse = z.infer<typeof ProHealthResponseSchema>;
  * Tags: ['系统接口', 'Read']
  * ============================================================================ */
 
-export const ProSsoConfigResponseSchema = z
-  .object({
-    enabled: z.boolean().meta({ description: 'Pro 是否配置 SSO 服务', example: true })
+export const ProSsoConfigQuerySchema = z.object({
+  includeProvider: BoolSchema.optional().meta({
+    description: '已弃用：历史 SSO provider 探测开关，当前服务端已不再执行外部探测，忽略该参数',
+    deprecated: true,
+    example: true
   })
-  .strict();
+});
+export type ProSsoConfigQuery = z.infer<typeof ProSsoConfigQuerySchema>;
+
+export const ProSsoConfigResponseSchema = z.object({
+  enabled: z.boolean().meta({ description: 'Pro 是否配置 SSO 服务', example: true }),
+  isWecom: z.boolean().optional().meta({
+    description: '已弃用：历史企业微信 SSO 探测结果字段，当前不再返回',
+    deprecated: true,
+    example: false
+  })
+});
 export type ProSsoConfigResponse = z.infer<typeof ProSsoConfigResponseSchema>;
 
 /* ============================================================================
@@ -74,6 +86,11 @@ const ClientFeConfigsSchema = FastGPTFeConfigsSchema.partial()
       description: '是否展示辅助生成运行详情，仅由 AUXILIARY_GENERATION_SHOW_RUN_DETAIL 控制',
       example: false
     }),
+    datasetMediaInlineBase64: BoolSchema.optional().meta({
+      description:
+        '商业版音视频知识库解析是否确定走 Base64 内联模式（受单文件 50 MiB 上限约束），仅登录态下发',
+      example: false
+    }),
     // SSO 根地址只在服务端访问；客户端通过能力标志展示入口，点击后按需获取授权地址。
     sso: FastGPTFeConfigsSchema.shape.sso
       .unwrap()
@@ -95,7 +112,7 @@ const ClientFeConfigsSchema = FastGPTFeConfigsSchema.partial()
 export const GetSystemInitDataResponseSchema = z.object({
   bufferId: z.string().optional().meta({
     example: 'system-config-20260811',
-    description: '当前系统配置缓存标识；未登录时以 unAuth_v11_sso_ 开头，包含 SSO 能力状态'
+    description: '当前系统配置缓存标识；未登录时以 unAuth_v13_sso_ 开头，包含 SSO 能力状态'
   }),
   feConfigs: ClientFeConfigsSchema.optional().meta({
     description:
@@ -115,7 +132,7 @@ export type GetSystemInitDataResponse = z.infer<typeof GetSystemInitDataResponse
  * API: 唤醒训练队列
  * Route: GET /api/common/system/unlockTask
  * Method: GET
- * Description: 尝试鉴权并唤醒当前实例的知识库训练队列
+ * Description: 鉴权成功后尝试恢复当前团队因欠费暂停的知识库文档训练。
  * Tags: ['系统接口', 'Write']
  * ============================================================================ */
 

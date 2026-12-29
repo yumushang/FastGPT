@@ -9,8 +9,9 @@ import {
   HttpToolSetNodeConfigSchema,
   McpToolRuntimeConfigSchema,
   McpToolSetNodeConfigSchema,
+  NodeToolConfigReadSchema,
   NodeToolConfigTypeSchema,
-  StoreNodeItemTypeSchema,
+  StoreNodeItemBaseSchema,
   ToolDataSchema,
   ToolSetPreviewReferenceSchema
 } from '../../../core/workflow/type/node';
@@ -99,7 +100,7 @@ const OpenAPINodeToolConfigTypeSchema = NodeToolConfigTypeSchema.extend({
   description: '节点工具配置'
 });
 
-export const OpenAPIStoreNodeItemTypeSchema = StoreNodeItemTypeSchema.omit({
+export const OpenAPIStoreNodeItemTypeSchema = StoreNodeItemBaseSchema.omit({
   inputs: true,
   outputs: true,
   pluginData: true,
@@ -110,7 +111,7 @@ export const OpenAPIStoreNodeItemTypeSchema = StoreNodeItemTypeSchema.omit({
     parentNodeId: z.string().optional().meta({
       description: '父节点 ID，用于循环、分组等嵌套节点场景'
     }),
-    flowNodeType: StoreNodeItemTypeSchema.shape.flowNodeType.meta({
+    flowNodeType: StoreNodeItemBaseSchema.shape.flowNodeType.meta({
       description: '工作流节点类型'
     }),
     abandon: BoolSchema.optional().meta({
@@ -122,7 +123,7 @@ export const OpenAPIStoreNodeItemTypeSchema = StoreNodeItemTypeSchema.omit({
     avatarLinear: z.string().optional().meta({
       description: '节点头像渐变色配置'
     }),
-    colorSchema: StoreNodeItemTypeSchema.shape.colorSchema.meta({
+    colorSchema: StoreNodeItemBaseSchema.shape.colorSchema.meta({
       description: '节点在编辑器中的配色方案'
     }),
     name: z.string().meta({
@@ -192,6 +193,25 @@ export const OpenAPIStoreNodeItemTypeSchema = StoreNodeItemTypeSchema.omit({
       .meta({
         description: '节点在工作流画布中的位置'
       })
+  })
+  .meta({
+    description: '应用工作流节点配置'
+  });
+
+const OpenAPINodeToolConfigReadSchema = OpenAPINodeToolConfigTypeSchema.extend({
+  httpToolSet: NodeToolConfigReadSchema.shape.httpToolSet
+}).meta({
+  description: '节点工具配置（读响应）'
+});
+
+/** 读响应边界使用的应用工作流节点契约：允许存量 HTTP 工具集含未知 `staticBody.type` 降级读取，不影响写契约。 */
+export const OpenAPIStoreNodeItemReadSchema = OpenAPIStoreNodeItemTypeSchema.omit({
+  toolConfig: true
+})
+  .safeExtend({
+    toolConfig: OpenAPINodeToolConfigReadSchema.optional().meta({
+      description: '节点绑定的工具配置'
+    })
   })
   .meta({
     description: '应用工作流节点配置'

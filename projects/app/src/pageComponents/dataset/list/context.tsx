@@ -1,4 +1,5 @@
 'use client';
+import type { ScrollProps } from '@fastgpt/web/components/common/ScrollList';
 import {
   getDatasetPaths,
   putDatasetById,
@@ -17,7 +18,7 @@ import { useRouter } from 'next/router';
 import React, { useCallback, useMemo, useState } from 'react';
 import { createContext } from 'use-context-selector';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
-import { useScrollPagination, type ScrollListType } from '@fastgpt/web/hooks/useScrollPagination';
+import { useScrollPagination } from '@fastgpt/web/hooks/useScrollPagination';
 import { type UpdateDatasetBody } from '@fastgpt/global/openapi/core/dataset/api';
 import dynamic from 'next/dynamic';
 import BatchActionBar from '@/components/common/batch/BatchActionBar';
@@ -34,11 +35,13 @@ import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import { buildFilterStorageKey } from '@/web/common/filter/storageKey';
 import {
   AppListFiltersStoreSchema,
+  getResourceRefreshOptions,
   defaultAppListFiltersStore,
   toListTmbIds,
   type DatasetListFilterType
 } from '@/pageComponents/dashboard/agent/filters/utils';
 import { useResponsiveGridPageSize } from '@fastgpt/web/hooks/useResponsiveGridPageSize';
+import { filterBatchOperableDatasets } from './utils';
 
 const MoveModal = dynamic(() => import('@/components/common/folder/MoveModal'));
 
@@ -49,7 +52,7 @@ export type DatasetContextType = {
   refetchFolderDetail: () => Promise<DatasetItemType | undefined>;
   isFetchingDatasets: boolean;
   isEmpty: boolean;
-  ScrollData: ScrollListType;
+  scrollProps: ScrollProps;
   setMoveDatasetId: (id: string) => void;
   paths: ParentTreePathItemType[];
   folderDetail?: DatasetItemType;
@@ -83,7 +86,7 @@ export type DatasetContextType = {
 export const DatasetsContext = createContext<DatasetContextType>({
   isFetchingDatasets: false,
   isEmpty: false,
-  ScrollData: () => <></>,
+  scrollProps: {},
   setMoveDatasetId: () => {},
   refetchPaths: () => {},
   paths: [],
@@ -160,53 +163,50 @@ function DatasetContextProvider({ children }: { children: React.ReactNode }) {
   const { columnCount, pageSize } = useResponsiveGridPageSize(
     parentId ? { base: 1, sm: 2, md: 2, lg: 3 } : { base: 1, sm: 2, md: 3, lg: 3, xl: 4 }
   );
+  const sort = applyToolbarFilters ? listFilters.sort : undefined;
   const listParams = {
     searchKey,
     withAppCount: true,
     withFileCount: true,
     ...(listType ? { type: listType } : {}),
-    ...(applyToolbarFilters ? { sort: listFilters.sort } : {}),
+    ...(sort ? { sort } : {}),
     ...(tmbIds !== undefined ? { tmbIds } : {})
   };
 
   const {
     data: myDatasets = [],
-    fetchData,
-    refreshItems,
-    ScrollData,
+    refreshList,
+    scrollProps,
     isLoading: isFetchingDatasets,
     isEmpty
   } = useScrollPagination(
-    ({ offset = 0, pageSize = 20 }, cancelToken) =>
-      getDatasetsV2({ ...listParams, parentId, offset, pageSize }, cancelToken),
+    ({ offset = 0, pageSize = 20 }) => getDatasetsV2({ ...listParams, parentId, offset, pageSize }),
     {
       refreshByIds: {
         getId: (item) => item._id,
-        api: (datasetIds, cancelToken) =>
-          getDatasetsV2({ ...listParams, datasetIds }, cancelToken).then(({ list }) => list)
+        api: (datasetIds) => getDatasetsV2({ ...listParams, datasetIds }).then(({ list }) => list)
       },
       refreshDeps: [
+        userInfo?.team.teamId,
         parentId,
         searchKey,
         listType?.join(',') ?? 'all',
-        applyToolbarFilters ? listFilters.sort : '',
+        sort,
         tmbIds === undefined ? 'none' : tmbIds.join(','),
         feConfigs.isPlus,
         isPc
       ],
       pageSize,
       throttleWait: 300,
-      refreshOnWindowFocus: false,
       showPaginationTip: false
     }
   );
-  /** 列表卡片（含文件夹）按 ID 同步；侧栏权限变更等未指定 ID 的刷新从首屏重新分页。 */
   const loadMyDatasets = useCallback(
-    ({ silent = false, resourceId }: { silent?: boolean; resourceId?: string } = {}) => {
-      if (resourceId) return refreshItems([resourceId]);
-      return fetchData({ init: true, silent });
-    },
-    [fetchData, refreshItems]
+    ({ silent = false, resourceId }: { silent?: boolean; resourceId?: string } = {}) =>
+      refreshList(getResourceRefreshOptions({ silent, resourceId, searchKey, sort })).then(
+        () => undefined
+      ),
+    [refreshList, searchKey, sort]
   );
 
   const { data: paths = [], runAsync: refetchPaths } = useRequest(
@@ -246,7 +246,12 @@ function DatasetContextProvider({ children }: { children: React.ReactNode }) {
   })();
 
   const { runAsync: onUpdateDataset } = useRequest(putDatasetById, {
-    onSuccess: () => Promise.all([refetchFolderDetail(), refetchPaths(), loadMyDatasets()])
+    onSuccess: (_, [{ id }]) =>
+      Promise.all([
+        refetchFolderDetail(),
+        refetchPaths(),
+        loadMyDatasets({ silent: true, resourceId: id })
+      ])
   });
 
   const onMoveDataset = useCallback(
@@ -333,34 +338,32 @@ function DatasetContextProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  // 可批量操作的资源（必须具有管理权限或为 Owner）
-  const selectableDatasets = useMemo(
-    () =>
-      myDatasets.filter((dataset) =>
-        Boolean(dataset.permission?.hasManagePer || dataset.permission?.isOwner)
-      ),
-    [myDatasets]
-  );
+  // 可批量操作的资源（必须为已知知识库类型且具有管理权限或为 Owner）
+  const selectableDatasets = useMemo(() => filterBatchOperableDatasets(myDatasets), [myDatasets]);
   const selectableDatasetIds = useMemo(
     () => selectableDatasets.map((d) => d._id),
     [selectableDatasets]
   );
 
   const selectedDatasets = useMemo(
-    () => myDatasets.filter((dataset) => selectedDatasetIds.includes(dataset._id)),
+    () => filterBatchOperableDatasets(myDatasets, selectedDatasetIds),
     [myDatasets, selectedDatasetIds]
+  );
+  const operableSelectedDatasetIds = useMemo(
+    () => selectedDatasets.map((dataset) => dataset._id),
+    [selectedDatasets]
   );
 
   const isAllSelected = useMemo(
     () =>
       selectableDatasetIds.length > 0 &&
-      selectableDatasetIds.every((id) => selectedDatasetIds.includes(id)),
-    [selectableDatasetIds, selectedDatasetIds]
+      selectableDatasetIds.every((id) => operableSelectedDatasetIds.includes(id)),
+    [selectableDatasetIds, operableSelectedDatasetIds]
   );
 
   const isIndeterminate = useMemo(
-    () => selectedDatasetIds.length > 0 && !isAllSelected,
-    [selectedDatasetIds, isAllSelected]
+    () => operableSelectedDatasetIds.length > 0 && !isAllSelected,
+    [operableSelectedDatasetIds, isAllSelected]
   );
 
   const onToggleSelectDataset = useCallback(
@@ -386,10 +389,10 @@ function DatasetContextProvider({ children }: { children: React.ReactNode }) {
 
   const onBatchMoveDatasets = useCallback(
     async (targetParentId: ParentIdType) => {
-      if (selectedDatasetIds.length === 0) return;
+      if (operableSelectedDatasetIds.length === 0) return;
       const finalParentId = targetParentId === 'root' ? null : (targetParentId as string);
       const result = await batchMoveDatasets({
-        ids: selectedDatasetIds,
+        ids: operableSelectedDatasetIds,
         parentId: finalParentId
       });
       await loadMyDatasets();
@@ -397,13 +400,13 @@ function DatasetContextProvider({ children }: { children: React.ReactNode }) {
       if (result.failedIds.length === 0) setIsBatchMode(false);
       return result;
     },
-    [selectedDatasetIds, loadMyDatasets]
+    [operableSelectedDatasetIds, loadMyDatasets]
   );
 
   const contextValue = {
     isFetchingDatasets,
     isEmpty,
-    ScrollData,
+    scrollProps,
     setMoveDatasetId,
     paths,
     refetchPaths,
@@ -445,7 +448,7 @@ function DatasetContextProvider({ children }: { children: React.ReactNode }) {
         <BatchActionBar
           isAllSelected={isAllSelected}
           isIndeterminate={isIndeterminate}
-          selectedCount={selectedDatasetIds.length}
+          selectedCount={operableSelectedDatasetIds.length}
           onSelectAll={onSelectAllDatasets}
           onBatchMove={() => setIsBatchMoving(true)}
           onBatchDelete={() => setIsBatchDeleting(true)}
@@ -463,7 +466,7 @@ function DatasetContextProvider({ children }: { children: React.ReactNode }) {
       )}
       {isBatchMoving && (
         <MoveModal
-          moveResourceIds={selectedDatasetIds}
+          moveResourceIds={operableSelectedDatasetIds}
           server={getDatasetFolderList}
           title={t('common:Move')}
           onClose={() => setIsBatchMoving(false)}

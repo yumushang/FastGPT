@@ -1,21 +1,29 @@
 import { ModelScopeEnum, ModelTypeEnum } from '../../../../core/ai/constants';
+import { MAX_MODEL_PRICE_TIERS } from '../../../../core/ai/model/pricing';
 import {
   EmbeddingModelConfigSchema,
   EmbeddingModelDocumentSchema,
   LLMModelConfigSchema,
   LLMModelDocumentSchema,
+  LLMModelPricingSchema,
+  ModelPriceTierSchema,
   ModelPricingSchema,
+  ModelScopeReadSchema,
+  ModelTypeWriteSchema,
   RerankModelConfigSchema,
   RerankModelDocumentSchema,
   STTModelConfigSchema,
   STTModelDocumentSchema,
+  STTModelPricingSchema,
   AIModelDataSchema,
   AIModelDocumentDataSchema,
   TTSModelConfigSchema,
-  TTSModelDocumentSchema
+  TTSModelDocumentSchema,
+  TTSModelPricingSchema
 } from '../../../../core/ai/model/schema';
 import z from 'zod';
 import { BoolSchema, IntSchema } from '../../../../common/zod';
+import { AutoRerankStatusReadSchema } from '../../../../core/dataset/search/utils';
 import { ObjectIdSchema } from '../../../../common/type/mongo';
 import { I18nStringSchema } from '../../../../common/i18n/type';
 import { ModelDefaultIdsSchema } from '../../../../core/ai/model/default';
@@ -40,7 +48,7 @@ const MyModelBaseSchema = z.object({
   model: z.string().meta({ description: 'Provider 请求使用的模型标识' }),
   name: z.string().meta({ description: '模型展示名称' }),
   provider: z.string().meta({ description: '模型提供商标识' }),
-  scope: z.nativeEnum(ModelScopeEnum).meta({ description: '模型实例作用域' }),
+  scope: ModelScopeReadSchema.meta({ description: '模型实例作用域' }),
   sortOrder: LLMModelDocumentSchema.shape.sortOrder,
   tmbId: z.string().optional().meta({ description: '模型归属成员 ID' }),
   sourceMember: SourceMemberSchema.optional().meta({
@@ -143,7 +151,12 @@ export const GetModelCatalogResponseSchema = z.object({
     .object({
       models: z.array(MyModelItemSchema),
       providers: z.array(ModelProviderSchema),
-      defaultModelIds: ModelDefaultIdsSchema
+      defaultModelIds: ModelDefaultIdsSchema,
+      autoRerankStatus: AutoRerankStatusReadSchema.meta({
+        example: 'available',
+        description:
+          '当前身份在无应用发布快照时对系统全局默认重排模型的可用状态（available=可用，unconfigured=系统未配置默认重排模型，unauthorized=已配置但无使用权限；与服务端自动重排口径一致，不回退到次选重排模型）'
+      })
     })
     .optional()
     .meta({ description: '版本变化或成员显式请求创建人资料时返回完整目录；否则版本一致时省略' })
@@ -333,7 +346,7 @@ export type TestDraftModelBody = z.infer<typeof TestDraftModelBodySchema>;
 
 /* GET /api/core/ai/model/templates */
 export const ModelTemplateReferenceSchema = z.object({
-  type: z.nativeEnum(ModelTypeEnum).meta({
+  type: ModelTypeWriteSchema.meta({
     example: ModelTypeEnum.llm,
     description: '模板模型类型'
   }),
@@ -354,6 +367,137 @@ export const GetModelTemplatesResponseSchema = z.object({
   providers: z.array(ModelProviderSchema).meta({ description: '模型提供商元数据' })
 });
 export type GetModelTemplatesResponse = z.infer<typeof GetModelTemplatesResponseSchema>;
+
+/* ============================================================================
+ * API: 从渠道预览模型导入
+ * Route: GET /api/core/ai/model/previewImportFromChannel
+ * Method: GET
+ * Description: 筛除目标作用域已有模型，并将渠道上游模型与模板匹配
+ * Tags: ['模型管理', 'Read']
+ * ============================================================================ */
+
+export const PreviewImportFromChannelQuerySchema = z.object({
+  channelId: IntSchema.positive().meta({ example: 1, description: '目标渠道 ID' }),
+  channelType: ModelChannelTypeSchema
+});
+export type PreviewImportFromChannelQuery = z.infer<typeof PreviewImportFromChannelQuerySchema>;
+
+const ImportProviderModelSlugSchema = z.string().min(1).meta({
+  example: 'openai/gpt-5.4',
+  description: 'AIProxy 返回的原始上游模型 ID'
+});
+const ImportResultModelIdSchema = ModelIdSchema.meta({
+  example: '68ad85a7463006c963799a05',
+  description: '本地模型稳定 ID'
+});
+export const ImportPreviewBlankModelDataSchema = z.union([
+  LLMModelDocumentSchema.partial().extend({ config: LLMModelConfigSchema.partial().optional() }),
+  EmbeddingModelDocumentSchema.partial().extend({
+    config: EmbeddingModelConfigSchema.partial().optional()
+  }),
+  TTSModelDocumentSchema.partial().extend({ config: TTSModelConfigSchema.partial().optional() }),
+  STTModelDocumentSchema.partial().extend({ config: STTModelConfigSchema.partial().optional() }),
+  RerankModelDocumentSchema.partial().extend({
+    config: RerankModelConfigSchema.partial().optional()
+  })
+]);
+export type ImportPreviewBlankModelData = z.infer<typeof ImportPreviewBlankModelDataSchema>;
+const ImportPreviewContextLengthSchema = IntSchema.nonnegative().meta({
+  example: 32000,
+  description: '上游模型声明的上下文长度；类型待选择时由前端填入对应配置'
+});
+
+export const ImportPreviewCandidateSchema = z.discriminatedUnion('category', [
+  z.object({
+    category: z.literal('template').meta({ example: 'template', description: '命中本地模型模板' }),
+    template: ModelTemplateReferenceSchema,
+    modelData: AIModelDocumentDataSchema.meta({
+      example: {
+        type: ModelTypeEnum.llm,
+        provider: 'openai',
+        model: 'gpt-5.4',
+        name: 'GPT-5.4',
+        scope: 'system',
+        config: { maxContext: 128000, maxResponse: 16000, quoteMaxToken: 120000 }
+      },
+      description: '模板模型配置与可识别上游信息合并后的创建草稿'
+    }),
+    blankModelData: ImportPreviewBlankModelDataSchema.optional().meta({
+      example: {
+        type: ModelTypeEnum.llm,
+        provider: 'openai',
+        model: 'openai/gpt-5.4',
+        name: 'GPT-5.4',
+        config: { maxContext: 128000 }
+      },
+      description: '选择不使用模板时应用的纯上游推断空白模型草稿'
+    })
+  }),
+  z.object({
+    category: z.literal('blank').meta({ example: 'blank', description: '未匹配本地模型或模板' }),
+    modelData: ImportPreviewBlankModelDataSchema.optional().meta({
+      example: {
+        type: ModelTypeEnum.llm,
+        provider: 'openai',
+        model: 'openai/gpt-5.4',
+        name: 'GPT-5.4',
+        config: { maxContext: 128000 }
+      },
+      description: '由上游信息生成的部分模型配置；无法推断的字段省略'
+    })
+  })
+]);
+export type ImportPreviewCandidate = z.infer<typeof ImportPreviewCandidateSchema>;
+
+export const PreviewImportFromChannelResponseSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        providerModelSlug: ImportProviderModelSlugSchema,
+        contextLength: ImportPreviewContextLengthSchema.optional().meta({
+          description: '提交时应用于所选模板的上游上下文长度'
+        }),
+        maxCompletionTokens: IntSchema.nonnegative().optional().meta({
+          example: 16000,
+          description: '提交时应用于所选 LLM 模板的上游响应上限'
+        }),
+        candidate: ImportPreviewCandidateSchema.meta({
+          description: '推荐模板或空白模型草稿'
+        })
+      })
+    )
+    .meta({
+      example: [
+        {
+          providerModelSlug: 'openai/gpt-5.4',
+          contextLength: 128000,
+          candidate: {
+            category: 'template',
+            template: { type: ModelTypeEnum.llm, model: 'gpt-5.4' },
+            modelData: {
+              type: ModelTypeEnum.llm,
+              provider: 'openai',
+              model: 'gpt-5.4',
+              name: 'GPT-5.4',
+              scope: 'system',
+              config: { maxContext: 128000, maxResponse: 16000, quoteMaxToken: 120000 }
+            },
+            blankModelData: {
+              type: ModelTypeEnum.llm,
+              provider: 'openai',
+              model: 'openai/gpt-5.4',
+              name: 'GPT-5.4',
+              config: { maxContext: 128000 }
+            }
+          }
+        }
+      ],
+      description: '按 AIProxy 原始模型目录顺序排列；仅包含当前作用域尚未配置的模型'
+    })
+});
+export type PreviewImportFromChannelResponse = z.infer<
+  typeof PreviewImportFromChannelResponseSchema
+>;
 
 /* POST /api/core/ai/model/updateChannels */
 export const UpdateModelChannelsBodySchema = z.object({
@@ -386,8 +530,8 @@ export const CreateModelBodySchema = z.object({
     description: '模型配置；未声明字段及 sortOrder 会被忽略，modelId 始终由服务端生成'
   }),
   channelType: ModelChannelTypeSchema,
-  channelIds: z.array(IntSchema.positive()).optional().meta({
-    description: '可选：创建模型后同时关联追加的已有渠道 ID 列表'
+  channelIds: z.array(IntSchema.positive()).max(200).optional().meta({
+    description: '可选：创建模型后同时关联追加的已有渠道 ID 列表，最多 200 个'
   })
 });
 export type CreateModelBody = z.infer<typeof CreateModelBodySchema>;
@@ -396,6 +540,85 @@ export const CreateModelResponseSchema = z.object({
   modelId: ModelIdSchema
 });
 export type CreateModelResponse = z.infer<typeof CreateModelResponseSchema>;
+
+/* ============================================================================
+ * API: 从渠道创建模型
+ * Route: POST /api/core/ai/model/importFromChannel
+ * Method: POST
+ * Description: 逐条创建模型并关联到目标渠道，返回每条结果
+ * Tags: ['模型管理', 'Write']
+ * ============================================================================ */
+
+export const MAX_CHANNEL_IMPORT_MODELS = 100;
+
+export const ImportFromChannelBodySchema = z.object({
+  channelId: IntSchema.positive().meta({ example: 1, description: '目标渠道 ID' }),
+  channelType: ModelChannelTypeSchema,
+  models: z
+    .array(CreateModelDataSchema)
+    .max(MAX_CHANNEL_IMPORT_MODELS)
+    .meta({
+      example: [
+        {
+          type: ModelTypeEnum.llm,
+          provider: 'openai',
+          model: 'openai/gpt-5.4',
+          name: 'GPT-5.4',
+          scope: 'system',
+          isActive: true,
+          config: { maxContext: 128000, maxResponse: 16000, quoteMaxToken: 120000 }
+        }
+      ],
+      description: `按请求顺序创建的模型配置，单次最多 ${MAX_CHANNEL_IMPORT_MODELS} 条。model 使用原始上游 ID，isActive 缺省时启用`
+    })
+});
+export type ImportFromChannelBody = z.infer<typeof ImportFromChannelBodySchema>;
+
+const ImportFromChannelResultSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('success').meta({ example: 'success', description: '创建和关联成功' }),
+    model: ImportProviderModelSlugSchema,
+    modelId: ImportResultModelIdSchema
+  }),
+  z.object({
+    status: z.literal('failed').meta({ example: 'failed', description: '创建或关联失败' }),
+    model: ImportProviderModelSlugSchema,
+    modelId: ImportResultModelIdSchema.optional().meta({
+      example: '68ad85a7463006c963799a05',
+      description: '模型已创建但关联失败时返回的稳定 ID'
+    }),
+    error: z.string().meta({
+      example: 'modelAlreadyExists',
+      description: '该条创建失败的 FastGPT 错误标识或上游错误信息'
+    })
+  }),
+  z.object({
+    status: z.literal('unknown').meta({
+      example: 'unknown',
+      description: '模型已创建，渠道绑定结果尚未确认'
+    }),
+    model: ImportProviderModelSlugSchema,
+    modelId: ImportResultModelIdSchema,
+    error: z.string().meta({
+      example: 'timeout of 10000ms exceeded',
+      description: '导致绑定结果无法确认的传输错误'
+    })
+  })
+]);
+
+export const ImportFromChannelResponseSchema = z.object({
+  results: z.array(ImportFromChannelResultSchema).meta({
+    example: [
+      {
+        status: 'success',
+        model: 'openai/gpt-5.4',
+        modelId: '68ad85a7463006c963799a05'
+      }
+    ],
+    description: '与请求 models 顺序一致的逐条导入结果'
+  })
+});
+export type ImportFromChannelResponse = z.infer<typeof ImportFromChannelResponseSchema>;
 
 /* POST /api/core/ai/model/createFromTemplates */
 export const CreateModelsFromTemplatesBodySchema = z.object({
@@ -419,8 +642,8 @@ export const CreateModelsFromTemplatesBodySchema = z.object({
     })
     .meta({ description: '本次选择的模板临时键' }),
   channelType: ModelChannelTypeSchema,
-  channelIds: z.array(IntSchema.positive()).optional().meta({
-    description: '可选：批量创建模型后同时关联追加的已有渠道 ID 列表'
+  channelIds: z.array(IntSchema.positive()).max(200).optional().meta({
+    description: '可选：批量创建模型后同时关联追加的已有渠道 ID 列表，最多 200 个'
   })
 });
 export type CreateModelsFromTemplatesBody = z.infer<typeof CreateModelsFromTemplatesBodySchema>;
@@ -539,11 +762,49 @@ const ImportedModelIdField = {
   scope: z.literal(ModelScopeEnum.system).meta({ description: '系统模型作用域' })
 };
 
+/** JSON 导入会覆盖模型配置，因此拒绝未知阶梯字段，防止遗漏上限后把首档保存为无限档。 */
+const ImportedLLMPricingSchema = z
+  .strictObject({
+    ...LLMModelPricingSchema.shape,
+    tiers: z.array(z.strictObject(ModelPriceTierSchema.shape)).max(MAX_MODEL_PRICE_TIERS).optional()
+  })
+  .optional();
+
+/** 4.17.6 导出的 TTS 单价固定按字符计费；剥离无关字段并拒绝冲突计价字段，显式指定计价类型时按当前合约校验。 */
+const ImportedTTSPricingSchema = z
+  .union([
+    TTSModelPricingSchema,
+    z
+      .object({
+        unitPrice: ModelPricingSchema.shape.unitPrice,
+        type: z.never().optional(),
+        inputPrice: z.never().optional(),
+        outputPrice: z.never().optional(),
+        tiers: z.never().optional()
+      })
+      .transform(({ unitPrice }) => ({
+        type: 'characters' as const,
+        ...(unitPrice !== undefined ? { unitPrice } : {})
+      }))
+  ])
+  .optional();
+
+/** 4.17.5 导出的 STT 单价固定按时长计费；显式指定计价类型时按当前合约校验。 */
+const ImportedSTTPricingSchema = z
+  .union([
+    STTModelPricingSchema,
+    z
+      .strictObject({ unitPrice: ModelPricingSchema.shape.unitPrice })
+      .transform(({ unitPrice }) => ({ type: 'duration' as const, unitPrice }))
+  ])
+  .optional();
+
 // JSON 仅替换模型配置；旧文件中的 rank 作为未知字段忽略，不覆盖本实例的展示顺序。
 export const ImportedSystemModelSchema = z.discriminatedUnion('type', [
   LLMModelDocumentSchema.omit({ sortOrder: true }).extend({
     ...ImportedModelIdField,
-    config: LLMModelConfigSchema
+    config: LLMModelConfigSchema,
+    pricing: ImportedLLMPricingSchema
   }),
   EmbeddingModelDocumentSchema.omit({ sortOrder: true }).extend({
     ...ImportedModelIdField,
@@ -551,11 +812,13 @@ export const ImportedSystemModelSchema = z.discriminatedUnion('type', [
   }),
   TTSModelDocumentSchema.omit({ sortOrder: true }).extend({
     ...ImportedModelIdField,
-    config: TTSModelConfigSchema
+    config: TTSModelConfigSchema,
+    pricing: ImportedTTSPricingSchema
   }),
   STTModelDocumentSchema.omit({ sortOrder: true }).extend({
     ...ImportedModelIdField,
-    config: STTModelConfigSchema
+    config: STTModelConfigSchema,
+    pricing: ImportedSTTPricingSchema
   }),
   RerankModelDocumentSchema.omit({ sortOrder: true }).extend({
     ...ImportedModelIdField,
@@ -579,7 +842,7 @@ export const UpdateSystemModelsWithJsonBodySchema = z.object({
     example:
       '[{"modelId":"68ad85a7463006c963799a05","scope":"system","type":"llm","provider":"OpenAI","model":"gpt-5","name":"GPT-5","isActive":true,"config":{"maxContext":400000,"maxResponse":128000,"quoteMaxToken":300000,"toolChoice":true}}]',
     description:
-      '完整系统模型配置 JSON，每条记录必须包含源实例模型 ID；sortOrder 会被忽略，已有展示顺序保持不变'
+      '完整系统模型配置 JSON，每条记录必须包含源实例模型 ID；LLM 阶梯上限使用 maxInputTokensK；sortOrder 会被忽略，已有展示顺序保持不变'
   })
 });
 export type UpdateSystemModelsWithJsonBody = z.input<typeof UpdateSystemModelsWithJsonBodySchema>;

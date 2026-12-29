@@ -1,7 +1,8 @@
-import { getErrText } from '@fastgpt/global/common/error/utils';
+import { getErrText, UserConfigError } from '@fastgpt/global/common/error/utils';
 import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import type { ChatItemMiniType } from '@fastgpt/global/core/chat/type';
 import { hasContextCheckpoint } from '@fastgpt/global/core/chat/utils';
+import { getInteractiveContinuationMode } from '@fastgpt/global/core/workflow/template/system/interactive/constants';
 import type { ChatNodeUsageType } from '@fastgpt/global/support/wallet/bill/type';
 import type { DispatchFlowResponse } from '../type';
 import { NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
@@ -29,7 +30,7 @@ import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import { getMCPChildren, MCPClient } from '../../../app/mcp';
 import { getSystemToolRunTimeNodeFromSystemToolset } from '../../utils';
 import type { localeType } from '@fastgpt/global/common/i18n/type';
-import type { HttpToolConfigType } from '@fastgpt/global/core/app/tool/httpTool/type';
+import type { HttpToolConfigReadType } from '@fastgpt/global/core/app/tool/httpTool/type';
 import type { McpToolConfigType } from '@fastgpt/global/core/app/tool/mcpTool/type';
 import {
   HttpToolSetNodeConfigSchema,
@@ -40,13 +41,11 @@ import type { WorkflowResponseType } from '@fastgpt/global/core/workflow/runtime
 import { getLogger, LogCategories } from '../../../../common/logger';
 
 import { getHTTPToolList } from '../../../app/http';
-import { getWorkflowResourceContext } from '../../utils/context';
-import { filterWorkflowToolList } from '../../resource/context';
+import { fetchOpenAPISchemaByUrl } from '../../../app/httpTool/schema';
+import { getWorkflowResourceContext } from '../context';
+import { filterWorkflowToolList } from '../context/resource';
 import { loadWorkflowAppResource } from '../../resource/service';
-import { axios } from '../../../../common/api/axios';
 import { getSecretValue } from '../../../../common/secret/utils';
-import { checkUrlSafety } from '../../../../common/system/utils';
-import { getLastInteractiveValue } from '@fastgpt/global/core/workflow/runtime/utils';
 import {
   getSavedToolInputSelectedType,
   initToolInputsTypeByDefaultMode,
@@ -57,10 +56,6 @@ import {
   getInlineToolSetChildNodeId,
   getToolSetChildDescription
 } from '@fastgpt/global/core/app/tool/utils';
-import {
-  bundleOpenAPISchema,
-  parseOpenAPISchemaString
-} from '@fastgpt/global/common/string/swagger';
 
 /**
  * 构造 workflow SSE 写入函数。
@@ -73,7 +68,8 @@ export const getWorkflowResponseWrite = ({
   detail,
   streamResponse,
   showNodeStatus = true,
-  streamResumeMirror
+  streamResumeMirror,
+  onWrite
 }: {
   res?: NodeHttpResponse;
   detail: boolean;
@@ -83,27 +79,37 @@ export const getWorkflowResponseWrite = ({
   streamResumeMirror?: {
     enqueueRaw?: (chunk: string) => Promise<void> | void;
   };
+  /** 可选结构化写出回调（供 Worker 将格式化后的 SSE 帧写入 WorkflowStreamWriter）。 */
+  onWrite?: (item: { event?: string; data: string }) => void;
 }) => {
-  const writeStreamChunk = ({ event, data }: { event?: string; data: string }) => {
-    if (!streamResponse) return;
+  const writeStreamChunk = ({
+    event,
+    data
+  }: {
+    event?: string;
+    data: string;
+  }): boolean | undefined => {
+    if (!streamResponse) return true;
 
-    const raw = `${event ? `event: ${event}\n` : ''}data: ${data}\n\n`;
+    onWrite?.({ event, data });
 
-    void streamResumeMirror?.enqueueRaw?.(raw);
+    if (streamResumeMirror?.enqueueRaw) {
+      const raw = `${event ? `event: ${event}\n` : ''}data: ${data}\n\n`;
+      void streamResumeMirror.enqueueRaw(raw);
+    }
 
-    if (!res || res.closed || res.writableEnded || res.destroyed) return;
+    if (!res || res.closed || res.writableEnded || res.destroyed) return true;
 
-    responseWrite({
+    return responseWrite({
       res,
       event,
       data
     });
   };
 
-  const fn: WorkflowResponseType = ({ id, event, data }) => {
+  const fn = ({ id, event, data }: Parameters<WorkflowResponseType>[0]): boolean | void => {
     if (typeof data === 'string') {
-      writeStreamChunk({ event, data });
-      return;
+      return writeStreamChunk({ event, data });
     }
 
     if (!streamResponse) return;
@@ -122,11 +128,12 @@ export const getWorkflowResponseWrite = ({
       [SseResponseEventEnum.flowNodeStatus]: 1,
       [SseResponseEventEnum.toolCall]: 1,
       [SseResponseEventEnum.toolParams]: 1,
-      [SseResponseEventEnum.toolResponse]: 1
+      [SseResponseEventEnum.toolResponse]: 1,
+      [SseResponseEventEnum.subAgentEvent]: 1
     };
     if (!showNodeStatus && statusEvent[event]) return;
 
-    writeStreamChunk({
+    return writeStreamChunk({
       event: detail || event === SseResponseEventEnum.chatTitle ? event : undefined,
       data: JSON.stringify({
         ...data,
@@ -271,18 +278,41 @@ export const getHistories = (
   return [...systemHistories, ...filterHistories];
 };
 
-const getInteractiveChainStartIndex = (histories: ChatItemMiniType[] = []) => {
-  const lastAIIndex = histories.findLastIndex((item) => item.obj === ChatRoleEnum.AI);
-  if (lastAIIndex < 0) return -1;
-  if (!getLastInteractiveValue(histories)) return -1;
+const hasPendingInteractiveCard = (item?: ChatItemMiniType): boolean => {
+  if (!item || item.obj !== ChatRoleEnum.AI) return false;
+  return item.value.some((value) => !value.displayOnly && value.interactive?.status === 'pending');
+};
 
-  let startIndex = lastAIIndex;
-  for (let index = lastAIIndex - 1; index >= 0; index--) {
+const hasQueryInteractiveCard = (item?: ChatItemMiniType): boolean => {
+  if (!item || item.obj !== ChatRoleEnum.AI) return false;
+  return item.value.some(
+    (value) =>
+      !value.displayOnly &&
+      value.interactive &&
+      getInteractiveContinuationMode(value.interactive.type) === 'query' &&
+      (value.interactive.status === 'pending' || value.interactive.status === 'submitted')
+  );
+};
+
+const getInteractiveChainStartIndex = (histories: ChatItemMiniType[] = []) => {
+  const lastIndex = histories.length - 1;
+  if (lastIndex < 0) return -1;
+  // query 续跑在入队前由 prepareChatRound 将目标卡片由 pending 置为 submitted，
+  // 此时末条 AI 消息仍属于正在恢复的未完结交互链（尚无后续回复轮次），需一并纳入链起点判定。
+  if (
+    !hasPendingInteractiveCard(histories[lastIndex]) &&
+    !hasQueryInteractiveCard(histories[lastIndex])
+  ) {
+    return -1;
+  }
+
+  let startIndex = lastIndex;
+  for (let index = lastIndex - 1; index >= 0; index--) {
     if (histories[index].obj !== ChatRoleEnum.Human) continue;
     startIndex = index;
-    // 紧邻交互之后的 Human 是该工具的回答，继续回溯到本次任务的原始输入。
+    // 紧邻 query 模式交互（agentAsk / workflowBuilderPreview）之后的 Human 是该交互的回答，继续回溯到本次任务的原始输入。
     const previous = histories[index - 1];
-    if (!previous || !getLastInteractiveValue([previous])) break;
+    if (!previous || !hasQueryInteractiveCard(previous)) break;
   }
 
   return startIndex;
@@ -602,7 +632,8 @@ export const rewriteRuntimeWorkFlow = async ({
         if (systemToolId) {
           const children = await getSystemToolRunTimeNodeFromSystemToolset({
             toolSetNode,
-            teamId
+            teamId,
+            tmbId
           });
           children.forEach((node) => {
             const runtimeNode = initToolSetChildNode(node);
@@ -645,26 +676,23 @@ export const rewriteRuntimeWorkFlow = async ({
         } else if (httpToolsetVal) {
           if (!toolSetNode.pluginId) {
             const httpToolSet = HttpToolSetNodeConfigSchema.parse(httpToolsetVal);
-            if (!httpToolSet.apiSchemaUrl) throw new Error('HTTP tool set schema URL is missing');
+            if (!httpToolSet.apiSchemaUrl) {
+              throw new UserConfigError('HTTP tool set schema URL is missing');
+            }
             const nodeIds = new Set(nodes.map((node) => node.nodeId));
 
-            await checkUrlSafety(httpToolSet.apiSchemaUrl, 'OpenAPI Schema URL');
-            const { data: downloadedSchema } = await axios.get<string>(httpToolSet.apiSchemaUrl, {
-              responseType: 'text',
-              maxRedirects: 0,
-              timeout: 30000,
-              transformResponse: (value) => value
-            });
-            const bundledSchema = await bundleOpenAPISchema(
-              parseOpenAPISchemaString(downloadedSchema)
-            );
+            const bundledSchema = await fetchOpenAPISchemaByUrl(httpToolSet.apiSchemaUrl);
             const apiSchemaStr = JSON.stringify(bundledSchema);
             if (!apiSchemaStr) throw new Error('Failed to serialize HTTP tool schema');
 
-            const apiSchema = await str2OpenApiSchema(apiSchemaStr);
+            const apiSchema = await str2OpenApiSchema(apiSchemaStr).catch((error) => {
+              throw new UserConfigError('Schema is not a valid OpenAPI API definition', undefined, {
+                cause: error
+              });
+            });
             const parsedToolList = await pathData2ToolList(apiSchema.pathData);
             if (parsedToolList.length !== apiSchema.pathData.length) {
-              throw new Error('Failed to parse HTTP tool schema');
+              throw new UserConfigError('Failed to parse HTTP tool schema');
             }
             const toolList = mergeToolSetChildDescriptions({
               toolList: parsedToolList,
@@ -720,7 +748,7 @@ export const rewriteRuntimeWorkFlow = async ({
             const savedDescriptionMap = new Map(
               (httpToolsetVal.toolList ?? []).map((tool) => [tool.name, tool.description])
             );
-            toolList.forEach((tool: HttpToolConfigType, index: number) => {
+            toolList.forEach((tool: HttpToolConfigReadType, index: number) => {
               const runtimeTool = {
                 ...tool,
                 description: getToolSetChildDescription(
@@ -824,7 +852,7 @@ export const rewriteRuntimeWorkFlow = async ({
         )
       )
     ).filter((toolset): toolset is NonNullable<typeof toolset> => !!toolset);
-    const toolListMap = new Map<string, HttpToolConfigType[]>();
+    const toolListMap = new Map<string, HttpToolConfigReadType[]>();
     await Promise.all(
       toolsets.map(async (toolset) => {
         toolListMap.set(String(toolset._id), await getHTTPToolList(toolset));

@@ -13,13 +13,16 @@ import * as serviceMod from '../../../../core/plugin/moderation/service';
 import {
   StreamModerationBuffer,
   checkOutputTextModeration,
-  checkToolParamsModeration,
-  createStreamModerationBuffer
+  checkToolParamsModeration
 } from '../../../../core/plugin/moderation/output';
-import { dispatchAnswer } from '../../../../core/workflow/dispatch/tools/answer';
-import { dispatchUserSelect } from '../../../../core/workflow/dispatch/interactive/userSelect';
+import { dispatchAnswer as dispatchAnswerWithoutContext } from '../../../../core/workflow/dispatch/tools/answer';
+import { dispatchUserSelect as dispatchUserSelectWithoutContext } from '../../../../core/workflow/dispatch/interactive/userSelect';
+import { createTestWorkflowDispatch } from '../../workflow/dispatch/context/fixtures';
 import { NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
+
+const dispatchAnswer = createTestWorkflowDispatch(dispatchAnswerWithoutContext);
+const dispatchUserSelect = createTestWorkflowDispatch(dispatchUserSelectWithoutContext);
 
 describe('Output / Stream Guard (Anchor 3)', () => {
   afterEach(() => {
@@ -556,7 +559,7 @@ describe('Output / Stream Guard (Anchor 3)', () => {
 
       expect(onToolCall).not.toHaveBeenCalled();
       expect(result.error).toBeUndefined();
-      expect(result.moderatedToolCallIds).toEqual(['call_1']);
+      expect(result.blockedToolCalls).toEqual({ call_1: 'moderation' });
       expect(result.toolCalls).toEqual([
         {
           id: 'call_1',
@@ -569,6 +572,83 @@ describe('Output / Stream Guard (Anchor 3)', () => {
       ]);
       expect(result.usage.inputTokens).toBe(15);
       expect(result.usage.outputTokens).toBe(12);
+    });
+  });
+
+  describe('stop signal abort & discard', () => {
+    it('immediately discards in-flight and buffered stream chunks on abort without waiting', async () => {
+      const stopController = new AbortController();
+      const approvedTexts: string[] = [];
+      let callCount = 0;
+
+      vi.spyOn(checkerMod, 'checkContentByPolicy').mockImplementation(async ({ text, signal }) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return { action: ModerationActionEnum.pass, isPass: true, text };
+        }
+        // 模拟第二次审核在途时收到停止信号，立刻返回 aborted
+        stopController.abort();
+        return {
+          action: ModerationActionEnum.pass,
+          isPass: false,
+          aborted: Boolean(signal?.aborted),
+          text
+        };
+      });
+
+      const buffer = new StreamModerationBuffer({
+        streamInterval: 5,
+        isEnabled: true,
+        policy: basePolicy,
+        signal: stopController.signal,
+        onApprovedText: (t) => approvedTexts.push(t)
+      });
+
+      await buffer.push('12345');
+      expect(approvedTexts).toEqual(['12345']);
+      expect(buffer.approvedText).toBe('12345');
+
+      await buffer.push('67890tail');
+      await buffer.flush();
+
+      // 已过审段完整保留，在审段与尾缓冲全部被抛弃且 flush 不再发起审核。
+      expect(approvedTexts).toEqual(['12345']);
+      expect(buffer.approvedText).toBe('12345');
+      expect(buffer.blocked).toBe(false);
+      expect(callCount).toBe(2);
+    });
+
+    it('aborts dispatchAnswer output moderation cleanly without emitting SSE or error', async () => {
+      const stopController = new AbortController();
+      const streamEvents: unknown[] = [];
+      vi.spyOn(checkerMod, 'checkContentByPolicy').mockImplementation(async ({ text }) => {
+        stopController.abort();
+        return {
+          action: ModerationActionEnum.pass,
+          isPass: false,
+          aborted: true,
+          text
+        };
+      });
+
+      const res = await dispatchAnswer({
+        params: { text: 'pending moderation answer' },
+        runningAppInfo: {
+          sourceType: ChatSourceTypeEnum.app,
+          sourceId: 'app-1',
+          teamId: 'team-1',
+          tmbId: 'tmb-1',
+          name: 'app'
+        },
+        runningUserInfo: { teamId: 'team-1', tmbId: 'tmb-1' },
+        node: { nodeId: 'ans-1', name: 'Answer' },
+        checkIsStopping: () => stopController.signal.aborted,
+        stopSignal: stopController.signal,
+        workflowStreamResponse: (event: unknown) => streamEvents.push(event)
+      } as any);
+
+      expect(res).toEqual({});
+      expect(streamEvents).toEqual([]);
     });
   });
 });

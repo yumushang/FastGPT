@@ -1,17 +1,22 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { findCollectionAndChild } from '@fastgpt/service/core/dataset/collection/utils';
 import { delCollection } from '@fastgpt/service/core/dataset/collection/controller';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
+import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { createApiFileSourceResolver } from '@fastgpt/service/core/dataset/apiDataset/utils';
+import { disableApiDatasetSyncAllInSession } from '@fastgpt/service/core/dataset/apiDataset/service';
 import { authDatasetCollection } from '@fastgpt/service/support/permission/dataset/auth';
 import { parseHeaderCert } from '@fastgpt/service/support/permission/auth/common';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
+import { runInTransaction, withMongoCommitTimeout } from '@fastgpt/dal/db/transaction';
 import { NextAPI } from '@/service/middleware/entry';
 import { OwnerPermissionVal } from '@fastgpt/global/support/permission/constant';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
-import { RootCollectionId } from '@fastgpt/global/core/dataset/collection/constants';
-import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
+import { addAuditLog, getI18nDatasetType } from '@fastgpt/service/support/user/audit/util';
+import { buildCollectionAuditResource } from '@fastgpt/global/support/user/audit/type';
 import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
-import { getI18nDatasetType } from '@fastgpt/service/support/user/audit/util';
 import type { ApiRequestProps } from '@fastgpt/next/type';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import {
@@ -38,23 +43,17 @@ async function handler(req: ApiRequestProps) {
 
     const { datasetId, apiFileIds } = body;
     // 外部集成只知道 API 文件身份：用请求头 teamId + datasetId 定位内部 _id，后续复用原有删除流程
-    if (apiFileIds.includes(RootCollectionId)) {
-      return Promise.reject(CommonErrEnum.invalidParams);
-    }
     const { teamId } = await parseHeaderCert({ req, authToken: true, authApiKey: true });
+    const datasetCollectionRepo = injectRepo(DatasetCollectionRepoToken);
+    const normalizedTeamId = String(teamId);
+    const normalizedDatasetId = String(datasetId);
     // apiFileId 可以标识远端文件或目录。带子文档的文件会生成「派生目录 + 正文」，
     // 派生目录用 metadata.apiFileSourceId 关联远端 ID，必须一起命中才能删除完整子树。
-    const matched = await MongoDatasetCollection.find(
-      {
-        teamId,
-        datasetId,
-        $or: [
-          { apiFileId: { $in: apiFileIds } },
-          { 'metadata.apiFileSourceId': { $in: apiFileIds } }
-        ]
-      },
-      '_id parentId'
-    ).lean();
+    const matched = await datasetCollectionRepo.findIdAndParentByApiFileIdOrSource({
+      teamId: normalizedTeamId,
+      datasetId: normalizedDatasetId,
+      apiFileIds
+    });
 
     if (matched.length === 0) {
       return Promise.reject(DatasetErrEnum.unExistCollection);
@@ -71,10 +70,11 @@ async function handler(req: ApiRequestProps) {
       [...parentById.values()].filter((id): id is string => id !== null && !parentById.has(id))
     );
     while (pendingIds.size > 0) {
-      const ancestors = await MongoDatasetCollection.find(
-        { _id: { $in: [...pendingIds] }, teamId, datasetId },
-        '_id parentId'
-      ).lean();
+      const ancestors = await datasetCollectionRepo.listIdAndParentByIds({
+        teamId: normalizedTeamId,
+        datasetId: normalizedDatasetId,
+        ids: [...pendingIds]
+      });
       // 不存在或不属于当前知识库的父级视为断链，不能沿它继续查找其他团队或知识库。
       for (const id of pendingIds) parentById.set(id, null);
       for (const ancestor of ancestors) {
@@ -106,7 +106,7 @@ async function handler(req: ApiRequestProps) {
 
   // 删除是 owner 专属操作：仅集合所有者（collection.tmbId）可删，持有 manage/write 的协作者不可删。
   // 与 dataset / app / skill 删除保持一致（不可逆操作由 owner 唯一决策）。
-  const [{ teamId, collection, tmbId }] = await Promise.all(
+  const authorizedCollections = await Promise.all(
     deletedIds.map(async (collectionId) => {
       return await authDatasetCollection({
         req,
@@ -117,6 +117,7 @@ async function handler(req: ApiRequestProps) {
       });
     })
   );
+  const [{ teamId, collection, tmbId }] = authorizedCollections;
 
   // find all delete id
   const collections = await Promise.all(
@@ -125,34 +126,128 @@ async function handler(req: ApiRequestProps) {
         teamId,
         datasetId: collection.datasetId,
         collectionId,
-        fields: '_id teamId type datasetId fileId metadata'
+        fields: '_id teamId name type datasetId fileId metadata parentId apiFileId apiFileParentId'
       });
     })
   ).then((res) => {
-    const flattened = res.flat();
-    // Remove duplicates based on _id
-    const uniqueCollections = flattened.filter(
-      (collection, index, arr) =>
-        arr.findIndex((item) => item._id.toString() === collection._id.toString()) === index
-    );
-    return uniqueCollections;
+    // 大目录中不同入口可能覆盖同一个后代，按规范 ID 线性去重。
+    return [...new Map(res.flat().map((item) => [String(item._id), item])).values()];
   });
 
+  // 针对本次主动删除的边界 API 节点收口同步范围：
+  // 1. 删除任意有效 API 文件或目录都会关闭知识库级全量同步开关（Dataset.syncAll = false）；
+  // 2. 依据同步计划使用的远端记录身份（带子文档正文优先对应存活的 doc#dir，否则对应存活的 apiFileParentId 目录）
+  //    将实际决定新增准入的存活 API 目录置为 syncChildren = false，避免移入自建目录连删漏停或 doc#dir 正文误停外层。
+  const deletingApiCollections = collections.filter((item) => Boolean(item.apiFileId));
+
   // delete
-  await mongoSessionRun((session) =>
-    delCollection({
-      collections,
-      delImg: true,
-      delFile: true,
-      session
-    })
+  await runInTransaction(
+    async (tx) => {
+      const datasetCollectionRepo = injectRepo(DatasetCollectionRepoToken);
+      const disableFolderIds = new Set<string>();
+      const disableSyncAllDatasetIds = new Set<string>();
+
+      if (deletingApiCollections.length > 0) {
+        const deletingIdSet = new Set(collections.map((item) => String(item._id)));
+        const datasetApiCollections = await datasetCollectionRepo.listPermissionSyncTargets({
+          teamId: String(teamId),
+          datasetId: String(collection.datasetId),
+          onlyWithApiFileId: true,
+          tx
+        });
+
+        const { getSourceId, isDerivedFolder } = createApiFileSourceResolver(datasetApiCollections);
+        const survivingFolderIdsBySourceId = new Map<string, string[]>();
+        const survivingDerivedFolderIdsBySourceId = new Map<string, string[]>();
+
+        for (const item of datasetApiCollections) {
+          if (item.type !== DatasetCollectionTypeEnum.folder) continue;
+          if (deletingIdSet.has(String(item._id))) continue;
+          const sourceId = getSourceId(item);
+          if (!sourceId) continue;
+
+          const id = String(item._id);
+          const list = survivingFolderIdsBySourceId.get(sourceId) ?? [];
+          list.push(id);
+          survivingFolderIdsBySourceId.set(sourceId, list);
+
+          if (isDerivedFolder(item)) {
+            const derivedList = survivingDerivedFolderIdsBySourceId.get(sourceId) ?? [];
+            derivedList.push(id);
+            survivingDerivedFolderIdsBySourceId.set(sourceId, derivedList);
+          }
+        }
+
+        for (const item of deletingApiCollections) {
+          disableSyncAllDatasetIds.add(String(item.datasetId));
+
+          if (item.type === DatasetCollectionTypeEnum.apiFile && item.apiFileId) {
+            const survivingDerivedIds = survivingDerivedFolderIdsBySourceId.get(item.apiFileId);
+            if (survivingDerivedIds?.length) {
+              for (const id of survivingDerivedIds) {
+                disableFolderIds.add(id);
+              }
+              continue;
+            }
+          }
+
+          const remoteParentId = item.apiFileParentId;
+          if (!remoteParentId) continue;
+          const survivingParentIds = survivingFolderIdsBySourceId.get(remoteParentId);
+          if (survivingParentIds?.length) {
+            for (const id of survivingParentIds) {
+              disableFolderIds.add(id);
+            }
+          }
+        }
+      }
+
+      await delCollection({
+        collections,
+        tx
+      });
+
+      if (disableFolderIds.size > 0) {
+        await datasetCollectionRepo.setSyncChildrenByIds({
+          teamId: String(teamId),
+          datasetId: String(collection.datasetId),
+          collectionIds: [...disableFolderIds],
+          syncChildren: false,
+          tx
+        });
+      }
+
+      if (disableSyncAllDatasetIds.size > 0) {
+        // 与关闭 syncAll、暂停目录共用同一状态转换入口：关闭全量同步并递增量版本号。
+        for (const dsId of disableSyncAllDatasetIds) {
+          await disableApiDatasetSyncAllInSession({
+            teamId,
+            datasetId: dsId,
+            tx
+          });
+        }
+      }
+    },
+    withMongoCommitTimeout([DatasetCollectionRepoToken, DatasetRepoToken, S3TtlRepoToken])
   );
+
+  // 仅记录实际删除的显式选中项；隐式删除的后代不展开，避免大型目录生成过大的日志。
+  const deletedCollections = new Map(collections.map((item) => [String(item._id), item]));
+  // 使用鉴权结果中的规范 ID 去重，兼容请求 ObjectId 的大小写写法。
+  const selectedCollectionIds = new Set(
+    authorizedCollections.map(({ collection }) => String(collection._id))
+  );
+  const auditResources = [...selectedCollectionIds].flatMap((id) => {
+    const collection = deletedCollections.get(id);
+    return collection ? [buildCollectionAuditResource(collection, { deleted: true })] : [];
+  });
 
   (async () => {
     addAuditLog({
       tmbId,
       teamId,
       event: AuditEventEnum.DELETE_COLLECTION,
+      resources: auditResources,
       params: {
         collectionName: collection.name,
         datasetName: collection.dataset?.name || '',

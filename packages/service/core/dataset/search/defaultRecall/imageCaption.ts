@@ -13,6 +13,8 @@ type ImageCaptionQueries = {
   requestIds: string[];
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
   seconds: number;
   usedUserOpenAIKey: boolean;
 };
@@ -36,14 +38,16 @@ export const getImageCaptionQueries = async ({
   vlmModel,
   imageQueries,
   userKey,
-  teamId
+  teamId,
+  stopSignal
 }: {
   vlmModel?: LLMModelDataType;
   imageQueries: string[];
   userKey?: OpenaiAccountType;
   teamId: string;
+  stopSignal?: AbortSignal;
 }): Promise<ImageCaptionQueries> => {
-  if (!vlmModel || imageQueries.length === 0) {
+  if (!vlmModel || imageQueries.length === 0 || stopSignal?.aborted) {
     return emptyImageCaptionQueries();
   }
 
@@ -53,15 +57,32 @@ export const getImageCaptionQueries = async ({
   const toBase64 = getMultipleDataToBase64();
   const results = await Promise.all(
     imageQueries.map(async (url, index) => {
+      if (stopSignal?.aborted) {
+        return {
+          query: '',
+          requestId: '',
+          inputTokens: 0,
+          outputTokens: 0,
+          seconds: 0,
+          usedUserOpenAIKey: false
+        };
+      }
       try {
         const llmStartTime = Date.now();
         const {
           answerText,
           requestId,
-          usage: { inputTokens, outputTokens, usedUserOpenAIKey }
+          usage: {
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheCreationTokens,
+            usedUserOpenAIKey
+          }
         } = await createLLMResponse({
           userKey,
           teamId,
+          signal: stopSignal,
           saveLLMResponseRecord: false,
           body: {
             model: vlmModelData,
@@ -92,15 +113,19 @@ export const getImageCaptionQueries = async ({
           requestId,
           inputTokens,
           outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens,
           seconds: +((Date.now() - llmStartTime) / 1000).toFixed(2),
           usedUserOpenAIKey
         };
       } catch (error) {
-        logger.warn('Image caption generation failed during dataset search', {
-          model: vlmModelData.model,
-          imageIndex: index,
-          error
-        });
+        if (!stopSignal?.aborted) {
+          logger.warn('Image caption generation failed during dataset search', {
+            model: vlmModelData.model,
+            imageIndex: index,
+            error
+          });
+        }
 
         return {
           query: '',
@@ -122,6 +147,8 @@ export const getImageCaptionQueries = async ({
     requestIds: results.map((item) => item.requestId).filter(Boolean),
     inputTokens: results.reduce((sum, item) => sum + item.inputTokens, 0),
     outputTokens: results.reduce((sum, item) => sum + item.outputTokens, 0),
+    cacheReadTokens: results.reduce((sum, item) => sum + (item.cacheReadTokens ?? 0), 0),
+    cacheCreationTokens: results.reduce((sum, item) => sum + (item.cacheCreationTokens ?? 0), 0),
     seconds: results.reduce((sum, item) => sum + item.seconds, 0),
     usedUserOpenAIKey:
       billableResults.length > 0 && billableResults.every((item) => item.usedUserOpenAIKey)

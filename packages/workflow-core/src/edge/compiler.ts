@@ -1,10 +1,12 @@
 import { WorkflowDiagnosticCodeEnum } from '@fastgpt/global/core/workflow/diagnostic/constants';
 import { NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
-import {
-  FlowNodeOutputTypeEnum,
-  FlowNodeTypeEnum
-} from '@fastgpt/global/core/workflow/node/constant';
+import { FlowNodeOutputTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import { getHandleId } from '@fastgpt/global/common/workflow/reference';
+import {
+  getWorkflowBranchInputKey,
+  normalizeWorkflowSourceHandle,
+  normalizeWorkflowTargetHandle
+} from '@fastgpt/global/common/workflow/connection';
 import {
   type StoreEdgeItemType,
   type ExecutionSourcePortRef,
@@ -24,68 +26,65 @@ const assertNode = (document: Pick<WorkflowDocument, 'nodes'>, nodeId: string) =
   return node;
 };
 
-const compileSourceHandle = (
-  port: ExecutionSourcePortRef,
-  document: Pick<WorkflowDocument, 'nodes'>
-): string => {
-  const node = assertNode(document, port.nodeId);
-  if (port.kind === 'next') return getHandleId(port.nodeId, 'source', 'right');
-  if (port.kind === 'catch') return getHandleId(port.nodeId, 'source_catch', 'right');
+/** 将语义出口编码为 StoreEdge 的 sourceHandle。 */
+export const getExecutionSourceHandle = (port: ExecutionSourcePortRef): string => {
+  if (port.kind === 'next')
+    return getHandleId({ nodeId: port.nodeId, type: 'source', key: 'right' });
+  if (port.kind === 'catch')
+    return getHandleId({ nodeId: port.nodeId, type: 'source_catch', key: 'right' });
   if (port.kind === 'selectedTools') return NodeOutputKeyEnum.selectedTools;
-  if (port.kind === 'branch') {
-    if (
-      ![
-        FlowNodeTypeEnum.ifElseNode,
-        FlowNodeTypeEnum.userSelect,
-        FlowNodeTypeEnum.classifyQuestion
-      ].includes(node.flowNodeType)
-    ) {
-      throw new WorkflowCommandError([
-        {
-          code: WorkflowDiagnosticCodeEnum.branchPortUnsupported,
-          severity: 'error',
-          nodeId: port.nodeId,
-          params: { branchKey: port.branchKey }
-        }
-      ]);
-    }
-    return getHandleId(port.nodeId, 'source', port.branchKey);
-  }
+  if (port.kind === 'branch')
+    return getHandleId({ nodeId: port.nodeId, type: 'source', key: port.branchKey });
+  return getHandleId({ nodeId: port.nodeId, type: 'source', key: port.outputKey });
+};
 
-  const output = node.outputs.find((item) => item.key === port.outputKey);
-  if (!output || output.type !== FlowNodeOutputTypeEnum.source || output.invalid === true) {
+/** 将语义入口编码为 StoreEdge 的 targetHandle。 */
+export const getExecutionTargetHandle = (port: ExecutionTargetPortRef): string =>
+  port.kind === 'selectedTools'
+    ? NodeOutputKeyEnum.selectedTools
+    : getHandleId({ nodeId: port.nodeId, type: 'target', key: 'left' });
+
+/** 校验边涉及的节点和源端口，再将语义边编译为 StoreEdge。 */
+export const compileExecutionEdge = (
+  { source, target }: WorkflowExecutionEdge,
+  document: Pick<WorkflowDocument, 'nodes'>
+): StoreEdgeItemType => {
+  const sourceNode = assertNode(document, source.nodeId);
+  if (
+    source.kind === 'branch' &&
+    getWorkflowBranchInputKey(sourceNode.flowNodeType) === undefined
+  ) {
     throw new WorkflowCommandError([
       {
-        code: WorkflowDiagnosticCodeEnum.sourceOutputNotFound,
+        code: WorkflowDiagnosticCodeEnum.branchPortUnsupported,
         severity: 'error',
-        nodeId: port.nodeId,
-        params: { outputKey: port.outputKey }
+        nodeId: source.nodeId,
+        params: { branchKey: source.branchKey }
       }
     ]);
   }
-  return getHandleId(port.nodeId, 'source', port.outputKey);
-};
+  if (source.kind === 'sourceOutput') {
+    const output = sourceNode.outputs.find((item) => item.key === source.outputKey);
+    if (!output || output.type !== FlowNodeOutputTypeEnum.source || output.invalid === true) {
+      throw new WorkflowCommandError([
+        {
+          code: WorkflowDiagnosticCodeEnum.sourceOutputNotFound,
+          severity: 'error',
+          nodeId: source.nodeId,
+          params: { outputKey: source.outputKey }
+        }
+      ]);
+    }
+  }
+  assertNode(document, target.nodeId);
 
-const compileTargetHandle = (
-  port: ExecutionTargetPortRef,
-  document: Pick<WorkflowDocument, 'nodes'>
-): string => {
-  assertNode(document, port.nodeId);
-  return port.kind === 'selectedTools'
-    ? NodeOutputKeyEnum.selectedTools
-    : getHandleId(port.nodeId, 'target', 'left');
+  return {
+    source: source.nodeId,
+    sourceHandle: getExecutionSourceHandle(source),
+    target: target.nodeId,
+    targetHandle: getExecutionTargetHandle(target)
+  };
 };
-
-/** 将稳定语义端口编译为 FastGPT 当前 StoreEdge handle。 */
-export const compileExecutionEdge = (
-  edge: WorkflowExecutionEdge,
-  document: Pick<WorkflowDocument, 'nodes'>
-): StoreEdgeItemType => ({
-  source: edge.source.nodeId,
-  sourceHandle: compileSourceHandle(edge.source, document),
-  target: edge.target.nodeId,
-  targetHandle: compileTargetHandle(edge.target, document)
-});
 
 /** 只解析源出口，供完整边导入和历史拓扑检查共用；不校验目标端口或当前分支配置。 */
 export const decompileStoreSourcePort = ({
@@ -98,21 +97,23 @@ export const decompileStoreSourcePort = ({
   if (edge.sourceHandle === NodeOutputKeyEnum.selectedTools) {
     return { kind: 'selectedTools', nodeId: edge.source };
   }
-  if (edge.sourceHandle === getHandleId(edge.source, 'source_catch', 'right')) {
+  if (
+    edge.sourceHandle === getHandleId({ nodeId: edge.source, type: 'source_catch', key: 'right' })
+  ) {
     return { kind: 'catch', nodeId: edge.source };
   }
   const sourceNode = assertNode(document, edge.source);
-  const isBranchNode = [
-    FlowNodeTypeEnum.ifElseNode,
-    FlowNodeTypeEnum.userSelect,
-    FlowNodeTypeEnum.classifyQuestion
-  ].includes(sourceNode.flowNodeType);
-  // 分支 key 也允许叫 right；这些节点没有普通出口，不能把同名分支反编译成 next。
-  if (edge.sourceHandle === getHandleId(edge.source, 'source', 'right') && !isBranchNode) {
+  const isBranchNode = getWorkflowBranchInputKey(sourceNode.flowNodeType) !== undefined;
+  // 分支 key 允许叫 right；这些节点没有普通出口。
+  if (
+    !isBranchNode &&
+    normalizeWorkflowSourceHandle(edge.sourceHandle, sourceNode) ===
+      getHandleId({ nodeId: edge.source, type: 'source', key: 'right' })
+  ) {
     return { kind: 'next', nodeId: edge.source };
   }
 
-  const prefix = getHandleId(edge.source, 'source', '');
+  const prefix = getHandleId({ nodeId: edge.source, type: 'source', key: '' });
   if (!edge.sourceHandle.startsWith(prefix)) {
     throw new WorkflowCommandError([
       {
@@ -144,10 +145,9 @@ const parseTargetHandle = (edge: StoreEdgeItemType): ExecutionTargetPortRef => {
   if (edge.targetHandle === NodeOutputKeyEnum.selectedTools) {
     return { kind: 'selectedTools', nodeId: edge.target };
   }
-  // 旧画布允许从右侧接入；两侧都表示普通目标端口，编译时统一输出 left。
   if (
-    edge.targetHandle === getHandleId(edge.target, 'target', 'left') ||
-    edge.targetHandle === getHandleId(edge.target, 'target', 'right')
+    normalizeWorkflowTargetHandle(edge.targetHandle, edge.target) ===
+    getHandleId({ nodeId: edge.target, type: 'target', key: 'left' })
   ) {
     return { kind: 'target', nodeId: edge.target };
   }

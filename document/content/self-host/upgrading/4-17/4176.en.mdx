@@ -1,0 +1,26 @@
+---
+title: V4.17.6
+description: FastGPT V4.17.6 release notes covering China Mainland mirror updates, MCP proxy SSRF, WeCom auto-redirect, API Dataset sync, and Plugin reset fixes.
+releaseTime: '2026-11-26'
+---
+
+## Upgrade guide
+
+### Image updates
+
+- Update the fastgpt-app (FastGPT main service) image tag to v4.17.6.
+- Update the fastgpt-pro (FastGPT Pro) image tag to v4.17.6.
+- **Image registry for mainland China**: Starting with V4.17.6, FastGPT no longer provides or publishes Alibaba Cloud images. The mainland China Docker Compose templates now pull FastGPT (including FastGPT Pro), Plugin, Code Sandbox, and Agent Sandbox service images from `ghcr.dockerproxy.net/labring/` (or `ghcr.io/labring/` for global deployments), and `install.sh` updates the registry prompt to China Mainland / Global mirrors. If your existing deployment still uses the previous Alibaba Cloud registry, update the full image reference (including repository and tag) for each affected service when upgrading. See the [Upgrade Guide](/en/self-host/upgrading/upgrade-instruction) for the full image list.
+
+### Configuration
+
+When using `HTTP_PROXY` / `HTTPS_PROXY` to access MCP services, the FastGPT container must resolve target hostnames through local DNS. The proxy must support CONNECT tunnels to the target port, including port 80 or a custom port for plain HTTP targets.
+
+Use `NO_PROXY` for trusted hosts that require direct connections. Direct requests still pin DNS addresses and enforce SSRF checks. This update requires no new environment variables or app upgrade scripts.
+
+## 🐛 Fixes
+
+1. Fixed MCP connections failing when an environment proxy is configured. Proxy tunnels now connect to a validated, pinned IP address to prevent proxy-side DNS resolution from bypassing SSRF protection. Also improved connection timeouts, cancellation, and resource cleanup.
+2. Fixed an issue where clearing inputs after restarting a plugin could leave stale values in some fields or fail to restore their defaults.
+3. Fixed the WeCom client mistakenly redirecting to SSO when `sso.autoLogin` is disabled, and unified WeCom terminal auto-redirect behavior under `sso.autoLogin` and `WECOM_LOGIN_AUTO_REDIRECT` without requiring an SSO image update. Self-hosted WeCom SSO deployments that previously relied only on `WECOM_LOGIN_AUTO_REDIRECT=true` for auto-redirect must enable global `sso.autoLogin` after upgrading to keep auto-redirecting in WeCom (enabling it also auto-redirects regular browsers to SSO on the login page).
+4. Fixed an issue where syncing selected folders in an API Dataset could incorrectly remove imported folders or files if the provider did not support folder detail lookups.

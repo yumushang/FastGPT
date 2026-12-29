@@ -1,3 +1,4 @@
+import { createTestWorkflowDispatch } from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import {
@@ -28,7 +29,8 @@ vi.mock('@fastgpt/service/common/system/utils', async (importOriginal) => {
   };
 });
 
-import { dispatchHttp468Request } from '@fastgpt/service/core/workflow/dispatch/tools/http468';
+import { dispatchHttp468Request as dispatchHttp468RequestWithoutContext } from '@fastgpt/service/core/workflow/dispatch/tools/http468';
+const dispatchHttp468Request = createTestWorkflowDispatch(dispatchHttp468RequestWithoutContext);
 
 const buildProps = (httpContentType: ContentTypes) =>
   ({
@@ -38,7 +40,7 @@ const buildProps = (httpContentType: ContentTypes) =>
     },
     chatId: 'chat-1',
     responseChatItemId: 'response-1',
-    variableState: {
+    variableContext: {
       toRuntimeRecord: () => ({ emptyKey: '' })
     },
     node: {
@@ -75,6 +77,20 @@ describe('dispatchHttp468Request empty keys', () => {
     axiosMock.mockResolvedValue({ data: {} });
     isInternalAddressMock.mockReset();
     isInternalAddressMock.mockResolvedValue(false);
+  });
+
+  it('专用请求头只用于发送，节点详情原样保留普通头', async () => {
+    const props = buildProps(ContentTypes.none);
+    props.params[NodeInputKeyEnum.headerSecret] = { 'X-Secret': { value: 'token-1234' } };
+    props.params[NodeInputKeyEnum.httpHeaders] = [
+      { key: 'X-API-Key', type: 'string', value: 'tenant-a' }
+    ];
+    const result = await dispatchHttp468Request(props);
+    expect(axiosMock.mock.calls[0][0].headers).toMatchObject({
+      'X-Secret': 'token-1234',
+      'X-API-Key': 'tenant-a'
+    });
+    expect(result.responseData?.headers).toEqual({ 'X-API-Key': 'tenant-a' });
   });
 
   it.each(
@@ -273,5 +289,125 @@ describe('dispatchHttp468Request error body', () => {
     expect(result.data).toMatchObject({ [NodeOutputKeyEnum.httpRawResponse]: { value: false } });
     expect(result).not.toHaveProperty('rawError');
     expect(result).not.toHaveProperty('error');
+  });
+});
+
+describe('dispatchHttp468Request JSONPath output extraction', () => {
+  beforeEach(() => {
+    axiosMock.mockReset();
+    isInternalAddressMock.mockReset();
+    isInternalAddressMock.mockResolvedValue(false);
+  });
+
+  it('extracts standard JSONPath expressions and preserves falsy and null values', async () => {
+    axiosMock.mockResolvedValue({
+      data: {
+        message: 'ok',
+        nil: null,
+        zero: 0,
+        flag: false,
+        empty: '',
+        data: {
+          user: { name: 'alice' },
+          list: [
+            { id: 1, name: 'first' },
+            { id: 2, name: 'second' }
+          ]
+        }
+      }
+    });
+
+    const props = buildProps(ContentTypes.json);
+    props.node.outputs = [
+      { id: 'o1', key: 'message' },
+      { id: 'o2', key: '$.data.user.name' },
+      { id: 'o3', key: '$.data.list[0].name' },
+      { id: 'o4', key: '$.data.list[*].id' },
+      { id: 'o5', key: '$.data.list[:1]' },
+      { id: 'o6', key: '$..name' },
+      { id: 'o7', key: '$.nil' },
+      { id: 'o8', key: '$.zero' },
+      { id: 'o9', key: '$.flag' },
+      { id: 'o10', key: '$.empty' },
+      { id: 'o11', key: '$.missing' }
+    ];
+
+    const result = await dispatchHttp468Request(props);
+
+    expect(result).not.toHaveProperty('rawError');
+    expect(result.data).toMatchObject({
+      message: 'ok',
+      '$.data.user.name': 'alice',
+      '$.data.list[0].name': 'first',
+      '$.data.list[*].id': [1, 2],
+      '$.data.list[:1]': [{ id: 1, name: 'first' }],
+      '$..name': ['alice', 'first', 'second'],
+      '$.nil': null,
+      '$.zero': 0,
+      '$.flag': false,
+      '$.empty': '',
+      '$.missing': undefined
+    });
+  });
+
+  it('returns array for slice syntax with start/step/negative index and scalar for colon keys', async () => {
+    axiosMock.mockResolvedValue({
+      data: {
+        list: ['a', 'b', 'c'],
+        meta: { 'a:b': 'colon-val', '0:1': 'numeric-colon-val' }
+      }
+    });
+
+    const props = buildProps(ContentTypes.json);
+    props.node.outputs = [
+      { id: 's1', key: '$.list[0:1]' },
+      { id: 's2', key: '$.list[-1:]' },
+      { id: 's3', key: '$.list[1:2:1]' },
+      { id: 's4', key: '$.list[::2]' },
+      { id: 's5', key: '$.list[:]' },
+      { id: 's6', key: '$.list[0:]' },
+      { id: 'k1', key: "$.meta['a:b']" },
+      { id: 'k2', key: "$.meta['0:1']" },
+      { id: 'k3', key: '$.list[0]' }
+    ];
+
+    const result = await dispatchHttp468Request(props);
+
+    expect(result).not.toHaveProperty('rawError');
+    expect(result.data).toMatchObject({
+      '$.list[0:1]': ['a'],
+      '$.list[-1:]': ['c'],
+      '$.list[1:2:1]': ['b'],
+      '$.list[::2]': ['a', 'c'],
+      '$.list[:]': ['a', 'b', 'c'],
+      '$.list[0:]': ['a', 'b', 'c'],
+      "$.meta['a:b']": 'colon-val',
+      "$.meta['0:1']": 'numeric-colon-val',
+      '$.list[0]': 'a'
+    });
+  });
+
+  it.each([
+    { label: 'filter expression', key: '$.items[?(@.id == 1)]' },
+    { label: 'script expression', key: '$.items[(@.length - 1)]' },
+    { label: 'nested filter expression', key: '$..[?(@.items[?(@.id == 1)])]' },
+    { label: 'prototype property filter', key: '$..[?(@.constructor)]' }
+  ])('rejects $label as a UserConfigError without evaluating scripts', async ({ key }) => {
+    axiosMock.mockResolvedValue({
+      data: {
+        items: [{ id: 1, name: 'first' }]
+      }
+    });
+
+    const props = buildProps(ContentTypes.json);
+    props.node.outputs = [{ id: 'out1', key }];
+
+    const result = await dispatchHttp468Request(props);
+
+    expect(result.rawError).toBeInstanceOf(UserConfigError);
+    expect(result[DispatchNodeResponseKeyEnum.nodeResponse]?.errorText).toContain(
+      'prevented in JSONPath expression.'
+    );
+    expect(result.error?.[NodeOutputKeyEnum.error]).toContain('prevented in JSONPath expression.');
   });
 });

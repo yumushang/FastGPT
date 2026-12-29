@@ -1,5 +1,5 @@
 import dayjs from 'dayjs';
-import cronParser from 'cron-parser';
+import { CronExpressionParser, type CronExpressionOptions } from 'cron-parser';
 import utc from 'dayjs/plugin/utc.js';
 import timezone from 'dayjs/plugin/timezone.js';
 import { i18nT } from '../i18n/utils';
@@ -79,14 +79,62 @@ export const formatTimeToChatItemTime = (time: Date) => {
 };
 
 /* cron time parse */
-export const cronParser2Fields = (cronString: string) => {
+// FastGPT 调度器不传 hashSeed，拒绝 Jenkins H 语法避免同一表达式反复解析产生随机时间漂移。
+const CRON_HASH_TOKEN_RE = /(?:^|[\s,])H(?=$|[\s,(/#])/;
+
+const parseCronExpression = (trimmedCron: string, options?: CronExpressionOptions) => {
+  if (CRON_HASH_TOKEN_RE.test(trimmedCron)) {
+    throw new Error('Hashed cron expressions are not supported');
+  }
+  return CronExpressionParser.parse(trimmedCron, options);
+};
+
+/** 解析 Cron 表达式字段；缺失、非字符串、空串或非法表达式返回 null。 */
+export const cronParser2Fields = (cronString?: unknown) => {
+  if (typeof cronString !== 'string') return null;
+  const trimmedCron = cronString.trim();
+  if (!trimmedCron) return null;
+
   try {
-    const cronField = cronParser.parseExpression(cronString).fields;
-    return cronField;
+    const { second, minute, hour, dayOfMonth, month, dayOfWeek } =
+      parseCronExpression(trimmedCron).fields;
+    return {
+      second: second.values,
+      minute: minute.values,
+      hour: hour.values,
+      dayOfMonth: dayOfMonth.values,
+      month: month.values,
+      dayOfWeek: dayOfWeek.values
+    };
   } catch {
     return null;
   }
 };
+
+/** 严格按 Cron 表达式和时区计算下一次触发时间；字段缺失、非字符串、表达式或时区非法时返回 null。 */
+export const parseCronNextTime = (config?: {
+  cronString?: unknown;
+  timezone?: unknown;
+}): Date | null => {
+  if (typeof config?.cronString !== 'string' || typeof config?.timezone !== 'string') {
+    return null;
+  }
+  const trimmedCron = config.cronString.trim();
+  const trimmedTimezone = config.timezone.trim();
+  if (!trimmedCron || !trimmedTimezone) return null;
+
+  try {
+    const options = {
+      currentDate: dayjs().tz(trimmedTimezone).format(),
+      tz: trimmedTimezone
+    };
+    const nextDate = parseCronExpression(trimmedCron, options).next().toDate();
+    return Number.isNaN(nextDate.getTime()) ? null : nextDate;
+  } catch {
+    return null;
+  }
+};
+
 // 根据cron表达式和时区获取下一个时间
 export const getNextTimeByCronStringAndTimezone = ({
   cronString,
@@ -95,17 +143,6 @@ export const getNextTimeByCronStringAndTimezone = ({
   cronString: string;
   timezone: string;
 }) => {
-  try {
-    const options = {
-      currentDate: dayjs().tz(timezone).format(),
-      tz: timezone
-    };
-    const interval = cronParser.parseExpression(cronString, options);
-    const date = String(interval.next());
-
-    return new Date(date);
-  } catch (error) {
-    console.log(`getNextTimeByCronStringAndTimezone error: ${cronString}`, error);
-    return new Date();
-  }
+  const nextTime = parseCronNextTime({ cronString, timezone });
+  return nextTime ?? new Date();
 };

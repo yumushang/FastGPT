@@ -1,21 +1,21 @@
-import type { StoreSecretValueType } from '@fastgpt/global/common/secret/type';
+import { isDbTransactionOutcomeUnknownError } from '@fastgpt/dal/db/errors';
 import type { ReferenceValueType } from '@fastgpt/global/core/workflow/type/io';
-import { getReferenceVariableValue } from '@fastgpt/global/core/workflow/runtime/utils';
+import { getReferenceVariableValue } from '@fastgpt/global/common/workflow/runtime';
 import { jsonSchema2SecretInput } from '@fastgpt/global/core/app/jsonschema';
-import { SystemToolSecretInputTypeEnum } from '@fastgpt/global/core/app/tool/systemTool/constants';
 import type { DispatchSubAppResponse } from '../../type';
 import {
   getToolNameCandidates,
-  getToolRawId,
   isDebugToolSource,
-  isTeamPluginSource
+  isTeamPluginSource,
+  parseToolsetToolId
 } from '@fastgpt/global/core/app/tool/utils';
 import { getSecretValue } from '../../../../../../../common/secret/utils';
-import { resolveToolInputValues } from '../../../../../../app/tool/secretConfig';
+import { resolveSystemToolInputConfig } from '../../../../../../plugin/secret/service';
+import type { SystemToolInputConfigParamType } from '@fastgpt/global/core/plugin/secret/type';
 import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
-import type { ChatDispatchProps } from '../../../../../types/runtime';
+import type { WorkflowDispatchProps } from '../../../../../types/runtime';
 import { workflowSseEvent } from '@fastgpt/global/core/workflow/runtime/sse';
-import { type NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
+import { NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 
 import { pushTrack } from '../../../../../../../common/middle/tracks/utils';
 import { getErrText } from '@fastgpt/global/common/error/utils';
@@ -24,7 +24,7 @@ import { assertMCPUrlNotInternal, getMCPChildren, MCPClient } from '../../../../
 import { getHTTPToolList, runHTTPTool } from '../../../../../../app/http';
 import { getAppVersionById } from '../../../../../../app/version/controller';
 import {
-  HttpToolSetRuntimeConfigSchema,
+  HttpToolSetRuntimeConfigReadSchema,
   McpToolSetRuntimeConfigSchema
 } from '@fastgpt/global/core/workflow/type/node';
 import { isPluginAnswerType, parseToolId } from '../../../../child/runTool';
@@ -33,19 +33,32 @@ import type { RequireOnlyOne } from '@fastgpt/global/common/type/utils';
 import { pluginClient } from '../../../../../../../thirdProvider/fastgptPlugin';
 import { SystemToolRepo } from '../../../../../../app/tool/systemTool/systemTool.repo';
 import { computedSystemToolUsage } from '../../../../../../app/tool/runtime/utils';
-import { InvokeProcessor } from '../../../../../../../support/invoke/invoke';
+import { prepareSystemToolInvoke } from '../../../../../../../support/invoke/invoke';
 import { getLogger, LogCategories } from '../../../../../../../common/logger';
 import { isWorkflowResourceError, loadWorkflowAppResource } from '../../../../../resource/service';
-import { getWorkflowAppId } from '../../../../utils/source';
 import {
+  getWorkflowContext,
+  getWorkflowResourceContext,
+  isWorkflowStopping
+} from '../../../../context';
+import {
+  raceWithAbortSignal,
+  STOPPED_TOOL_RESPONSE_TEXT
+} from '../../../../../../../common/system/abort';
+import { getWorkflowAppId } from '../../../../utils/source';
+import { getOptionalToolInput } from '../../../../utils/toolInput';
+import {
+  assertDebugToolSourceAccess,
   assertTeamPluginSourceAccess,
   getRawPluginIdFromSystemToolId
 } from '../../../../../../plugin/teamPluginPolicy';
+import {
+  convertMcpToolContentToToolContent,
+  extractAgentLoopCoreToolContent,
+  projectPluginModelContent,
+  maskToolImagePayload
+} from '../../../agentLoopCore/domain/toolContent';
 
-type SystemInputConfigType = {
-  type: SystemToolSecretInputTypeEnum;
-  value: StoreSecretValueType;
-};
 export type Props = {
   tool: {
     name: string;
@@ -54,32 +67,34 @@ export type Props = {
     toolConfig: RuntimeNodeItemType['toolConfig'];
   };
   params: {
-    [NodeInputKeyEnum.systemInputConfig]?: SystemInputConfigType;
+    [NodeInputKeyEnum.systemInputConfig]?: SystemToolInputConfigParamType;
     [key: string]: any;
   };
-  runningUserInfo: ChatDispatchProps['runningUserInfo'];
-  runningAppInfo: ChatDispatchProps['runningAppInfo'];
-  chatId: ChatDispatchProps['chatId'];
-  usageId?: ChatDispatchProps['usageId'];
-  uid: ChatDispatchProps['uid'];
-  variableState: ChatDispatchProps['variableState'];
+  /** 当前 Agent 工具持久化的静态手动绑定参数（排除 AI 生成参数），用于反向调用快照授权校验。 */
+  fixedInputBindings?: Record<string, unknown>;
+  runningUserInfo: WorkflowDispatchProps['runningUserInfo'];
+  runningAppInfo: WorkflowDispatchProps['runningAppInfo'];
+  chatId: WorkflowDispatchProps['chatId'];
+  usageId?: WorkflowDispatchProps['usageId'];
+  uid: WorkflowDispatchProps['uid'];
   runtimeNodesMap?: Map<string, RuntimeNodeItemType>;
-  workflowStreamResponse: ChatDispatchProps['workflowStreamResponse'];
 };
 
 /** 执行 Agent 选择的工具；协议执行错误保留原结果，并返回模型可处理的错误标记。 */
 export const dispatchTool = async ({
   tool: { name, avatar, version, toolConfig },
   params: { system_input_config, ...params },
+  fixedInputBindings,
   runningUserInfo,
   runningAppInfo,
   chatId,
   usageId,
   uid,
-  variableState,
-  runtimeNodesMap,
-  workflowStreamResponse
+  runtimeNodesMap
 }: Props): Promise<DispatchSubAppResponse> => {
+  const workflowContext = getWorkflowContext();
+  const { variableContext: variableState, workflowStreamResponse, stopSignal } = workflowContext;
+  const isStopping = () => isWorkflowStopping(workflowContext);
   const resolveReference = (value: ReferenceValueType) =>
     getReferenceVariableValue({
       value,
@@ -98,7 +113,7 @@ export const dispatchTool = async ({
       moduleType: FlowNodeTypeEnum.tool,
       moduleName: name,
       moduleLogo: avatar,
-      toolInput: params,
+      ...getOptionalToolInput(params),
       toolRes: result || response
     };
   };
@@ -129,6 +144,12 @@ export const dispatchTool = async ({
     source: string;
     toolId: string;
   }) => {
+    if (isDebugToolSource(source)) {
+      return assertDebugToolSourceAccess({
+        tmbId: String(runningUserInfo.tmbId),
+        source
+      });
+    }
     if (!isTeamPluginSource(source)) return source;
 
     await assertTeamPluginSourceAccess({
@@ -168,53 +189,62 @@ export const dispatchTool = async ({
       const toolDetail = systemToolRepo.getSystemToolDetail
         ? await systemToolRepo.getSystemToolDetail({
             pluginId: toolConfig.systemTool.toolId,
-            source: toolSource,
+            source: runtimeToolSource,
             version: tool.version ?? version,
             fallbackLatestVersion: true
           })
         : undefined;
       const inputList = jsonSchema2SecretInput({ jsonSchema: toolDetail?.secretSchema });
-      const inputConfigParams = await (async () => {
-        switch (system_input_config?.type) {
-          case SystemToolSecretInputTypeEnum.team:
-            return Promise.reject('This is not supported yet');
-          case SystemToolSecretInputTypeEnum.manual:
-            return resolveToolInputValues({
-              value: system_input_config.value || {},
-              inputList,
-              resolveReference
-            });
-          case SystemToolSecretInputTypeEnum.system:
-          default:
-            if (isDebugToolSource(runtimeToolSource)) return {};
-            return tool.secretsVal ?? {};
-        }
-      })();
+      const { inputConfigParams, useSystemKey } = await resolveSystemToolInputConfig({
+        systemInputConfig: system_input_config,
+        teamId: String(runningAppInfo?.teamId || runningUserInfo.teamId),
+        toolId: toolConfig.systemTool.toolId,
+        runtimeToolSource,
+        toolSecretsVal: tool.secretsVal,
+        inputList,
+        resolveReference
+      });
 
-      const formatToolId = getToolRawId(tool.id);
+      const { parentId: pluginId, toolName: childId } = parseToolsetToolId(
+        toolConfig.systemTool.toolId
+      );
       const appId = getWorkflowAppId(runningAppInfo);
 
       // 系统工具的用户信息反向调用必须使用实际运行成员，不能使用应用 owner。
-      const invokeToken = appId
-        ? new InvokeProcessor({
-            appId,
-            chatId,
-            uId: uid,
-            permissions: tool.permissions ?? [],
-            teamId: String(runningUserInfo.teamId),
-            tmbId: String(runningUserInfo.tmbId),
-            usageId
-          }).generateToken()
+      const boundToolInput = fixedInputBindings
+        ? Object.fromEntries(
+            Object.entries(fixedInputBindings).filter(
+              ([key, value]) =>
+                key !== NodeInputKeyEnum.systemInputConfig &&
+                value !== undefined &&
+                value !== null &&
+                !(typeof value === 'string' && value.includes('{{'))
+            )
+          )
         : undefined;
+      const { pluginInput, invokeToken } = await prepareSystemToolInvoke({
+        appId,
+        chatId,
+        uId: uid,
+        teamId: String(runningUserInfo.teamId),
+        tmbId: String(runningUserInfo.tmbId),
+        hasVerifiedMember: runningUserInfo.hasVerifiedMember,
+        isAnonymousVisitor: runningUserInfo.isAnonymousVisitor,
+        usageId,
+        toolId: toolConfig.systemTool.toolId,
+        permissions: tool.permissions,
+        resourceContext: getWorkflowResourceContext(),
+        inputSchema: toolDetail?.inputSchema,
+        rawToolInput: Object.fromEntries(Object.entries(params)),
+        boundToolInput
+      });
 
-      const childId = toolConfig.systemTool.toolId.split('/')[1];
-
-      const res = await pluginClient.runToolStream({
-        pluginId: formatToolId,
+      const streamParams = {
+        pluginId,
         ...(childId ? { childId } : {}),
         version: tool.version ?? version ?? '',
         source: runtimeToolSource,
-        input: Object.fromEntries(Object.entries(params)),
+        input: pluginInput,
         secrets: inputConfigParams,
         systemVar: {
           app: {
@@ -230,7 +260,8 @@ export const dispatchTool = async ({
           invokeToken: invokeToken || '',
           usageId
         },
-        onMessage: ({ type, content }) => {
+        onMessage: ({ type, content }: { type: string; content?: string }) => {
+          if (isStopping()) return;
           if (!workflowStreamResponse || !content || !isPluginAnswerType(type)) return;
 
           workflowStreamResponse(
@@ -239,7 +270,21 @@ export const dispatchTool = async ({
               : workflowSseEvent.answerDelta(content)
           );
         }
-      });
+      };
+      const streamRace = await raceWithAbortSignal(
+        stopSignal
+          ? pluginClient.runToolStream(streamParams, { signal: stopSignal })
+          : pluginClient.runToolStream(streamParams),
+        stopSignal
+      );
+
+      // Agent 内工具运行在禁流作用域，按同步工具处理：停止时立即抛弃未完成结果。
+      if (streamRace.aborted || isStopping()) {
+        return {
+          response: STOPPED_TOOL_RESPONSE_TEXT
+        };
+      }
+      const res = streamRace.value;
 
       const result: any = res.output || {};
 
@@ -250,9 +295,7 @@ export const dispatchTool = async ({
 
       const usagePoints = computedSystemToolUsage({
         tool,
-        useSystemKey:
-          system_input_config?.type !== SystemToolSecretInputTypeEnum.team &&
-          system_input_config?.type !== SystemToolSecretInputTypeEnum.manual
+        useSystemKey
       });
       pushTrack.runSystemTool({
         teamId: runningUserInfo.teamId,
@@ -263,8 +306,17 @@ export const dispatchTool = async ({
         msg: result[NodeOutputKeyEnum.systemError]
       });
 
+      // 插件多模态字段由当前执行版本的 outputSchema 标记。
+      const projected = projectPluginModelContent({
+        result,
+        outputSchema: toolDetail?.outputSchema,
+        onInvalidField: (field, reason) =>
+          logger.warn('Invalid plugin model content field', { field, reason })
+      });
+
       return {
-        response: JSON.stringify(result),
+        response: JSON.stringify(projected.responseResult),
+        ...(projected.content ? { content: projected.content } : {}),
         nodeResponse: getNodeResponse({
           result
         }),
@@ -312,13 +364,30 @@ export const dispatchTool = async ({
         })
       });
 
-      const result = await mcpClient.toolCall({
-        toolName,
-        params
-      });
+      const mcpRace = await raceWithAbortSignal(
+        mcpClient.toolCall({
+          toolName,
+          params,
+          signal: stopSignal
+        }),
+        stopSignal
+      );
+      if (mcpRace.aborted || isStopping()) {
+        return {
+          response: STOPPED_TOOL_RESPONSE_TEXT
+        };
+      }
+      const result = mcpRace.value;
       const errorMessage = getMCPToolErrorText(result);
+      // MCP 图片块是 { type: 'image', data, mimeType }，需要先转成 data URI image_url。
+      const content = convertMcpToolContentToToolContent(
+        (result as { content?: unknown } | undefined)?.content
+      );
+      // 图片走 image_url part；文本里把 base64 换成占位。
+      const response = JSON.stringify(maskToolImagePayload(result));
       return {
-        response: JSON.stringify(result),
+        response,
+        ...(content ? { content: [{ type: 'text' as const, text: response }, ...content] } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
         nodeResponse: {
           ...getNodeResponse({ result }),
@@ -336,7 +405,7 @@ export const dispatchTool = async ({
         versionId: version,
         app
       });
-      const toolSetData = HttpToolSetRuntimeConfigSchema.safeParse(
+      const toolSetData = HttpToolSetRuntimeConfigReadSchema.safeParse(
         workflow.nodes[0]?.toolConfig?.httpToolSet
       ).data;
       const toolList = await getHTTPToolList(app, workflow);
@@ -353,23 +422,33 @@ export const dispatchTool = async ({
         return Promise.reject(`HTTP tool ${toolName} not found`);
       }
 
-      const { data, errorMsg } = await runHTTPTool({
-        apiSchemaStr: toolSetData?.apiSchemaStr,
-        baseUrl: baseUrl || '',
-        toolPath: httpTool.path,
-        method: httpTool.method,
-        params,
-        headerSecret: httpTool.headerSecret || headerSecret,
-        customHeaders: customHeaders
-          ? typeof customHeaders === 'string'
-            ? JSON.parse(customHeaders)
-            : customHeaders
-          : undefined,
-        staticParams: httpTool.staticParams,
-        staticHeaders: httpTool.staticHeaders,
-        staticBody: httpTool.staticBody,
-        resolveReference
-      });
+      const httpRace = await raceWithAbortSignal(
+        runHTTPTool({
+          apiSchemaStr: toolSetData?.apiSchemaStr,
+          baseUrl: baseUrl || '',
+          toolPath: httpTool.path,
+          method: httpTool.method,
+          params,
+          headerSecret: httpTool.headerSecret || headerSecret,
+          customHeaders: customHeaders
+            ? typeof customHeaders === 'string'
+              ? JSON.parse(customHeaders)
+              : customHeaders
+            : undefined,
+          staticParams: httpTool.staticParams,
+          staticHeaders: httpTool.staticHeaders,
+          staticBody: httpTool.staticBody,
+          resolveReference,
+          signal: stopSignal
+        }),
+        stopSignal
+      );
+      if (httpRace.aborted || isStopping()) {
+        return {
+          response: STOPPED_TOOL_RESPONSE_TEXT
+        };
+      }
+      const { data, errorMsg } = httpRace.value;
 
       if (errorMsg) {
         return {
@@ -381,17 +460,42 @@ export const dispatchTool = async ({
         };
       }
 
+      const content = extractAgentLoopCoreToolContent(data);
+      // 图片数据只保留在 content 通道里一份，业务文本里换成占位。
+      const responseData =
+        content && data && typeof data === 'object'
+          ? maskToolImagePayload(data, { maskDataUrlParts: true })
+          : data;
+
       return {
         nodeResponse: getNodeResponse({
           result: data
         }),
-        response: typeof data === 'object' ? JSON.stringify(data) : data
+        response: typeof responseData === 'object' ? JSON.stringify(responseData) : responseData,
+        ...(content
+          ? {
+              content: [
+                {
+                  type: 'text' as const,
+                  text:
+                    typeof responseData === 'object' ? JSON.stringify(responseData) : responseData
+                },
+                ...content.filter((part) => part.type === 'image_url')
+              ]
+            }
+          : {})
       };
     } else {
       return getErrResponse("Can't find the tool");
     }
   } catch (error) {
+    if (isDbTransactionOutcomeUnknownError(error)) throw error;
     if (isWorkflowResourceError(error)) throw error;
+    if (isStopping()) {
+      return {
+        response: STOPPED_TOOL_RESPONSE_TEXT
+      };
+    }
     if (toolConfig?.systemTool?.toolId) {
       pushTrack.runSystemTool({
         teamId: runningUserInfo.teamId,

@@ -1,13 +1,21 @@
 import z from 'zod';
 import { ObjectIdSchema } from '../../../../common/type/mongo';
 import { DateSchema, IntSchema, NumSchema } from '../../../../common/zod';
+import { strictEnum } from '../../../../common/zod/enum';
 import { UsageSourceEnum } from '../../../../support/wallet/usage/constants';
-import { PaginationResponseSchema, createPaginationSchema } from '../../../api';
+import { UsageSourceReadSchema } from '../../../../support/wallet/usage/type';
+import {
+  OffsetPaginationParamsSchema,
+  OffsetPaginationResponseSchema,
+  PaginationResponseSchema,
+  createPaginationSchema
+} from '../../../api';
 import {
   UsageCommonFiltersSchema,
   UsageSubjectFilterSchema,
   UsageFilterContextSchema,
   UsageFilterOptionSchema,
+  UsageFilterScopeWriteSchema,
   UsageSourceMemberSchema
 } from '../../../../support/wallet/usage/filter';
 
@@ -38,10 +46,9 @@ const UsageFilterSchema = UsageCommonFiltersSchema.extend({
   subjectFilter: UsageSubjectFilterSchema.optional().meta({
     description: '按成员、部门或群组互斥筛选，不能与旧成员参数混传'
   }),
-  expectedScope: z
-    .enum(['team', 'self'])
-    .optional()
-    .meta({ description: '上次页面授权范围，用于检测权限变化' })
+  expectedScope: UsageFilterScopeWriteSchema.optional().meta({
+    description: '上次页面授权范围，用于检测权限变化'
+  })
 }).meta({ description: '使用记录筛选参数' });
 
 const UsageItemSchema = z
@@ -54,8 +61,19 @@ const UsageItemSchema = z
       description: '模型展示名称；旧记录为历史模型标识',
       deprecated: true
     }),
-    inputTokens: IntSchema.optional().meta({ example: 1200, description: '输入 token 数' }),
+    inputTokens: IntSchema.optional().meta({
+      example: 1200,
+      description: '输入 token 总数，包含缓存读取和缓存创建'
+    }),
     outputTokens: IntSchema.optional().meta({ example: 800, description: '输出 token 数' }),
+    cacheReadTokens: IntSchema.optional().meta({
+      example: 600,
+      description: '输入中缓存读取 token 数'
+    }),
+    cacheCreationTokens: IntSchema.optional().meta({
+      example: 200,
+      description: '输入中缓存创建 token 数'
+    }),
     totalTokens: IntSchema.optional().meta({
       example: 77,
       description: 'STT 按 Tokens 计费的总用量'
@@ -80,9 +98,10 @@ export const UsageListItemSchema = z
       description: '使用时间'
     }),
     appName: z.string().meta({ example: '客服助手', description: '应用名称' }),
-    source: z
-      .enum(UsageSourceEnum)
-      .meta({ example: UsageSourceEnum.fastgpt, description: '使用来源' }),
+    source: UsageSourceReadSchema.meta({
+      example: UsageSourceEnum.fastgpt,
+      description: '使用来源'
+    }),
     totalPoints: NumSchema.meta({ example: 10.5, description: '本条记录总积分消耗' }),
     list: z.array(UsageItemSchema).meta({ description: '使用明细列表' }),
     sourceMember: UsageSourceMemberSchema.meta({ description: '产生使用记录的团队成员' })
@@ -114,7 +133,9 @@ export const GetUsageDashboardBodySchema = UsageFilterSchema.extend({
     example: '2026-01-08T00:00:00+08:00',
     description: '统计结束时间（包含），按自带偏移解释；无偏移时按服务器时区'
   }),
-  unit: z.enum(['day', 'month']).meta({ example: 'day', description: '统计粒度' })
+  unit: strictEnum(['day', 'month'], {
+    reason: '趋势统计聚合粒度必填入参，拒绝非法统计周期并保留 OpenAPI required 契约'
+  }).meta({ example: 'day', description: '统计粒度' })
 })
   .refine(noMixedSubjectFilter, noMixedSubjectFilterError)
   .meta({ description: '使用趋势统计参数' });
@@ -161,24 +182,33 @@ export const ExportUsageBodySchema = UsageFilterSchema.extend({
     example: { fastgpt: { label: '在线对话' } },
     description: '使用来源翻译映射'
   }),
-  title: z.string().meta({ example: '时间,成员,来源,应用,积分', description: 'CSV 文件表头' })
+  title: z
+    .string()
+    .meta({ example: '时间,成员,来源,应用,积分', description: '使用英文逗号分隔的表头' })
 })
   .refine(noMixedSubjectFilter, noMixedSubjectFilterError)
   .meta({ description: '使用记录导出参数' });
 export type ExportUsageBodyType = z.infer<typeof ExportUsageBodySchema>;
 
 export const ExportUsageContentSchema = z.string().meta({
-  description: '使用记录 CSV 文件内容'
+  description: '使用记录 XLSX 文件',
+  format: 'binary'
 });
 
-export const UsageFilterOptionsBodySchema = z.strictObject({
-  intent: z.enum(['options', 'validate']).default('options').meta({
-    description: 'options 读取候选项；validate 仅校验权限与已选范围'
-  }),
+export type ExportUsageContentType = z.infer<typeof ExportUsageContentSchema>;
+
+export const UsageFilterOptionsBodySchema = z.object({
+  intent: strictEnum(['options', 'validate'], {
+    reason: '筛选选项接口操作意图协议入参，拒绝未知操作意图'
+  })
+    .default('options')
+    .meta({
+      description: 'options 读取候选项；validate 仅校验权限与已选范围'
+    }),
   subjectFilter: UsageSubjectFilterSchema.meta({ description: '当前选择意图' }),
-  expectedScope: z.enum(['team', 'self']).default('team').meta({ description: '期望授权范围' }),
+  expectedScope: UsageFilterScopeWriteSchema.default('team').meta({ description: '期望授权范围' }),
   searchKey: z.string().optional().meta({ description: '当前类型的搜索关键词' }),
-  pagination: createPaginationSchema().optional().meta({ description: '选项分页' }),
+  pagination: OffsetPaginationParamsSchema.optional().meta({ description: '选项分页' }),
   departmentDirectoryId: z
     .union([ObjectIdSchema, z.literal('')])
     .optional()
@@ -186,10 +216,10 @@ export const UsageFilterOptionsBodySchema = z.strictObject({
 });
 export type UsageFilterOptionsBody = z.input<typeof UsageFilterOptionsBodySchema>;
 
-export const UsageFilterOptionsResponseSchema = z.object({
+export const UsageFilterOptionsResponseSchema = OffsetPaginationResponseSchema(
+  UsageFilterOptionSchema
+).extend({
   context: UsageFilterContextSchema.meta({ description: '最新筛选上下文' }),
-  options: z.array(UsageFilterOptionSchema).meta({ description: '当前页选项' }),
-  total: IntSchema.meta({ description: '匹配选项总数' }),
   hasMore: z.boolean().meta({ description: '是否还有下一页' }),
   departmentDirectory: z
     .object({

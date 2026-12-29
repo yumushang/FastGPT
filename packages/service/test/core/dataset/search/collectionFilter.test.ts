@@ -1,16 +1,45 @@
+import type { DatasetCollectionRepository } from '@fastgpt/dal/db/repos/datasetCollection/repo.type';
+import type {
+  DatasetCollectionTagV2FilterRecord,
+  DatasetCollectionTagV2Repository
+} from '@fastgpt/dal/db/repos/datasetCollectionTagV2/repo.type';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
+import {
+  DatasetCollectionTagTypeEnum,
+  DatasetCollectionTypeEnum
+} from '@fastgpt/global/core/dataset/constants';
 import { setTestProLicense } from '../../../utils/instanceConfig';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const collectionFindMock = vi.hoisted(() => vi.fn());
-const tagFindMock = vi.hoisted(() => vi.fn());
+const listTagPrefilterCandidatesMock = vi.hoisted(() =>
+  vi.fn<DatasetCollectionRepository['listTagPrefilterCandidates']>()
+);
+const listIdsAndTypesByDatasetsAndIdsMock = vi.hoisted(() =>
+  vi.fn<DatasetCollectionRepository['listIdsAndTypesByDatasetsAndIds']>()
+);
+const tagFindMock = vi.hoisted(() =>
+  vi.fn<DatasetCollectionTagV2Repository['findForCollectionFilter']>()
+);
 
-vi.mock('@fastgpt/service/core/dataset/collection/schema', () => ({
-  DatasetColCollectionName: 'dataset_collections',
-  MongoDatasetCollection: { find: collectionFindMock }
-}));
-vi.mock('@fastgpt/service/core/dataset/tag/schemaV2', () => ({
-  MongoDatasetCollectionTagsV2: { find: tagFindMock }
-}));
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDatasetCollectionTagV2ContainerMock }, { createDalRepoContainerMock }, actual] =
+    await Promise.all([
+      import('@test/utils/datasetCollectionTagV2Fixture'),
+      import('../../../utils/dalRepoMock'),
+      importOriginal<typeof import('@fastgpt/dal/db/container')>()
+    ]);
+  const withTagV2 = createDatasetCollectionTagV2ContainerMock(actual, {
+    findForCollectionFilter: tagFindMock
+  });
+  return createDalRepoContainerMock({
+    actual: withTagV2,
+    tokenName: 'DatasetCollectionRepository',
+    overrides: {
+      listTagPrefilterCandidates: listTagPrefilterCandidatesMock,
+      listIdsAndTypesByDatasetsAndIds: listIdsAndTypesByDatasetsAndIdsMock
+    }
+  });
+});
 
 import {
   checkValue,
@@ -18,26 +47,40 @@ import {
   filterCollectionByMetadata
 } from '../../../../core/dataset/search/filter/collectionFilter';
 
-const findResult = (data: unknown[]) => {
-  const chain = { hint: () => chain, lean: vi.fn().mockResolvedValue(data) };
-  return chain;
+type MockTagInput = {
+  _id: string;
+  datasetId: string;
+  tag: string;
+  tagType: DatasetCollectionTagV2FilterRecord['tagType'] | string;
+  fromMigration?: boolean;
 };
+
+const toFilterRecord = (tag: MockTagInput): DatasetCollectionTagV2FilterRecord => ({
+  _id: tag._id,
+  datasetId: tag.datasetId,
+  tag: tag.tag,
+  tagType:
+    tag.tagType === UNKNOWN_ENUM_VALUE
+      ? UNKNOWN_ENUM_VALUE
+      : (Object.values(DatasetCollectionTagTypeEnum).find((t) => t === tag.tagType) ??
+        DatasetCollectionTagTypeEnum.string),
+  fromMigration: tag.fromMigration ?? false
+});
 
 const mockTagsAndCollections = ({
   tags = [],
   collections = []
 }: {
-  tags?: any[];
-  collections?: any[];
+  tags?: MockTagInput[];
+  collections?: Array<{ _id: string; tags?: unknown[] }>;
 }) => {
-  tagFindMock.mockReturnValue({ lean: vi.fn().mockResolvedValue(tags) });
-  collectionFindMock.mockImplementation((query?: any) => {
-    let result = collections;
-    if (query?._id?.$in) {
-      const ids = new Set(query._id.$in.map(String));
-      result = collections.filter((c) => ids.has(String(c._id)));
-    }
-    return findResult(result);
+  tagFindMock.mockResolvedValue(tags.map(toFilterRecord));
+  listTagPrefilterCandidatesMock.mockResolvedValue(collections);
+  listIdsAndTypesByDatasetsAndIdsMock.mockImplementation(async ({ ids }) => {
+    const idSet = new Set(ids);
+    return collections
+      .filter((col) => idSet.has(col._id))
+      .map((col) => ({ _id: col._id, type: DatasetCollectionTypeEnum.file }));
   });
 };
 
@@ -212,13 +255,13 @@ describe('filterCollectionByKeyValueTags', () => {
     });
     expect(res).toEqual(['c1', 'c2']);
 
-    // 验证 MongoDB find 仅按肯定条件的 tagId 粗筛，没有强制 status-id
-    expect(collectionFindMock).toHaveBeenCalledWith(
+    // 验证仓储预筛仅按肯定条件的 tagId 粗筛，没有强制 status-id
+    expect(listTagPrefilterCandidatesMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        'tags.tagId': { $all: ['cat-id'] }
-      }),
-      expect.any(String),
-      expect.any(Object)
+        teamId: 'team-1',
+        datasetId: 'dataset-1',
+        requiredAllTagIds: ['cat-id']
+      })
     );
   });
 
@@ -231,21 +274,12 @@ describe('filterCollectionByKeyValueTags', () => {
       ],
       'dataset-2': [{ _id: 'd2-untagged', tags: [] }]
     };
-    tagFindMock.mockReturnValue({
-      lean: vi
-        .fn()
-        .mockResolvedValue([
-          { _id: 'tag-num', datasetId: 'dataset-1', tag: 'count', tagType: 'number' }
-        ])
-    });
-    collectionFindMock.mockImplementation((query?: any) => {
-      let result = collectionsByDataset[String(query?.datasetId)] ?? [];
-      if (query?._id?.$in) {
-        const ids = new Set(query._id.$in.map(String));
-        result = result.filter((collection) => ids.has(String(collection._id)));
-      }
-      return findResult(result);
-    });
+    tagFindMock.mockResolvedValue([
+      toFilterRecord({ _id: 'tag-num', datasetId: 'dataset-1', tag: 'count', tagType: 'number' })
+    ]);
+    listTagPrefilterCandidatesMock.mockImplementation(
+      async (params) => collectionsByDataset[String(params.datasetId)] ?? []
+    );
 
     await expect(
       filterCollectionByKeyValueTags({
@@ -299,6 +333,24 @@ describe('filterCollectionByKeyValueTags', () => {
       })
     ).resolves.toEqual(['col-untagged']);
   });
+
+  it('fails closed on unknown tagType across positive, negative, empty, and absent entries', async () => {
+    mockTagsAndCollections({
+      tags: [
+        { _id: 'tag-unknown', datasetId: 'dataset-1', tag: 'future', tagType: UNKNOWN_ENUM_VALUE }
+      ],
+      collections: [
+        { _id: 'present-val', tags: [{ tagId: 'tag-unknown', value: 'x' }] },
+        { _id: 'present-empty', tags: [{ tagId: 'tag-unknown', value: '' }] },
+        { _id: 'absent', tags: [] }
+      ]
+    });
+
+    await expect(filterTags({ $and: [{ future: { $eq: 'x' } }] })).resolves.toEqual([]);
+    await expect(filterTags({ $and: [{ future: { $ne: 'other' } }] })).resolves.toEqual([]);
+    await expect(filterTags({ $and: [{ future: { $empty: true } }] })).resolves.toEqual([]);
+    await expect(filterTags({ $and: [{ future: { $notEmpty: true } }] })).resolves.toEqual([]);
+  });
 });
 
 describe('filterCollectionByMetadata', () => {
@@ -324,7 +376,7 @@ describe('filterCollectionByMetadata', () => {
         metadataFilterEnabled: false
       })
     ).resolves.toBeUndefined();
-    expect(collectionFindMock).not.toHaveBeenCalled();
+    expect(listTagPrefilterCandidatesMock).not.toHaveBeenCalled();
     expect(tagFindMock).not.toHaveBeenCalled();
   });
 
@@ -406,21 +458,44 @@ describe('checkValue', () => {
     ['$notContains', ['b', 'c'], ['a', 'b'], 'array', false],
     ['$notContains', [], ['a', 'b'], 'array', false],
     ['$empty', true, undefined, 'array', true],
-    ['$unsupported', 'x', 'x', 'string', false]
+    ['$unsupported', 'x', 'x', 'string', false],
+    ['$eq', 'x', 'x', UNKNOWN_ENUM_VALUE, false],
+    ['$ne', 'x', 'y', UNKNOWN_ENUM_VALUE, false],
+    ['$empty', true, undefined, UNKNOWN_ENUM_VALUE, false],
+    ['$empty', true, '', UNKNOWN_ENUM_VALUE, false],
+    ['$notEmpty', true, 'x', UNKNOWN_ENUM_VALUE, false]
   ])('compares %s for %s values', (op, target, stored, tagType, expected) => {
-    expect(checkValue(op as any, target, stored as any, tagType)).toBe(expected);
+    expect(checkValue({ op: op as any, target, storedVal: stored as any, tagType })).toBe(expected);
   });
 
   it('rejects invalid value shapes and unsafe regex patterns', () => {
-    expect(checkValue('$eq', null, 'x', 'string')).toBe(false);
-    expect(checkValue('$eq', 2, Number.NaN, 'number')).toBe(false);
-    expect(checkValue('$eq', 'not-a-date', 1789097700000, 'datetime')).toBe(false);
-    expect(checkValue('$is', ['a'], 'not-array', 'array')).toBe(false);
-    expect(checkValue('$regex', 'foo', 'foobar', 'string')).toBe(true);
-    expect(checkValue('$regex', '[invalid', 'foobar', 'string')).toBe(false);
-    expect(checkValue('$regex', '(a+)+$', 'aaaaab', 'string')).toBe(false);
-    expect(checkValue('$regex', '(a|aa)+$', 'aaaaab', 'string')).toBe(false);
-    expect(checkValue('$regex', 'a'.repeat(65), 'aaaaa', 'string')).toBe(false);
-    expect(checkValue('$regex', 'a', 'x'.repeat(257), 'string')).toBe(false);
+    expect(checkValue({ op: '$eq', target: null, storedVal: 'x', tagType: 'string' })).toBe(false);
+    expect(checkValue({ op: '$eq', target: 2, storedVal: Number.NaN, tagType: 'number' })).toBe(
+      false
+    );
+    expect(
+      checkValue({ op: '$eq', target: 'not-a-date', storedVal: 1789097700000, tagType: 'datetime' })
+    ).toBe(false);
+    expect(checkValue({ op: '$is', target: ['a'], storedVal: 'not-array', tagType: 'array' })).toBe(
+      false
+    );
+    expect(
+      checkValue({ op: '$regex', target: 'foo', storedVal: 'foobar', tagType: 'string' })
+    ).toBe(true);
+    expect(
+      checkValue({ op: '$regex', target: '[invalid', storedVal: 'foobar', tagType: 'string' })
+    ).toBe(false);
+    expect(
+      checkValue({ op: '$regex', target: '(a+)+$', storedVal: 'aaaaab', tagType: 'string' })
+    ).toBe(false);
+    expect(
+      checkValue({ op: '$regex', target: '(a|aa)+$', storedVal: 'aaaaab', tagType: 'string' })
+    ).toBe(false);
+    expect(
+      checkValue({ op: '$regex', target: 'a'.repeat(65), storedVal: 'aaaaa', tagType: 'string' })
+    ).toBe(false);
+    expect(
+      checkValue({ op: '$regex', target: 'a', storedVal: 'x'.repeat(257), tagType: 'string' })
+    ).toBe(false);
   });
 });

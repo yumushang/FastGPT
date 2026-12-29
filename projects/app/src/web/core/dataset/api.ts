@@ -1,16 +1,18 @@
 import { GET, POST, PUT, DELETE } from '@/web/common/api/request';
+import { normalizeArrayResponse, normalizeListResponse } from '@/web/common/api/readBoundary';
+import { normalizeFolderAccessModeItem } from '@/web/common/folder/readBoundary';
+import {
+  normalizeDatasetDetail,
+  normalizeDatasetListItem,
+  normalizeSearchDatasetResponse
+} from '@/web/core/dataset/readBoundary';
 import type {
   GetPathProps,
   ParentTreePathItemType
 } from '@fastgpt/global/common/parentFolder/type';
-import type { DatasetItemType, DatasetSimpleItemType } from '@fastgpt/global/core/dataset/type';
-import type { PostDatasetSyncParams } from '@fastgpt/global/openapi/core/dataset/api';
+import type { DatasetItemType } from '@fastgpt/global/core/dataset/type';
 import type {
-  BatchResourceActionResponse,
-  BatchResourceDeleteBody,
-  BatchResourceMoveBody
-} from '@fastgpt/global/openapi/common/batch/api';
-import type {
+  PostDatasetSyncParams,
   CreateDatasetBody,
   CreateDatasetWithFilesBody,
   CreateDatasetWithFilesResponse,
@@ -27,6 +29,11 @@ import type {
   DisableCollectionPermissionBody,
   DisableCollectionPermissionResponse
 } from '@fastgpt/global/openapi/core/dataset/api';
+import type {
+  BatchResourceActionResponse,
+  BatchResourceDeleteBody,
+  BatchResourceMoveBody
+} from '@fastgpt/global/openapi/common/batch/api';
 
 import type {
   SearchDatasetBody,
@@ -35,14 +42,31 @@ import type {
 
 /* ======================== dataset ======================= */
 /** @deprecated 使用 getDatasetsV2，并按分页协议获取列表。 */
-export const getDatasets = (data: GetDatasetListBody) =>
-  POST<GetDatasetListResponse>(`/core/dataset/list`, data, { maxQuantity: 1 });
+export const getDatasets = async (data: GetDatasetListBody): Promise<GetDatasetListResponse> =>
+  normalizeArrayResponse(
+    await POST<GetDatasetListResponse>({
+      url: `/core/dataset/list`,
+      data,
+      config: { maxQuantity: 1 }
+    }),
+    normalizeDatasetListItem
+  );
 
-export const getDatasetsV2 = (data: GetDatasetListV2Body, cancelToken?: AbortController) =>
-  POST<GetDatasetListV2Response>(`/core/dataset/listV2`, data, {
-    maxQuantity: 1,
-    cancelToken
-  });
+export const getDatasetsV2 = async (
+  data: GetDatasetListV2Body,
+  cancelToken?: AbortController
+): Promise<GetDatasetListV2Response> =>
+  normalizeListResponse(
+    await POST<GetDatasetListV2Response>({
+      url: `/core/dataset/listV2`,
+      data,
+      config: {
+        maxQuantity: 1,
+        cancelToken
+      }
+    }),
+    normalizeDatasetListItem
+  );
 
 /**
  * 获取当前筛选条件下的全部知识库，供需要跨页遍历资源的选择器使用。
@@ -50,68 +74,83 @@ export const getDatasetsV2 = (data: GetDatasetListV2Body, cancelToken?: AbortCon
  */
 export const getAllDatasets = (data: GetDatasetListBody = {}) => getDatasets(data);
 
-export const getDatasetsByAppIdAndDatasetIds = (data: { appId: string; datasetIdList: string[] }) =>
-  POST<DatasetSimpleItemType[]>(`/core/dataset/listByAppIdAndDatasetIds`, data);
-
-export const getDatasetPaths = (data: GetPathProps) => {
-  if (!data.sourceId) return Promise.resolve([]);
-  return GET<ParentTreePathItemType[]>('/core/dataset/paths', data);
+export const getDatasetPaths = async (data: GetPathProps): Promise<ParentTreePathItemType[]> => {
+  if (!data.sourceId) return [];
+  return normalizeArrayResponse(
+    await GET<ParentTreePathItemType[]>({ url: '/core/dataset/paths', params: data }),
+    (item) => normalizeFolderAccessModeItem(item, 'dataset path item')
+  );
 };
 
-export const getDatasetById = (id: string) => GET<DatasetItemType>(`/core/dataset/detail?id=${id}`);
+export const getDatasetById = async (id: string): Promise<DatasetItemType> =>
+  normalizeDatasetDetail(await GET<DatasetItemType>({ url: `/core/dataset/detail?id=${id}` }));
 
 export const postCreateDataset = (data: CreateDatasetBody) =>
-  POST<string>(`/core/dataset/create`, data);
+  POST<string>({ url: `/core/dataset/create`, data });
 
 export const postCreateDatasetWithFiles = (data: CreateDatasetWithFilesBody) =>
-  POST<CreateDatasetWithFilesResponse>(`/core/dataset/createWithFiles`, data);
+  POST<CreateDatasetWithFilesResponse>({ url: `/core/dataset/createWithFiles`, data });
 
-export const putDatasetById = (data: UpdateDatasetBody) => PUT<void>(`/core/dataset/update`, data);
+export const putDatasetById = (data: UpdateDatasetBody) =>
+  PUT<void>({ url: `/core/dataset/update`, data });
 
 export const batchMoveDatasets = (data: BatchResourceMoveBody) =>
-  POST<BatchResourceActionResponse>('/core/dataset/batch/move', data);
+  POST<BatchResourceActionResponse>({ url: '/core/dataset/batch/move', data });
 
 export const batchDeleteDatasets = (data: BatchResourceDeleteBody) =>
-  POST<BatchResourceActionResponse>('/core/dataset/batch/delete', data);
+  POST<BatchResourceActionResponse>({ url: '/core/dataset/batch/delete', data });
 
-export const delDatasetById = (id: string) => DELETE(`/core/dataset/delete?id=${id}`);
+export const delDatasetById = (id: string) => DELETE({ url: `/core/dataset/delete?id=${id}` });
 
 export const postDatasetSync = (data: PostDatasetSyncParams) =>
-  POST(`/proApi/core/dataset/datasetSync`, data, {
-    timeout: 600000
+  POST({
+    url: `/proApi/core/dataset/datasetSync`,
+    data,
+    config: {
+      timeout: 600000
+    }
   });
 
 export const postCreateDatasetFolder = (data: CreateDatasetFolderBody) =>
-  POST<void>(`/core/dataset/folder/create`, data);
+  POST<void>({ url: `/core/dataset/folder/create`, data });
 
 export const getDatasetPermission = (id?: string) =>
-  GET<GetDatasetPermissionResponse>(`/core/dataset/getPermission`, { id });
+  GET<GetDatasetPermissionResponse>({ url: `/core/dataset/getPermission`, params: { id } });
 
 export const resumeInheritPer = (datasetId: string) =>
-  PUT(`/core/dataset/resumeInheritPermission`, { datasetId });
+  PUT({ url: `/core/dataset/resumeInheritPermission`, data: { datasetId } });
 
 export const postChangeOwner = (data: ChangeDatasetOwnerBody) =>
-  POST(`/proApi/core/dataset/changeOwner`, data);
+  POST({ url: `/proApi/core/dataset/changeOwner`, data });
 
 /* =========== collection permission switch ============ */
 /**
- * 开启知识库的数据集权限：服务端在同一请求内同步物化全部 collection 权限快照，
- * 物化成功后才置位开关，因此耗时较长且失败时开关保持关闭。
+ * 开启知识库的数据集权限：服务端分批生成全部文档权限，完成后才开启，中断由后台自动续跑。
  */
 export const postEnableCollectionPermission = (data: EnableCollectionPermissionBody) =>
-  POST<EnableCollectionPermissionResponse>(`/core/dataset/enableCollectionPermission`, data, {
-    timeout: 600000
+  POST<EnableCollectionPermissionResponse>({
+    url: `/core/dataset/enableCollectionPermission`,
+    data,
+    config: {
+      timeout: 600000
+    }
   });
 
 /**
- * 关闭知识库的数据集权限：服务端会删除全部 collection 协作者配置并重置为继承态，
+ * 关闭知识库的数据集权限：服务端先关闭再分批删除文档协作者配置并重置为继承态，
  * 属于不可回退的破坏性操作，调用方必须二次确认。
  */
 export const postDisableCollectionPermission = (data: DisableCollectionPermissionBody) =>
-  POST<DisableCollectionPermissionResponse>(`/core/dataset/disableCollectionPermission`, data, {
-    timeout: 600000
+  POST<DisableCollectionPermissionResponse>({
+    url: `/core/dataset/disableCollectionPermission`,
+    data,
+    config: {
+      timeout: 600000
+    }
   });
 
 /** 知识库页面使用统一搜索协议，旧搜索测试路由仅用于兼容已有调用。 */
-export const postDatasetSearch = (data: SearchDatasetBody) =>
-  POST<SearchDatasetResponse>('/core/dataset/search', data);
+export const postDatasetSearch = async (data: SearchDatasetBody): Promise<SearchDatasetResponse> =>
+  normalizeSearchDatasetResponse(
+    await POST<SearchDatasetResponse>({ url: '/core/dataset/search', data })
+  );

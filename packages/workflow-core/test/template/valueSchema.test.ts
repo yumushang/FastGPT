@@ -40,8 +40,22 @@ describe('getNodeInputValueSchema', () => {
     expect(valueMatchesSchema(value, getNodeInputValueSchema({ input })!)).toBe(true);
   });
 
+  it('accepts team secretId shape and rejects empty or malformed team shapes', () => {
+    const schema = getNodeInputValueSchema({ input })!;
+    expect(valueMatchesSchema({ type: 'team', secretId: '68ad85a7463006c963799a10' }, schema)).toBe(
+      true
+    );
+    expect(valueMatchesSchema({ type: 'team', secretId: '' }, schema)).toBe(false);
+    expect(
+      valueMatchesSchema({ type: 'team', secretId: '68ad85a7463006c963799a10', value: {} }, schema)
+    ).toBe(false);
+  });
+
   it.each([
     { type: 'team' },
+    { type: 'manual', value: {}, unconfigured: true },
+    { type: 'unconfigured' },
+    { type: 'unconfigured', secretId: '68ad85a7463006c963799a10' },
     {
       type: 'system',
       value: Object.fromEntries(input.inputList!.map(({ key }) => [key, { secret: '', value: '' }]))
@@ -82,6 +96,46 @@ describe('getNodeInputValueSchema', () => {
 });
 
 describe('valueMatchesSchema', () => {
+  it('matches object constants and enum entries regardless of key order', () => {
+    const expected = { name: 'tool', options: { enabled: true, limit: 1 } };
+    const reordered = { options: { limit: 1, enabled: true }, name: 'tool' };
+
+    expect(valueMatchesSchema(reordered, { const: expected })).toBe(true);
+    expect(valueMatchesSchema(reordered, { enum: [expected] })).toBe(true);
+    expect(valueMatchesSchema({ ...reordered, extra: true }, { const: expected })).toBe(false);
+  });
+
+  it('treats reordered objects as duplicates but preserves array order', () => {
+    const schema = { type: 'array', uniqueItems: true };
+    expect(
+      valueMatchesSchema(
+        [
+          { a: 1, b: 2 },
+          { b: 2, a: 1 }
+        ],
+        schema
+      )
+    ).toBe(false);
+    expect(
+      valueMatchesSchema(
+        [
+          { a: 1, b: 2 },
+          { b: 3, a: 1 }
+        ],
+        schema
+      )
+    ).toBe(true);
+    expect(
+      valueMatchesSchema(
+        [
+          [1, 2],
+          [2, 1]
+        ],
+        schema
+      )
+    ).toBe(true);
+  });
+
   it('honors boolean schema branches and properties in tool input contracts', () => {
     expect(valueMatchesSchema('anything', true)).toBe(true);
     expect(valueMatchesSchema('anything', false)).toBe(false);

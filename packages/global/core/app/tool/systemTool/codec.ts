@@ -75,7 +75,15 @@ export const SystemToolCodec = {
   },
 
   fromDBTypeToListItemType(item: SystemPluginToolCollectionType): SystemToolListItemType {
-    const { name, avatar, intro, version, userGuide, author = '', tags } = item.customConfig!;
+    const {
+      name = '',
+      avatar,
+      intro,
+      version = '',
+      userGuide,
+      author = '',
+      tags
+    } = item.customConfig ?? {};
 
     return {
       id: item.pluginId,
@@ -84,7 +92,7 @@ export const SystemToolCodec = {
       source: 'system',
       author,
       name,
-      avatar: avatar ?? '',
+      avatar: avatar ?? undefined,
       intro: intro ?? '',
       tags: tags ?? [],
       currentCost: item.currentCost ?? 0,
@@ -126,7 +134,7 @@ export const SystemToolCodec = {
       id: this.getDBPluginId(tool.pluginId),
       etag: tool.etag,
       author: tool.author ?? systemTitle ?? '',
-      avatar: tool.icon,
+      avatar: tool.icon ?? undefined,
       currentCost: config?.currentCost ?? 0,
       hasSystemSecret,
       systemSecretStatus: this.getSystemSecretStatus({

@@ -2,10 +2,10 @@ import React, { act, type ReactNode } from 'react';
 import { JSDOM } from 'jsdom';
 import type { Root } from 'react-dom/client';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { InvoiceSchemaType } from '@fastgpt/global/support/wallet/bill/type';
+import type { InvoiceItemType } from '@fastgpt/global/openapi/admin/wallet/bill/invoice/api';
 
 const mocks = vi.hoisted(() => ({
-  invoices: [] as InvoiceSchemaType[],
+  invoices: [] as InvoiceItemType[],
   getData: vi.fn(),
   finishInvoice: vi.fn(),
   toast: vi.fn()
@@ -15,6 +15,9 @@ vi.mock('@/web/admin/wallet/bill/invoice/api', () => ({
   getInvoiceList: vi.fn(),
   finishInvoice: mocks.finishInvoice,
   getInvoiceDownloadUrl: vi.fn()
+}));
+vi.mock('@fastgpt/web/components/common/Pagination/Footer', () => ({
+  default: () => null
 }));
 vi.mock('@fastgpt/web/hooks/usePagination', () => ({
   usePagination: () => ({
@@ -43,6 +46,13 @@ vi.mock('@fastgpt/web/components/common/FixedTable', () => ({
 }));
 vi.mock('@fastgpt/web/components/common/Icon', () => ({ default: () => null }));
 vi.mock('@/pageComponents/account/styles', () => ({ accountTitleTextStyles: {} }));
+vi.mock('@/components/admin/CompositeSearch', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/admin/CompositeSearch')>();
+  return {
+    ...actual,
+    default: () => null
+  };
+});
 vi.mock('@/web/common/system/utils', () => ({ downloadFetch: vi.fn() }));
 vi.mock('@fastgpt/web/components/v2/common/MyModal', () => ({
   default: ({ children, footer }: { children: ReactNode; footer: ReactNode }) =>
@@ -88,7 +98,7 @@ describe('InvoiceManageTable', () => {
   let InvoiceManageTable: typeof import('@/pageComponents/admin/invoice').default;
   let root: Root;
   let container: HTMLDivElement;
-  const invoice: InvoiceSchemaType = {
+  const invoice: InvoiceItemType = {
     _id: 'invoice-1',
     teamId: 'team-1',
     teamName: '原始开票抬头',
@@ -184,5 +194,23 @@ describe('InvoiceManageTable', () => {
     await act(async () => button('admin:confirm_submit').click());
     expect(mocks.finishInvoice).toHaveBeenCalledTimes(2);
     expect(container.querySelector('[data-testid="invoice-modal"]')).toBeNull();
+  });
+
+  it('renders localized known invoice statuses and renders unknown status neutrally without actions', async () => {
+    mocks.invoices = [
+      { ...invoice, _id: 'invoice-submitted', status: 1 },
+      { ...invoice, _id: 'invoice-completed', status: 2 }
+    ];
+    await render();
+    expect(container.textContent).toContain('admin:invoice_status_submitted');
+    expect(container.textContent).toContain('admin:invoice_status_completed');
+
+    mocks.invoices = [{ ...invoice, status: undefined }];
+    await render();
+
+    expect(container.textContent).toContain('common:UnKnow');
+    expect(container.textContent).not.toContain('admin:invoice_status_submitted');
+    expect(container.textContent).not.toContain('admin:invoice_status_completed');
+    expect(container.querySelectorAll('button')).toHaveLength(0);
   });
 });

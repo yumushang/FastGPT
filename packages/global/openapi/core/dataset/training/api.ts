@@ -1,8 +1,17 @@
 import { z } from 'zod';
 import { ObjectIdSchema } from '../../../../common/type/mongo';
-import { DatasetCollectionTypeEnum, TrainingModeEnum } from '../../../../core/dataset/constants';
-import { DatasetItemSchema, DatasetTrainingSchema } from '../../../../core/dataset/type';
-import { createPaginationSchema, PaginationResponseSchema } from '../../../api';
+import { TrainingModeEnum } from '../../../../core/dataset/constants';
+import {
+  DatasetCollectionTypeReadSchema,
+  DatasetItemSchema,
+  DatasetTrainingSchema,
+  TrainingModeReadSchema
+} from '../../../../core/dataset/type';
+import {
+  createPaginationSchema,
+  OffsetPaginationParamsSchema,
+  PaginationResponseSchema
+} from '../../../api';
 import { IntSchema } from '../../../../common/zod';
 
 /* ============================================================================
@@ -25,11 +34,13 @@ export const UpdateTrainingDataBodySchema = z
     }),
     q: z.string().optional().meta({
       example: '什么是 FastGPT？',
-      description: '问题/主文本，仅非重建任务允许编辑'
+      description:
+        '问题/主文本，仅非重建任务允许编辑；内嵌 Base64 图片会转存（q+a 最多 3 张，单图上限 10MB）'
     }),
     a: z.string().optional().meta({
       example: 'FastGPT 是一个 AI Agent 构建平台',
-      description: '回答/补充文本，仅非重建任务允许编辑，空串表示清空'
+      description:
+        '回答/补充文本，仅非重建任务允许编辑，空串表示清空；内嵌 Base64 图片会转存（q+a 最多 3 张，单图上限 10MB）'
     }),
     chunkIndex: z.int().min(0).optional().meta({
       example: 0,
@@ -134,7 +145,7 @@ export const GetTrainingDataDetailResponseSchema = z
       example: '68ad85a7463006c963799a06',
       description: '集合 ID'
     }),
-    mode: z.enum(TrainingModeEnum).meta({
+    mode: TrainingModeReadSchema.meta({
       example: TrainingModeEnum.index,
       description: '训练模式'
     }),
@@ -168,6 +179,26 @@ export const GetTrainingErrorBodySchema = createPaginationSchema({
 export type GetTrainingErrorBody = z.infer<typeof GetTrainingErrorBodySchema>;
 
 export const TrainingErrorItemSchema = DatasetTrainingSchema.omit({ billId: true }).extend({
+  _id: DatasetTrainingSchema.shape._id.meta({
+    description: '异常工作项 ID。解析使用集合 ID，QA 原文和分块使用各自的记录 ID'
+  }),
+  expireAt: DatasetTrainingSchema.shape.expireAt.meta({
+    description: '旧队列兼容字段，固定返回 1970-01-01T00:00:00.000Z',
+    deprecated: true
+  }),
+  lockTime: DatasetTrainingSchema.shape.lockTime.meta({
+    description:
+      '旧队列兼容字段。文档因额度不足暂停时返回 2050-01-01T00:00:00.000Z，其余返回 1970-01-01T00:00:00.000Z',
+    deprecated: true
+  }),
+  weight: DatasetTrainingSchema.shape.weight.meta({
+    description: '旧队列兼容字段，固定返回 0',
+    deprecated: true
+  }),
+  retryCount: DatasetTrainingSchema.shape.retryCount.meta({
+    description: '旧队列兼容字段，固定返回 0',
+    deprecated: true
+  }),
   billId: z.string().optional()
 });
 export type TrainingErrorItemType = z.infer<typeof TrainingErrorItemSchema>;
@@ -176,7 +207,7 @@ export const TrainingErrorCollectionSchema = z.object({
   _id: ObjectIdSchema.meta({ description: '集合 ID' }),
   collectionId: ObjectIdSchema.meta({ description: '集合 ID' }),
   name: z.string().meta({ description: '集合名称' }),
-  type: z.enum(DatasetCollectionTypeEnum).meta({ description: '集合类型' }),
+  type: DatasetCollectionTypeReadSchema.meta({ description: '集合类型' }),
   sourceName: z.string().optional().meta({ description: '来源名称' }),
   sourceId: z.string().optional().meta({ description: '来源 ID' })
 });
@@ -216,19 +247,17 @@ export const GetDatasetTrainingErrorBodySchema = createPaginationSchema({
     example: '68ad85a7463006c963799a06',
     description: '集合 ID。传入时只分页加载该集合内的异常 chunk'
   }),
-  itemOffset: IntSchema.max(DatasetTrainingErrorPaginationLimits.maxItemOffset)
+  itemPagination: OffsetPaginationParamsSchema.extend({
+    offset: IntSchema.max(DatasetTrainingErrorPaginationLimits.maxItemOffset)
+      .default(0)
+      .meta({ example: 5, description: '集合内异常记录偏移量' }),
+    pageSize: IntSchema.positive()
+      .max(DatasetTrainingErrorPaginationLimits.maxItemPageSize)
+      .default(DatasetTrainingErrorPaginationLimits.defaultItemPageSize)
+      .meta({ example: 5, description: '每个集合的异常记录条数' })
+  })
     .optional()
-    .meta({
-      example: 5,
-      description: `集合内异常 chunk 偏移量，用于加载更多，范围 [0, ${DatasetTrainingErrorPaginationLimits.maxItemOffset}]`
-    }),
-  itemPageSize: IntSchema.positive()
-    .max(DatasetTrainingErrorPaginationLimits.maxItemPageSize)
-    .optional()
-    .meta({
-      example: DatasetTrainingErrorPaginationLimits.defaultItemPageSize,
-      description: `每个集合返回的异常 chunk 数量，范围 [1, ${DatasetTrainingErrorPaginationLimits.maxItemPageSize}]`
-    })
+    .meta({ description: '指定集合时读取组内分页，集合列表只使用每组的 pageSize' })
 });
 export type GetDatasetTrainingErrorBody = z.infer<typeof GetDatasetTrainingErrorBodySchema>;
 
@@ -269,6 +298,24 @@ export const GetDatasetTrainingQueueQuerySchema = z.object({
 export type GetDatasetTrainingQueueQuery = z.infer<typeof GetDatasetTrainingQueueQuerySchema>;
 
 export const GetDatasetTrainingQueueResponseSchema = z.object({
+  rebuild: z
+    .object({
+      affectedDataCount: z
+        .number()
+        .int()
+        .nonnegative()
+        .meta({ example: 1000, description: '已标记的分块数' }),
+      updatedAt: z.coerce
+        .date()
+        .meta({ example: '2026-12-21T10:00:00.000Z', description: '最近一次提交准备进度的时间' })
+    })
+    .optional()
+    .meta({
+      example: { affectedDataCount: 1000, updatedAt: '2026-12-21T10:00:00.000Z' },
+      description: '仅索引重建准备期间返回'
+    }),
+  collectionPermissionTask: DatasetItemSchema.shape.collectionPermissionTask,
+  collectionPermissionEnabled: DatasetItemSchema.shape.collectionPermissionEnabled,
   hasTrainingTask: DatasetItemSchema.shape.hasTrainingTask
 });
 export type GetDatasetTrainingQueueResponse = z.infer<typeof GetDatasetTrainingQueueResponseSchema>;

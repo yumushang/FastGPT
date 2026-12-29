@@ -10,13 +10,13 @@ import {
 import { UsageSourceEnum } from '@fastgpt/global/support/wallet/usage/constants';
 import type { ApiRequestProps, ApiResponseType } from '@fastgpt/next/type';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
-import { responseWrite } from '@fastgpt/service/common/response';
+import { responseWrite, sseErrRes } from '@fastgpt/service/common/response';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { createLLMResponse } from '@fastgpt/service/core/ai/llm/request';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import { authCert } from '@fastgpt/service/support/permission/auth/common';
 import { assertAuthModels } from '@fastgpt/service/support/permission/model/auth';
-import { createUsage } from '@fastgpt/service/support/wallet/usage/controller';
+import { submitNewUsage } from '@fastgpt/service/support/wallet/usage/submit';
 import { formatModelChars2Points } from '@fastgpt/service/support/wallet/usage/utils';
 
 const logger = getLogger(LogCategories.MODULE.WORKFLOW.OPTIMIZE_CODE);
@@ -156,7 +156,7 @@ async function handler(req: ApiRequestProps<OptimizeCodeBody>, res: ApiResponseT
       }
     });
 
-    const { inputTokens, outputTokens } = llmResponse.usage;
+    const { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens } = llmResponse.usage;
     responseWrite({
       res,
       event: SseResponseEventEnum.answer,
@@ -166,10 +166,12 @@ async function handler(req: ApiRequestProps<OptimizeCodeBody>, res: ApiResponseT
     const { totalPoints } = formatModelChars2Points({
       model: modelData,
       inputTokens,
-      outputTokens
+      outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens
     });
 
-    createUsage({
+    await submitNewUsage({
       teamId,
       tmbId,
       appName: i18nT('common:support.wallet.usage.Code Copilot'),
@@ -181,12 +183,15 @@ async function handler(req: ApiRequestProps<OptimizeCodeBody>, res: ApiResponseT
           amount: totalPoints,
           modelId: modelData.modelId,
           inputTokens,
-          outputTokens
+          outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens
         }
       ]
     });
   } catch (error) {
     logger.error('Failed to optimize workflow code', { error });
+    sseErrRes(res, error);
   }
   res.end();
 }

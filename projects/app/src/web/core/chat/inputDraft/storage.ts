@@ -1,6 +1,9 @@
-import { ChatIdSchema } from '@fastgpt/global/core/chat/schema';
+import {
+  ChatFileTypeReadSchema,
+  ChatFileTypeWriteSchema,
+  ChatIdSchema
+} from '@fastgpt/global/core/chat/schema';
 import z from 'zod';
-import { ChatFileTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
 import type { UserInputFileItemType } from '@/components/core/chat/ChatContainer/ChatBox/type';
 
@@ -20,7 +23,7 @@ const ChatInputDraftFileSchema = z.object({
   key: z.string().min(1),
   url: z.string().min(1),
   name: z.string(),
-  type: z.enum(ChatFileTypeEnum)
+  type: ChatFileTypeWriteSchema
 });
 export type ChatInputDraftFile = z.infer<typeof ChatInputDraftFileSchema>;
 
@@ -32,6 +35,20 @@ const ChatInputDraftSchema = z.object({
   updatedAt: z.number().finite().nonnegative()
 });
 export type ChatInputDraft = z.infer<typeof ChatInputDraftSchema>;
+
+const ChatInputDraftFileReadSchema = ChatInputDraftFileSchema.extend({
+  type: ChatFileTypeReadSchema
+});
+
+/** 读路径逐项容错：跨版本未知附件类型降级为 `unknown` 保留草稿附件，结构损坏项再按项过滤不炸丢文字草稿。 */
+const ChatInputDraftReadSchema = ChatInputDraftSchema.extend({
+  files: z.array(z.unknown()).transform((items) =>
+    items.flatMap((item) => {
+      const parsed = ChatInputDraftFileReadSchema.safeParse(item);
+      return parsed.success ? [parsed.data] : [];
+    })
+  )
+});
 
 const ChatInputDraftStorageSchema = z.object({
   version: z.literal(1),
@@ -92,7 +109,7 @@ const readEntries = (): ChatInputDraft[] => {
 
   const unique = new Map<string, ChatInputDraft>();
   for (const rawEntry of rawEntries) {
-    const parsed = ChatInputDraftSchema.safeParse(rawEntry);
+    const parsed = ChatInputDraftReadSchema.safeParse(rawEntry);
     if (!parsed.success) continue;
     const entry = parsed.data;
     if (
@@ -111,16 +128,12 @@ const readEntries = (): ChatInputDraft[] => {
     .slice(0, CHAT_INPUT_DRAFT_LIMIT);
 };
 
-/** 保存归一化的有界草稿集合；只清理由旧输入实现创建的键。 */
+/** 保存归一化的有界草稿集合。 */
 const persistEntries = (entries: ChatInputDraft[]) => {
   if (typeof window === 'undefined') return;
   fallbackEntries = entries;
   try {
     const storage = window.sessionStorage;
-    const legacyKeys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
-    legacyKeys.forEach((key) => {
-      if (key?.startsWith('chatInput_')) storage.removeItem(key);
-    });
     if (entries.length === 0) {
       storage.removeItem(CHAT_INPUT_DRAFT_STORAGE_KEY);
     } else {
@@ -235,8 +248,11 @@ export const clearChatInputDrafts = (scope: DraftScope = {}) => {
     clearEpoch++;
     removedEpochs.clear();
   } else {
+    const draftKeyTupleSchema = z.tuple([z.string(), z.string(), z.string()]);
     for (const key of removedEpochs.keys()) {
-      const [tmbId, appId, chatId] = JSON.parse(key) as string[];
+      const parsed = draftKeyTupleSchema.safeParse(JSON.parse(key));
+      if (!parsed.success) continue;
+      const [tmbId, appId, chatId] = parsed.data;
       const identity = { tmbId, appId, chatId };
       if (
         Object.entries(scope).every(

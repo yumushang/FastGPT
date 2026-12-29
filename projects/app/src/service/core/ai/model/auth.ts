@@ -7,8 +7,13 @@ import type { OutLinkChatAuthProps } from '@fastgpt/global/support/permission/ch
 import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import { TeamModelCreatePermissionVal } from '@fastgpt/global/support/permission/user/constant';
 import type { ApiRequestProps } from '@fastgpt/next/type';
+import {
+  assertMemberRateLimit,
+  type MemberRateLimitPolicy
+} from '@fastgpt/service/common/rateLimit/interface/member';
 import { assertTeamModelEnabled } from '@fastgpt/service/core/ai/model/utils';
 import { assertAuthModels, type ModelActor } from '@fastgpt/service/support/permission/model/auth';
+import { checkTeamModelPlanPermission } from '@fastgpt/service/support/permission/teamLimit';
 import { authUserPer } from '@fastgpt/service/support/permission/user/auth';
 
 /**
@@ -47,20 +52,33 @@ export const authModelViewer = async ({
  */
 export const authModelScope = async ({
   req,
-  channelType
+  channelType,
+  rateLimitPolicy,
+  requirePlanSupport = false
 }: {
   req: ApiRequestProps;
   channelType: ChannelType;
+  rateLimitPolicy?: MemberRateLimitPolicy;
+  requirePlanSupport?: boolean;
 }) => {
   const isTeam = channelType === 'team';
-  const { teamId, tmbId, isRoot } = await authUserPer({
+  const { userId, teamId, tmbId, isRoot } = await authUserPer({
     req,
     authToken: true,
     per: isTeam ? TeamModelCreatePermissionVal : undefined
   });
-  if (isTeam) await assertTeamModelEnabled();
-  else if (!isRoot) throw ModelErrEnum.rootOnlyPermit;
-  return { teamId, tmbId };
+  if (isTeam) {
+    await assertTeamModelEnabled();
+    if (requirePlanSupport) {
+      await checkTeamModelPlanPermission(String(teamId));
+    }
+  } else if (!isRoot) {
+    throw ModelErrEnum.rootOnlyPermit;
+  }
+  if (rateLimitPolicy) {
+    await assertMemberRateLimit({ policy: rateLimitPolicy, memberId: String(tmbId) });
+  }
+  return { userId, teamId, tmbId };
 };
 
 /**
@@ -73,15 +91,25 @@ export const authModelScope = async ({
 export const authModelConfig = async ({
   req,
   modelIds,
-  channelType
+  channelType,
+  rateLimitPolicy,
+  requirePlanSupport = false
 }: {
   req: ApiRequestProps;
   modelIds: string[];
   channelType: ChannelType;
+  rateLimitPolicy?: MemberRateLimitPolicy;
+  requirePlanSupport?: boolean;
 }) => {
   // 1. 登录鉴权 + 配置权限
-  const { teamId, tmbId, isRoot, tmb } = await authUserPer({ req, authToken: true });
-  const actor = { teamId, tmbId, isRoot, teamPermission: tmb.permission };
+  const { userId, teamId, tmbId, isRoot, tmb } = await authUserPer({ req, authToken: true });
+  const actor = {
+    userId,
+    teamId,
+    tmbId,
+    isRoot,
+    teamPermission: tmb.permission
+  };
   const { handle, models } = await assertAuthModels({ actor, modelIds, action: 'config' });
 
   // 2. 作用域一致性
@@ -90,7 +118,16 @@ export const authModelConfig = async ({
   }
 
   // 3. 上一步已保证 channelType 与模型实际 scope 一致
-  if (channelType === 'team') await assertTeamModelEnabled();
+  if (channelType === 'team') {
+    await assertTeamModelEnabled();
+    if (requirePlanSupport) {
+      await checkTeamModelPlanPermission(String(teamId));
+    }
+  }
+
+  if (rateLimitPolicy) {
+    await assertMemberRateLimit({ policy: rateLimitPolicy, memberId: String(tmbId) });
+  }
 
   return { actor, handle, models };
 };

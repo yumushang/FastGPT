@@ -7,10 +7,10 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import {
   mockVectorInsert,
   mockVectorDelete,
-  mockVectorRefreshCreateTime,
   mockVectorEmbRecall,
+  mockVectorFullTextRecall,
   mockVectorInit,
-  mockGetVectorDataByTime,
+  mockListVectorIds,
   mockGetVectorCount,
   resetVectorMocks
 } from '@test/mocks/common/vector';
@@ -21,8 +21,26 @@ import {
   RedisLeaseLostError,
   RedisLeaseWaitTimeoutError
 } from '@fastgpt/dal/redis/caches/lease';
+import {
+  getOpsPerfBufferSnapshotForTest,
+  resetOpsPerfBufferForTest
+} from '@fastgpt/service/common/opsPerf/collector';
+import { withPerfContext } from '@fastgpt/service/common/opsPerf/context';
+import { trackDatasetSearchStage } from '@fastgpt/service/common/opsPerf/datasetSearch';
 
-const { withConcurrency } = vi.hoisted(() => ({ withConcurrency: vi.fn() }));
+const { withConcurrency, mockFullTextPrepare, mockGetFullTextAdapter } = vi.hoisted(() => {
+  const mockFullTextPrepare = vi.fn().mockResolvedValue(undefined);
+  return {
+    withConcurrency: vi.fn(),
+    mockFullTextPrepare,
+    mockGetFullTextAdapter: vi.fn(() => ({
+      prepare: mockFullTextPrepare
+    }))
+  };
+});
+vi.mock('@fastgpt/service/common/vectorDB/fullText/controller', () => ({
+  getFullTextAdapter: mockGetFullTextAdapter
+}));
 vi.mock('@fastgpt/dal/redis/caches/lease', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@fastgpt/dal/redis/caches/lease')>();
   return {
@@ -37,12 +55,12 @@ vi.mock('@fastgpt/dal/redis/caches/lease', async (importOriginal) => {
 import {
   initVectorStore,
   recallFromVectorStore,
-  getVectorDataByTime,
+  recallFullTextFromVectorStore,
   getVectorCountByTeamId,
   getVectorCount,
   insertDatasetDataVector,
-  deleteDatasetDataVector,
-  refreshDatasetDataVectorCreateTime
+  listVectorIds,
+  deleteScopedVectors
 } from '@fastgpt/service/common/vectorDB/controller';
 
 // Mock redis cache functions
@@ -93,8 +111,12 @@ describe('VectorDB Controller', () => {
     withConcurrency.mockReset().mockImplementation(({ fn }) => fn());
     mockVectorInsert.mockReset().mockResolvedValue({ insertIds: ['id_1', 'id_2', 'id_3'] });
     mockVectorDelete.mockReset().mockResolvedValue(undefined);
+    mockVectorFullTextRecall.mockReset().mockResolvedValue({ results: [] });
     mockGetVectorCount.mockReset().mockResolvedValue(50);
-    mockVectorRefreshCreateTime.mockReset().mockResolvedValue(undefined);
+    mockFullTextPrepare.mockReset().mockResolvedValue(undefined);
+    mockGetFullTextAdapter.mockReset().mockImplementation(() => ({
+      prepare: mockFullTextPrepare
+    }));
     mockRedisStringGet.mockReset();
     mockRedisStringSet.mockReset();
     mockRedisStringDelete.mockReset();
@@ -109,33 +131,181 @@ describe('VectorDB Controller', () => {
     vi.useRealTimers();
   });
 
-  describe('refreshDatasetDataVectorCreateTime', () => {
-    it('skips empty lists and deduplicates IDs before bounded batches', async () => {
-      await refreshDatasetDataVectorCreateTime({ teamId: 'team', idList: [] });
-      expect(mockVectorRefreshCreateTime).not.toHaveBeenCalled();
-      const ids = Array.from({ length: 101 }, (_, i) => String(i));
-      await refreshDatasetDataVectorCreateTime({ teamId: 'team', idList: [...ids, ids[0]] });
-      expect(mockVectorRefreshCreateTime.mock.calls).toEqual([
-        [{ teamId: 'team', idList: ids.slice(0, 100) }],
-        [{ teamId: 'team', idList: ids.slice(100) }]
-      ]);
+  describe('initVectorStore', () => {
+    it.each(['pg', 'opengauss', 'oceanbase', 'seekdb', 'mongo'] as const)(
+      'initializes %s vector controller and starts non-blocking background full-text index build',
+      async (provider) => {
+        vi.resetModules();
+        vi.doMock('@fastgpt/service/common/vectorDB/constants', () => ({
+          ...vectorConstants,
+          getVectorType: () => provider
+        }));
+        vi.doMock('@fastgpt/service/common/vectorDB/opengauss', () => ({
+          OpenGaussVectorCtrl: class {
+            init = mockVectorInit;
+          }
+        }));
+        let resolvePrepare!: () => void;
+        mockFullTextPrepare.mockReturnValueOnce(
+          new Promise<void>((resolve) => {
+            resolvePrepare = resolve;
+          })
+        );
+        try {
+          const { initVectorStore: init } =
+            await import('@fastgpt/service/common/vectorDB/controller');
+          await init();
+          expect(mockVectorInit).toHaveBeenCalledOnce();
+          expect(mockGetFullTextAdapter).toHaveBeenCalledExactlyOnceWith(provider);
+          expect(mockFullTextPrepare).toHaveBeenCalledOnce();
+          expect(mockLoggerWarn).not.toHaveBeenCalled();
+          resolvePrepare();
+          await Promise.resolve();
+        } finally {
+          vi.doUnmock('@fastgpt/service/common/vectorDB/constants');
+          vi.doUnmock('@fastgpt/service/common/vectorDB/opengauss');
+        }
+      }
+    );
+
+    it('skips background full-text adapter build for milvus', async () => {
+      vi.resetModules();
+      vi.doMock('@fastgpt/service/common/vectorDB/constants', () => ({
+        ...vectorConstants,
+        getVectorType: () => 'milvus'
+      }));
+      try {
+        const { initVectorStore: init } =
+          await import('@fastgpt/service/common/vectorDB/controller');
+        await init();
+        expect(mockVectorInit).toHaveBeenCalledOnce();
+        expect(mockGetFullTextAdapter).not.toHaveBeenCalled();
+      } finally {
+        vi.doUnmock('@fastgpt/service/common/vectorDB/constants');
+      }
     });
 
-    it('retries a failed batch and rejects when retries are exhausted', async () => {
-      mockVectorRefreshCreateTime.mockRejectedValueOnce(new Error('temporary'));
-      await refreshDatasetDataVectorCreateTime({ teamId: 'team', idList: ['1'] });
-      expect(mockVectorRefreshCreateTime).toHaveBeenCalledTimes(2);
-      mockVectorRefreshCreateTime.mockRejectedValue(new Error('offline'));
-      await expect(
-        refreshDatasetDataVectorCreateTime({ teamId: 'team', idList: ['2'] })
-      ).rejects.toThrow('offline');
+    it('logs background full-text index build errors without failing startup', async () => {
+      const error = new Error('extension unavailable');
+      mockFullTextPrepare.mockRejectedValueOnce(error);
+      await expect(initVectorStore()).resolves.toBeUndefined();
+      await vi.waitFor(() =>
+        expect(mockLoggerWarn).toHaveBeenCalledWith('Full-text background index build failed', {
+          provider: 'pg',
+          error
+        })
+      );
+    });
+
+    it('skips background full-text index build when base vector init fails or returns false', async () => {
+      mockVectorInit.mockResolvedValueOnce(false);
+      await expect(initVectorStore()).resolves.toBeUndefined();
+      expect(mockGetFullTextAdapter).not.toHaveBeenCalled();
+      expect(mockFullTextPrepare).not.toHaveBeenCalled();
+
+      mockVectorInit.mockRejectedValueOnce(new Error('base init failed'));
+      await expect(initVectorStore()).rejects.toThrow('base init failed');
+      expect(mockGetFullTextAdapter).not.toHaveBeenCalled();
+      expect(mockFullTextPrepare).not.toHaveBeenCalled();
     });
   });
 
-  describe('initVectorStore', () => {
-    it('should call Vector.init', async () => {
-      await initVectorStore();
-      expect(mockVectorInit).toHaveBeenCalled();
+  describe('recallFullTextFromVectorStore', () => {
+    const props = {
+      teamId: 'team',
+      datasetIds: ['dataset'],
+      query: 'search term',
+      limit: 10,
+      forbidCollectionIdList: []
+    };
+
+    it('retries transient failures uniformly at controller layer and propagates terminal errors', async () => {
+      const hits = { results: [{ id: '1', collectionId: 'col_1', score: 1.5 }] };
+      mockVectorFullTextRecall
+        .mockRejectedValueOnce(new Error('transient'))
+        .mockResolvedValueOnce(hits);
+
+      await expect(recallFullTextFromVectorStore(props)).resolves.toEqual(hits);
+      expect(mockVectorFullTextRecall).toHaveBeenCalledTimes(2);
+      expect(mockVectorFullTextRecall).toHaveBeenLastCalledWith(props);
+
+      mockVectorFullTextRecall.mockReset().mockRejectedValue(new Error('offline'));
+      await expect(recallFullTextFromVectorStore(props)).rejects.toThrow('offline');
+      expect(mockVectorFullTextRecall).toHaveBeenCalledTimes(4);
+    });
+
+    it('normalizes uppercase 24-hex scope IDs before calling vector store recall and count', async () => {
+      const teamId = '6b23a389681a1ecb8ac18a01';
+      const datasetId = '6b23a389681a1ecb8ac18a02';
+      const collectionId = '6b23a389681a1ecb8ac18a03';
+      mockVectorFullTextRecall.mockResolvedValueOnce({ results: [] });
+      mockVectorEmbRecall.mockResolvedValueOnce({ results: [] });
+      mockGetVectorCount.mockResolvedValueOnce(7);
+
+      await recallFullTextFromVectorStore({
+        teamId: teamId.toUpperCase(),
+        datasetIds: [datasetId.toUpperCase()],
+        query: 'alpha',
+        limit: 5,
+        forbidCollectionIdList: [collectionId.toUpperCase()],
+        filterCollectionIdList: [collectionId.toUpperCase()]
+      });
+      expect(mockVectorFullTextRecall).toHaveBeenLastCalledWith({
+        teamId,
+        datasetIds: [datasetId],
+        query: 'alpha',
+        limit: 5,
+        forbidCollectionIdList: [collectionId],
+        filterCollectionIdList: [collectionId]
+      });
+
+      await recallFromVectorStore({
+        teamId: teamId.toUpperCase(),
+        datasetIds: [datasetId.toUpperCase()],
+        vector: [0.1],
+        limit: 5,
+        hnswEfSearch: 200,
+        forbidCollectionIdList: [collectionId.toUpperCase()],
+        filterCollectionIdList: [collectionId.toUpperCase()]
+      });
+      expect(mockVectorEmbRecall).toHaveBeenLastCalledWith({
+        teamId,
+        datasetIds: [datasetId],
+        vector: [0.1],
+        limit: 5,
+        hnswEfSearch: 200,
+        forbidCollectionIdList: [collectionId],
+        filterCollectionIdList: [collectionId]
+      });
+
+      await expect(
+        getVectorCount({
+          teamId: teamId.toUpperCase(),
+          datasetId: datasetId.toUpperCase(),
+          collectionId: collectionId.toUpperCase()
+        })
+      ).resolves.toBe(7);
+      expect(mockGetVectorCount).toHaveBeenLastCalledWith({
+        teamId,
+        datasetId,
+        collectionId
+      });
+
+      mockListVectorIds.mockResolvedValueOnce(['1', '2']);
+      await expect(
+        listVectorIds({
+          teamId: teamId.toUpperCase(),
+          datasetId: datasetId.toUpperCase(),
+          collectionId: collectionId.toUpperCase(),
+          limit: 10
+        })
+      ).resolves.toEqual(['1', '2']);
+      expect(mockListVectorIds).toHaveBeenLastCalledWith({
+        teamId,
+        datasetId,
+        collectionId,
+        limit: 10
+      });
     });
   });
 
@@ -149,7 +319,7 @@ describe('VectorDB Controller', () => {
       forbidCollectionIdList: []
     };
 
-    it.each(['pg', 'milvus', 'oceanbase', 'seekdb', 'opengauss'])(
+    it.each(['mongo', 'pg', 'milvus', 'oceanbase', 'seekdb', 'opengauss'])(
       'applies the same shared limit to the %s provider',
       async (provider) => {
         vi.resetModules();
@@ -238,6 +408,143 @@ describe('VectorDB Controller', () => {
       expect(mockVectorEmbRecall).not.toHaveBeenCalled();
     });
 
+    it('attributes wait timeout, acquire failure, and mid-execution lease loss to distinct opsPerf stages and error codes', async () => {
+      const baseDims = {
+        searchMode: 'embedding' as const,
+        indexScale: 's_10k' as const,
+        usingReRank: false,
+        usingExtension: false,
+        searchEngine: 'pg' as const
+      };
+
+      // 1. Wait timeout before entering provider -> vectorLeaseWait failed + VECTOR_LEASE_TIMEOUT
+      resetOpsPerfBufferForTest();
+      const timeoutErr = new RedisLeaseWaitTimeoutError({ key: 'vector:recall', label: 'recall' });
+      withConcurrency.mockRejectedValueOnce(timeoutErr);
+      await expect(
+        withPerfContext({ domain: 'dataset.search', force: true, dims: baseDims }, () =>
+          recallFromVectorStore(props)
+        )
+      ).rejects.toBe(timeoutErr);
+      let ev = getOpsPerfBufferSnapshotForTest().events[0];
+      expect(ev?.errorCode).toBe('VECTOR_LEASE_TIMEOUT');
+      expect(ev?.stages.vectorLeaseWait?.callCount).toBe(1);
+      expect(ev?.stages.vectorLeaseWait?.errorCount).toBe(1);
+      expect(ev?.stages.vectorRecall).toBeUndefined();
+
+      // 2. Acquire failure before entering provider -> vectorLeaseWait failed + VECTOR_LEASE_ACQUIRE_ERROR
+      resetOpsPerfBufferForTest();
+      const acquireErr = new RedisLeaseAcquireError({
+        key: 'vector:recall',
+        label: 'recall',
+        cause: new Error('ECONNREFUSED')
+      });
+      withConcurrency.mockRejectedValueOnce(acquireErr);
+      await expect(
+        withPerfContext({ domain: 'dataset.search', force: true, dims: baseDims }, () =>
+          recallFromVectorStore(props)
+        )
+      ).rejects.toBe(acquireErr);
+      ev = getOpsPerfBufferSnapshotForTest().events[0];
+      expect(ev?.errorCode).toBe('VECTOR_LEASE_ACQUIRE_ERROR');
+      expect(ev?.stages.vectorLeaseWait?.callCount).toBe(1);
+      expect(ev?.stages.vectorLeaseWait?.errorCount).toBe(1);
+      expect(ev?.stages.vectorRecall).toBeUndefined();
+
+      // 3. Renewal lost during/after provider execution -> vectorLeaseWait stays clean (1 call, wait only),
+      //    vectorRecall fails, and errorCode is VECTOR_LEASE_LOST (not VECTOR_LEASE_TIMEOUT)
+      resetOpsPerfBufferForTest();
+      const lostErr = new RedisLeaseLostError({ key: 'vector:recall', label: 'recall' });
+      withConcurrency.mockImplementationOnce(async ({ fn }) => {
+        const result = await fn({
+          signal: new AbortController().signal,
+          assertValid: () => {
+            throw lostErr;
+          }
+        });
+        return result;
+      });
+      mockVectorEmbRecall.mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return { results: [] };
+      });
+      await expect(
+        withPerfContext({ domain: 'dataset.search', force: true, dims: baseDims }, () =>
+          recallFromVectorStore(props)
+        )
+      ).rejects.toBe(lostErr);
+      ev = getOpsPerfBufferSnapshotForTest().events[0];
+      expect(ev?.errorCode).toBe('VECTOR_LEASE_LOST');
+      expect(ev?.stages.vectorLeaseWait?.callCount).toBe(1);
+      expect(ev?.stages.vectorLeaseWait?.errorCount).toBeUndefined();
+      expect(ev?.stages.vectorLeaseWait?.ms).toBeLessThan(20);
+      expect(ev?.stages.vectorRecall?.callCount).toBe(1);
+      expect(ev?.stages.vectorRecall?.errorCount).toBe(1);
+      expect(ev?.stages.vectorRecall?.ms).toBeGreaterThanOrEqual(20);
+    });
+
+    it('lets the actually thrown parallel branch determine final errorCode when fullText and vector lease both fail', async () => {
+      const baseDims = {
+        searchMode: 'mixedRecall' as const,
+        indexScale: 's_10k' as const,
+        usingReRank: false,
+        usingExtension: false,
+        searchEngine: 'pg' as const
+      };
+
+      // Case A: vector lease acquire fails BEFORE withPerfContext settles, while fullTextRecall's error is what
+      // actually rejects Promise.all -> BOTH stages record errorCount=1 and FULLTEXT_RECALL_ERROR wins
+      resetOpsPerfBufferForTest();
+      const acquireErrA = new RedisLeaseAcquireError({
+        key: 'vector:recall',
+        label: 'recall',
+        cause: new Error('Redis down')
+      });
+      const fullTextErrA = new Error('Mongo fulltext failure');
+      withConcurrency.mockRejectedValueOnce(acquireErrA);
+      await expect(
+        withPerfContext({ domain: 'dataset.search', force: true, dims: baseDims }, async () => {
+          const vectorBranch = recallFromVectorStore(props);
+          void vectorBranch.catch(() => {});
+          const fullTextBranch = trackDatasetSearchStage('fullTextRecall', async () => {
+            // Let vectorBranch enter its lease catch first, then reject with fullTextErrA as the Promise.all winner
+            await Promise.resolve();
+            throw fullTextErrA;
+          });
+          await Promise.all([fullTextBranch, vectorBranch.catch(() => {})]);
+        })
+      ).rejects.toBe(fullTextErrA);
+      let ev = getOpsPerfBufferSnapshotForTest().events[0];
+      expect(ev?.errorCode).toBe('FULLTEXT_RECALL_ERROR');
+      expect(ev?.stages.vectorLeaseWait?.errorCount).toBe(1);
+      expect(ev?.stages.fullTextRecall?.errorCount).toBe(1);
+
+      // Case B: lease acquire fails before fullTextRecall in the same turn -> VECTOR_LEASE_ACQUIRE_ERROR wins,
+      // even when both reject synchronously in Promise.all
+      resetOpsPerfBufferForTest();
+      const acquireErrB = new RedisLeaseAcquireError({
+        key: 'vector:recall',
+        label: 'recall',
+        cause: new Error('Redis down')
+      });
+      const fullTextErrB = new Error('Mongo fulltext failure');
+      withConcurrency.mockRejectedValueOnce(acquireErrB);
+      await expect(
+        withPerfContext({ domain: 'dataset.search', force: true, dims: baseDims }, async () => {
+          const vectorBranch = recallFromVectorStore(props);
+          const fullTextBranch = trackDatasetSearchStage('fullTextRecall', async () => {
+            await vectorBranch.catch(() => {});
+            throw fullTextErrB;
+          });
+          void fullTextBranch.catch(() => {});
+          await Promise.all([vectorBranch, fullTextBranch]);
+        })
+      ).rejects.toBe(acquireErrB);
+      ev = getOpsPerfBufferSnapshotForTest().events[0];
+      expect(ev?.errorCode).toBe('VECTOR_LEASE_ACQUIRE_ERROR');
+      expect(ev?.stages.vectorLeaseWait?.errorCount).toBe(1);
+    });
+
     it('reacquires shared capacity for every database retry', async () => {
       vi.useFakeTimers();
       setTestProLicense(true);
@@ -321,21 +628,6 @@ describe('VectorDB Controller', () => {
       await recallFromVectorStore(props);
 
       expect(mockVectorEmbRecall).toHaveBeenCalledWith(props);
-    });
-  });
-
-  describe('getVectorDataByTime', () => {
-    it('should call Vector.getVectorDataByTime with correct date range', async () => {
-      const start = new Date('2024-01-01');
-      const end = new Date('2024-01-31');
-
-      const result = await getVectorDataByTime(start, end);
-
-      expect(mockGetVectorDataByTime).toHaveBeenCalledWith(start, end);
-      expect(result).toEqual([
-        { id: '1', teamId: 'team_1', datasetId: 'dataset_1' },
-        { id: '2', teamId: 'team_1', datasetId: 'dataset_2' }
-      ]);
     });
   });
 
@@ -597,6 +889,7 @@ describe('VectorDB Controller', () => {
       });
 
       const result = await insertDatasetDataVector({
+        beforeInsert: async () => {},
         teamId: 'team_123',
         datasetId: 'dataset_456',
         collectionId: 'col_789',
@@ -641,6 +934,7 @@ describe('VectorDB Controller', () => {
       });
 
       const result = await insertDatasetDataVector({
+        beforeInsert: async () => {},
         teamId: 'team_123',
         datasetId: 'dataset_456',
         collectionId: 'col_789',
@@ -685,6 +979,7 @@ describe('VectorDB Controller', () => {
       });
 
       await insertDatasetDataVector({
+        beforeInsert: async () => {},
         teamId: 'team_abc',
         datasetId: 'dataset_def',
         collectionId: 'col_ghi',
@@ -709,6 +1004,7 @@ describe('VectorDB Controller', () => {
       mockRedisStringDelete.mockRejectedValueOnce(new Error('redis down'));
 
       const result = await insertDatasetDataVector({
+        beforeInsert: async () => {},
         teamId: 'team_abc',
         datasetId: 'dataset_def',
         collectionId: 'col_ghi',
@@ -739,6 +1035,7 @@ describe('VectorDB Controller', () => {
       mockRedisStringDelete.mockReturnValueOnce(new Promise(() => {}));
 
       const resultPromise = insertDatasetDataVector({
+        beforeInsert: async () => {},
         teamId: 'team_abc',
         datasetId: 'dataset_def',
         collectionId: 'col_ghi',
@@ -761,6 +1058,7 @@ describe('VectorDB Controller', () => {
 
     it('should handle empty inputs', async () => {
       const result = await insertDatasetDataVector({
+        beforeInsert: async () => {},
         teamId: 'team_123',
         datasetId: 'dataset_456',
         collectionId: 'col_789',
@@ -796,6 +1094,7 @@ describe('VectorDB Controller', () => {
       });
 
       const result = await insertDatasetDataVector({
+        beforeInsert: async () => {},
         teamId: 'team_123',
         datasetId: 'dataset_456',
         collectionId: 'col_789',
@@ -818,139 +1117,42 @@ describe('VectorDB Controller', () => {
     });
   });
 
-  describe('deleteDatasetDataVector', () => {
-    it('invalidates the team and each affected dataset once after a batch deletion', async () => {
-      await deleteDatasetDataVector({ teamId: 'team_1', datasetIds: ['a', 'b', 'a'] });
+  describe('deleteScopedVectors', () => {
+    const scope = { teamId: 't', datasetId: 'a', collectionId: 'c' };
+    it('keeps scope and invalidates only the affected counts after success', async () => {
+      const target = { ...scope, idList: ['1', '2'] };
+      await deleteScopedVectors(target);
+      expect(mockVectorDelete).toHaveBeenCalledExactlyOnceWith(target);
       expect(mockRedisStringDelete.mock.calls.map(([key]) => key).sort()).toEqual([
-        'cache:dataset_vector_count:team_1:a',
-        'cache:dataset_vector_count:team_1:b',
-        'cache:team_vector_count:team_1'
+        'cache:dataset_vector_count:t:a',
+        'cache:team_vector_count:t'
       ]);
     });
-
-    it.each(['insert', 'delete'])('keeps cached counts if a vector %s fails', async (operation) => {
-      vi.useFakeTimers();
-      const error = new Error('database unavailable');
-      mockVectorInsert.mockRejectedValue(error);
-      mockVectorDelete.mockRejectedValue(error);
-      mockGetVectors.mockResolvedValue({ vectors: [[0.1]], tokens: 1 });
-      const pending =
-        operation === 'insert'
-          ? insertDatasetDataVector({
-              teamId: 't',
-              datasetId: 'a',
-              collectionId: 'c',
-              model: {} as any,
-              inputs: ['text']
-            })
-          : deleteDatasetDataVector({ teamId: 't', datasetId: 'a', id: '1' });
-      const rejected = expect(pending).rejects.toThrow(error);
-      await vi.advanceTimersByTimeAsync(2000);
-      await rejected;
+    it('rejects an empty target and retains counts on failed deletion', async () => {
+      await expect(deleteScopedVectors({ ...scope, idList: [] })).rejects.toThrow('requires IDs');
+      expect(mockVectorDelete).not.toHaveBeenCalled();
+      mockVectorDelete.mockRejectedValueOnce(new Error('delete failed'));
+      await expect(deleteScopedVectors({ ...scope, idList: ['1'] })).rejects.toThrow(
+        'delete failed'
+      );
       expect(mockRedisStringDelete).not.toHaveBeenCalled();
     });
-
-    it('should delete by single id', async () => {
-      const props = {
-        teamId: 'team_123',
-        id: 'vector_id_1'
-      };
-
-      await deleteDatasetDataVector({ datasetId: 'dataset_456', ...props });
-
-      expect(mockVectorDelete).toHaveBeenCalledWith(props);
-    });
-
-    it('should delete by datasetIds', async () => {
-      const props = {
-        teamId: 'team_123',
-        datasetIds: ['dataset_1', 'dataset_2']
-      };
-
-      await deleteDatasetDataVector(props);
-
-      expect(mockVectorDelete).toHaveBeenCalledWith(props);
-    });
-
-    it('should delete by datasetIds and collectionIds', async () => {
-      const props = {
-        teamId: 'team_123',
-        datasetIds: ['dataset_1'],
-        collectionIds: ['col_1', 'col_2']
-      };
-
-      await deleteDatasetDataVector(props);
-
-      expect(mockVectorDelete).toHaveBeenCalledWith(props);
-    });
-
-    it('should delete by idList', async () => {
-      const props = {
-        teamId: 'team_123',
-        idList: ['id_1', 'id_2', 'id_3']
-      };
-
-      await deleteDatasetDataVector({ datasetId: 'dataset_456', ...props });
-
-      expect(mockVectorDelete).toHaveBeenCalledWith(props);
-    });
-
-    it('should call delete and return result', async () => {
-      mockVectorDelete.mockResolvedValue({ deletedCount: 5 });
-
-      const props = {
-        teamId: 'team_cache_test',
-        id: 'some_id'
-      };
-
-      const result = await deleteDatasetDataVector({ datasetId: 'dataset_456', ...props });
-
-      expect(mockVectorDelete).toHaveBeenCalledWith(props);
-      expect(result).toEqual({ deletedCount: 5 });
-      expect(mockRedisStringDelete).toHaveBeenCalledWith('cache:team_vector_count:team_cache_test');
-    });
-
-    it('should return delete result when team vector cache invalidation fails', async () => {
-      mockVectorDelete.mockResolvedValue({ deletedCount: 5 });
-      mockRedisStringDelete.mockRejectedValueOnce(new Error('redis down'));
-
-      const props = {
-        teamId: 'team_cache_test',
-        id: 'some_id'
-      };
-
-      const result = await deleteDatasetDataVector({ datasetId: 'dataset_456', ...props });
-
-      expect(mockVectorDelete).toHaveBeenCalledWith(props);
-      expect(result).toEqual({ deletedCount: 5 });
-      expect(mockRedisStringDelete).toHaveBeenCalledWith('cache:team_vector_count:team_cache_test');
-      expect(mockLoggerWarn).toHaveBeenCalledWith('Failed to invalidate team vector count cache', {
-        teamId: 'team_cache_test',
-        error: expect.any(Error)
+    it('does not retry an ambiguous insert or write without registration', async () => {
+      const beforeInsert = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('registration failed'))
+        .mockResolvedValue(undefined);
+      const params = { ...scope, model: {} as any, inputs: ['text'], beforeInsert };
+      mockGetVectors.mockResolvedValue({ vectors: [[0.1]], tokens: 1 });
+      await expect(insertDatasetDataVector(params)).rejects.toThrow('registration failed');
+      expect(mockVectorInsert).not.toHaveBeenCalled();
+      mockVectorInsert.mockRejectedValueOnce(new Error('lost response'));
+      await expect(insertDatasetDataVector(params)).rejects.toMatchObject({
+        name: 'VectorInsertOutcomeUnknownError',
+        cause: expect.objectContaining({ message: 'lost response' })
       });
-    });
-
-    it('should return delete result when team vector cache invalidation times out', async () => {
-      vi.useFakeTimers();
-      mockVectorDelete.mockResolvedValue({ deletedCount: 5 });
-      mockRedisStringDelete.mockReturnValueOnce(new Promise(() => {}));
-
-      const props = {
-        teamId: 'team_cache_test',
-        id: 'some_id'
-      };
-
-      const resultPromise = deleteDatasetDataVector({ datasetId: 'dataset_456', ...props });
-
-      await vi.advanceTimersByTimeAsync(3000);
-
-      await expect(resultPromise).resolves.toEqual({ deletedCount: 5 });
-      expect(mockVectorDelete).toHaveBeenCalledWith(props);
-      expect(mockRedisStringDelete).toHaveBeenCalledWith('cache:team_vector_count:team_cache_test');
-      expect(mockLoggerWarn).toHaveBeenCalledWith('Failed to invalidate team vector count cache', {
-        teamId: 'team_cache_test',
-        error: expect.any(Error)
-      });
+      expect(mockVectorInsert).toHaveBeenCalledTimes(1);
+      expect(mockRedisStringDelete).not.toHaveBeenCalled();
     });
   });
 });

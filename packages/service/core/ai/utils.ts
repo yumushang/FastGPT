@@ -1,8 +1,13 @@
 import { ModelErrEnum } from '@fastgpt/global/common/error/code/model';
-import { UserError } from '@fastgpt/global/common/error/utils';
+import { ServerConfigError, UserError } from '@fastgpt/global/common/error/utils';
 import type { LLMModelDataType, AIModelDataType } from '@fastgpt/global/core/ai/model/schema';
-import type { CompletionFinishReason, CompletionUsage } from '@fastgpt/global/core/ai/llm/type';
+import type {
+  CompletionFinishReason,
+  DatasetCiteMode,
+  LLMCompletionUsage
+} from '@fastgpt/global/core/ai/llm/type';
 import { getLLMDefaultUsage, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
+import { createMediaCiteTagStreamFilter } from '@fastgpt/global/core/dataset/mediaCitation';
 import { removeDatasetCiteText } from '@fastgpt/global/core/ai/llm/utils';
 import json5 from 'json5';
 import { sliceJsonStr } from '@fastgpt/global/common/string/tools';
@@ -43,12 +48,8 @@ export const computedTemperature = ({
 };
 
 // LLM utils
-const normalizeFirstAnswerAfterReasoning = (answer: string) => answer.trimStart();
-
 /**
- * 从非流式模型结果中拆分 <think></think> 思考内容和最终回答。
- * </think> 后面的前导空白只用于分隔 reasoning 与 answer，不作为正文保留，
- * 避免 reasoning-only 输出被解析成 answerText="\n"。
+ * 从非流式模型结果中拆分 <think></think> 思考内容和最终回答，原样保留正文内容。
  */
 export const parseReasoningContent = (text: string): [string, string] => {
   const regex = /<think>([\s\S]*?)<\/think>/;
@@ -59,79 +60,240 @@ export const parseReasoningContent = (text: string): [string, string] => {
   }
 
   const thinkContent = match[1].trim();
-
-  // Add answer (remaining text after think tag)
-  const answerContent = normalizeFirstAnswerAfterReasoning(
-    text.slice(match.index! + match[0].length)
-  );
+  const answerContent = text.slice(match.index! + match[0].length);
 
   return [thinkContent, answerContent];
 };
 
-// Parse llm stream part
-export const parseLLMStreamResponse = () => {
-  let isInThinkTag: boolean | undefined = undefined;
-  let startTagBuffer = '';
-  let endTagBuffer = '';
+/** 返回 `text` 末尾与 `tag` 开头重合的最长真前缀长度（用于跨分片定界符暂存）。 */
+const findSuffixPrefixLength = (text: string, tag: string): number => {
+  const maxLen = Math.min(text.length, tag.length - 1);
+  for (let len = maxLen; len > 0; len--) {
+    if (text.endsWith(tag.slice(0, len))) {
+      return len;
+    }
+  }
+  return 0;
+};
 
-  const thinkStartChars = '<think>';
-  const thinkEndChars = '</think>';
+/**
+ * 流式 `<think>...</think>` 定界符状态机（零依赖纯函数状态机）。
+ *
+ * 判定顺序：
+ * 1. 若上游已拆分 `reasoning_content` 或关闭 `parseThinkTag`，直接透传并跳过标签解析。
+ * 2. `detecting`（流起始）：暂存前缀；一旦确定不可能匹配 `openTag`（或流结束），立即作为正文输出；
+ *    命中完整 `openTag` 后切换至 `in_think`，并立刻对同分片剩余文本执行尾标签检测。
+ * 3. `in_think`：将上次暂存的疑似尾标签前缀与当前文本拼接后按 `indexOf(closeTag)` 切分；
+ *    未命中时仅暂存末尾与 `closeTag` 前缀重合的最长后缀，其余直接作为思考内容输出；
+ *    流结束时不再暂存，全部结算为思考内容。
+ * 4. `after_think`：透传后续正文。
+ *
+ * 明确不支持：
+ * - 非流起始位置的 `<think>` 标签与多段 `<think>` 块。
+ * - 非流式 `parseReasoningContent`（保持独立）。
+ */
+const createThinkTagStreamParser = ({
+  openTag = '<think>',
+  closeTag = '</think>'
+}: {
+  openTag?: string;
+  closeTag?: string;
+} = {}) => {
+  let state: 'detecting' | 'in_think' | 'after_think' = 'detecting';
+  let buffer = '';
 
+  const consumeInThink = (text: string, isStreamEnd: boolean) => {
+    const combined = buffer + text;
+    buffer = '';
+
+    const endIndex = combined.indexOf(closeTag);
+    if (endIndex !== -1) {
+      state = 'after_think';
+      return {
+        reasoningContent: combined.slice(0, endIndex),
+        content: combined.slice(endIndex + closeTag.length)
+      };
+    }
+
+    if (!isStreamEnd) {
+      const suffixLen = findSuffixPrefixLength(combined, closeTag);
+      if (suffixLen > 0) {
+        buffer = combined.slice(-suffixLen);
+        return {
+          reasoningContent: combined.slice(0, -suffixLen),
+          content: ''
+        };
+      }
+    }
+
+    return {
+      reasoningContent: combined,
+      content: ''
+    };
+  };
+
+  const feed = ({
+    content,
+    reasoningContent,
+    parseThinkTag,
+    isStreamEnd
+  }: {
+    content: string;
+    reasoningContent: string;
+    parseThinkTag: boolean;
+    isStreamEnd: boolean;
+  }): { reasoningContent: string; content: string } => {
+    if (reasoningContent || !parseThinkTag) {
+      state = 'after_think';
+      buffer = '';
+      return { reasoningContent, content };
+    }
+
+    if (state === 'after_think') {
+      return { reasoningContent: '', content };
+    }
+
+    if (state === 'detecting') {
+      buffer += content;
+
+      if (buffer.startsWith(openTag)) {
+        const remaining = buffer.slice(openTag.length);
+        buffer = '';
+        state = 'in_think';
+        return consumeInThink(remaining, isStreamEnd);
+      }
+
+      if (!isStreamEnd && buffer.length < openTag.length && openTag.startsWith(buffer)) {
+        return { reasoningContent: '', content: '' };
+      }
+
+      const flushed = buffer;
+      buffer = '';
+      state = 'after_think';
+      return { reasoningContent: '', content: flushed };
+    }
+
+    return consumeInThink(content, isStreamEnd);
+  };
+
+  return { feed };
+};
+
+const INCOMPLETE_OBJECT_ID_CITE_REG = /^[\[【][a-f0-9]{0,24}$/;
+const INCOMPLETE_OBJECT_ID_CITE_SUFFIX_REG = /^[\[【][a-f0-9]{24}[\]】](?:\([^\)]*)?$/;
+const INCOMPLETE_LITERAL_ID_CITE_REG = /^[\[【](?:i|id|id[\]】](?:\((?:C|CI|CIT|CITE)?)?)?$/;
+
+/**
+ * 返回文本末尾仍可能补全为知识库引用（`[24位hex](CITE)` 或 `[id](CITE)`）的最早候选起点；
+ * 无候选时返回 -1。长度上限从该候选起点计算，避免前面已闭合的普通括号（如 `【资料】`）挤占缓冲空间。
+ */
+const findIncompleteDatasetCiteStart = (text: string, maxCiteBufferLength: number): number => {
+  const searchFrom = Math.max(0, text.length - maxCiteBufferLength + 1);
+  for (let i = searchFrom; i < text.length; i++) {
+    const ch = text[i];
+    if (ch !== '[' && ch !== '【') continue;
+    const tail = text.slice(i);
+    if (
+      tail.length < maxCiteBufferLength &&
+      (INCOMPLETE_OBJECT_ID_CITE_REG.test(tail) ||
+        INCOMPLETE_OBJECT_ID_CITE_SUFFIX_REG.test(tail) ||
+        INCOMPLETE_LITERAL_ID_CITE_REG.test(tail))
+    ) {
+      return i;
+    }
+  }
+  return -1;
+};
+
+/**
+ * 流式知识库引用（`<video data-cite-ids="...">` / `<audio data-cite-ids="...">` 与 `[objectId](CITE)`）统一过滤器，
+ * 供普通流（`parseLLMStreamResponse`）与 prompt 工具流（`stream.ts`）在可见正文阶段共用。
+ * 按调用方权限处理媒体引用，再过滤行内角标，仅暂存末尾仍可能构成引用的候选片段直至确认或流结束。
+ */
+export const createDatasetCiteStreamFilter = () => {
+  const mediaCiteFilter = createMediaCiteTagStreamFilter();
   let citeBuffer = '';
   const maxCiteBufferLength = 32; // [Object](CITE)总长度为32
 
+  const feed = ({
+    text,
+    retainDatasetCite = true,
+    isStreamEnd = false
+  }: {
+    text: string;
+    retainDatasetCite?: DatasetCiteMode;
+    isStreamEnd?: boolean;
+  }): string => {
+    if (retainDatasetCite === true || (!text && !isStreamEnd)) {
+      return text;
+    }
+
+    const mediaStripped = mediaCiteFilter.feed({
+      text,
+      retainDatasetCite: retainDatasetCite === 'mediaOnly',
+      isStreamEnd
+    });
+
+    const combined = citeBuffer + mediaStripped;
+    if (isStreamEnd) {
+      citeBuffer = ''; // 清空缓冲区，避免重复输出
+      return removeDatasetCiteText(combined, retainDatasetCite);
+    }
+
+    const candidateStart = findIncompleteDatasetCiteStart(combined, maxCiteBufferLength);
+    if (candidateStart === -1) {
+      citeBuffer = '';
+      return removeDatasetCiteText(combined, retainDatasetCite);
+    }
+
+    citeBuffer = combined.slice(candidateStart);
+    return removeDatasetCiteText(combined.slice(0, candidateStart), retainDatasetCite);
+  };
+
+  return { feed };
+};
+
+// Parse llm stream part
+export const parseLLMStreamResponse = () => {
+  const thinkParser = createThinkTagStreamParser();
+  // 正文与推理可能交错返回，未闭合的引用片段不能跨通道拼接。
+  const citeFilter = createDatasetCiteStreamFilter();
+  const reasoningCiteFilter = createDatasetCiteStreamFilter();
+
   // Buffer
   let buffer_finishReason: CompletionFinishReason = null;
-  let buffer_usage: CompletionUsage = getLLMDefaultUsage();
+  let buffer_usage: LLMCompletionUsage = getLLMDefaultUsage();
   let buffer_reasoningContent = '';
   let buffer_content = '';
   let error: any = undefined;
-  let shouldNormalizeFirstAnswer = false;
 
-  const normalizeContentBoundary = ({
-    reasoningContent,
-    content
-  }: {
-    reasoningContent: string;
-    content: string;
-  }) => {
-    if (reasoningContent) {
-      shouldNormalizeFirstAnswer = true;
-    }
-
-    if (!content || !shouldNormalizeFirstAnswer) return content;
-
-    const normalizedContent = normalizeFirstAnswerAfterReasoning(content);
-
-    if (normalizedContent) {
-      shouldNormalizeFirstAnswer = false;
-    }
-
-    return normalizedContent;
-  };
-
-  /* 
+  /*
     parseThinkTag - 只控制是否主动解析 <think></think>，如果接口已经解析了，则不再解析。
-    retainDatasetCite - 
+    retainDatasetCite - 控制推理与可见正文的引用，原始正文仍用于工具协议解析。
+    isStreamClosed - 消费端已读完或关闭流（无 finish_reason 的 EOF、用户取消、异常）。
+      与收到 finish_reason 一样视为流结束：头标签、尾标签和引用缓冲不再暂存，全部结算返回。
+      消费端在任意结束路径以空 part 调用一次即可，没有暂存内容时返回空结果。
   */
   const parsePart = ({
     part,
     parseThinkTag = true,
-    retainDatasetCite = true
+    retainDatasetCite = true,
+    isStreamClosed = false
   }: {
     part: {
-      error?: any;
-      choices: {
-        delta: {
+      error?: unknown;
+      choices?: {
+        delta?: {
           content?: string | null;
-          reasoning_content?: string;
+          reasoning_content?: string | null;
         };
         finish_reason?: CompletionFinishReason;
       }[];
-      usage?: CompletionUsage | null;
+      usage?: LLMCompletionUsage | null;
     };
     parseThinkTag?: boolean;
-    retainDatasetCite?: boolean;
+    retainDatasetCite?: DatasetCiteMode;
+    isStreamClosed?: boolean;
   }): {
     error?: any;
     reasoningContent: string;
@@ -146,193 +308,31 @@ export const parseLLMStreamResponse = () => {
       buffer_finishReason = finishReason || buffer_finishReason;
 
       const content = part.choices?.[0]?.delta?.content || '';
-      // @ts-ignore
       const reasoningContent = part.choices?.[0]?.delta?.reasoning_content || '';
-      const isStreamEnd = !!buffer_finishReason;
+      const isStreamEnd = isStreamClosed || !!buffer_finishReason;
 
-      // Parse think
-      const { reasoningContent: parsedThinkReasoningContent, content: rawParsedThinkContent } =
-        (() => {
-          if (reasoningContent || !parseThinkTag) {
-            isInThinkTag = false;
-            return { reasoningContent, content };
-          }
+      const { reasoningContent: parsedThinkReasoningContent, content: parsedThinkContent } =
+        thinkParser.feed({
+          content,
+          reasoningContent,
+          parseThinkTag,
+          isStreamEnd
+        });
 
-          // 如果不在 think 标签中，或者有 reasoningContent(接口已解析），则返回 reasoningContent 和 content
-          if (isInThinkTag === false) {
-            return {
-              reasoningContent: '',
-              content
-            };
-          }
-
-          // 检测是否为 think 标签开头的数据
-          if (isInThinkTag === undefined) {
-            // Parse content think and answer
-            startTagBuffer += content;
-            // 太少内容时候，暂时不解析
-            if (startTagBuffer.length < thinkStartChars.length) {
-              if (isStreamEnd) {
-                const tmpContent = startTagBuffer;
-                startTagBuffer = '';
-                return {
-                  reasoningContent: '',
-                  content: tmpContent
-                };
-              }
-              return {
-                reasoningContent: '',
-                content: ''
-              };
-            }
-
-            if (startTagBuffer.startsWith(thinkStartChars)) {
-              isInThinkTag = true;
-              return {
-                reasoningContent: startTagBuffer.slice(thinkStartChars.length),
-                content: ''
-              };
-            }
-
-            // 如果未命中 think 标签，则认为不在 think 标签中，返回 buffer 内容作为 content
-            isInThinkTag = false;
-            return {
-              reasoningContent: '',
-              content: startTagBuffer
-            };
-          }
-
-          // 确认是 think 标签内容，开始返回 think 内容，并实时检测 </think>
-          /* 
-        检测 </think> 方案。
-        存储所有疑似 </think> 的内容，直到检测到完整的 </think> 标签或超出 </think> 长度。
-        content 返回值包含以下几种情况:
-          abc - 完全未命中尾标签
-          abc<th - 命中一部分尾标签
-          abc</think> - 完全命中尾标签
-          abc</think>abc - 完全命中尾标签
-          </think>abc - 完全命中尾标签
-          k>abc - 命中一部分尾标签
-      */
-          // endTagBuffer 专门用来记录疑似尾标签的内容
-          if (endTagBuffer) {
-            endTagBuffer += content;
-            if (endTagBuffer.includes(thinkEndChars)) {
-              isInThinkTag = false;
-              const answer = endTagBuffer.slice(thinkEndChars.length);
-              return {
-                reasoningContent: '',
-                content: answer
-              };
-            } else if (endTagBuffer.length >= thinkEndChars.length) {
-              // 缓存内容超出尾标签长度，且仍未命中 </think>，则认为本次猜测 </think> 失败，仍处于 think 阶段。
-              const tmp = endTagBuffer;
-              endTagBuffer = '';
-              return {
-                reasoningContent: tmp,
-                content: ''
-              };
-            }
-            return {
-              reasoningContent: '',
-              content: ''
-            };
-          } else if (content.includes(thinkEndChars)) {
-            // 返回内容，完整命中</think>，直接结束
-            isInThinkTag = false;
-            const [think, answer] = content.split(thinkEndChars);
-            return {
-              reasoningContent: think,
-              content: answer
-            };
-          } else {
-            // 无 buffer，且未命中 </think>，开始疑似 </think> 检测。
-            for (let i = 1; i < thinkEndChars.length; i++) {
-              const partialEndTag = thinkEndChars.slice(0, i);
-              // 命中一部分尾标签
-              if (content.endsWith(partialEndTag)) {
-                const think = content.slice(0, -partialEndTag.length);
-                endTagBuffer += partialEndTag;
-                return {
-                  reasoningContent: think,
-                  content: ''
-                };
-              }
-            }
-          }
-
-          // 完全未命中尾标签，还是 think 阶段。
-          return {
-            reasoningContent: content,
-            content: ''
-          };
-        })();
-
-      const parsedThinkContent = normalizeContentBoundary({
-        reasoningContent: parsedThinkReasoningContent,
-        content: rawParsedThinkContent
+      const parsedCiteContent = citeFilter.feed({
+        text: parsedThinkContent,
+        retainDatasetCite,
+        isStreamEnd
       });
 
-      // Parse datset cite
-      if (retainDatasetCite) {
-        return {
-          reasoningContent: parsedThinkReasoningContent,
-          content: parsedThinkContent,
-          responseContent: parsedThinkContent,
-          finishReason: buffer_finishReason
-        };
-      }
-
-      // 缓存包含 [ 的字符串，直到超出 maxCiteBufferLength 再一次性返回
-      const parseCite = (text: string) => {
-        // 结束时，返回所有剩余内容
-        if (isStreamEnd) {
-          const content = citeBuffer + text;
-          citeBuffer = ''; // 清空缓冲区，避免重复输出
-          return {
-            content: removeDatasetCiteText(content, false)
-          };
-        }
-
-        // 新内容包含 [，初始化缓冲数据
-        if (text.includes('[') || text.includes('【')) {
-          const index = text.indexOf('[') !== -1 ? text.indexOf('[') : text.indexOf('【');
-          const beforeContent = citeBuffer + text.slice(0, index);
-          citeBuffer = text.slice(index);
-
-          // beforeContent 可能是：普通字符串，带 [ 的字符串
-          return {
-            content: removeDatasetCiteText(beforeContent, false)
-          };
-        }
-        // 处于 Cite 缓冲区，判断是否满足条件
-        else if (citeBuffer) {
-          citeBuffer += text;
-
-          // 检查缓冲区长度是否达到完整Quote长度或已经流结束
-          if (citeBuffer.length >= maxCiteBufferLength) {
-            const content = removeDatasetCiteText(citeBuffer, false);
-            citeBuffer = '';
-
-            return {
-              content
-            };
-          } else {
-            // 暂时不返回内容
-            return { content: '' };
-          }
-        }
-
-        return {
-          content: text
-        };
-      };
-      const { content: pasedCiteContent } = parseCite(parsedThinkContent);
-
       return {
-        reasoningContent: parsedThinkReasoningContent,
+        reasoningContent: reasoningCiteFilter.feed({
+          text: parsedThinkReasoningContent,
+          retainDatasetCite,
+          isStreamEnd
+        }),
         content: parsedThinkContent,
-        responseContent: pasedCiteContent,
+        responseContent: parsedCiteContent,
         finishReason: buffer_finishReason
       };
     })();
@@ -381,28 +381,61 @@ export const parseJsonArgs = <T = Record<string, any>>(str: string) => {
 /**
  * 校验模型状态、类型及可选视觉能力。保留 modelUnExist 机器码兼容队列降级，
  * 通过独立展示消息区分停用与类型错误；名称来自实际模型记录，不使用用户输入猜测。
+ * 当 `isServerDefault` 为 true（服务端默认槽位不可用）时抛出 `ServerConfigError`，
+ * 以保留业务码 513000 的同时让 HTTP 入口继续返回 500 并记录 5xx span。
  */
 export const assertModelAvailable = ({
   model,
   type,
-  vision = false
+  vision = false,
+  audio = false,
+  video = false,
+  isServerDefault = false
 }: {
-  model?: Pick<AIModelDataType, 'name' | 'model' | 'type' | 'isActive' | 'config'>;
+  model?:
+    | Pick<AIModelDataType, 'name' | 'model' | 'type' | 'isActive' | 'config'>
+    | {
+        name?: string;
+        model?: string;
+        type: string;
+        isActive?: boolean;
+        config: { vision?: boolean };
+      };
   type?: `${ModelTypeEnum}`;
   vision?: boolean;
+  audio?: boolean;
+  video?: boolean;
+  isServerDefault?: boolean;
 }) => {
-  if (!model) throw new UserError(ModelErrEnum.unExist);
+  const createError = (displayMessage?: string) =>
+    isServerDefault
+      ? new ServerConfigError(ModelErrEnum.unExist, displayMessage)
+      : new UserError(ModelErrEnum.unExist, displayMessage);
+
+  if (!model) throw createError();
   const name = model.name || model.model;
   if (type && model.type !== type) {
-    throw new UserError(ModelErrEnum.unExist, `Model type mismatch: ${name}`);
+    throw createError(`Model type mismatch: ${name}`);
   }
   if (!model.isActive) {
-    throw new UserError(ModelErrEnum.unExist, `Model is disabled: ${name}`);
+    throw createError(`Model is disabled: ${name}`);
   }
   if (
     vision &&
     !(model.type === ModelTypeEnum.llm && 'vision' in model.config && model.config.vision)
   ) {
-    throw new UserError(ModelErrEnum.unExist, `Model type mismatch: ${name}`);
+    throw createError(`Model type mismatch: ${name}`);
+  }
+  if (
+    audio &&
+    !(model.type === ModelTypeEnum.llm && 'audio' in model.config && model.config.audio)
+  ) {
+    throw createError(`Model type mismatch: ${name}`);
+  }
+  if (
+    video &&
+    !(model.type === ModelTypeEnum.llm && 'video' in model.config && model.config.video)
+  ) {
+    throw createError(`Model type mismatch: ${name}`);
   }
 };

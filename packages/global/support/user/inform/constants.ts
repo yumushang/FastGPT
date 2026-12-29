@@ -45,6 +45,7 @@ export const InformLevelMap = {
 };
 
 export enum SendInformTemplateCodeEnum {
+  /** @deprecated 旧自助注册已移除，保留枚举值仅用于兼容历史通知数据。 */
   REGISTER = 'REGISTER', // 注册
   RESET_PASSWORD = 'RESET_PASSWORD', // 重置密码
   CHANGE_PASSWORD = 'CHANGE_PASSWORD', // 修改密码
@@ -61,6 +62,7 @@ export enum SendInformTemplateCodeEnum {
   FREE_CLEAN = 'FREE_CLEAN', // 免费版清理
 
   POINTS_THIRTY_PERCENT_REMAIN = 'POINTS_THIRTY_PERCENT_REMAIN', // 积分30%剩余
+  POINTS_LOW = 'POINTS_LOW', // 积分余量达到提醒阈值
   POINTS_TEN_PERCENT_REMAIN = 'POINTS_TEN_PERCENT_REMAIN', // 积分10%剩余
   LACK_OF_POINTS = 'LACK_OF_POINTS', // 积分不足
 
@@ -69,6 +71,7 @@ export enum SendInformTemplateCodeEnum {
   DATASET_INDEX_THIRTY_PERCENT_REMAIN = 'DATASET_INDEX_THIRTY_PERCENT_REMAIN', // 数据集索引30%剩余
 
   MANAGE_RENAME = 'MANAGE_RENAME', // 管理员重命名
+  TEAM_RESOURCE_HANDOVER = 'TEAM_RESOURCE_HANDOVER', // 团队成员离职资源交接
   MODEL_DEPRECATION = 'MODEL_DEPRECATION', // 模型下架提醒
   CUSTOM = 'CUSTOM' // 自定义
 }

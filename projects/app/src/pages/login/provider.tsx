@@ -10,6 +10,7 @@ import { usePasswordChangeStore } from '@/web/support/user/account/password/stor
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import Loading from '@fastgpt/web/components/common/MyLoading';
 import { getErrText } from '@fastgpt/global/common/error/utils';
+import { isAccountVerificationAccountMismatchError } from '@/web/support/user/account/verification/error';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import { OAuthEnum } from '@fastgpt/global/support/user/constant';
 import {
@@ -136,8 +137,9 @@ const provider = () => {
           return;
         }
 
+        const providerType = loginStore?.provider || OAuthEnum.sso;
         const res = await oauthLogin({
-          type: loginStore?.provider || OAuthEnum.sso,
+          type: providerType,
           props,
           callbackUrl: `${location.origin}/login/provider`,
           bd_vid: getBdVId(),
@@ -164,11 +166,14 @@ const provider = () => {
               ? 'error'
               : 'warning',
           title:
-            loginStore?.flow === 'passwordChange'
-              ? t('common:password_verification_failed')
-              : loginStore?.flow === 'accountCancellation'
-                ? t('account_info:account_cancellation_verification_failed')
-                : getErrText(error, t('common:support.user.login.error'))
+            (loginStore?.flow === 'passwordChange' || loginStore?.flow === 'accountCancellation') &&
+            isAccountVerificationAccountMismatchError(error)
+              ? t('common:error.verified_account_mismatch')
+              : loginStore?.flow === 'passwordChange'
+                ? t('common:password_verification_failed')
+                : loginStore?.flow === 'accountCancellation'
+                  ? t('account_info:account_cancellation_verification_failed')
+                  : getErrText(error, t('common:support.user.login.error'))
         });
         setTimeout(() => {
           router.replace(errorRedirectPage);

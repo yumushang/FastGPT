@@ -26,7 +26,7 @@ import { listReadableReferencedApps } from '@/service/core/app/referencedApps';
 async function handler(
   req: ApiRequestProps<unknown, GetReferencedAppsQuery>
 ): Promise<ReferencedAppsResponse> {
-  const { resourceType, resourceId } = parseApiInput({
+  const { resourceType, resourceId, offset, pageSize } = parseApiInput({
     req,
     querySchema: GetReferencedAppsQuerySchema
   }).query;
@@ -60,7 +60,7 @@ async function handler(
         fields: '_id type deleteTime'
       });
       return appsInTree
-        .filter((app) => !app.deleteTime && getAppPublishedResourceType(app.type) === resourceType)
+        .filter((app) => !app.deleted && getAppPublishedResourceType(app.type) === resourceType)
         .map((app) => String(app._id));
     }
 
@@ -104,7 +104,10 @@ async function handler(
     tmbId,
     isTeamOwner: teamPer.isOwner,
     resourceType,
-    resourceIds
+    resourceIds,
+    ...(offset !== undefined || pageSize !== undefined
+      ? { pagination: { offset: offset ?? 0, pageSize: pageSize ?? 20 } }
+      : {})
   });
 }
 

@@ -1,5 +1,9 @@
-import { DYNAMIC_OPTION_EXCLUDED_VALUE_TYPES } from '@fastgpt/global/common/workflow/reference';
-import React from 'react';
+import {
+  DYNAMIC_OPTION_EXCLUDED_VALUE_TYPES,
+  getWorkflowReferenceItems
+} from '@fastgpt/global/common/workflow/reference';
+import React, { useCallback, useMemo } from 'react';
+import ResizeTextarea from 'react-textarea-autosize';
 import MyTextarea from '@/components/common/Textarea/MyTextarea';
 import TimeInput from '@/components/core/app/formRender/TimeInput';
 import {
@@ -25,6 +29,7 @@ import {
   FlowNodeInputTypeEnum,
   FlowValueTypeMap
 } from '@fastgpt/global/core/workflow/node/constant';
+import { normalizeOptionalNumericLimit } from '@fastgpt/global/core/workflow/template/system/interactive/constants';
 import Avatar from '@fastgpt/web/components/common/Avatar';
 import DndDrag, { Draggable } from '@fastgpt/web/components/common/DndDrag';
 import MyIcon from '@fastgpt/web/components/common/Icon';
@@ -33,9 +38,14 @@ import MySelect from '@fastgpt/web/components/common/MySelect';
 import MultipleSelect from '@fastgpt/web/components/common/MySelect/MultipleSelect';
 import QuestionTip from '@fastgpt/web/components/common/MyTooltip/QuestionTip';
 import JsonEditor from '@fastgpt/web/components/common/Textarea/JsonEditor';
-import { useTranslation } from 'next-i18next';
-import { useCallback, useMemo } from 'react';
-import { useFieldArray, type UseFormReturn } from 'react-hook-form';
+import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
+import {
+  useFieldArray,
+  useWatch,
+  type Control,
+  type UseFormRegisterReturn,
+  type UseFormReturn
+} from 'react-hook-form';
 import { DatasetSelectModal } from '@/components/core/app/DatasetSelectModal';
 import AIModelSelector from '@/components/Select/AIModelSelector';
 import { useFileUploadLimits } from '@/web/common/file/hooks/useFileUploadLimits';
@@ -62,6 +72,35 @@ import { ReferSelector, useReference } from '../render/RenderInput/templates/Ref
 
 const inputFormGridTemplateColumns = 'minmax(64px, max-content) minmax(0, 1fr)';
 
+/** 仅描述框单独订阅 description 字段，避免输入或表单重置触发整个配置表单重渲染。 */
+const DescriptionTextarea = ({
+  control,
+  placeholder,
+  registerProps
+}: {
+  control: Control<any>;
+  placeholder: string;
+  registerProps: UseFormRegisterReturn<'description'>;
+}) => {
+  const descriptionValue = useWatch({ control, name: 'description' });
+  const hasDescription = Boolean(descriptionValue);
+
+  return (
+    <Textarea
+      as={ResizeTextarea}
+      alignSelf={'flex-start'}
+      minW={0}
+      bg={'myGray.50'}
+      placeholder={placeholder}
+      minRows={3}
+      maxRows={hasDescription ? 3 : undefined}
+      minH={'76px'}
+      resize={'none'}
+      {...registerProps}
+    />
+  );
+};
+
 /** 仅在表单选项引用模式挂载，避免普通变量和工具参数编辑访问工作流上下文。 */
 const DynamicOptionReferenceSelector = ({
   nodeId,
@@ -72,7 +111,7 @@ const DynamicOptionReferenceSelector = ({
   value: ReferenceArrayValueType;
   onSelect: (value?: ReferenceArrayValueType) => void;
 }) => {
-  const { t } = useTranslation();
+  const { t } = useSafeTranslation();
   const { referenceList } = useReference({
     nodeId: nodeId ?? '',
     valueType: WorkflowIOValueTypeEnum.any,
@@ -120,7 +159,7 @@ const InputTypeConfig = ({
   onSubmitSuccess: (data: any, action: 'confirm' | 'continue') => void;
   onSubmitError: (e: object) => void;
 }) => {
-  const { t } = useTranslation();
+  const { t } = useSafeTranslation();
   const { maxUploadFileCount } = useFileUploadLimits();
   const appId = useContextSelector(AppContext, (v) => v.appId);
 
@@ -251,7 +290,7 @@ const InputTypeConfig = ({
   const valueTypeSelectList = Object.values(FlowValueTypeMap)
     .filter((item) => !item.abandon)
     .map((item) => ({
-      label: t(item.label as any),
+      label: t(item.label),
       value: item.value
     }));
 
@@ -286,7 +325,7 @@ const InputTypeConfig = ({
   }, [inputType]);
 
   const showMaxLenInput = useMemo(() => {
-    const list = [FlowNodeInputTypeEnum.input];
+    const list = [FlowNodeInputTypeEnum.input, FlowNodeInputTypeEnum.textarea];
     return list.includes(inputType as FlowNodeInputTypeEnum);
   }, [inputType]);
 
@@ -299,6 +338,7 @@ const InputTypeConfig = ({
     if (isOptionInput) return false;
     const map = {
       [FlowNodeInputTypeEnum.input]: true,
+      [FlowNodeInputTypeEnum.textarea]: true,
       [FlowNodeInputTypeEnum.JSONEditor]: true,
       [FlowNodeInputTypeEnum.numberInput]: true,
       [FlowNodeInputTypeEnum.switch]: true,
@@ -342,7 +382,7 @@ const InputTypeConfig = ({
           commonData.listInputType = optionMode;
         }
         if (optionMode === FlowNodeInputTypeEnum.reference) {
-          commonData.listReference = Array.isArray(data.listReference) ? data.listReference : [];
+          commonData.listReference = getWorkflowReferenceItems(data.listReference);
           commonData.defaultValue = undefined;
         } else {
           commonData.list = data.list;
@@ -352,11 +392,11 @@ const InputTypeConfig = ({
       switch (inputType) {
         case FlowNodeInputTypeEnum.input:
         case FlowNodeInputTypeEnum.textarea:
-          commonData.maxLength = data.maxLength;
+          commonData.maxLength = normalizeOptionalNumericLimit(data.maxLength);
           break;
         case FlowNodeInputTypeEnum.numberInput:
-          commonData.max = data.max;
-          commonData.min = data.min;
+          commonData.max = normalizeOptionalNumericLimit(data.max);
+          commonData.min = normalizeOptionalNumericLimit(data.min);
           break;
         case FlowNodeInputTypeEnum.addInputParam:
           commonData.customInputConfig = data.customInputConfig;
@@ -379,7 +419,7 @@ const InputTypeConfig = ({
           commonData.timeRangeEnd = data.timeRangeEnd;
           break;
         case FlowNodeInputTypeEnum.password:
-          commonData.minLength = data.minLength;
+          commonData.minLength = normalizeOptionalNumericLimit(data.minLength);
           break;
       }
 
@@ -424,6 +464,7 @@ const InputTypeConfig = ({
   return (
     <Stack
       flex={1}
+      minW={0}
       minH={0}
       overflow={'hidden'}
       borderLeft={'1px solid #F0F1F6'}
@@ -460,15 +501,10 @@ const InputTypeConfig = ({
           <FormLabel alignSelf={'flex-start'} whiteSpace={'nowrap'} fontWeight={'medium'}>
             {typeLabels.description[type] || typeLabels.description.plugin}
           </FormLabel>
-          <Textarea
-            alignSelf={'flex-start'}
-            minW={0}
-            h={'auto'}
-            bg={'myGray.50'}
+          <DescriptionTextarea
+            control={control}
             placeholder={t('workflow:field_description_placeholder')}
-            rows={3}
-            minH={'76px'}
-            {...register('description', {
+            registerProps={register('description', {
               required: showDefaultToolParam && defaultToAgentGenerated
             })}
           />
@@ -495,7 +531,7 @@ const InputTypeConfig = ({
               </Box>
             ) : (
               <Box fontSize={'14px'}>
-                {defaultValueType ? t(FlowValueTypeMap[defaultValueType]?.label as any) : ''}
+                {defaultValueType ? t(FlowValueTypeMap[defaultValueType]?.label) : ''}
               </Box>
             )}
           </Grid>
@@ -529,7 +565,6 @@ const InputTypeConfig = ({
               value={maxLength}
               max={50000}
               onChange={(e) => {
-                // @ts-ignore
                 setValue('maxLength', e ?? '');
               }}
             />
@@ -545,7 +580,6 @@ const InputTypeConfig = ({
               <MyNumberInput
                 value={max}
                 onChange={(e) => {
-                  // @ts-ignore
                   setValue('max', e ?? '');
                 }}
               />
@@ -557,7 +591,6 @@ const InputTypeConfig = ({
               <MyNumberInput
                 value={min}
                 onChange={(e) => {
-                  // @ts-ignore
                   setValue('min', e ?? '');
                 }}
               />
@@ -634,12 +667,12 @@ const InputTypeConfig = ({
                   min={min ? min : undefined}
                   max={max ? max : undefined}
                   onChange={(e) => {
-                    // @ts-ignore
                     setValue('defaultValue', e ?? '');
                   }}
                 />
               )}
               {((inputType === FlowNodeInputTypeEnum.input && !isVariableTextInput) ||
+                inputType === FlowNodeInputTypeEnum.textarea ||
                 (isDynamicValueTypeInput &&
                   (valueType === WorkflowIOValueTypeEnum.string ||
                     valueType === WorkflowIOValueTypeEnum.any))) && (
@@ -1265,13 +1298,15 @@ const InputTypeConfig = ({
                 defaultSelectedDatasets={datasetOptions.map((item: SelectedDatasetType) => ({
                   datasetId: item.datasetId,
                   name: item.name,
-                  avatar: item.avatar
+                  avatar: item.avatar,
+                  vectorModel: item.vectorModel
                 }))}
                 onChange={(selectedDatasets) => {
                   const newDatasetList = selectedDatasets.map((item: SelectedDatasetType) => ({
                     name: item.name,
                     datasetId: item.datasetId,
-                    avatar: item.avatar
+                    avatar: item.avatar,
+                    vectorModel: item.vectorModel
                   }));
                   setValue('datasetOptions', newDatasetList);
                 }}
@@ -1298,8 +1333,8 @@ const InputTypeConfig = ({
         )}
       </Grid>
 
-      <Flex justify={'flex-end'} mt={4} gap={3} pb={6} pr={8}>
-        <Button variant={'whiteBase'} fontWeight={'medium'} onClick={onClose} w={20}>
+      <Flex justify={'flex-end'} mt={4} gap={3} pb={6} px={8}>
+        <Button variant={'whiteBase'} fontWeight={'medium'} onClick={onClose} minW={20}>
           {t('common:Close')}
         </Button>
         <Button
@@ -1309,7 +1344,7 @@ const InputTypeConfig = ({
             (data) => onSubmitSuccess(filterValidField(data), 'confirm'),
             onSubmitError
           )}
-          w={20}
+          minW={20}
         >
           {t('common:Confirm')}
         </Button>
@@ -1320,7 +1355,7 @@ const InputTypeConfig = ({
               (data) => onSubmitSuccess(filterValidField(data), 'continue'),
               onSubmitError
             )}
-            w={20}
+            minW={20}
           >
             {t('common:Continue_Adding')}
           </Button>

@@ -9,10 +9,11 @@ import {
 } from '../../constants';
 import z from 'zod';
 import { shellQuote } from '@fastgpt/global/common/string/utils';
+import { strictEnum } from '@fastgpt/global/common/zod/enum';
 import { defineTool } from './type';
 import { truncateSandboxToolOutput } from './utils';
 
-export const SandboxGrepToolSchema = z.object({
+const SandboxGrepToolSchema = z.object({
   pattern: z.string(),
   path: z.string().optional(),
   glob: z.string().optional(),
@@ -20,6 +21,20 @@ export const SandboxGrepToolSchema = z.object({
   literal: z.boolean().optional(),
   context: z.number().int().min(0).optional(),
   limit: z.number().int().positive().max(1000).optional()
+});
+
+const RipgrepEventSchema = z.object({
+  type: strictEnum(['match', 'context'], {
+    reason:
+      'ripgrep --json 输出协议事件类型过滤器：仅接受 match/context 行，begin/end/summary 等其余事件须由 safeParse 拒绝跳过'
+  }),
+  data: z
+    .object({
+      path: z.object({ text: z.string().optional() }).optional(),
+      lines: z.object({ text: z.string().optional() }).optional(),
+      line_number: z.number().optional()
+    })
+    .optional()
 });
 
 const truncateMatchLine = (line: string) => {
@@ -31,7 +46,8 @@ const truncateMatchLine = (line: string) => {
 
 export const sandboxGrepTool = defineTool({
   zodSchema: SandboxGrepToolSchema,
-  execute: async ({ sandboxInstance, params }) => {
+  skipEnsureAvailable: true,
+  execute: async ({ sandboxInstance, params, signal }) => {
     const limit = params.limit ?? DEFAULT_GREP_LIMIT;
     const rgArgs = [
       'rg',
@@ -52,7 +68,11 @@ export const sandboxGrepTool = defineTool({
     // awk 在第 N 个 match 事件后停止，避免 rg 在大量匹配时撑满 provider 输出缓冲区。
     const awkScript = `{ print } /\"type\":\"match\"/ { count++; if (count >= ${limit}) exit }`;
     const command = `${rgArgs.map(shellQuote).join(' ')} | awk ${shellQuote(awkScript)}`;
-    const result = await sandboxInstance.exec(command);
+    // rg 内容检索为纯只读查询，允许在未决瞬时超时自愈后安全重放。
+    const result = await sandboxInstance.exec(command, {
+      idempotent: true,
+      ...(signal ? { signal } : {})
+    });
 
     const outputLines: string[] = [];
     let matchCount = 0;
@@ -60,15 +80,9 @@ export const sandboxGrepTool = defineTool({
     for (const line of result.stdout.split('\n')) {
       if (!line.trim()) continue;
       try {
-        const event = JSON.parse(line) as {
-          type?: string;
-          data?: {
-            path?: { text?: string };
-            lines?: { text?: string };
-            line_number?: number;
-          };
-        };
-        if (event.type !== 'match' && event.type !== 'context') continue;
+        const parsed = RipgrepEventSchema.safeParse(JSON.parse(line) as unknown);
+        if (!parsed.success) continue;
+        const event = parsed.data;
         if (event.type === 'match') matchCount += 1;
         const filePath = event.data?.path?.text ?? '';
         const lineNumber = event.data?.line_number ?? 0;

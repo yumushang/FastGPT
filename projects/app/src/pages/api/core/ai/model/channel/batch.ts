@@ -1,5 +1,6 @@
 import { authModelScope } from '@/service/core/ai/model/auth';
 import { NextAPI } from '@/service/middleware/entry';
+import { ChannelStatusEnum } from '@fastgpt/global/core/ai/model/channel';
 import {
   BatchChannelBodySchema,
   BatchDeleteChannelsResponseSchema,
@@ -15,9 +16,19 @@ async function handler(req: ApiRequestProps<BatchChannelBody>): Promise<BatchCha
   const body = parseApiInput({ req, bodySchema: BatchChannelBodySchema }).body;
   const { channelType, action } = body;
 
-  const { tmbId, teamId } = await authModelScope({ req, channelType });
+  const { userId, tmbId, teamId } = await authModelScope({
+    req,
+    channelType,
+    requirePlanSupport:
+      body.action === 'status' && body.status === ChannelStatusEnum.ChannelStatusEnabled
+  });
 
-  const result = await batchOperateChannels({ body, tmbId, teamId });
+  const result = await batchOperateChannels({
+    body,
+    tmbId,
+    teamId,
+    audit: { userId, teamId, tmbId }
+  });
   return action === 'delete'
     ? BatchDeleteChannelsResponseSchema.parse({ affectedModels: result.affectedModels })
     : undefined;

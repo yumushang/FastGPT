@@ -4,6 +4,7 @@ import {
   formatNumberWithUnit,
   getNanoid,
   hashStr,
+  normalizeSimpleText,
   replaceRegChars,
   replaceSensitiveText,
   simpleText,
@@ -31,19 +32,20 @@ describe('string tools', () => {
 
   it('should normalize text formatting', () => {
     const input = '  你 好 \r\n\r\n\r\nfoo\x00bar  ';
-    expect(simpleText(input)).toBe('你好 \n\nfoo bar');
+    expect(simpleText(input)).toBe('你 好 \n\nfoo bar');
     expect(simpleText('a   b')).toBe('a b');
+    // 连续多处空白都要压缩（不能因捕获右侧字符而隔处漏压）
+    expect(simpleText('a   b   c\t\td')).toBe('a b c d');
+    expect(normalizeSimpleText(input)).toBe('  你 好 \n\nfoo bar  ');
+    expect(normalizeSimpleText('  a   b  \n')).toBe('  a b  \n');
   });
 
-  it('should collapse blanks between chinese characters', () => {
-    expect(simpleText('中文  中文')).toBe('中文中文');
-    expect(simpleText('中文\t中文')).toBe('中文中文');
-    // 全角空格
-    expect(simpleText('中文　中文')).toBe('中文中文');
-    // 超过两个汉字时,每一处空白都要去掉,而不是隔一个去一个
-    expect(simpleText('中 文 字 符 串')).toBe('中文字符串');
-    expect(simpleText('产 品 说 明 书')).toBe('产品说明书');
-    expect(simpleText('这 是 一 段 中文')).toBe('这是一段中文');
+  it('should preserve single separators and collapse repeated blanks between Chinese characters', () => {
+    expect(simpleText('第一章 总则')).toBe('第一章 总则');
+    expect(simpleText('中文  中文')).toBe('中文 中文');
+    expect(simpleText('中文\t中文')).toBe('中文\t中文');
+    expect(simpleText('中文　中文')).toBe('中文　中文');
+    expect(simpleText('产 品 说 明 书')).toBe('产 品 说 明 书');
   });
 
   it('should keep brackets and line indentation while normalizing blanks', () => {
@@ -56,7 +58,11 @@ describe('string tools', () => {
 
   it('should replace sensitive text', () => {
     expect(replaceSensitiveText('Visit https://example.com/path?x=1')).toBe('Visit https://xxx');
+    expect(replaceSensitiveText('Visit https://a.test https://b.test')).toBe(
+      'Visit https://xxx https://xxx'
+    );
     expect(replaceSensitiveText('token ns-abc-123 and ns-xyz')).toBe('token xxx and xxx');
+    expect(replaceSensitiveText('ns-first ns-second.ns-third')).toBe('xxx xxx.xxx');
     expect(replaceSensitiveText('svc.ns-abc123.svc.cluster.local:3000')).toBe(
       'svc.xxx.svc.cluster.local:3000'
     );
@@ -154,9 +160,9 @@ describe('string tools', () => {
   });
 
   it('should slice string with start and end', () => {
-    expect(sliceStrStartEnd('abc', 2, 2)).toBe('abc');
-    expect(sliceStrStartEnd(null, 2, 2)).toBe('');
-    expect(sliceStrStartEnd('abcdefghijklmnopqrstuvwxyz', 5, 4)).toBe(
+    expect(sliceStrStartEnd({ str: 'abc', start: 2, end: 2 })).toBe('abc');
+    expect(sliceStrStartEnd({ str: null, start: 2, end: 2 })).toBe('');
+    expect(sliceStrStartEnd({ str: 'abcdefghijklmnopqrstuvwxyz', start: 5, end: 4 })).toBe(
       'abcde\n\n...[hide 17 chars]...\n\nwxyz'
     );
   });
@@ -171,12 +177,14 @@ describe('string tools', () => {
     expect(text.length).toBe(7);
 
     // start=2 / end=2 正好切在两组代理对中间，两侧都只能放弃半个字符
-    expect(sliceStrStartEnd(text, 2, 2)).toBe('a\n\n...[hide 3 chars]...\n\nc');
-    expect(hasLoneSurrogate(sliceStrStartEnd(text, 2, 2))).toBe(false);
+    expect(sliceStrStartEnd({ str: text, start: 2, end: 2 })).toBe(
+      'a\n\n...[hide 3 chars]...\n\nc'
+    );
+    expect(hasLoneSurrogate(sliceStrStartEnd({ str: text, start: 2, end: 2 }))).toBe(false);
 
     // readFiles 预览用 start=end=1000：第 1000 个 code unit 是代理对的前半部分
     const longText = `${'a'.repeat(999)}😀${'b'.repeat(1000)}`;
-    const preview = sliceStrStartEnd(longText, 1000, 1000);
+    const preview = sliceStrStartEnd({ str: longText, start: 1000, end: 1000 });
     expect(hasLoneSurrogate(preview)).toBe(false);
     expect(preview).toBe(`${'a'.repeat(999)}\n\n...[hide 1 chars]...\n\n${'b'.repeat(1000)}`);
   });

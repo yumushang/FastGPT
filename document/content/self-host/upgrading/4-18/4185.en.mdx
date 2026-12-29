@@ -1,0 +1,21 @@
+---
+title: V4.18.5
+description: FastGPT V4.18.5 fixes file handling on restart, missing results in Workflow debugging, and interrupted tool calls after reconnecting to MCP.
+upgradeTags:
+  - In dev
+---
+
+## Upgrade guide
+
+To reduce the risk of unauthorized access, FastGPT V4.18.5 and later allow only app API keys to specify `customUid` on chat and session management endpoints. If you send `customUid` with a personal API key, non-streaming requests return HTTP 403 and streaming requests include `httpStatus: 403` in the SSE error event.
+
+If your integration sends `customUid` with a personal API key, switch to an app API key bound to the same app before upgrading. Keep the original `chatId` and `customUid` to continue an existing chat. You don't need to migrate existing sessions.
+
+## 🐛 Bug fixes
+
+1. **[Workflows & Agents]** When you click **Restart** in a Workflow tool, the new chat keeps files added by URL. Files uploaded in the previous chat no longer carry over. If you uploaded files, you'll see a prompt to upload them again.
+2. **[Workflows & Agents]** When you start step-by-step debugging midway through a branch, you can now see results from completed nodes even if other branches haven't run. A join node with missing upstream inputs won't appear as a next step.
+3. **[Workflows & Agents]** After a Workflow reconnects to an MCP server, delayed errors or repeated attempts to close the old connection no longer cause tool calls on the new connection to fail with `Connection closed`. Canceling the SSE stream when closing a connection intentionally no longer triggers a warning. Unexpected disconnects still do.
+4. **[Models & billing]** Each team member can now view model request details up to 5 times per second, up from 1. The HTTP status code for rate-limited `getRecord` requests has changed from 500 to 429 (Too Many Requests).
+5. **[Workflows & Agents]** The HTTP Request node now returns an array of all matches for a JSONPath slice. For example, `[0:]` returns the entire array, and `[-1:]` returns an array containing only the last item. To get a single value, use an index such as `[0]`.
+6. Fixed security issues.

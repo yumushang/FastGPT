@@ -35,7 +35,7 @@ import type {
   LoginVerificationRequiredResponseType
 } from '@fastgpt/global/openapi/support/user/account/login/api';
 import PolicyTip from './PolicyTip';
-import { getRegisterMethods } from '@/web/common/system/utils';
+import { getLoginMethods } from '@/web/common/system/utils';
 import { getFastGPTSem, onFastGPTLoginSuccess } from '@/web/support/marketing/utils';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import MyIcon from '@fastgpt/web/components/common/Icon';
@@ -43,15 +43,15 @@ import { AccountVerificationPanel } from '@/components/support/user/safe/Account
 
 type LoginSuccessHandler = (res: LoginSuccessResponseType) => void | Promise<void>;
 
-interface Props {
+type Props = {
   setPageType: Dispatch<`${LoginPageTypeEnum}`>;
   loginSuccess: LoginSuccessHandler;
-}
+};
 
-interface LoginFormType {
+type LoginFormType = {
   username: string;
   password: string;
-}
+};
 
 const LoginVerificationModal = ({
   children,
@@ -128,8 +128,7 @@ const LoginForm = ({ setPageType, loginSuccess }: Props) => {
   const { feConfigs } = useSystemStore();
   const query = useSearchParams();
   const router = useRouter();
-  const registerMethods = getRegisterMethods(feConfigs);
-  const hasRegisterMethod = registerMethods.length > 0;
+  const loginMethods = getLoginMethods(feConfigs);
   const hasFindPasswordMethod = !!feConfigs?.find_password_method?.length;
   const [loginVerification, setLoginVerification] =
     useState<LoginVerificationRequiredResponseType>();
@@ -166,16 +165,14 @@ const LoginForm = ({ setPageType, loginSuccess }: Props) => {
    * 也避免整页导航打断已经打开的验证码弹窗状态。
    */
   const clearAutoLoginQuery = useCallback(() => {
-    if (!router.query.u && !router.query.p) return;
+    if (router.query.u === undefined && router.query.p === undefined) return;
+    const { u: _u, p: _p, ...restQuery } = router.query;
     void router.replace(
-      router.pathname,
       {
-        query: {
-          ...router.query,
-          u: '',
-          p: ''
-        }
+        pathname: router.pathname,
+        query: restQuery
       },
+      undefined,
       {
         shallow: true
       }
@@ -222,21 +219,9 @@ const LoginForm = ({ setPageType, loginSuccess }: Props) => {
     {
       refreshDeps: [finishLogin],
       onError: (error: any) => {
-        // 密码错误，需要清空 query 参数
+        // 密码错误仅清理自动登录 u/p 参数，保留 lastRoute / lastTmbId，避免重试登录成功后跳去默认首页。
         if (error.statusText === UserErrEnum.account_psw_error) {
-          router.replace(
-            router.pathname,
-            {
-              query: {
-                ...router.query,
-                u: '',
-                p: ''
-              }
-            },
-            {
-              shallow: false
-            }
-          );
+          clearAutoLoginQuery();
         }
       }
     }
@@ -284,7 +269,7 @@ const LoginForm = ({ setPageType, loginSuccess }: Props) => {
     return getLoginVerificationCaptcha(loginVerification.challenge);
   }, [loginVerification]);
 
-  const isCommunityVersion = hasRegisterMethod && !feConfigs?.isPlus;
+  const isCommunityVersion = !feConfigs?.isPlus;
 
   const placeholder = (() => {
     if (isCommunityVersion) {
@@ -292,14 +277,14 @@ const LoginForm = ({ setPageType, loginSuccess }: Props) => {
     }
     return [t('common:support.user.login.Username')]
       .concat(
-        feConfigs?.login_method?.map((item) => {
+        loginMethods.map((item) => {
           switch (item) {
             case 'email':
               return t('common:support.user.login.Email');
             case 'phone':
               return t('common:support.user.login.Phone number');
           }
-        }) ?? []
+        })
       )
       .join('/');
   })();
@@ -377,7 +362,7 @@ const LoginForm = ({ setPageType, loginSuccess }: Props) => {
               {t('login:Login')}
             </Button>
 
-            {(hasFindPasswordMethod || hasRegisterMethod) && (
+            {hasFindPasswordMethod && (
               <Flex
                 mt={6}
                 align={'center'}
@@ -388,36 +373,14 @@ const LoginForm = ({ setPageType, loginSuccess }: Props) => {
                 h={'16px'}
                 lineHeight={'16px'}
               >
-                {hasFindPasswordMethod && (
-                  <Box
-                    cursor={'pointer'}
-                    _hover={{ textDecoration: 'underline' }}
-                    onClick={() => setPageType('forgetPassword')}
-                    fontSize="mini"
-                  >
-                    {t('login:forget_password')}
-                  </Box>
-                )}
-                {hasFindPasswordMethod && hasRegisterMethod && (
-                  <Box
-                    display={['block', 'block']}
-                    mx={3}
-                    h={'12px'}
-                    w={'1px'}
-                    bg={'myGray.250'}
-                  ></Box>
-                )}
-                {hasRegisterMethod && (
-                  <Box
-                    cursor={'pointer'}
-                    _hover={{ textDecoration: 'underline' }}
-                    onClick={() => setPageType('register')}
-                    fontSize="mini"
-                    lineHeight="16px"
-                  >
-                    {t('login:register')}
-                  </Box>
-                )}
+                <Box
+                  cursor={'pointer'}
+                  _hover={{ textDecoration: 'underline' }}
+                  onClick={() => setPageType('forgetPassword')}
+                  fontSize="mini"
+                >
+                  {t('login:forget_password')}
+                </Box>
               </Flex>
             )}
           </Box>

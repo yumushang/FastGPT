@@ -1,3 +1,8 @@
+import {
+  createTestWorkflowFileContext,
+  runWithTestWorkflowContext as runWithContext
+} from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
+import type { AppRepository } from '@fastgpt/dal/db/repos/app/repo.type';
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 
 import {
@@ -23,17 +28,15 @@ import {
   runtimeSummaryToNodeSummary,
   stripNodeSummaryErrorFields
 } from '@fastgpt/service/core/workflow/dispatch/utils/summary';
-import { WorkflowVariableState } from '../../../../core/workflow/dispatch/utils/variables';
 import { responseWrite } from '@fastgpt/service/common/response';
-import { ChatFileTypeEnum, ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import type { ChatHistoryItemResType, ChatItemMiniType } from '@fastgpt/global/core/chat/type';
 import { isUserConfigError, UserConfigError } from '@fastgpt/global/common/error/utils';
-import { NodeOutputKeyEnum, VariableInputEnum } from '@fastgpt/global/core/workflow/constants';
+import { NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import {
   SseResponseEventEnum,
   DispatchNodeResponseKeyEnum
 } from '@fastgpt/global/core/workflow/runtime/constants';
-import { appendWorkflowInteractiveValue } from '@fastgpt/global/core/workflow/runtime/utils';
 import { workflowSseEvent } from '@fastgpt/global/core/workflow/runtime/sse';
 import {
   FlowNodeInputTypeEnum,
@@ -41,7 +44,6 @@ import {
 } from '@fastgpt/global/core/workflow/node/constant';
 import type { RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
-import { runWithContext } from '@fastgpt/service/core/workflow/utils/context';
 
 const mockGetSystemToolRunTimeNodeFromSystemToolset = vi.fn();
 vi.mock('@fastgpt/service/core/workflow/utils', () => ({
@@ -54,15 +56,25 @@ vi.mock('@fastgpt/service/support/permission/app/auth', () => ({
   authAppByTmbId: (...args: any[]) => mockAuthAppByTmbId(...args)
 }));
 
-const mockMongoAppFindOne = vi.fn();
-const mockMongoAppFind = vi.fn(() => ({ lean: vi.fn().mockResolvedValue([]) }));
-vi.mock('@fastgpt/service/core/app/schema', () => ({
-  AppCollectionName: 'apps',
-  MongoApp: {
-    findOne: (...args: any[]) => mockMongoAppFindOne(...args),
-    find: (...args: any[]) => mockMongoAppFind(...args)
-  }
-}));
+const mockAppLookupOne = vi.fn();
+const mockAppLookupMany = vi.fn((_query?: unknown) => ({ lean: vi.fn().mockResolvedValue([]) }));
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'AppRepository',
+    overrides: {
+      findActiveById: (async ({ id }) => {
+        const query = mockAppLookupOne({ _id: id });
+        return query?.lean ? ((await query.lean()) ?? null) : null;
+      }) as AppRepository['findActiveById']
+    }
+  });
+});
 
 const mockGetMCPChildren = vi.fn();
 vi.mock('@fastgpt/service/core/app/mcp', () => ({
@@ -72,16 +84,6 @@ vi.mock('@fastgpt/service/core/app/mcp', () => ({
 const mockGetHTTPToolList = vi.fn();
 vi.mock('@fastgpt/service/core/app/http', () => ({
   getHTTPToolList: (...args: any[]) => mockGetHTTPToolList(...args)
-}));
-
-const mockPresignVariablesFileUrls = vi.fn();
-vi.mock('@fastgpt/service/core/chat/utils', () => ({
-  presignVariablesFileUrls: (...args: any[]) => mockPresignVariablesFileUrls(...args)
-}));
-
-const mockGetChatFilePreviewUrl = vi.fn(async (key: string) => `http://example.com/${key}`);
-vi.mock('@fastgpt/service/common/s3/sources/chat', () => ({
-  createChatFilePreviewUrlGetter: () => mockGetChatFilePreviewUrl
 }));
 
 describe('getWorkflowResponseWrite', () => {
@@ -288,10 +290,20 @@ describe('getWorkflowChildResponseWrite', () => {
 });
 
 describe('filterOrphanEdges', () => {
-  const makeNode = (nodeId: string) =>
-    ({ nodeId, flowNodeType: 'test', inputs: [], outputs: [] }) as any as RuntimeNodeItemType;
-  const makeEdge = (source: string, target: string) =>
-    ({ source, target, sourceHandle: 's', targetHandle: 't' }) as any as RuntimeEdgeItemType;
+  const makeNode = (nodeId: string): RuntimeNodeItemType => ({
+    nodeId,
+    name: nodeId,
+    flowNodeType: FlowNodeTypeEnum.textEditor,
+    inputs: [],
+    outputs: []
+  });
+  const makeEdge = (source: string, target: string): RuntimeEdgeItemType => ({
+    source,
+    target,
+    sourceHandle: 's',
+    targetHandle: 't',
+    status: 'waiting'
+  });
 
   it('should filter edge when source node is missing', () => {
     const nodes = [makeNode('n2')];
@@ -421,9 +433,6 @@ describe('filterOrphanEdges', () => {
     const duration = Date.now() - start;
 
     expect(filteredEdges.length).toBe(nodeCount / 2);
-    // Performance check: should be very fast (e.g., < 50ms)
-    // We log it instead of failing to avoid flaky tests on slow machines
-    console.log(`Performance test took ${duration}ms for ${nodeCount} edges`);
     expect(duration).toBeLessThan(100);
   });
 });
@@ -577,7 +586,8 @@ describe('getHistories', () => {
           {
             interactive: {
               type: 'agentAsk',
-
+              interruptId: 'ask_1',
+              status: 'pending',
               params: {
                 toolCallId: 'ask_1',
                 arguments: JSON.stringify({
@@ -594,7 +604,7 @@ describe('getHistories', () => {
                   ]
                 })
               }
-            } as any
+            }
           }
         ]
       }
@@ -614,18 +624,15 @@ describe('getHistories', () => {
         value: [
           {
             interactive: {
-              type: 'toolChildrenInteractive',
+              type: 'userSelect',
+              interruptId: 'int_tool_select',
+              status: 'pending',
+              parentToolCallId: 'tool_1',
               params: {
-                toolCallId: 'tool_1',
-                childrenResponse: {
-                  type: 'userSelect',
-                  params: {
-                    description: 'Choose one',
-                    userSelectOptions: []
-                  }
-                }
+                description: 'Choose one',
+                userSelectOptions: []
               }
-            } as any
+            }
           }
         ]
       }
@@ -646,7 +653,8 @@ describe('getHistories', () => {
           {
             interactive: {
               type: 'agentAsk',
-
+              interruptId: 'ask_1',
+              status: 'submitted',
               params: {
                 toolCallId: 'ask_1',
                 arguments: JSON.stringify({
@@ -714,9 +722,8 @@ describe('getHistories', () => {
           modelResponseId: 'ask-response',
           interactive: {
             type: 'agentAsk',
-            entryNodeIds: [],
-            memoryEdges: [],
-            nodeOutputs: [],
+            interruptId: 'ask-1',
+            status: 'pending',
             params: {
               toolCallId: 'ask-1',
               arguments: JSON.stringify({
@@ -836,9 +843,9 @@ describe('getHistories', () => {
         obj: ChatRoleEnum.AI,
         value: [{ text: { content: 'recent answer' } }]
       }
-    ] as any as ChatItemMiniType[];
+    ];
 
-    expect(getHistories(1, histories)).toEqual(histories.slice(-2));
+    expect(Reflect.apply(getHistories, undefined, [1, histories])).toEqual(histories.slice(-2));
   });
 
   it('should keep only histories from the latest context checkpoint', () => {
@@ -913,70 +920,6 @@ describe('checkQuoteQAValue', () => {
   it('should return undefined when some items are invalid', () => {
     const data = [{ q: 'question' }, { a: 'no-q' }] as any;
     expect(checkQuoteQAValue(data)).toBeUndefined();
-  });
-});
-
-describe('WorkflowVariableState file store conversion', () => {
-  const createFileVariableState = (inputVariables: Record<string, unknown> = {}) =>
-    WorkflowVariableState.create({
-      timezone: 'Asia/Shanghai',
-      runningAppInfo: {
-        id: 'appId',
-        teamId: 'teamId',
-        tmbId: 'tmbId',
-        name: 'app'
-      },
-      uid: 'uid',
-      chatId: 'chatId',
-      variablesConfig: [
-        {
-          key: 'files',
-          type: VariableInputEnum.file
-        } as any
-      ],
-      inputVariables
-    });
-
-  it('should convert unknown runtime urls to external file store values', async () => {
-    const state = await createFileVariableState();
-
-    await state.set('files', ['https://preview.example.com/doc.pdf']);
-
-    expect(state.toStoreRecord().files).toEqual([
-      {
-        url: 'https://preview.example.com/doc.pdf',
-        name: 'doc.pdf',
-        type: ChatFileTypeEnum.document
-      }
-    ]);
-  });
-
-  it('should preserve private file metadata when updating with its runtime url', async () => {
-    const state = await createFileVariableState({
-      files: [
-        {
-          key: 'chat/app/a.png',
-          name: 'a.png',
-          type: ChatFileTypeEnum.image
-        }
-      ]
-    });
-    const runtimeUrls = state.get('files') as string[];
-
-    await state.set('files', [runtimeUrls[0], 'https://external.example.com/report.unknown']);
-
-    expect(state.toStoreRecord().files).toEqual([
-      {
-        key: 'chat/app/a.png',
-        name: 'a.png',
-        type: ChatFileTypeEnum.image
-      },
-      {
-        url: 'https://external.example.com/report.unknown',
-        name: 'report.unknown',
-        type: ChatFileTypeEnum.unknown
-      }
-    ]);
   });
 });
 
@@ -1099,17 +1042,17 @@ describe('formatHttpError', () => {
 describe('rewriteRuntimeWorkFlow', () => {
   beforeEach(() => {
     mockAuthAppByTmbId.mockReset();
-    mockMongoAppFindOne.mockReset();
-    mockMongoAppFind.mockReset();
-    mockMongoAppFind.mockReturnValue({ lean: vi.fn().mockResolvedValue([]) });
+    mockAppLookupOne.mockReset();
+    mockAppLookupMany.mockReset();
+    mockAppLookupMany.mockReturnValue({ lean: vi.fn().mockResolvedValue([]) });
     mockAuthAppByTmbId.mockImplementation(async ({ appId }: { appId: string }) => {
-      const findOneQuery = mockMongoAppFindOne({ _id: appId });
+      const findOneQuery = mockAppLookupOne({ _id: appId });
       if (findOneQuery) {
         const app = await findOneQuery.lean();
         if (app) return { app };
       }
 
-      const findQuery = mockMongoAppFind({ _id: { $in: [appId] } });
+      const findQuery = mockAppLookupMany({ _id: { $in: [appId] } });
       const [app] = await findQuery.lean();
       if (app) return { app };
       throw new Error('app not found');
@@ -1171,7 +1114,7 @@ describe('rewriteRuntimeWorkFlow', () => {
           [source === 'mcp' ? 'mcpTool' : 'httpTool']: { toolId: `${source}-toolset-1/memberTool` }
         }
       });
-      mockMongoAppFindOne.mockReturnValue({
+      mockAppLookupOne.mockReturnValue({
         lean: vi.fn().mockResolvedValue({
           _id: 'toolset-1',
           modules: [
@@ -1195,6 +1138,9 @@ describe('rewriteRuntimeWorkFlow', () => {
 
       await runWithContext(
         {
+          checkIsStopping: () => false,
+          fileContext: await createTestWorkflowFileContext(),
+
           mcpClientMemory: {},
           resourceContext: {
             isRoot: false,
@@ -1270,7 +1216,7 @@ describe('rewriteRuntimeWorkFlow', () => {
       makeEdge('parent', 'ts2', { sourceHandle: 'out', targetHandle: 'selectedTools' })
     ];
 
-    mockMongoAppFindOne.mockReturnValue({
+    mockAppLookupOne.mockReturnValue({
       lean: vi.fn().mockResolvedValue({
         _id: 'mcp-app-1',
         name: 'TestApp',
@@ -1328,7 +1274,7 @@ describe('rewriteRuntimeWorkFlow', () => {
       type: 'object',
       properties: { city: { type: 'string', isToolParam: false } }
     };
-    mockMongoAppFindOne.mockReturnValue({
+    mockAppLookupOne.mockReturnValue({
       lean: vi.fn().mockResolvedValue({
         _id: 'mcp-app-1',
         name: 'TestApp',
@@ -1384,7 +1330,7 @@ describe('rewriteRuntimeWorkFlow', () => {
     const nodes = [toolSetNode];
     const edges: RuntimeEdgeItemType[] = [];
 
-    mockMongoAppFindOne.mockReturnValue({
+    mockAppLookupOne.mockReturnValue({
       lean: vi.fn().mockResolvedValue(null)
     });
 
@@ -1410,7 +1356,7 @@ describe('rewriteRuntimeWorkFlow', () => {
         makeEdge('parent', 'ts4', { sourceHandle: 'out', targetHandle: 'selectedTools' })
       ];
 
-      mockMongoAppFindOne.mockReturnValue({
+      mockAppLookupOne.mockReturnValue({
         lean: vi.fn().mockResolvedValue({ _id: 'http-plugin-1', name: 'HTTPApp' })
       });
       mockGetHTTPToolList.mockResolvedValue([
@@ -1484,7 +1430,7 @@ describe('rewriteRuntimeWorkFlow', () => {
     const nodes = [mcpToolSetNode, httpToolSetNode];
     const edges: RuntimeEdgeItemType[] = [];
 
-    mockMongoAppFindOne.mockImplementation(({ _id }: { _id: string }) => ({
+    mockAppLookupOne.mockImplementation(({ _id }: { _id: string }) => ({
       lean: vi.fn().mockResolvedValue(
         _id === 'mcp-app-1'
           ? {
@@ -1518,10 +1464,10 @@ describe('rewriteRuntimeWorkFlow', () => {
     );
   });
 
-  // Helper: route MongoApp.find responses by the toolsetId it queries, since
-  // parseMcpTool and parseHttpTool may both hit MongoApp.find in parallel.
+  // Helper: route toolset responses by the toolsetId queried by the auth mock, since
+  // parseMcpTool and parseHttpTool may resolve toolsets in parallel.
   const setupFindByIdMap = (idToDoc: Record<string, any>) => {
-    mockMongoAppFind.mockImplementation((query: any) => {
+    mockAppLookupMany.mockImplementation((query: any) => {
       const ids: string[] = query?._id?.$in ?? [];
       const docs = ids.map((id) => idToDoc[id]).filter(Boolean);
       return { lean: vi.fn().mockResolvedValue(docs) };
@@ -2138,6 +2084,49 @@ describe('summarizeRuntimeNodeResponses', () => {
     });
   });
 
+  it('deduplicates parent-child errorCount across orders, depth, batches, and inline children', () => {
+    const err = (id: string, extra?: Partial<ChatHistoryItemResType>): ChatHistoryItemResType => ({
+      id,
+      nodeId: id,
+      moduleName: id,
+      moduleType: FlowNodeTypeEnum.agent,
+      errorText: `${id} failed`,
+      ...extra
+    });
+    const [c1, c2, p1] = [err('c1', { parentId: 'p1' }), err('c2', { parentId: 'p1' }), err('p1')];
+    const [gp, mid] = [
+      err('gp', { moduleType: FlowNodeTypeEnum.parallelRun }),
+      err('p1', { parentId: 'gp' })
+    ];
+    const tool = err('t1', { parentId: 'p1', moduleType: FlowNodeTypeEnum.tool });
+    const inline = (children: ChatHistoryItemResType[]) => [
+      err('p1', { childrenResponses: children })
+    ];
+
+    for (const [expected, batch] of [
+      [1, [c1, p1]],
+      [1, [p1, c1]],
+      [1, inline([err('c1')])],
+      [1, [c1, mid, gp]],
+      [1, [gp, c1, mid]],
+      [1, [gp, mid, c1]],
+      [1, [tool, p1]],
+      [2, [c1, c2, p1]],
+      [2, [p1, c1, c2]],
+      [2, [c1, p1, c2]],
+      [2, inline([err('c1'), err('c2')])]
+    ] as const) {
+      expect(summarizeRuntimeNodeResponses(undefined, [...batch]).errorCount).toBe(expected);
+    }
+
+    const afterC1 = summarizeRuntimeNodeResponses(undefined, [c1]);
+    expect(summarizeRuntimeNodeResponses(afterC1, [p1]).errorCount).toBe(1);
+    expect(summarizeRuntimeNodeResponses(afterC1, [c2]).errorCount).toBe(2);
+    expect(
+      summarizeRuntimeNodeResponses(summarizeRuntimeNodeResponses(undefined, [p1]), [c1]).errorCount
+    ).toBe(1);
+  });
+
   it('collects new citations from incremental and nested responses', () => {
     const firstSummary = summarizeRuntimeNodeResponses(undefined, [
       {
@@ -2507,52 +2496,5 @@ describe('runtimeSummaryToNodeSummary', () => {
       errorCount: 1,
       errorText: 'failed'
     });
-  });
-});
-
-describe('appendWorkflowInteractiveValue', () => {
-  it('does not create circular references when nodeOutputs share the existing interactive value item', () => {
-    const childAskInteractive = {
-      type: 'agentAsk' as const,
-      params: {
-        toolCallId: 'call_ask_1',
-        arguments: '{"questions":[]}'
-      }
-    };
-    const sharedValueItem: any = {
-      interactive: childAskInteractive
-    };
-    const values: any[] = [sharedValueItem];
-    const rootInteractive: any = {
-      type: 'childrenInteractive',
-      params: {
-        childrenResponse: childAskInteractive
-      },
-      entryNodeIds: ['sub_wf'],
-      memoryEdges: [],
-      nodeOutputs: [
-        {
-          nodeId: 'sub_wf',
-          key: NodeOutputKeyEnum.history,
-          value: [
-            {
-              obj: ChatRoleEnum.AI,
-              value: [sharedValueItem]
-            }
-          ]
-        }
-      ]
-    };
-
-    appendWorkflowInteractiveValue({
-      values,
-      interactive: rootInteractive
-    });
-
-    expect(values[0]).not.toBe(sharedValueItem);
-    expect(values[0].interactive).toBe(rootInteractive);
-    expect(sharedValueItem.interactive).toBe(childAskInteractive);
-    expect(() => JSON.stringify(values)).not.toThrow();
-    expect(() => JSON.stringify(rootInteractive)).not.toThrow();
   });
 });

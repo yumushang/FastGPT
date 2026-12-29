@@ -5,7 +5,15 @@ import {
   ChunkTriggerConfigTypeEnum
 } from '@fastgpt/global/core/dataset/constants';
 import { OwnerRoleVal, PerResourceTypeEnum } from '@fastgpt/global/support/permission/constant';
-import { Types, type ClientSession } from '@fastgpt/service/common/mongo';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { DbConfigurationError } from '@fastgpt/dal/db/errors';
+import { closeDbRuntime } from '@fastgpt/dal/db/runtime';
+import { createManagedDbSession } from '@fastgpt/dal/db/transaction';
+import { createMockOceanBaseKysely } from '@fastgpt/dal/testing';
+import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
 import * as s3Utils from '@fastgpt/service/common/s3/utils';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
@@ -16,24 +24,38 @@ import type {
 } from '@fastgpt/service/core/dataset/collection/controller';
 
 const {
-  mockInsertMany,
-  mockFind,
-  mockFindOne,
-  mockBulkWrite,
+  mockCreateMany,
+  mockFindExistingIds,
+  mockFindParentLinkById,
+  mockFindSubtreeNodeById,
+  mockListSubtreeNodesByParent,
+  mockListIdAndParentByIds,
+  mockListMoveSourceStatesByIds,
+  mockBulkUpdateParents,
+  actualInjectRepo,
   mockCreateTrainingUsage,
-  mockTrainingInsertMany,
+  mockCreateTrainingUsages,
+  mockEnqueueDatasetTrainingBatch,
   mockCreateOrGetCollectionTags,
   mockPermissionEnabled,
   mockFindByResource,
   mockFindByResourceIds,
   mockWriteResources
 } = vi.hoisted(() => ({
-  mockInsertMany: vi.fn(),
-  mockFind: vi.fn(),
-  mockFindOne: vi.fn(),
-  mockBulkWrite: vi.fn(),
+  mockCreateMany: vi.fn(),
+  mockFindExistingIds: vi.fn(),
+  mockFindParentLinkById: vi.fn(),
+  mockFindSubtreeNodeById: vi.fn(),
+  mockListSubtreeNodesByParent: vi.fn(),
+  mockListIdAndParentByIds: vi.fn(),
+  mockListMoveSourceStatesByIds: vi.fn(),
+  mockBulkUpdateParents: vi.fn(),
+  actualInjectRepo: {
+    current: undefined as typeof import('@fastgpt/dal/db/container').injectRepo | undefined
+  },
   mockCreateTrainingUsage: vi.fn(),
-  mockTrainingInsertMany: vi.fn(),
+  mockCreateTrainingUsages: vi.fn(),
+  mockEnqueueDatasetTrainingBatch: vi.fn(),
   mockCreateOrGetCollectionTags: vi.fn(),
   mockPermissionEnabled: vi.fn(),
   mockFindByResource: vi.fn(),
@@ -41,7 +63,7 @@ const {
   mockWriteResources: vi.fn()
 }));
 
-// 开关要回查 dataset 文档、ACL 快照要读写 MongoResourcePermission：都是真库读写，且集合权限
+// 开关要回查 dataset 文档、ACL 快照要读写 ResourcePermissionRepository：都是真库读写，且集合权限
 // 生命周期本身由 support/permission 下的测试覆盖。此处只钉「批量路径有没有在**同一事务**里
 // 初始化 ACL」，故替换掉这两处 IO。
 vi.mock('@fastgpt/service/support/permission/collection/datasetSwitch', async (importOriginal) => ({
@@ -49,18 +71,37 @@ vi.mock('@fastgpt/service/support/permission/collection/datasetSwitch', async (i
   getDatasetCollectionPermissionEnabled: mockPermissionEnabled,
   lockDatasetCollectionPermissionState: mockPermissionEnabled
 }));
-vi.mock(
-  '@fastgpt/service/support/permission/repository/resourcePermissionRepo',
-  async (importOriginal) => ({
-    ...(await importOriginal<object>()),
-    resourcePermissionRepo: {
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  actualInjectRepo.current = actual.injectRepo;
+  const withPerm = createDalRepoContainerMock({
+    actual,
+    tokenName: 'ResourcePermissionRepository',
+    overrides: {
       findByResource: mockFindByResource,
       findByResourceIds: mockFindByResourceIds,
       replaceResources: mockWriteResources,
       insertResources: mockWriteResources
     }
-  })
-);
+  });
+  return createDalRepoContainerMock({
+    actual: withPerm,
+    tokenName: 'DatasetCollectionRepository',
+    overrides: {
+      createMany: mockCreateMany,
+      findExistingIds: mockFindExistingIds,
+      findParentLinkById: mockFindParentLinkById,
+      findSubtreeNodeById: mockFindSubtreeNodeById,
+      listSubtreeNodesByParent: mockListSubtreeNodesByParent,
+      listIdAndParentByIds: mockListIdAndParentByIds,
+      listMoveSourceStatesByIds: mockListMoveSourceStatesByIds,
+      bulkUpdateParents: mockBulkUpdateParents
+    }
+  });
+});
 
 // 标签解析要读写真库，且其正确性由上游标签模块自身测试覆盖；此处只钉「批量路径有没有把
 // 解析结果写进 doc」，故直接 mock 掉解析结果
@@ -75,38 +116,17 @@ vi.mock('@fastgpt/service/support/permission/teamLimit', async (importOriginal) 
   checkDatasetIndexLimit: vi.fn()
 }));
 
-// 部分 mock：保留 DatasetColCollectionName 等导出，其它 schema 仍引用它们
-vi.mock('@fastgpt/service/core/dataset/collection/schema', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@fastgpt/service/core/dataset/collection/schema')>();
-  return {
-    ...actual,
-    MongoDatasetCollection: {
-      ...actual.MongoDatasetCollection,
-      insertMany: mockInsertMany,
-      find: mockFind,
-      findOne: mockFindOne,
-      bulkWrite: mockBulkWrite
-    }
-  };
-});
-
-// T2-10 只关心「落库文档带了什么」，训练账单、标签解析与解析队列入队不是断言对象
+// 批量创建的写入端口使用同一 session；Redis 投递在事务提交后发生。
 vi.mock('@fastgpt/service/support/wallet/usage/controller', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  createTrainingUsage: mockCreateTrainingUsage
+  createTrainingUsage: mockCreateTrainingUsage,
+  createTrainingUsages: mockCreateTrainingUsages
 }));
-vi.mock('@fastgpt/service/core/dataset/training/schema', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@fastgpt/service/core/dataset/training/schema')>();
-  return {
-    ...actual,
-    MongoDatasetTraining: {
-      ...actual.MongoDatasetTraining,
-      insertMany: mockTrainingInsertMany
-    }
-  };
-});
+vi.mock('@fastgpt/service/core/dataset/training/runtime', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  enqueueDatasetTrainingBatch: mockEnqueueDatasetTrainingBatch
+}));
+
 // 模型目录依赖全局配置，测试环境无；给定句柄不影响 chunkSize/indexSize 的计算分支
 vi.mock('@fastgpt/service/core/ai/model/catalog/service', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -154,10 +174,17 @@ const teamId = 'team-1';
 const tmbId = 'tmb-1';
 const datasetId = 'dataset-1';
 
-/** 造 folder 骨架文档；_id 用真实 ObjectId，模拟调用方预生成、供后续节点引用 */
+const createMockTx = () =>
+  createManagedDbSession({
+    dialect: 'mongo',
+    datasource: 'main',
+    nativeTx: {}
+  }).session;
+
+/** 造 folder 骨架文档；_id 用真实 ObjectId 字符串，模拟调用方预生成、供后续节点引用 */
 const makeDocs = (count: number): BulkInsertCollectionDoc[] =>
   Array.from({ length: count }, (_, i) => ({
-    _id: new Types.ObjectId(),
+    _id: createEntityId(),
     name: `folder-${i}`,
     type: DatasetCollectionTypeEnum.folder,
     apiFileId: `api-${i}`,
@@ -169,7 +196,7 @@ const makeDocs = (count: number): BulkInsertCollectionDoc[] =>
 const makeUpdates = (count: number): BulkUpdateCollectionParentItem[] =>
   Array.from({ length: count }, (_, i) => ({
     _id: `collection-${i}`,
-    parentId: new Types.ObjectId(),
+    parentId: createEntityId(),
     apiFileParentId: `api-parent-${i}`
   }));
 
@@ -181,13 +208,13 @@ const makeMoveItems = (count: number): BulkMoveCollectionParentItem[] =>
     type: DatasetCollectionTypeEnum.apiFile,
     inheritPermission: true,
     oldParentId: `old-parent-${i}`,
-    newParentId: new Types.ObjectId(),
+    newParentId: createEntityId(),
     apiFileParentId: `api-parent-${i}`
   }));
 
-/** mock MongoDatasetCollection.find(...).lean() 返回已落库文档 */
-const mockFindLanded = (landed: Array<{ _id: Types.ObjectId }>) => {
-  mockFind.mockReturnValue({ lean: vi.fn().mockResolvedValue(landed) });
+/** mock findExistingIds 返回已落库集合 ID */
+const mockFindLanded = (landed: Array<{ _id: string }>) => {
+  mockFindExistingIds.mockResolvedValue(landed.map((item) => item._id));
 };
 
 /** T2-10 用的最小 dataset / 文件入参（模型解析走真实实现，故只给必要字段） */
@@ -202,16 +229,10 @@ const collectionParams = { teamId, tmbId, datasetId, type: DatasetCollectionType
 
 /** 批量写入测试的父目录已存在；真实目录归属和深度边界由 API/权限集成测试覆盖。 */
 const mockParentFolder = (id: string) => {
-  mockFindOne.mockReturnValue({
-    session: () => ({
-      lean: async () => ({
-        _id: id,
-        teamId,
-        datasetId,
-        parentId: null,
-        type: DatasetCollectionTypeEnum.folder
-      })
-    })
+  mockFindParentLinkById.mockResolvedValue({
+    _id: id,
+    parentId: null,
+    type: DatasetCollectionTypeEnum.folder
   });
 };
 
@@ -219,102 +240,107 @@ describe('findCollectionAndAllChildren', () => {
   beforeEach(() => vi.resetAllMocks());
 
   it('uses the root team and dataset scope at every descendant level', async () => {
-    const root = { _id: 'root', teamId, datasetId };
-    mockFindOne.mockReturnValue({ lean: vi.fn().mockResolvedValue(root) });
-    const lean = vi
-      .fn()
+    const root = { _id: 'root', datasetId };
+    mockFindSubtreeNodeById.mockResolvedValue(root);
+    mockListSubtreeNodesByParent
       .mockResolvedValueOnce([{ _id: 'child', datasetId }])
       .mockResolvedValueOnce([{ _id: 'grandchild', datasetId }])
       .mockResolvedValueOnce([]);
-    mockFind.mockReturnValue({ lean });
 
     await expect(findCollectionAndAllChildren({ teamId, collectionId: 'root' })).resolves.toEqual([
       root,
       { _id: 'child', datasetId },
       { _id: 'grandchild', datasetId }
     ]);
-    expect(mockFindOne).toHaveBeenCalledWith({ _id: 'root', teamId });
-    expect(mockFind.mock.calls.map(([match]) => match)).toEqual([
-      { teamId, datasetId, parentId: 'root' },
-      { teamId, datasetId, parentId: 'child' },
-      { teamId, datasetId, parentId: 'grandchild' }
+    expect(mockFindSubtreeNodeById).toHaveBeenCalledWith({
+      id: 'root',
+      teamId,
+      view: 'idDataset'
+    });
+    expect(mockListSubtreeNodesByParent.mock.calls.map(([params]) => params)).toEqual([
+      { teamId, datasetId, parentId: 'root', view: 'idDataset' },
+      { teamId, datasetId, parentId: 'child', view: 'idDataset' },
+      { teamId, datasetId, parentId: 'grandchild', view: 'idDataset' }
     ]);
   });
 
   it('rejects a missing or cross-team root before querying children', async () => {
-    mockFindOne.mockReturnValue({ lean: vi.fn().mockResolvedValue(null) });
+    mockFindSubtreeNodeById.mockResolvedValue(null);
     await expect(findCollectionAndAllChildren({ teamId, collectionId: 'missing' })).rejects.toThrow(
       'Collection not found'
     );
-    expect(mockFind).not.toHaveBeenCalled();
+    expect(mockListSubtreeNodesByParent).not.toHaveBeenCalled();
   });
 });
 
 describe('bulkInsertFolderCollections', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    // 默认关闭态：本组用例断言的是 insertMany 本身，ACL 写入由 T2-12 单独覆盖
+    // 默认关闭态：本组用例断言的是 createMany 本身，ACL 写入由 T2-12 单独覆盖
     mockPermissionEnabled.mockResolvedValue(false);
   });
 
   it('600 条按批大小分两批写入并全部计入成功', async () => {
     const docs = makeDocs(600);
-    docs[0].parentId = new Types.ObjectId();
+    docs[0].parentId = createEntityId();
     mockParentFolder(String(docs[0].parentId));
-    mockInsertMany.mockResolvedValue([]);
+    mockCreateMany.mockResolvedValue([]);
 
     const result = await bulkInsertFolderCollections({ teamId, tmbId, datasetId, docs });
 
     // 常量约定：folder 批 500，file 事务批 200
     expect(API_FILE_FOLDER_BATCH_SIZE).toBe(500);
     expect(API_FILE_FILE_BATCH_SIZE).toBe(200);
-    expect(mockInsertMany).toHaveBeenCalledTimes(2);
-    expect(mockInsertMany.mock.calls[0][0]).toHaveLength(500);
-    expect(mockInsertMany.mock.calls[1][0]).toHaveLength(100);
+    expect(mockCreateMany).toHaveBeenCalledTimes(2);
+    expect(mockCreateMany.mock.calls[0][0].items).toHaveLength(500);
+    expect(mockCreateMany.mock.calls[1][0].items).toHaveLength(100);
     // 集合与 ACL 共享事务；恢复查询用于处理不确定提交结果，写入使用有序批次。
-    expect(mockInsertMany.mock.calls[0][1]).toMatchObject({ ordered: true });
-    expect(mockInsertMany.mock.calls[0][1]).toHaveProperty('session');
-    expect(mockInsertMany.mock.calls[0][0][0]).toMatchObject({ teamId, tmbId, datasetId });
+    expect(mockCreateMany.mock.calls[0][0]).toHaveProperty('tx');
+    expect(mockCreateMany.mock.calls[0][0].items[0]).toMatchObject({ teamId, tmbId, datasetId });
     expect(result.successApiFileIds).toHaveLength(600);
     expect(result.failedApiFileIds).toEqual([]);
-    expect(mockFind).not.toHaveBeenCalled();
+    expect(mockFindExistingIds).not.toHaveBeenCalled();
   });
 
   it('批失败后按 _id 回查，已落库项计入成功', async () => {
     const docs = makeDocs(600);
-    mockInsertMany.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('batch failed'));
+    mockCreateMany.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('batch failed'));
     mockFindLanded([{ _id: docs[500]._id }]);
 
     const result = await bulkInsertFolderCollections({ teamId, tmbId, datasetId, docs });
 
-    expect(mockFind).toHaveBeenCalledTimes(1);
-    expect(mockFind.mock.calls[0][0]).toMatchObject({
+    expect(mockFindExistingIds).toHaveBeenCalledTimes(1);
+    expect(mockFindExistingIds).toHaveBeenCalledWith({
       teamId,
-      _id: { $in: docs.slice(500).map((doc) => doc._id) }
+      ids: docs.slice(500).map((doc) => String(doc._id))
     });
     expect(result.successApiFileIds).toHaveLength(501);
     expect(result.successApiFileIds).toContain('api-500');
     expect(result.failedApiFileIds).toHaveLength(99);
     expect(result.failedApiFileIds).not.toContain('api-500');
-    expect(mockWarn).toHaveBeenCalledTimes(1);
+    expect(
+      mockWarn.mock.calls.filter(([message]) => !Object.is(message, 'Database transaction failed'))
+    ).toHaveLength(1);
   });
 
   it('整批失败且回查为空时全部计入失败', async () => {
     const docs = makeDocs(10);
-    mockInsertMany.mockRejectedValueOnce(new Error('write failed'));
+    mockCreateMany.mockRejectedValueOnce(new Error('write failed'));
     mockFindLanded([]);
 
     const result = await bulkInsertFolderCollections({ teamId, tmbId, datasetId, docs });
 
     expect(result.successApiFileIds).toEqual([]);
     expect(result.failedApiFileIds).toEqual(docs.map((doc) => doc.apiFileId));
-    expect(mockWarn).toHaveBeenCalledTimes(1);
+    expect(
+      mockWarn.mock.calls.filter(([message]) => !Object.is(message, 'Database transaction failed'))
+    ).toHaveLength(1);
   });
 
   it('空输入不触发 insertMany', async () => {
     const result = await bulkInsertFolderCollections({ teamId, tmbId, datasetId, docs: [] });
 
-    expect(mockInsertMany).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
     expect(result).toEqual({ successApiFileIds: [], failedApiFileIds: [] });
   });
 
@@ -322,16 +348,18 @@ describe('bulkInsertFolderCollections', () => {
     const docs = makeDocs(10);
     const insertError = new Error('write failed');
     const recoveryError = new Error('mongo down');
-    mockInsertMany.mockRejectedValueOnce(insertError);
-    mockFind.mockReturnValue({ lean: vi.fn().mockRejectedValue(recoveryError) });
+    mockCreateMany.mockRejectedValueOnce(insertError);
+    mockFindExistingIds.mockRejectedValue(recoveryError);
 
     await expect(bulkInsertFolderCollections({ teamId, tmbId, datasetId, docs })).resolves.toEqual({
       successApiFileIds: [],
       failedApiFileIds: docs.map((doc) => doc.apiFileId)
     });
-    expect(mockWarn).toHaveBeenCalledTimes(1);
+    expect(
+      mockWarn.mock.calls.filter(([message]) => !Object.is(message, 'Database transaction failed'))
+    ).toHaveLength(1);
     expect(mockWarn).toHaveBeenCalledWith(
-      expect.any(String),
+      'Bulk insert folder batch failed and recovery query failed',
       expect.objectContaining({
         teamId,
         datasetId,
@@ -342,20 +370,39 @@ describe('bulkInsertFolderCollections', () => {
     );
   });
 
+  it('传入外部 tx 时批失败直接抛出异常且不执行事务外回查', async () => {
+    const docs = makeDocs(5);
+    const externalTx = createMockTx();
+    const txError = new Error('transient write conflict');
+    mockCreateMany.mockRejectedValueOnce(txError);
+
+    await expect(
+      bulkInsertFolderCollections({ teamId, tmbId, datasetId, docs, tx: externalTx })
+    ).rejects.toThrow(txError);
+
+    expect(mockCreateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tx: externalTx
+      })
+    );
+    expect(mockFindExistingIds).not.toHaveBeenCalled();
+    expect(mockWarn).not.toHaveBeenCalled();
+  });
+
   it('inheritPermission=false 的目录落库独立态，ACL 只有 owner', async () => {
     const [inherited, independent] = makeDocs(2);
     const docs: BulkInsertCollectionDoc[] = [
       inherited,
       { ...independent, inheritPermission: false }
     ];
-    mockInsertMany.mockResolvedValue([]);
+    mockCreateMany.mockResolvedValue([]);
     mockPermissionEnabled.mockResolvedValue(true);
     // 父级快照非空才有判别力：继承态目录必须合并它，独立态目录必须无视它
     mockFindByResource.mockResolvedValue([{ tmbId: 'parent-tmb', permission: OwnerRoleVal }]);
 
     await bulkInsertFolderCollections({ teamId, tmbId, datasetId, docs });
 
-    const [inserted] = mockInsertMany.mock.calls[0];
+    const { items: inserted, tx: createTx } = mockCreateMany.mock.calls[0][0];
     expect(inserted[1]).toMatchObject({ inheritPermission: false });
     // 未指定时保持 schema default（继承），不能顺手改成独立态
     expect(inserted[0].inheritPermission).not.toBe(false);
@@ -363,10 +410,9 @@ describe('bulkInsertFolderCollections', () => {
     expect(mockWriteResources).toHaveBeenCalledTimes(1);
     const call = mockWriteResources.mock.calls[0][0];
     expect(call.resourceType).toBe(PerResourceTypeEnum.collection);
-    expect(call.session).toBe(mockInsertMany.mock.calls[0][1].session);
-    const collaboratorsOf = (id: Types.ObjectId) =>
-      call.resources.find((item: { resourceId: string }) => item.resourceId === String(id))
-        .collaborators;
+    expect(call.tx).toBe(createTx);
+    const collaboratorsOf = (id: string) =>
+      call.resources.find((item: { resourceId: string }) => item.resourceId === id).collaborators;
     // 独立态：父级贡献不参与，只有 owner
     expect(collaboratorsOf(independent._id)).toEqual([
       expect.objectContaining({ tmbId, permission: OwnerRoleVal })
@@ -390,70 +436,77 @@ describe('bulkUpdateCollectionsParent', () => {
   it('一次 bulkWrite 完成 2 条层级校正', async () => {
     const updates = makeUpdates(2);
     updates[1] = { ...updates[1], parentId: null, apiFileParentId: null };
-    mockBulkWrite.mockResolvedValue({ writeErrors: [], matchedCount: 2 });
+    mockBulkUpdateParents.mockResolvedValue({
+      successIds: updates.map((item) => item._id),
+      failedIds: [],
+      matchedCount: 2
+    });
 
     const result = await bulkUpdateCollectionsParent({ teamId, updates });
 
-    expect(mockBulkWrite).toHaveBeenCalledTimes(1);
-    expect(mockBulkWrite.mock.calls[0][0]).toHaveLength(2);
-    expect(mockBulkWrite.mock.calls[0][1]).toEqual({ ordered: false });
-    // 越权兜底：filter 必须带 teamId
-    expect(mockBulkWrite.mock.calls[0][0][0].updateOne.filter).toEqual({
-      _id: updates[0]._id,
-      teamId
-    });
-    expect(mockBulkWrite.mock.calls[0][0][0].updateOne.update).toEqual({
-      // parentId 传 hex 串，交由 mongoose 转 ObjectId
-      $set: { parentId: String(updates[0].parentId), apiFileParentId: updates[0].apiFileParentId }
-    });
-    expect(mockBulkWrite.mock.calls[0][0][1].updateOne.update).toEqual({
-      $set: { parentId: null },
-      $unset: { apiFileParentId: 1 }
+    expect(mockBulkUpdateParents).toHaveBeenCalledTimes(1);
+    expect(mockBulkUpdateParents).toHaveBeenCalledWith({
+      teamId,
+      updates: [
+        {
+          id: updates[0]._id,
+          parentId: String(updates[0].parentId),
+          apiFileParentId: updates[0].apiFileParentId
+        },
+        {
+          id: updates[1]._id,
+          parentId: null,
+          apiFileParentId: null
+        }
+      ],
+      tx: undefined
     });
     expect(result.successIds).toEqual(updates.map((item) => item._id));
     expect(result.failedIds).toEqual([]);
     expect(result.matchedCount).toBe(2);
   });
 
-  it.each([1, undefined])(
-    '目标未完全命中或驱动省略计数时保留 matchedCount：%s',
-    async (matchedCount) => {
-      const updates = makeUpdates(3);
-      // 3 条 op 只有 1 条命中（另外 2 条的 _id 已被删除/重建）
-      mockBulkWrite.mockResolvedValue({ writeErrors: [], matchedCount });
+  it.each([1, 0])('目标未完全命中或驱动省略计数时保留 matchedCount：%s', async (matchedCount) => {
+    const updates = makeUpdates(3);
+    // 3 条 op 只有 1 条命中（另外 2 条的 _id 已被删除/重建）
+    mockBulkUpdateParents.mockResolvedValue({
+      successIds: updates.map((item) => item._id),
+      failedIds: [],
+      matchedCount
+    });
 
-      const result = await bulkUpdateCollectionsParent({ teamId, updates });
+    const result = await bulkUpdateCollectionsParent({ teamId, updates });
 
-      expect(result.matchedCount).toBe(matchedCount ?? 0);
-      expect(result.successIds).toEqual(updates.map((item) => item._id));
-    }
-  );
+    expect(result.matchedCount).toBe(matchedCount);
+    expect(result.successIds).toEqual(updates.map((item) => item._id));
+  });
 
   it('单条 _id cast 失败时未执行的 op 计入 failedIds 而非 successIds', async () => {
-    const { MongoDatasetCollection: RealMongoDatasetCollection } = await vi.importActual<
-      typeof import('@fastgpt/service/core/dataset/collection/schema')
-    >('@fastgpt/service/core/dataset/collection/schema');
+    const realRepo = actualInjectRepo.current!(DatasetCollectionRepoToken);
     const realTeamId = String(new Types.ObjectId());
-    const created = await RealMongoDatasetCollection.create({
-      teamId: realTeamId,
-      tmbId: String(new Types.ObjectId()),
-      datasetId: String(new Types.ObjectId()),
-      type: DatasetCollectionTypeEnum.folder,
-      name: 'folder-cast-failure',
-      parentId: null
+    const [created] = await realRepo.createMany({
+      items: [
+        {
+          teamId: realTeamId,
+          tmbId: String(new Types.ObjectId()),
+          datasetId: String(new Types.ObjectId()),
+          type: DatasetCollectionTypeEnum.folder,
+          name: 'folder-cast-failure',
+          nameSortKey: buildDatasetCollectionNameSortKey('folder-cast-failure'),
+          parentId: null
+        }
+      ]
     });
     const updates: BulkUpdateCollectionParentItem[] = [
       {
         _id: String(created._id),
-        parentId: new Types.ObjectId(),
+        parentId: createEntityId(),
         apiFileParentId: 'api-parent-0'
       },
-      { _id: 'collection-1', parentId: new Types.ObjectId(), apiFileParentId: 'api-parent-1' }
+      { _id: 'collection-1', parentId: createEntityId(), apiFileParentId: 'api-parent-1' }
     ];
-    // 委托真实模型，走真实驱动语义（cast 失败会 resolve，而不是 reject）
-    mockBulkWrite.mockImplementation((ops, options) =>
-      RealMongoDatasetCollection.bulkWrite(ops, options)
-    );
+    // 委托真实仓储，走真实驱动语义（非法 ID 计入 failedIds 而不是 reject）
+    mockBulkUpdateParents.mockImplementation((params) => realRepo.bulkUpdateParents(params));
 
     const result = await bulkUpdateCollectionsParent({ teamId: realTeamId, updates });
 
@@ -464,35 +517,37 @@ describe('bulkUpdateCollectionsParent', () => {
   it.each(['previous-api-parent', null, undefined])(
     '移到远端根目录时清除旧父字段，兼容详情 schema：%s',
     async (previousApiFileParentId) => {
-      const { MongoDatasetCollection: RealMongoDatasetCollection } = await vi.importActual<
-        typeof import('@fastgpt/service/core/dataset/collection/schema')
-      >('@fastgpt/service/core/dataset/collection/schema');
+      const realRepo = actualInjectRepo.current!(DatasetCollectionRepoToken);
       const realTeamId = String(new Types.ObjectId());
-      const created = await RealMongoDatasetCollection.create({
-        teamId: realTeamId,
-        tmbId: String(new Types.ObjectId()),
-        datasetId: String(new Types.ObjectId()),
-        type: DatasetCollectionTypeEnum.apiFile,
-        name: 'move-to-root',
-        parentId: new Types.ObjectId(),
-        apiFileParentId: previousApiFileParentId ?? undefined
+      const [created] = await realRepo.createMany({
+        items: [
+          {
+            teamId: realTeamId,
+            tmbId: String(new Types.ObjectId()),
+            datasetId: String(new Types.ObjectId()),
+            type: DatasetCollectionTypeEnum.apiFile,
+            name: 'move-to-root',
+            nameSortKey: buildDatasetCollectionNameSortKey('move-to-root'),
+            parentId: String(new Types.ObjectId()),
+            apiFileParentId: previousApiFileParentId ?? undefined
+          }
+        ]
       });
       if (previousApiFileParentId === null) {
         // 模拟早期层级校正写入的 null，验证再次同步可以恢复接口兼容性。
-        await RealMongoDatasetCollection.collection.updateOne(
-          { _id: new Types.ObjectId(created._id) },
-          { $set: { apiFileParentId: null } }
-        );
+        await connectionMongo.connection
+          .db!.collection('dataset_collections')
+          .updateOne({ _id: new Types.ObjectId(created._id) }, { $set: { apiFileParentId: null } });
       }
-      mockBulkWrite.mockImplementation((ops, options) =>
-        RealMongoDatasetCollection.bulkWrite(ops, options)
-      );
+      mockBulkUpdateParents.mockImplementation((params) => realRepo.bulkUpdateParents(params));
 
       const result = await bulkUpdateCollectionsParent({
         teamId: realTeamId,
         updates: [{ _id: String(created._id), parentId: null, apiFileParentId: null }]
       });
-      const saved = await RealMongoDatasetCollection.findById(created._id).lean();
+      const saved = await connectionMongo.connection
+        .db!.collection('dataset_collections')
+        .findOne({ _id: new Types.ObjectId(created._id) });
 
       expect(result).toEqual({ successIds: [String(created._id)], failedIds: [], matchedCount: 1 });
       expect(saved?.parentId).toBeNull();
@@ -506,7 +561,7 @@ describe('bulkUpdateCollectionsParent', () => {
   it('整体抛错时全部计入失败且不抛异常', async () => {
     const updates = makeUpdates(3);
     const bulkError = new Error('mongo down');
-    mockBulkWrite.mockRejectedValueOnce(bulkError);
+    mockBulkUpdateParents.mockRejectedValueOnce(bulkError);
 
     await expect(bulkUpdateCollectionsParent({ teamId, updates })).resolves.toEqual({
       successIds: [],
@@ -523,7 +578,7 @@ describe('bulkUpdateCollectionsParent', () => {
   it('空输入不触发 bulkWrite', async () => {
     const result = await bulkUpdateCollectionsParent({ teamId, updates: [] });
 
-    expect(mockBulkWrite).not.toHaveBeenCalled();
+    expect(mockBulkUpdateParents).not.toHaveBeenCalled();
     expect(result).toEqual({ successIds: [], failedIds: [], matchedCount: 0 });
   });
 });
@@ -531,9 +586,9 @@ describe('bulkUpdateCollectionsParent', () => {
 describe('bulkMoveCollectionsParent', () => {
   it('空移动不执行 ACL 或 collection 写入', async () => {
     await expect(
-      bulkMoveCollectionsParent({ teamId, items: [], session: {} as ClientSession })
+      bulkMoveCollectionsParent({ teamId, items: [], tx: createMockTx() })
     ).resolves.toEqual({ successIds: [], failedIds: [], matchedCount: 0 });
-    expect(mockBulkWrite).not.toHaveBeenCalled();
+    expect(mockBulkUpdateParents).not.toHaveBeenCalled();
     expect(mockWriteResources).not.toHaveBeenCalled();
   });
 
@@ -543,33 +598,42 @@ describe('bulkMoveCollectionsParent', () => {
     mockFindByResource.mockResolvedValue([]);
     mockFindByResourceIds.mockResolvedValue([]);
     mockWriteResources.mockResolvedValue(undefined);
-    mockFind.mockImplementation((query) => ({
-      session: () => ({
-        lean: async () =>
-          (query._id?.$in ?? []).map((id: string) => ({
-            _id: id,
-            parentId: id.startsWith('collection-')
-              ? `old-parent-${id.slice('collection-'.length)}`
-              : null,
-            type: DatasetCollectionTypeEnum.apiFile,
-            inheritPermission: true
-          }))
-      })
-    }));
+    mockListIdAndParentByIds.mockImplementation(async ({ ids }: { ids: readonly string[] }) =>
+      ids.map((id) => ({
+        _id: id,
+        parentId: id.startsWith('collection-')
+          ? `old-parent-${id.slice('collection-'.length)}`
+          : null
+      }))
+    );
+    mockListMoveSourceStatesByIds.mockImplementation(async ({ ids }: { ids: readonly string[] }) =>
+      ids.map((id) => ({
+        _id: id,
+        parentId: id.startsWith('collection-')
+          ? `old-parent-${id.slice('collection-'.length)}`
+          : null,
+        type: DatasetCollectionTypeEnum.apiFile,
+        inheritPermission: true
+      }))
+    );
   });
 
   it('ACL 与 parentId 全部迁移成功时正常返回', async () => {
     const items = makeMoveItems(2);
     items[0] = { ...items[0], newParentId: null, apiFileParentId: null };
-    mockBulkWrite.mockResolvedValue({ matchedCount: 2 });
-
-    await expect(
-      bulkMoveCollectionsParent({ teamId, items, session: {} as ClientSession })
-    ).resolves.toEqual({
+    mockBulkUpdateParents.mockResolvedValue({
       successIds: items.map((item) => item._id),
       failedIds: [],
       matchedCount: 2
     });
+
+    await expect(bulkMoveCollectionsParent({ teamId, items, tx: createMockTx() })).resolves.toEqual(
+      {
+        successIds: items.map((item) => item._id),
+        failedIds: [],
+        matchedCount: 2
+      }
+    );
     expect(mockWriteResources).toHaveBeenCalledTimes(1);
   });
 
@@ -577,13 +641,14 @@ describe('bulkMoveCollectionsParent', () => {
     'parentId 未完全命中或写入失败时抛错触发事务回滚：cast 失败=%s',
     async (castFailed) => {
       const items = makeMoveItems(2);
-      mockBulkWrite.mockResolvedValue({
-        matchedCount: 1,
-        ...(castFailed ? { mongoose: { results: [null, new Error('cast failed')] } } : {})
+      mockBulkUpdateParents.mockResolvedValue({
+        successIds: [items[0]._id],
+        failedIds: castFailed ? [items[1]._id] : [],
+        matchedCount: 1
       });
 
       await expect(
-        bulkMoveCollectionsParent({ teamId, items, session: {} as ClientSession })
+        bulkMoveCollectionsParent({ teamId, items, tx: createMockTx() })
       ).rejects.toThrow(
         `Bulk move collection parent failed: expected=2, matched=1, failed=${castFailed ? 1 : 0}`
       );
@@ -692,13 +757,15 @@ describe('formatCollectionParamsByDataset', () => {
 describe('createApiFileCollectionsBatch', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    mockCreateTrainingUsage.mockResolvedValue({ usageId: 'usage-1' });
-    mockInsertMany.mockImplementation(async (docs) => docs);
-    mockTrainingInsertMany.mockResolvedValue([]);
+    mockCreateTrainingUsages.mockImplementation(async ({ bills }: { bills: unknown[] }) =>
+      bills.map((_, index) => `usage-${index + 1}`)
+    );
+    mockEnqueueDatasetTrainingBatch.mockResolvedValue(undefined);
+    mockCreateMany.mockImplementation(async ({ items }: { items: unknown[] }) => items);
     mockPermissionEnabled.mockResolvedValue(false);
   });
 
-  it('200 个同父级文件复用模型、标签和 ACL 计算，并将结果整批写入集合与队列', async () => {
+  it('200 个同父级文件复用模型、标签和 ACL 计算，并按文档保存解析工作与账单', async () => {
     mockParentFolder('parent');
     const resolvedTags = [{ tagId: 'tag-id-1', value: ['t-1'] }];
     mockCreateOrGetCollectionTags.mockResolvedValue(resolvedTags);
@@ -710,104 +777,108 @@ describe('createApiFileCollectionsBatch', () => {
       ...makeFile(`file-${index}`),
       parentId: 'parent'
     }));
+    const externalTx = createMockTx();
     const result = await createApiFileCollectionsBatch({
       dataset: makeDataset(),
       files,
       createCollectionParams: { ...collectionParams, tags: ['t-1'] },
-      session: {} as ClientSession
+      tx: externalTx
     });
     expect(result.collectionIds).toHaveLength(200);
-    expect(mockFindOne).toHaveBeenCalledTimes(1);
+    expect(mockFindParentLinkById).toHaveBeenCalledTimes(1);
     expect(getTeamModelHandle).toHaveBeenCalledExactlyOnceWith({ teamId });
     expect(mockCreateOrGetCollectionTags).toHaveBeenCalledTimes(1);
     expect(mockCreateOrGetCollectionTags.mock.calls[0][0]).toMatchObject({ tags: ['t-1'] });
-    expect(mockInsertMany).toHaveBeenCalledTimes(1);
-    const [docs] = mockInsertMany.mock.calls[0];
-    for (const doc of docs) {
+    expect(mockCreateMany).toHaveBeenCalledTimes(1);
+    const { items: docs, tx: createTx } = mockCreateMany.mock.calls[0][0];
+    for (const [index, doc] of docs.entries()) {
       expect(doc).toMatchObject({ indexSize: 100, chunkSize: chunkAutoChunkSize });
       expect(doc.tags).toEqual(resolvedTags);
+      expect(doc.training).toEqual({
+        status: 'active',
+        usageId: `usage-${index + 1}`,
+        revision: 1,
+        parse: { status: 'active' }
+      });
     }
     expect(mockPermissionEnabled).toHaveBeenCalledTimes(1);
     expect(mockFindByResourceIds).toHaveBeenCalledExactlyOnceWith({
       teamId,
       resourceType: PerResourceTypeEnum.collection,
       resourceIds: ['parent'],
-      session: {}
+      tx: externalTx
     });
     expect(mockFindByResource).not.toHaveBeenCalled();
     expect(mockWriteResources).toHaveBeenCalledTimes(1);
     expect(mockWriteResources.mock.calls[0][0].resources).toHaveLength(200);
-    expect(mockTrainingInsertMany).toHaveBeenCalledTimes(1);
-    expect(mockTrainingInsertMany).toHaveBeenCalledWith(
-      result.collectionIds.map((collectionId) =>
-        expect.objectContaining({ collectionId, mode: 'parse', billId: 'usage-1' })
-      ),
-      { session: {}, ordered: true }
+    expect(mockCreateTrainingUsages).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        bills: result.collectionIds.map((collectionId, index) => ({
+          appName: files[index].name,
+          trainingCollectionId: collectionId
+        }))
+      }),
+      externalTx
     );
-    expect(mockCreateTrainingUsage).toHaveBeenCalledTimes(1);
+    expect(mockCreateTrainingUsages.mock.calls[0][1]).toBe(createTx);
+    expect(mockEnqueueDatasetTrainingBatch).not.toHaveBeenCalled();
   });
 
   it.each([
     {
-      name: '缺省共享账单、内部事务',
-      billing: undefined,
-      session: undefined,
-      names: ['first +1'],
-      bills: ['first-bill', 'first-bill']
+      name: '自开事务',
+      useExternalTx: false
     },
     {
-      name: '逐文件账单、调用方事务',
-      billing: { mode: 'perFile' as const },
-      session: {} as ClientSession,
-      names: ['first', 'second'],
-      bills: ['first-bill', 'second-bill']
-    },
-    {
-      name: '复用已有账单、调用方事务',
-      billing: { mode: 'shared' as const, billId: 'existing' },
-      session: {} as ClientSession,
-      names: [],
-      bills: ['existing', 'existing']
+      name: '调用方持有事务',
+      useExternalTx: true
     }
-  ])(
-    '$name：集合、ACL、账单及队列共用事务，账单逐项对应',
-    async ({ billing, session, names, bills }) => {
-      mockPermissionEnabled.mockResolvedValue(true);
-      mockFindByResource.mockResolvedValue([]);
-      mockCreateTrainingUsage
-        .mockResolvedValueOnce({ usageId: 'first-bill' })
-        .mockResolvedValueOnce({ usageId: 'second-bill' });
-      const result = await createApiFileCollectionsBatch({
-        dataset: makeDataset(),
-        files: [makeFile('first'), makeFile('second')],
-        createCollectionParams: collectionParams,
-        billing,
-        indexLimitEstimate: 0,
-        session
+  ])('$name：按文档计费，投递由事务持有方负责', async ({ useExternalTx }) => {
+    const externalTx = useExternalTx ? createMockTx() : undefined;
+    mockPermissionEnabled.mockResolvedValue(true);
+    mockFindByResource.mockResolvedValue([]);
+    const result = await createApiFileCollectionsBatch({
+      dataset: makeDataset(),
+      files: [makeFile('first'), makeFile('second')],
+      createCollectionParams: collectionParams,
+      indexLimitEstimate: 0,
+      tx: externalTx
+    });
+    expect(result.collectionIds).toHaveLength(2);
+    expect(mockCreateMany).toHaveBeenCalledTimes(1);
+    expect(mockWriteResources).toHaveBeenCalledTimes(1);
+    const createTx = mockCreateMany.mock.calls[0][0].tx;
+    if (externalTx) {
+      expect(createTx).toBe(externalTx);
+      expect(mockWriteResources.mock.calls[0][0].tx).toBe(externalTx);
+    } else {
+      expect(createTx).toBeDefined();
+      expect(mockWriteResources.mock.calls[0][0].tx).toBe(createTx);
+    }
+    expect(mockCreateTrainingUsages).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        bills: [
+          { appName: 'first', trainingCollectionId: result.collectionIds[0] },
+          { appName: 'second', trainingCollectionId: result.collectionIds[1] }
+        ]
+      }),
+      expect.objectContaining({ dialect: 'mongo', datasource: 'main' })
+    );
+    expect(mockCreateTrainingUsages.mock.calls[0][1]).toBe(createTx);
+    if (externalTx) {
+      expect(mockEnqueueDatasetTrainingBatch).not.toHaveBeenCalled();
+    } else {
+      expect(mockEnqueueDatasetTrainingBatch).toHaveBeenCalledExactlyOnceWith({
+        teamId,
+        collectionIds: result.collectionIds
       });
-      expect(result.collectionIds).toHaveLength(2);
-      expect(mockInsertMany).toHaveBeenCalledTimes(1);
-      expect(mockWriteResources).toHaveBeenCalledTimes(1);
-      expect(mockCreateTrainingUsage.mock.calls.map(([args]) => args.appName)).toEqual(names);
-      const transaction = mockInsertMany.mock.calls[0][1].session;
-      if (session) expect(transaction).toBe(session);
-      expect(mockWriteResources.mock.calls[0][0].session).toBe(transaction);
-      for (const [args] of mockCreateTrainingUsage.mock.calls)
-        expect(args.session).toBe(transaction);
-      expect(mockTrainingInsertMany).toHaveBeenCalledExactlyOnceWith(
-        result.collectionIds.map((collectionId, index) =>
-          expect.objectContaining({ collectionId, billId: bills[index] })
-        ),
-        { session: transaction, ordered: true }
-      );
     }
-  );
+  });
 
   it.each([
-    { stage: 'bill', write: mockCreateTrainingUsage },
-    { stage: 'collection', write: mockInsertMany },
-    { stage: 'acl', write: mockWriteResources },
-    { stage: 'queue', write: mockTrainingInsertMany }
+    { stage: 'bill', write: mockCreateTrainingUsages },
+    { stage: 'collection', write: mockCreateMany },
+    { stage: 'acl', write: mockWriteResources }
   ])('$stage 写入失败向事务调用方抛错，停止后续写入', async ({ stage, write }) => {
     const error = new Error(`${stage} failed`);
     mockPermissionEnabled.mockResolvedValue(true);
@@ -818,10 +889,10 @@ describe('createApiFileCollectionsBatch', () => {
         dataset: makeDataset(),
         files: [makeFile('f')],
         createCollectionParams: collectionParams,
-        session: {} as ClientSession
+        tx: createMockTx()
       })
     ).rejects.toBe(error);
-    if (stage !== 'queue') expect(mockTrainingInsertMany).not.toHaveBeenCalled();
+    expect(mockEnqueueDatasetTrainingBatch).not.toHaveBeenCalled();
     if (stage === 'collection') expect(mockWriteResources).not.toHaveBeenCalled();
   });
 
@@ -831,13 +902,13 @@ describe('createApiFileCollectionsBatch', () => {
         dataset: makeDataset(),
         files: [],
         createCollectionParams: collectionParams,
-        session: {} as ClientSession
+        tx: createMockTx()
       })
     ).resolves.toEqual({ collectionIds: [] });
     expect(mockCreateOrGetCollectionTags).not.toHaveBeenCalled();
     expect(mockCreateTrainingUsage).not.toHaveBeenCalled();
-    expect(mockInsertMany).not.toHaveBeenCalled();
-    expect(mockTrainingInsertMany).not.toHaveBeenCalled();
+    expect(mockCreateTrainingUsages).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
   });
 
   it('file 的 inheritPermission 逐文件取值，缺省保持继承', async () => {
@@ -853,18 +924,18 @@ describe('createApiFileCollectionsBatch', () => {
         makeFile('f-descendant')
       ],
       createCollectionParams: collectionParams,
-      session: {} as any
+      tx: createMockTx()
     });
 
-    const [docs] = mockInsertMany.mock.calls[0];
+    const { items: docs, tx: createTx } = mockCreateMany.mock.calls[0][0];
     expect(docs[0]).toMatchObject({ inheritPermission: false });
     expect(docs[1].inheritPermission).not.toBe(false);
 
     expect(mockWriteResources).toHaveBeenCalledTimes(1);
     const call = mockWriteResources.mock.calls[0][0];
-    expect(call.session).toBe(mockInsertMany.mock.calls[0][1].session);
+    expect(call.tx).toBe(createTx);
     expect(call.resources.map((item: { resourceId: string }) => item.resourceId)).toEqual(
-      docs.map((doc: { _id: Types.ObjectId }) => String(doc._id))
+      docs.map((doc: { _id?: string }) => String(doc._id))
     );
     const collaboratorsOf = (id: unknown) =>
       call.resources.find((item: { resourceId: string }) => item.resourceId === String(id))
@@ -881,7 +952,7 @@ describe('createApiFileCollectionsBatch', () => {
 describe('createCollections / createOneCollection', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    mockInsertMany.mockImplementation(async (docs) => docs);
+    mockCreateMany.mockImplementation(async ({ items }: { items: unknown[] }) => items);
     mockPermissionEnabled.mockResolvedValue(false);
   });
 
@@ -889,7 +960,53 @@ describe('createCollections / createOneCollection', () => {
     expect(await createCollections({ collections: [] })).toEqual([]);
     expect(mockCreateOrGetCollectionTags).not.toHaveBeenCalled();
     expect(mockPermissionEnabled).not.toHaveBeenCalled();
-    expect(mockInsertMany).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
+  });
+
+  it('混合模式下无标签创建直接走 OceanBase，带旧版标签因混用 Mongo-only 仓储而在回调前 fail-closed', async () => {
+    const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
+    const oceanBaseTxSpy = vi.fn(async ({ execute }) => execute(mockOb.db));
+    const prevMongoUri = process.env.MONGODB_URI;
+    process.env.MONGODB_URI = prevMongoUri || 'mongodb://127.0.0.1:27017/fastgpt';
+
+    try {
+      await closeDbRuntime();
+      configureDalRuntime({
+        dialect: 'oceanbase',
+        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
+        transactionRunner: oceanBaseTxSpy
+      });
+
+      await createCollections({
+        collections: [{ ...collectionParams, name: 'tagless-mixed', tags: [] }]
+      });
+      expect(mockCreateOrGetCollectionTags).not.toHaveBeenCalled();
+      expect(mockCreateMany).toHaveBeenCalledTimes(1);
+      expect(oceanBaseTxSpy).toHaveBeenCalledTimes(1);
+      mockCreateMany.mockClear();
+      oceanBaseTxSpy.mockClear();
+
+      await expect(
+        createCollections({
+          collections: [{ ...collectionParams, name: 'tagged-mixed', tags: ['mixed-tag'] }]
+        })
+      ).rejects.toSatisfy(
+        (error: unknown) =>
+          error instanceof DbConfigurationError &&
+          error.message.includes('Cannot mix oceanbase-capable and mongo-only repositories')
+      );
+      expect(mockCreateOrGetCollectionTags).not.toHaveBeenCalled();
+      expect(mockCreateMany).not.toHaveBeenCalled();
+      expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+    } finally {
+      if (prevMongoUri === undefined) {
+        delete process.env.MONGODB_URI;
+      } else {
+        process.env.MONGODB_URI = prevMongoUri;
+      }
+      await closeDbRuntime();
+      configureDalRuntime({ dialect: 'mongo' });
+    }
   });
 
   it('标签解析失败时不创建集合、ACL 或队列', async () => {
@@ -898,10 +1015,10 @@ describe('createCollections / createOneCollection', () => {
     await expect(
       createCollections({
         collections: [{ ...collectionParams, name: 'tagged', tags: ['invalid'] }],
-        session: {} as ClientSession
+        tx: createMockTx()
       })
     ).rejects.toBe(error);
-    expect(mockInsertMany).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
     expect(mockPermissionEnabled).not.toHaveBeenCalled();
   });
 
@@ -911,7 +1028,7 @@ describe('createCollections / createOneCollection', () => {
         { ...collectionParams, name: 'one' },
         { ...collectionParams, name: 'two', teamId: 'other-team', datasetId: 'other-dataset' }
       ],
-      session: {} as ClientSession
+      tx: createMockTx()
     });
     expect(mockPermissionEnabled.mock.calls.map(([args]) => [args.teamId, args.datasetId])).toEqual(
       [
@@ -922,7 +1039,7 @@ describe('createCollections / createOneCollection', () => {
   });
 
   it('单条创建共用批量落库，规范化根父级并忽略外部 _id，关闭态不读写 ACL', async () => {
-    const injectedId = new Types.ObjectId();
+    const injectedId = createEntityId();
     const input = { ...collectionParams, name: 'single', parentId: '', _id: injectedId };
     const collection = await createOneCollection(input);
     expect(String(collection._id)).not.toBe(String(injectedId));
@@ -942,7 +1059,7 @@ describe('createCollections / createOneCollection', () => {
       name: String(index),
       tags: [tag]
     }));
-    const result = await createCollections({ collections: inputs, session: {} as ClientSession });
+    const result = await createCollections({ collections: inputs, tx: createMockTx() });
     expect(mockCreateOrGetCollectionTags).toHaveBeenCalledTimes(2);
     expect(result.map((item) => item.tags)).toEqual([
       [{ tagId: 'first', value: ['a'] }],
@@ -953,7 +1070,7 @@ describe('createCollections / createOneCollection', () => {
   });
 
   it('同批父子节点在写入前拒绝，避免创建尚不存在的父级 ACL 快照', async () => {
-    const parentId = new Types.ObjectId();
+    const parentId = createEntityId();
     await expect(
       createCollections({
         collections: [
@@ -965,17 +1082,17 @@ describe('createCollections / createOneCollection', () => {
           },
           { ...collectionParams, name: 'child', parentId: String(parentId) }
         ],
-        session: {} as ClientSession
+        tx: createMockTx()
       })
     ).rejects.toThrow('Collection batch parents must already exist');
-    expect(mockInsertMany).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
   });
 
   it('权限关闭时独立态拒绝，只检查一次开关且不写 ACL', async () => {
     await expect(
       createCollections({
         collections: [{ ...collectionParams, name: 'independent', inheritPermission: false }],
-        session: {} as ClientSession
+        tx: createMockTx()
       })
     ).rejects.toBe(DatasetErrEnum.collectionPermissionDisabled);
     expect(mockPermissionEnabled).toHaveBeenCalledTimes(1);
@@ -985,18 +1102,19 @@ describe('createCollections / createOneCollection', () => {
   it('自有文件 TTL 去重处理，外库 key 保持原状', async () => {
     const removeTTL = vi.spyOn(s3Utils, 'removeS3TTL').mockResolvedValue(undefined);
     const ownKey = `dataset/${datasetId}/file.pdf`;
+    const tx = createMockTx();
     await createCollections({
       collections: [
         { ...collectionParams, name: 'first', fileId: ownKey },
         { ...collectionParams, name: 'second', fileId: ownKey },
         { ...collectionParams, name: 'foreign', fileId: 'dataset/another/file.pdf' }
       ],
-      session: {} as ClientSession
+      tx
     });
     expect(removeTTL).toHaveBeenCalledExactlyOnceWith({
       key: ownKey,
       bucketName: 'private',
-      session: {}
+      tx
     });
     removeTTL.mockRestore();
   });
@@ -1011,7 +1129,7 @@ describe('createCollectionPermissionsBatch', () => {
   });
 
   it('空资源列表无需读取开关或写入 ACL', async () => {
-    await createCollectionPermissionsBatch({ teamId, resources: [], session: {} as ClientSession });
+    await createCollectionPermissionsBatch({ teamId, resources: [], tx: createMockTx() });
     expect(mockPermissionEnabled).not.toHaveBeenCalled();
     expect(mockWriteResources).not.toHaveBeenCalled();
   });
@@ -1029,7 +1147,7 @@ describe('createCollectionPermissionsBatch', () => {
           inheritPermission: false
         }
       ],
-      session: {} as ClientSession
+      tx: createMockTx()
     });
     expect(mockFindByResourceIds).not.toHaveBeenCalled();
     expect(mockFindByResource).not.toHaveBeenCalled();
@@ -1049,7 +1167,7 @@ describe('createCollectionPermissionsBatch', () => {
         { collectionId: 'first', datasetId, parentId: 'parent', tmbId },
         { collectionId: 'second', datasetId, parentId: 'parent', tmbId: 'other-owner' }
       ],
-      session: {} as ClientSession
+      tx: createMockTx()
     });
     const snapshots = mockWriteResources.mock.calls[0][0].resources;
     expect(snapshots[0].collaborators).toContainEqual({ tmbId, permission: OwnerRoleVal });
@@ -1072,7 +1190,7 @@ describe('createCollectionPermissionsBatch', () => {
       parentId: `parent-${index}`,
       tmbId
     }));
-    await createCollectionPermissionsBatch({ teamId, resources, session: {} as ClientSession });
+    await createCollectionPermissionsBatch({ teamId, resources, tx: createMockTx() });
     expect(mockPermissionEnabled).toHaveBeenCalledTimes(1);
     expect(mockFindByResource).not.toHaveBeenCalled();
     expect(mockFindByResourceIds.mock.calls.map(([args]) => args.resourceIds.length)).toEqual([
@@ -1085,20 +1203,21 @@ describe('createCollectionPermissionsBatch', () => {
 
   it('混合知识库按开关分别处理，关闭态不写 ACL', async () => {
     mockPermissionEnabled.mockImplementation(async ({ datasetId }) => datasetId === 'enabled');
+    const tx = createMockTx();
     await createCollectionPermissionsBatch({
       teamId,
       resources: [
         { collectionId: 'first', datasetId: 'enabled', parentId: null, tmbId },
         { collectionId: 'second', datasetId: 'disabled', parentId: null, tmbId }
       ],
-      session: {} as ClientSession
+      tx
     });
     expect(mockPermissionEnabled).toHaveBeenCalledTimes(2);
     expect(mockFindByResource).toHaveBeenCalledExactlyOnceWith({
       teamId,
       resourceType: PerResourceTypeEnum.dataset,
       resourceId: 'enabled',
-      session: {}
+      tx
     });
     expect(
       mockWriteResources.mock.calls[0][0].resources.map(

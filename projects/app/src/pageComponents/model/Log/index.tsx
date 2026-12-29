@@ -1,3 +1,4 @@
+import Pagination from '@fastgpt/web/components/common/Pagination';
 import { getLocalDateRange } from '@fastgpt/global/common/time/dateRange';
 import { sortModelSelectorModels } from '@/components/Select/AIModelSelector.utils';
 import { getChannelList, getChannelLog, getLogDetail } from '@/web/core/ai/model/channel';
@@ -95,19 +96,17 @@ const ChannelLog = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
     return [{ label: t('common:All'), value: '' }, ...res];
   }, [availableModels, getModelProvider, i18n.language, t]);
 
-  const { data, isLoading, total, pageSize, Pagination } = usePagination(getChannelLog, {
-    defaultPageSize: 20,
+  const { data, isLoading, total, pageSize, paginationProps } = usePagination(getChannelLog, {
     pageSizeOptions: [20, 50, 100, 200],
     pageSizeCacheKey: 'config-model-channel-log',
-    refreshDeps: [filterProps, channelType],
     params: {
       channelType,
       requestId: filterProps.request_id,
       channelId: filterProps.channelId ? Number(filterProps.channelId) : undefined,
       modelName: filterProps.model,
       codeType: filterProps.code_type,
-      startTimestamp: filterProps.dateRange.from?.getTime() || 0,
-      endTimestamp: filterProps.dateRange.to?.getTime() || 0
+      startTimestamp: filterProps.dateRange.from.getTime(),
+      endTimestamp: filterProps.dateRange.to.getTime()
     },
     scrollContainerRef
   });
@@ -165,6 +164,7 @@ const ChannelLog = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
             flexShrink={0}
             defaultDate={filterProps.dateRange}
             dateRange={filterProps.dateRange}
+            historyLimitDays={channelType === 'team' ? 6 : undefined}
             onSuccess={(e) => setFilterProps({ ...filterProps, dateRange: e })}
           />
           <SingleSelectFilter
@@ -287,7 +287,7 @@ const ChannelLog = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
             footer={
               total > pageSize ? (
                 <Flex flexShrink={0} mt={3} px={6} justifyContent={'center'}>
-                  <Pagination />
+                  <Pagination {...paginationProps} />
                 </Flex>
               ) : undefined
             }
@@ -343,7 +343,9 @@ const LogDetail = ({
   const { t } = useSafeTranslation();
   const { data: detailData } = useRequest(
     async () => {
-      if (data.code === 200) return data;
+      // 团队日志页面固定仅展示主表错误摘要与元数据，不请求详情接口（即便上游部署保留明细也不读取），
+      // 避免上游停存团队明细（aiproxy#934）后触发无效 404 请求。
+      if (data.code === 200 || channelType === 'team') return data;
       try {
         const res = await getLogDetail(data.id, channelType);
         return {

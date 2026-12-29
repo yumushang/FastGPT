@@ -50,7 +50,8 @@ describe('sandboxGrepTool', () => {
     expect(result.response).toBe('src/a.ts-1- before\nsrc/a.ts:2: needle');
     expect(sandbox.ensureAvailable).not.toHaveBeenCalled();
     expect(sandbox.exec).toHaveBeenCalledWith(
-      expect.stringContaining("'--glob' '*.ts' '--context' '1' '--' 'it'\\''s here' 'src dir'")
+      expect.stringContaining("'--glob' '*.ts' '--context' '1' '--' 'it'\\''s here' 'src dir'"),
+      { idempotent: true }
     );
   });
 
@@ -105,5 +106,25 @@ describe('sandboxGrepTool', () => {
     expect(result.response).toBe(
       'a.ts:1: hit\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]'
     );
+  });
+
+  it('forwards AbortSignal to sandbox exec', async () => {
+    const sandbox = createSandboxInstance();
+    const controller = new AbortController();
+
+    await sandboxGrepTool.execute({
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: 'app',
+      userId: 'user',
+      chatId: 'chat',
+      sandboxInstance: sandbox,
+      params: { pattern: 'hit' },
+      signal: controller.signal
+    });
+
+    expect(sandbox.exec).toHaveBeenCalledWith(expect.stringContaining("'--' 'hit' '.'"), {
+      idempotent: true,
+      signal: controller.signal
+    });
   });
 });

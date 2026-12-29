@@ -1,12 +1,14 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AIModelRepoToken } from '@fastgpt/dal/db/repos/aiModel/repo';
 import { UserError } from '@fastgpt/global/common/error/utils';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { ModelScopeEnum } from '@fastgpt/global/core/ai/constants';
 import { NEW_MODEL_SORT_ORDER } from '@fastgpt/global/core/ai/model/order';
 import { normalizeModelPricingForSave } from '@fastgpt/global/core/ai/model/pricing';
+import { normalizeModelReasoningEffortForSave } from '@fastgpt/global/core/ai/model/utils';
 import { type ParsedSystemModelsWithJsonBody } from '@fastgpt/global/openapi/core/ai/model/api';
-import { Types } from '../../../common/mongo';
-import { runModelTransaction } from './catalog/transaction';
 import { deleteModelRecords } from './cleanup';
-import { MongoAIModel } from './schema';
+import { collectModelStatusChange, runModelTransactionWithIssueScan } from './issueScan';
 import { updatedReloadSystemModel } from './catalog/service';
 import { getModelConfigUpdate } from './utils';
 
@@ -15,7 +17,10 @@ import { getModelConfigUpdate } from './utils';
  * 输入中的 sortOrder 始终忽略；新建模型写入置顶位 `0`，无需修改存量模型的 sortOrder。
  */
 export const importSystemModels = async ({ config }: ParsedSystemModelsWithJsonBody) => {
-  const latestRecords = config.map((record) => ({ record, modelId: record.modelId }));
+  const latestRecords = config.map((record) => ({
+    record,
+    modelId: normalizeEntityId(record.modelId)
+  }));
 
   const assertNoDuplicateIds = (models: Array<{ modelId: string }>) => {
     const modelIds = new Set<string>();
@@ -26,25 +31,16 @@ export const importSystemModels = async ({ config }: ParsedSystemModelsWithJsonB
   };
   assertNoDuplicateIds(latestRecords);
 
-  const changes = await runModelTransaction({ scope: ModelScopeEnum.system }, async (session) => {
-    const existingModels = await MongoAIModel.find(
-      { scope: ModelScopeEnum.system },
-      '_id model type'
-    )
-      .session(session)
-      .lean();
-    const existingModelMap = new Map(
-      existingModels.map((model) => [
-        String(model._id),
-        { modelId: String(model._id), model: model.model, type: model.type }
-      ])
-    );
-    const existingModelNameMap = new Map(
-      existingModels.map((model) => [
-        model.model,
-        { modelId: String(model._id), model: model.model, type: model.type }
-      ])
-    );
+  const context = { scope: ModelScopeEnum.system } as const;
+  const changes = await runModelTransactionWithIssueScan(context, async (tx, revision) => {
+    const aiModelRepo = injectRepo(AIModelRepoToken);
+    const existingModels = await aiModelRepo.listSystemModelIdentities({ tx });
+    const existing = existingModels.map((model) => ({
+      ...model,
+      modelId: normalizeEntityId(model._id)
+    }));
+    const existingModelMap = new Map(existing.map((model) => [model.modelId, model]));
+    const existingModelNameMap = new Map(existing.map((model) => [model.model, model]));
     const resolvedLocalModelIds = new Set<string>();
 
     const importedModels = latestRecords.map(({ record, modelId }) => {
@@ -65,15 +61,17 @@ export const importSystemModels = async ({ config }: ParsedSystemModelsWithJsonB
       if (existingModel && existingModel.type !== record.type) {
         throw new UserError(`Model type cannot be changed: ${modelId}`);
       }
-      return { data: record, existingModel };
+      return { data: record, modelId, existingModel };
     });
 
     const resolvedModels = importedModels.map(
-      ({ data: { modelId: importedModelId, ...importedData }, existingModel }) => {
-        const { sortOrder: _sortOrder, ...modelData } = normalizeModelPricingForSave(importedData);
+      ({ data: { modelId: _ignoredModelId, ...importedData }, modelId, existingModel }) => {
+        const { sortOrder: _sortOrder, ...modelData } = normalizeModelReasoningEffortForSave(
+          normalizeModelPricingForSave(importedData)
+        );
         if (!existingModel) {
           return {
-            modelId: importedModelId,
+            modelId,
             model: modelData.model,
             modelData,
             isExistingModel: false
@@ -104,40 +102,74 @@ export const importSystemModels = async ({ config }: ParsedSystemModelsWithJsonB
     const retainedModelIds = new Set(
       resolvedModels.filter((model) => model.isExistingModel).map((model) => model.modelId)
     );
-    const removedModelIds = existingModels
-      .filter(({ _id }) => !retainedModelIds.has(String(_id)))
-      .map(({ _id }) => _id);
-    await deleteModelRecords(removedModelIds.map(String), session);
+    const removedModels = existingModels.filter(
+      ({ _id }) => !retainedModelIds.has(normalizeEntityId(_id))
+    );
+    await deleteModelRecords(
+      removedModels.map(({ _id }) => _id),
+      tx
+    );
 
-    if (resolvedModels.length > 0)
-      await MongoAIModel.bulkWrite(
-        resolvedModels.map(({ modelId, model, modelData, isExistingModel }) => ({
-          updateOne: {
-            filter: isExistingModel
-              ? { _id: modelId, scope: ModelScopeEnum.system }
-              : { scope: ModelScopeEnum.system, model },
-            update: isExistingModel
-              ? getModelConfigUpdate(modelData)
-              : {
-                  $set: { ...modelData, sortOrder: NEW_MODEL_SORT_ORDER },
-                  // 与 create/insertMany 共用本进程 ObjectId 序列，避免同一秒内与 mongod 进程随机前缀混排导致 _id DESC 次序反转。
-                  $setOnInsert: { _id: String(new Types.ObjectId()) }
-                },
-            upsert: !isExistingModel
-          }
-        })),
-        { session }
-      );
+    if (resolvedModels.length > 0) {
+      await aiModelRepo.bulkSyncSystemModels({
+        operations: resolvedModels.map(({ modelId, modelData, isExistingModel }) =>
+          isExistingModel
+            ? {
+                kind: 'updateExisting' as const,
+                modelId,
+                patch: getModelConfigUpdate(modelData)
+              }
+            : {
+                kind: 'upsertNew' as const,
+                data: {
+                  ...modelData,
+                  scope: ModelScopeEnum.system,
+                  sortOrder: NEW_MODEL_SORT_ORDER
+                }
+              }
+        ),
+        tx
+      });
+    }
+    const updatedCount = resolvedModels.filter((model) => model.isExistingModel).length;
     return {
+      totalCount: resolvedModels.length,
+      createdCount: resolvedModels.length - updatedCount,
+      updatedCount,
       renamedModels: resolvedModels.flatMap((model) => {
         const oldModel = existingModelMap.get(model.modelId)?.model;
         return oldModel && oldModel !== model.model
           ? [{ modelId: model.modelId, oldModel, newModel: model.model }]
           : [];
       }),
-      removedModels: existingModels
-        .filter(({ _id }) => !retainedModelIds.has(String(_id)))
-        .map(({ model }) => model)
+      removedModels: removedModels.map(({ model }) => model),
+      issueChanges: [
+        ...removedModels.flatMap((model) =>
+          collectModelStatusChange({
+            modelId: model._id,
+            modelScope: context.scope,
+            revision,
+            before: model,
+            after: null
+          })
+        ),
+        ...resolvedModels.flatMap(({ modelId, modelData, isExistingModel }) => {
+          const previous = isExistingModel ? existingModelMap.get(modelId) : undefined;
+          if (!previous) return [];
+          return collectModelStatusChange({
+            modelId,
+            modelScope: context.scope,
+            revision,
+            before: previous,
+            // 导入未提供的状态字段保留原值，与配置写入保持一致。
+            after: {
+              isActive: modelData.isActive ?? previous.isActive,
+              isUpcomingDeprecation:
+                modelData.isUpcomingDeprecation ?? previous.isUpcomingDeprecation
+            }
+          });
+        })
+      ]
     };
   });
 

@@ -1,86 +1,87 @@
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { imageBaseUrl } from '@fastgpt/global/common/file/image/constants';
-import { MongoImage } from './schema';
-import { type ClientSession, Types } from '../../../common/mongo';
-import { guessBase64ImageType } from './utils';
-import { readFromSecondary } from '../../mongo/utils';
-import { UserError } from '@fastgpt/global/common/error/utils';
-import { getS3AvatarSource } from '../../s3/sources/avatar';
-import { isS3ObjectKey } from '../../s3/utils';
-import path from 'path';
+import { isValidEntityId } from '@fastgpt/global/common/string/entityId';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
+import path from 'path';
 import { serviceEnv } from '../../../env';
+import { getS3AvatarSource } from '../../s3/sources/avatar';
+import { imageService } from './service';
 
 const imageRouteBase = serviceEnv.NEXT_PUBLIC_BASE_URL;
 
-export const copyAvatarImage = async ({
+/**
+ * 事务外准备 S3 托管头像副本（默认写入 24h 临时 TTL）。
+ * 对历史 Mongo 图片、静态图标或外部 URL 原样返回，不触发数据库写入，
+ * 以便历史 Mongo 头像继续在业务事务内通过 `copyLegacyMongoAvatar` 随事务提交/回滚。
+ */
+export const prepareS3AvatarCopy = async ({
   teamId,
   imageUrl,
-  temporary,
-  session
+  temporary = true
 }: {
   teamId: string;
-  imageUrl: string;
-  temporary: boolean;
-  session?: ClientSession;
-}) => {
+  imageUrl?: string;
+  temporary?: boolean;
+}): Promise<string | undefined> => {
   if (!imageUrl) return;
 
   const avatarSource = getS3AvatarSource();
-  if (isS3ObjectKey(imageUrl?.slice(avatarSource.prefix.length), 'avatar')) {
-    const filename = (() => {
-      const extname = path.extname(imageUrl);
-      if (!extname) return getNanoid(6);
-      return path.basename(imageUrl);
-    })();
-    const key = await getS3AvatarSource().copyAvatar({
-      key: imageUrl,
-      teamId,
-      filename,
-      temporary
-    });
-    return key;
+  if (!avatarSource.extractManagedKey(imageUrl)) {
+    return imageUrl;
+  }
+
+  const filename = (() => {
+    const extname = path.extname(imageUrl);
+    if (!extname) return getNanoid(6);
+    return path.basename(imageUrl);
+  })();
+  return avatarSource.copyAvatar({
+    key: imageUrl,
+    teamId,
+    filename,
+    temporary
+  });
+};
+
+/**
+ * 事务内复制历史 Mongo 二进制头像，使其随业务事务原子提交或回滚。
+ * S3 托管头像（应已在事务外由 `prepareS3AvatarCopy` 复制）与其他非 Mongo 路径原样返回。
+ */
+export const copyLegacyMongoAvatar = async ({
+  teamId,
+  imageUrl,
+  tx
+}: {
+  teamId: string;
+  imageUrl?: string;
+  tx?: DbSession;
+}): Promise<string | undefined> => {
+  if (!imageUrl) return;
+  if (getS3AvatarSource().extractManagedKey(imageUrl)) {
+    return imageUrl;
   }
 
   const paths = imageUrl.split('/');
   const name = paths[paths.length - 1];
   const id = name.split('.')[0];
 
-  // Mongo
-  if (id && Types.ObjectId.isValid(id)) {
-    const image = await MongoImage.findOne(
-      {
-        _id: id,
-        teamId
-      },
-      undefined,
-      {
-        session
-      }
-    );
-    if (!image) return imageUrl;
-    const [newImage] = await MongoImage.create(
-      [
-        {
-          teamId,
-          binary: image.binary,
-          metadata: image.metadata
-        }
-      ],
-      {
-        session,
-        ordered: true
-      }
-    );
-    return `${imageRouteBase}${imageBaseUrl}${String(newImage._id)}.${image.metadata?.mime?.split('/')[1]}`;
+  if (id && isValidEntityId(id)) {
+    const copied = await imageService.copyImage({
+      id,
+      teamId,
+      tx
+    });
+    if (!copied) return imageUrl;
+    return `${imageRouteBase}${imageBaseUrl}${copied.id}.${copied.mime?.split('/')[1]}`;
   }
 
   return imageUrl;
 };
 
-export const removeImageByPath = (path?: string, session?: ClientSession) => {
-  if (!path) return;
+export const removeImageByPath = (imagePath?: string, tx?: DbSession) => {
+  if (!imagePath) return;
 
-  const paths = path.split('/');
+  const paths = imagePath.split('/');
   const name = paths[paths.length - 1];
 
   if (!name) return;
@@ -88,45 +89,34 @@ export const removeImageByPath = (path?: string, session?: ClientSession) => {
   const id = name.split('.')[0];
   if (!id) return;
 
-  if (Types.ObjectId.isValid(id)) {
-    return MongoImage.deleteOne({ _id: id }, { session });
-  } else if (isS3ObjectKey(path?.slice(getS3AvatarSource().prefix.length), 'avatar')) {
-    return getS3AvatarSource().deleteAvatar(path, session);
+  if (isValidEntityId(id)) {
+    return imageService.deleteImageById({
+      id,
+      tx
+    });
+  } else if (getS3AvatarSource().extractManagedKey(imagePath)) {
+    return getS3AvatarSource().deleteAvatar(imagePath, tx);
   }
 };
 
 export async function readMongoImg({ id }: { id: string }) {
-  const formatId = id.replace(/\.[^/.]+$/, '');
-
-  const data = await MongoImage.findById(formatId, undefined, {
-    ...readFromSecondary
-  });
-  if (!data) {
-    return Promise.reject(new UserError('Image not found'));
-  }
-
-  return {
-    binary: data.binary,
-    mime: data.metadata?.mime ?? guessBase64ImageType(data.binary.toString('base64'))
-  };
+  return imageService.readImage({ id });
 }
 
 export async function delImgByRelatedId({
   teamId,
   relateIds,
-  session
+  tx
 }: {
   teamId: string;
   relateIds: string[];
-  session?: ClientSession;
-}) {
+  tx?: DbSession;
+}): Promise<number | undefined> {
   if (relateIds.length === 0) return;
 
-  return MongoImage.deleteMany(
-    {
-      teamId,
-      'metadata.relatedId': { $in: relateIds.map((id) => String(id)) }
-    },
-    { session }
-  );
+  return imageService.deleteImagesByRelatedIds({
+    teamId,
+    relatedIds: relateIds,
+    tx
+  });
 }

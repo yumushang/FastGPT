@@ -2,7 +2,10 @@ import type { LogRecord } from '@logtape/logtape';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSinks } from '../../src/logger/sinks';
 
-const output = vi.hoisted(() => ({ console: vi.fn(), otel: vi.fn() }));
+const output = vi.hoisted(() => ({
+  console: Object.assign(vi.fn(), { [Symbol.dispose]: vi.fn() }),
+  otel: Object.assign(vi.fn(), { [Symbol.asyncDispose]: vi.fn(async () => {}) })
+}));
 
 vi.mock('@logtape/logtape', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@logtape/logtape')>()),
@@ -64,5 +67,35 @@ describe('createSinks', () => {
     const visible = { ...record, level: 'error' as const };
     sinks.otel?.(visible);
     expect(output.otel).toHaveBeenCalledExactlyOnceWith(visible);
+  });
+
+  it('forwards Symbol.dispose and Symbol.asyncDispose through filtered sinks', async () => {
+    const isDisposable = (value: unknown): value is Disposable =>
+      value !== null &&
+      (typeof value === 'object' || typeof value === 'function') &&
+      Symbol.dispose in value &&
+      typeof Reflect.get(value, Symbol.dispose) === 'function';
+    const isAsyncDisposable = (value: unknown): value is AsyncDisposable =>
+      value !== null &&
+      (typeof value === 'object' || typeof value === 'function') &&
+      Symbol.asyncDispose in value &&
+      typeof Reflect.get(value, Symbol.asyncDispose) === 'function';
+
+    const { sinks } = await createSinks({
+      console: { enabled: true, level: 'info' },
+      otel: { serviceName: 'test', level: 'info' }
+    });
+
+    expect(isDisposable(sinks.console)).toBe(true);
+    expect(isAsyncDisposable(sinks.otel)).toBe(true);
+    if (!isDisposable(sinks.console) || !isAsyncDisposable(sinks.otel)) {
+      throw new Error('Expected disposable sinks');
+    }
+
+    sinks.console[Symbol.dispose]();
+    await sinks.otel[Symbol.asyncDispose]();
+
+    expect(output.console[Symbol.dispose]).toHaveBeenCalledTimes(1);
+    expect(output.otel[Symbol.asyncDispose]).toHaveBeenCalledTimes(1);
   });
 });

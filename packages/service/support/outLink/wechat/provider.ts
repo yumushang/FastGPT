@@ -3,15 +3,15 @@ import { OutLinkErrEnum } from '@fastgpt/global/common/error/code/outLink';
 import { WechatAppSchema, type WechatAppType } from '@fastgpt/global/support/outLink/type';
 import { getLogger, LogCategories } from '../../../common/logger';
 import { loadOutlinkProviderConfig } from '../../permission/publish/authLink';
-import { runOutlinkRuntime } from '../runtime/service';
 import type { OutlinkProviderMessageHandler } from '../runtime/type';
 import { ILinkClient } from './ilinkClient';
 import { createWechatOutlinkAdapter } from './adapter';
+import { getWechatBindingKey, isActiveWechatConnection } from './utils';
 import type { WechatReplyJobData } from '@fastgpt/dal/redis/bullmq';
 
 const logger = getLogger(LogCategories.MODULE.OUTLINK.WECHAT);
 
-type WechatOutlinkProvider = (jobData: WechatReplyJobData) => Promise<void>;
+export type WechatOutlinkProvider = (jobData: WechatReplyJobData) => Promise<void>;
 
 /** 创建 iLink 回复任务 Provider，连接渠道配置、消息 Adapter 和共享 runtime。 */
 export const createWechatOutlinkProvider =
@@ -35,8 +35,19 @@ export const createWechatOutlinkProvider =
 
     if (!outLinkConfig) return;
 
-    if (outLinkConfig.app.status !== 'online' || !outLinkConfig.app.token) {
+    if (!isActiveWechatConnection(outLinkConfig.app)) {
       logger.warn('Wechat channel is unavailable', { shareId: jobData.shareId });
+      return;
+    }
+
+    // 历史队列任务在渠道未重新绑定前继续消费；重新扫码后只接收带当前绑定键的任务。
+    const bindingKey = jobData.bindingKey;
+    if (
+      bindingKey === undefined
+        ? outLinkConfig.app.bindingId !== undefined
+        : bindingKey !== getWechatBindingKey(outLinkConfig.app)
+    ) {
+      logger.debug('Ignoring reply from an earlier Wechat binding', { shareId: jobData.shareId });
       return;
     }
 
@@ -54,7 +65,3 @@ export const createWechatOutlinkProvider =
       respond: adapter.respond
     });
   };
-
-export const wechatOutlinkProvider = createWechatOutlinkProvider({
-  onMessage: runOutlinkRuntime
-});

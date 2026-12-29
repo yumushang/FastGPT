@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import handler from '@/pages/api/core/dataset/folder/create';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { getFakeUsers } from '@test/datas/users';
 import { Call } from '@test/utils/request';
@@ -11,32 +12,33 @@ describe('POST /api/core/dataset/folder/create ancestorIds', () => {
     const createFolder = async (name: string, parentId: string | null) =>
       Call(handler, { auth: owner, body: { name, intro: '', parentId } });
 
+    const datasetRepo = injectRepo(DatasetRepoToken);
     await expect(createFolder('Dataset root', null)).resolves.toMatchObject({ code: 200 });
-    const root = await MongoDataset.findOne({
+    const [rootItem] = await datasetRepo.listActiveForList({
       teamId: owner.teamId,
-      name: 'Dataset root',
-      type: DatasetTypeEnum.folder
-    }).lean();
-    expect(root?.ancestorIds?.map(String)).toEqual([]);
-
-    await expect(createFolder('Dataset child', String(root?._id))).resolves.toMatchObject({
-      code: 200
+      access: { kind: 'all' },
+      parentScope: { kind: 'exact', parentId: null },
+      searchKey: 'Dataset root'
     });
-    const child = await MongoDataset.findOne({
-      teamId: owner.teamId,
-      name: 'Dataset child',
-      type: DatasetTypeEnum.folder
-    }).lean();
-    expect(child?.ancestorIds?.map(String)).toEqual([String(root?._id)]);
+    expect(rootItem).toBeTruthy();
+    const root = await datasetRepo.findById({ id: rootItem._id, teamId: owner.teamId });
+    expect(root?.ancestorIds).toEqual([]);
 
-    const dataset = await MongoDataset.create({
-      name: 'Leaf Dataset',
-      type: DatasetTypeEnum.dataset,
-      teamId: owner.teamId,
-      tmbId: owner.tmbId
+    await expect(createFolder('Dataset child', root!._id)).resolves.toMatchObject({ code: 200 });
+    const [child] = await datasetRepo.listByParent({ teamId: owner.teamId, parentId: root!._id });
+    expect(child?.ancestorIds).toEqual([root!._id]);
+
+    const dataset = await datasetRepo.create({
+      data: {
+        name: 'Leaf Dataset',
+        type: DatasetTypeEnum.dataset,
+        teamId: String(owner.teamId),
+        tmbId: String(owner.tmbId)
+      }
     });
-    expect(await MongoDataset.collection.findOne({ _id: dataset._id })).not.toHaveProperty(
-      'ancestorIds'
-    );
+    const storedDataset = await datasetRepo.findById({ id: dataset._id, teamId: owner.teamId });
+    // 先确认记录存在，避免可选链放过查无记录；非目录物理字段缺失由 dataset 契约测试覆盖。
+    expect(storedDataset).not.toBeNull();
+    expect(storedDataset?.ancestorIds).toBeUndefined();
   });
 });

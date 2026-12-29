@@ -20,8 +20,9 @@ import { getQuoteData } from '@/web/core/dataset/api/data';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import { getCollectionSourceData } from '@fastgpt/global/core/dataset/collection/utils';
 import Markdown from '..';
-import { getSourceNameIcon } from '@fastgpt/global/core/dataset/utils';
+import { getCollectionIcon } from '@fastgpt/global/core/dataset/utils';
 import { isObjectId } from '@fastgpt/global/common/string/utils';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { isSafeHref } from '@fastgpt/global/common/string/url';
 import type { ResolvedChatAuthTargetInput } from '@/web/core/chat/type';
 
@@ -100,8 +101,13 @@ const CiteLink = React.memo(function CiteLink({
     [datasetCiteData?.collection]
   );
   const icon = useMemo(
-    () => getSourceNameIcon({ sourceId: sourceData.sourceId, sourceName: sourceData.sourceName }),
-    [sourceData]
+    () =>
+      getCollectionIcon({
+        type: datasetCiteData?.collection.type,
+        name: sourceData.sourceName,
+        sourceId: sourceData.sourceId
+      }),
+    [datasetCiteData?.collection.type, sourceData]
   );
 
   const handleOpenMobileQuote = () => {
@@ -168,11 +174,11 @@ const CiteLink = React.memo(function CiteLink({
       gutter={4}
     >
       <PopoverTrigger>{citeButton}</PopoverTrigger>
-      <PopoverContent boxShadow={'lg'} w={'500px'} maxW={'90vw'} py={4}>
+      <PopoverContent boxShadow={'lg'} w={'368px'} maxW={'90vw'} py={4}>
         <MyBox isLoading={loading || showAnimation}>
           <PopoverArrow />
           <PopoverBody py={0} px={0} fontSize={'sm'}>
-            <Flex px={4} pb={1} justifyContent={'space-between'}>
+            <Flex px={4} pb={1} alignItems={'center'} justifyContent={'space-between'} gap={2}>
               <Box
                 alignItems={'center'}
                 fontSize={'xs'}
@@ -181,14 +187,15 @@ const CiteLink = React.memo(function CiteLink({
                 overflow={'hidden'}
                 display={'inline-flex'}
                 height={6}
-                mr={1}
+                minW={0}
               >
-                <Flex px={1.5}>
+                <Flex px={1.5} alignItems={'center'} minW={0}>
                   <MyIcon name={icon as any} mr={1} flexShrink={0} w={'12px'} />
                   <Box
                     className={'textEllipsis'}
                     wordBreak={'break-all'}
                     flex={'1 0 0'}
+                    minW={0}
                     fontSize={'mini'}
                     color={'myGray.900'}
                   >
@@ -200,6 +207,7 @@ const CiteLink = React.memo(function CiteLink({
                 variant={'ghost'}
                 color={'primary.600'}
                 size={'xs'}
+                flexShrink={0}
                 onClick={() => {
                   onClose();
                   onOpenCiteModal?.({
@@ -214,7 +222,12 @@ const CiteLink = React.memo(function CiteLink({
                 {t('chat:view_all_citations')}
               </Button>
             </Flex>
-            <Box h={'300px'} overflow={'auto'} px={4}>
+            <Box
+              minH={loading || showAnimation ? '80px' : undefined}
+              maxH={'240px'}
+              overflowY={'auto'}
+              px={4}
+            >
               <Markdown source={datasetCiteData?.q} />
               {datasetCiteData?.a && <Markdown source={datasetCiteData?.a} />}
             </Box>
@@ -250,13 +263,18 @@ const A = ({
     (props.href?.startsWith('CITE') || props.href?.startsWith('QUOTE')) &&
     typeof content === 'string'
   ) {
-    if (allowedCitationIds && !allowedCitationIds.has(content)) {
+    const normalizedId = normalizeEntityId(content);
+    if (
+      allowedCitationIds &&
+      !allowedCitationIds.has(content) &&
+      !allowedCitationIds.has(normalizedId)
+    ) {
       return null;
     }
 
     return (
       <CiteLink
-        id={content}
+        id={normalizedId}
         chatAuthData={chatAuthData}
         onOpenCiteModal={onOpenCiteModal}
         showAnimation={showAnimation}

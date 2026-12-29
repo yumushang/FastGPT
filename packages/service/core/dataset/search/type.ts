@@ -1,16 +1,18 @@
 import type {
   EmbeddingModelDataType,
   LLMModelDataType,
-  RerankModelDataType
+  RerankModelDataType,
+  AIModelDataType
 } from '@fastgpt/global/core/ai/model/schema';
 import type { DatasetSearchModeEnum } from '@fastgpt/global/core/dataset/constants';
-import type { SearchDataResponseItemType } from '@fastgpt/global/core/dataset/type';
+import type {
+  SearchDataResponseItemType,
+  DatasetSchemaType
+} from '@fastgpt/global/core/dataset/type';
 import type { ChatItemMiniType } from '@fastgpt/global/core/chat/type';
 import type { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import type { OpenaiAccountType } from '@fastgpt/global/support/user/team/type';
-import type { AIModelDataType } from '@fastgpt/global/core/ai/model/schema';
 import type { DatasetSearchParams } from '@fastgpt/global/core/dataset/search/type';
-import type { DatasetSchemaType } from '@fastgpt/global/core/dataset/type';
 
 export type DatasetSearchActor = { teamId: string; tmbId: string; isRoot: boolean };
 
@@ -46,8 +48,10 @@ export type DatasetSearchRuntime = {
   resolveModels: (props: {
     actor: DatasetSearchActor;
     datasets: DatasetSearchDataset[];
-    rerank: DatasetSearchParams['rerank'];
+    rerank: NonNullable<DatasetSearchParams['rerank']>;
     queryExtension: DatasetSearchParams['queryExtension'];
+    /** 跨模型检索且未显式关闭重排时，允许尝试解析可选系统默认重排模型（不可用时优雅降级为 undefined）。 */
+    allowAutoRerank?: boolean;
   }) => Promise<DatasetSearchModels>;
   images: {
     isAuthorizedKey: (props: { key: string; teamId: string }) => boolean;
@@ -62,6 +66,8 @@ export type DatasetSearchUsage = {
     model: AIModelDataType;
     inputTokens: number;
     outputTokens: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
     usedUserOpenAIKey: boolean;
   }>;
 };
@@ -88,6 +94,18 @@ export type DatasetSearchProps = {
   };
 };
 
+/** 目标知识库与其已校验 Embedding 模型的对应项，用于按向量模型分组并行召回。 */
+export type DatasetSearchModelTarget = {
+  datasetId: string;
+  model: EmbeddingModelDataType;
+};
+
+/** 单个 Embedding 模型的实际检索消耗，用于多模型联合检索精确分账。 */
+export type DatasetSearchEmbeddingUsage = {
+  model: EmbeddingModelDataType;
+  inputTokens: number;
+};
+
 export type SearchDatasetDataProps = {
   histories: ChatItemMiniType[];
   teamId: string;
@@ -96,9 +114,18 @@ export type SearchDatasetDataProps = {
   model: EmbeddingModelDataType;
   vlmModel?: LLMModelDataType;
   datasetIds: string[];
+  /** 多 Embedding 模型联合检索时，按知识库指定各自的已校验 Embedding 模型；缺省时全部沿用 `model`。 */
+  datasetModels?: DatasetSearchModelTarget[];
   reRankQuery: string;
   // 工作流入口归一化后的文本 query。
   textQueries: string[];
+  /**
+   * 用户原始问题（未经 LLM 改写/同义词标准化），可选。
+   * 仅用于同义词映射装饰：Agent 链路的检索词是 LLM 生成的，往往已把「枕瓜」改写成
+   * 标准词「冬瓜」，别名不在检索查询里；装饰层需要原始问题才能把「问题里的原词 →
+   * 标准词」对齐到命中分块。不参与召回与重排。
+   */
+  rawQueries?: string[];
   // 工作流入口归一化后的图片 query。
   imageQueries?: string[];
   // 外部 OpenAI 账号。默认召回里的辅助 LLM 请求需要沿用它来保持计费一致。
@@ -112,6 +139,8 @@ export type SearchDatasetDataProps = {
   [NodeInputKeyEnum.datasetSearchEmbeddingWeight]?: number;
 
   [NodeInputKeyEnum.datasetSearchUsingReRank]?: boolean;
+  /** 标识本次重排是由跨 Embedding 检索自动触发（而非用户显式开启）；自动重排一律跳过原向量余弦 similarity 阈值过滤。 */
+  isAutoReRank?: boolean;
   [NodeInputKeyEnum.datasetSearchRerankModel]?: RerankModelDataType;
   [NodeInputKeyEnum.datasetSearchRerankWeight]?: number;
   [NodeInputKeyEnum.datasetSearchRerankCandidateNum]?: number;
@@ -137,11 +166,14 @@ export type SearchDatasetDataProps = {
   // undefined = 无需 collection 级过滤（短路 / 全部可读）；空数组 = 无可读集合（直接空结果）。
   // 由检索入口经 resolveReadableCollectionIds 解析后传入，与 metadata 过滤条件取交集。
   readableCollectionIdList?: string[];
+  stopSignal?: AbortSignal;
 };
 
 export type SearchDatasetDataResponse = {
   searchRes: SearchDataResponseItemType[];
   embeddingTokens: number;
+  /** 按 Embedding 模型维度的精确用量拆分；兼容保留 `embeddingTokens` 作为所有模型用量总和。 */
+  embeddingUsages?: DatasetSearchEmbeddingUsage[];
   reRankInputTokens: number;
   searchMode: `${DatasetSearchModeEnum}`;
   limit: number;
@@ -161,6 +193,8 @@ export type SearchDatasetDataResponse = {
     seconds: number;
     inputTokens: number;
     outputTokens: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
     usedUserOpenAIKey: boolean;
     embeddingTokens: number;
     query: string;
@@ -169,6 +203,8 @@ export type SearchDatasetDataResponse = {
     model: string;
     inputTokens: number;
     outputTokens: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
     requestIds: string[];
     seconds: number;
     usedUserOpenAIKey: boolean;

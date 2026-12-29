@@ -1,19 +1,27 @@
+import { translateApiMessage } from '../../../common/i18n/request';
+import { workflowScheduleMessages } from '../../../core/workflow/dispatch/schedule/messages';
 import { Readable } from 'node:stream';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
 import { ChatRoleEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import type { UserChatItemType } from '@fastgpt/global/core/chat/type';
 import {
   getWorkflowEntryNodeIds,
   getMaxHistoryLimitFromNodes,
-  storeEdges2RuntimeEdges,
-  storeNodes2RuntimeNodes
+  storeEdges2RuntimeEdges
 } from '@fastgpt/global/core/workflow/runtime/utils';
+import { storeNodes2RuntimeNodes } from '@fastgpt/global/common/workflow/runtime';
 import { getModuleFileAmountLimit } from '@fastgpt/global/core/workflow/fileLimit';
 import { SseResponseEventEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import type {
   WorkflowResponseItemType,
   WorkflowResponseType
 } from '@fastgpt/global/core/workflow/runtime/sse';
-import { getErrResponse, getErrText } from '@fastgpt/global/common/error/utils';
+import {
+  getErrResponse,
+  getErrText,
+  isExpectedBusinessError,
+  UserError
+} from '@fastgpt/global/common/error/utils';
 import { getUsageSourceByPublishChannel } from '@fastgpt/global/support/wallet/usage/tools';
 import {
   getChatSourceByPublishChannel,
@@ -21,8 +29,7 @@ import {
 } from '@fastgpt/global/core/chat/utils';
 import type { OutlinkAppType, OutLinkSchemaType } from '@fastgpt/global/support/outLink/type';
 import { getAppLatestVersion } from '../../../core/app/version/controller';
-import { createWorkflowResourceContext } from '../../../core/workflow/resource/context';
-import { MongoApp } from '../../../core/app/schema';
+import { createWorkflowResourceContext } from '../../../core/workflow/dispatch/context/resource';
 import { getChatItems } from '../../../core/chat/controller';
 import {
   failChatRound,
@@ -31,18 +38,16 @@ import {
 } from '../../../core/chat/saveChat';
 import { preChatRound, type PreChatRoundResult } from '../../../core/chat/utils/prepare';
 import { dispatchWorkFlow } from '../../../core/workflow/dispatch';
-import { getWorkflowMaxRunTimes } from '../../../core/workflow/constants';
 import {
   filterWorkflowQueryFiles,
   getWorkflowFileLimits
 } from '../../../core/workflow/utils/fileLimits';
-import { MongoChat } from '../../../core/chat/chatSchema';
-import { buildChatSourceQuery, type ChatSourceParams } from '../../../core/chat/source';
-import { MongoChatItem } from '../../../core/chat/chatItemSchema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { ChatRepoToken } from '@fastgpt/dal/db/repos/chat/repo';
+import { rebindChatId } from '../../../core/chat/delete';
 import { getRunningUserInfoByTmbId, getUserIdByTmbId } from '../../../support/user/team/utils';
 import { addOutLinkUsage } from '../../../support/outLink/tools';
 import { getLogger, LogCategories } from '../../../common/logger';
-import { mongoSessionRun } from '../../../common/mongo/sessionRun';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
 import { authOutLinkLimit } from './auth';
 import { assertTeamFrequencyLimit, LimitTypeEnum } from '../../../common/api/frequencyLimit';
@@ -76,34 +81,31 @@ const isResetChatCommand = (query: UserChatItemType['value']) => {
 };
 const DEFAULT_RESPONSE_START_TIMEOUT_MS = 30000;
 
-/**
- * Resets an outlink conversation for the specified chat source.
- *
- * This function rewrites chat and chat item records, so callers must pass the domain-level
- * `sourceType` and `sourceId` instead of treating every source ID as an app ID.
- */
-export const resetChat = ({
-  sourceType,
-  sourceId,
-  chatId
-}: ChatSourceParams & { chatId: string }) => {
-  const newChatId = getNanoid(26);
-  const chatSourceQuery = buildChatSourceQuery({ sourceType, sourceId });
-
-  return mongoSessionRun(async (session) => {
-    await MongoChat.updateOne(
-      { ...chatSourceQuery, chatId },
-      { $set: { chatId: newChatId } },
-      { session }
-    );
-    await MongoChatItem.updateMany(
-      { ...chatSourceQuery, chatId },
-      { $set: { chatId: newChatId } },
-      { session }
-    );
-  });
+const logResponderFailure = ({
+  message,
+  shareId,
+  chatId,
+  messageId,
+  error
+}: {
+  message: string;
+  shareId: string;
+  chatId: string;
+  messageId: string;
+  error: unknown;
+}) => {
+  const payload = {
+    shareId,
+    chatId,
+    messageId,
+    error: getErrResponse(error)
+  };
+  if (error instanceof UserError) {
+    logger.warn(message, payload);
+  } else {
+    logger.error(message, payload);
+  }
 };
-
 type RespondResult = { success: true } | { success: false; error: unknown };
 
 /**
@@ -243,6 +245,8 @@ export const dispatchOutlinkProviderMessage = <T extends OutlinkAppType>({
   })().catch(onResponseError);
 };
 
+const scheduleMessages = new Set<string>(Object.values(workflowScheduleMessages));
+
 /**
  * Runs a platform-agnostic outlink chat and bridges synchronous workflow events into an ordered
  * response stream.
@@ -250,8 +254,22 @@ export const dispatchOutlinkProviderMessage = <T extends OutlinkAppType>({
 export async function runOutlinkRuntime<T extends OutlinkAppType>({
   outLinkConfig,
   message: { chatId, query, messageId, chatUserId, resolveQuery },
+  translateError = translateApiMessage,
   respond
 }: RunOutlinkRuntimeProps<T>): Promise<OutlinkMessageHandleResult> {
+  // 仅翻译登记过的调度错误，保留普通节点的原始提示和可再次翻译的存储值。
+  const formatFailure = async (error: unknown) => {
+    const message: string = getErrText(error);
+    if (!scheduleMessages.has(message)) return `App run error: ${message}`;
+    try {
+      const text = await translateError(message);
+      if (text && text !== message) return `App run error: ${text}`;
+    } catch (error) {
+      logger.warn('Failed to translate outlink workflow error', { error });
+    }
+    return 'App run error';
+  };
+
   // 分享链接没有用户 Session，使用发布链接绑定的 tmb/team 校验账号可用性
   await assertCancellation({
     teamId: String(outLinkConfig.teamId),
@@ -268,7 +286,7 @@ export async function runOutlinkRuntime<T extends OutlinkAppType>({
   try {
     // Load the published app and its latest workflow config in parallel.
     const [app, workflowVersion] = await Promise.all([
-      MongoApp.findById(outLinkConfig.appId).lean(),
+      injectRepo(AppRepoToken).findById({ id: outLinkConfig.appId }),
       getAppLatestVersion(outLinkConfig.appId)
     ]);
     const { nodes, chatConfig, edges, resources } = workflowVersion;
@@ -285,20 +303,22 @@ export async function runOutlinkRuntime<T extends OutlinkAppType>({
     // * Chat reset
     // Move existing records to a new chat ID so the next message starts a fresh conversation.
     if (isResetChatCommand(query)) {
-      await resetChat({
+      await rebindChatId({
         sourceType: ChatSourceTypeEnum.app,
         sourceId: outLinkConfig.appId,
-        chatId
+        oldChatId: chatId,
+        newChatId: getNanoid(26)
       });
       responseController = createResponseController(respond);
       responseController.push({ type: 'done', content: RESET_CHAT_REPLY });
       const result = await responseController.result;
       if (!result.success) {
-        logger.error('Outlink reset responder failed', {
+        logResponderFailure({
+          message: 'Outlink reset responder failed',
           shareId: outLinkConfig.shareId,
           chatId,
           messageId,
-          error: getErrResponse(result.error)
+          error: result.error
         });
       }
       return { status: 'handled' };
@@ -313,10 +333,11 @@ export async function runOutlinkRuntime<T extends OutlinkAppType>({
         limit: getMaxHistoryLimitFromNodes(nodes),
         field: `obj value`
       }),
-      MongoChat.findOne(
-        { ...buildChatSourceQuery(chatSource), chatId },
-        'source variableList variables'
-      )
+      injectRepo(ChatRepoToken).findVariablesBySourceChatId({
+        ...chatSource,
+        sourceId: String(chatSource.sourceId),
+        chatId
+      })
     ]);
 
     // Ignore provider retries before consuming limits or starting platform output.
@@ -410,7 +431,10 @@ export async function runOutlinkRuntime<T extends OutlinkAppType>({
         teamId: app.teamId,
         tmbId: app.tmbId
       },
-      runningUserInfo: await getRunningUserInfoByTmbId(app.tmbId),
+      runningUserInfo: {
+        ...(await getRunningUserInfoByTmbId(app.tmbId)),
+        isAnonymousVisitor: true
+      },
       uid: chatUserId || outLinkConfig.tmbId,
       chatId: preparedRound.chatId,
       responseChatItemId: preparedRound.responseChatItemId,
@@ -428,7 +452,6 @@ export async function runOutlinkRuntime<T extends OutlinkAppType>({
       workflowStreamResponse,
       runtimeEdges: storeEdges2RuntimeEdges(edges),
       runtimeNodes: storeNodes2RuntimeNodes(nodes, getWorkflowEntryNodeIds(nodes)),
-      maxRunTimes: getWorkflowMaxRunTimes(),
       retainDatasetCite: false,
       nodeResponseWriteConfig: {
         persistToDb: true,
@@ -437,22 +460,29 @@ export async function runOutlinkRuntime<T extends OutlinkAppType>({
     });
 
     // The terminal event carries the authoritative full reply for final correction or delivery.
-    const responseContent =
-      removeAIResponseCite(assistantResponses, false)
-        .map((response) => response.text?.content)
-        .filter(Boolean)
-        .join('\n')
-        .trim() || DEFAULT_REPLY;
+    const responseContent = removeAIResponseCite(assistantResponses, false)
+      .map((response) => response.text?.content)
+      .filter(Boolean)
+      .join('\n')
+      .trim();
 
-    responseController.push({ type: 'done', content: responseContent });
+    if (workflowRuntimeSummary.errorCount > 0) {
+      responseController.push({
+        type: 'error',
+        content: await formatFailure(workflowRuntimeSummary.errorText)
+      });
+    } else {
+      responseController.push({ type: 'done', content: responseContent || DEFAULT_REPLY });
+    }
     // Wait for delivery so responder failures can be persisted with the final chat round.
     const respondResult = await responseController.result;
     if (!respondResult.success) {
-      logger.error('Outlink responder failed', {
+      logResponderFailure({
+        message: 'Outlink responder failed',
         shareId: outLinkConfig.shareId,
         chatId,
         messageId,
-        error: getErrResponse(respondResult.error)
+        error: respondResult.error
       });
     }
 
@@ -485,7 +515,9 @@ export async function runOutlinkRuntime<T extends OutlinkAppType>({
     roundState.finalized = true;
 
     const totalPoints = flowUsages.reduce((sum, item) => sum + (item.totalPoints || 0), 0);
-    addOutLinkUsage({ shareId: outLinkConfig.shareId, totalPoints });
+    void Promise.resolve(addOutLinkUsage({ shareId: outLinkConfig.shareId, totalPoints })).catch(
+      () => undefined
+    );
     return { status: 'handled' };
   } catch (error) {
     const { preparedRound } = roundState;
@@ -508,24 +540,31 @@ export async function runOutlinkRuntime<T extends OutlinkAppType>({
       }
     }
 
-    logger.error('Outlink runtime failed', {
+    const runtimeErrorPayload = {
       shareId: outLinkConfig.shareId,
       chatId,
       messageId,
       error
-    });
+    };
+    // 链接超限、权限或配额等预期业务错误降级为 info，避免污染系统 error 监控。
+    if (isExpectedBusinessError(error)) {
+      logger.info('Outlink runtime failed', runtimeErrorPayload);
+    } else {
+      logger.error('Outlink runtime failed', runtimeErrorPayload);
+    }
 
     responseController ??= createResponseController(respond);
     if (!responseController.terminal) {
-      responseController.push({ type: 'error', content: `App run error: ${getErrText(error)}` });
+      responseController.push({ type: 'error', content: await formatFailure(error) });
     }
     const result = await responseController.result;
     if (!result.success) {
-      logger.error('Outlink error responder failed', {
+      logResponderFailure({
+        message: 'Outlink error responder failed',
         shareId: outLinkConfig.shareId,
         chatId,
         messageId,
-        error: getErrResponse(result.error)
+        error: result.error
       });
     }
     return { status: 'handled' };

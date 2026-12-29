@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { addModelNamesToWorkflow } from '@fastgpt/global/common/workflow/model/export';
+import { formatModels } from '@fastgpt/global/common/workflow/model/format';
 import {
-  formatModels,
-  addModelNamesToWorkflow,
+  findWorkflowModelReference,
   isWorkflowModelExpression,
-  walkWorkflowModelReferences
-} from '@fastgpt/global/common/workflow/model';
+  type WorkflowModelCatalogItem
+} from '@fastgpt/global/common/workflow/model/parse';
+import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
+import type { StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node';
+import { walkWorkflowModelReferences } from '@fastgpt/global/common/workflow/model/walk';
 import {
   FlowNodeInputTypeEnum,
   FlowNodeTypeEnum
@@ -146,6 +150,208 @@ describe('walkWorkflowModelReferences', () => {
     });
 
     expect(onReference).toHaveBeenCalledTimes(1);
+  });
+
+  it('walks selectLLMModel entries in Agent selectedTools for editor expanded mode and authoritative server schema mode', () => {
+    const editorVisited: Array<{ source: string; modelId: unknown; inputKey?: string }> = [];
+
+    walkWorkflowModelReferences({
+      nodes: [
+        {
+          nodeId: 'agent',
+          flowNodeType: FlowNodeTypeEnum.agent,
+          inputs: [
+            {
+              key: NodeInputKeyEnum.selectedTools,
+              renderTypeList: [FlowNodeInputTypeEnum.hidden],
+              value: [
+                {
+                  id: 'systemTool-expanded',
+                  inputs: [
+                    {
+                      key: 'model',
+                      renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+                      value: 'expanded-llm-id'
+                    },
+                    {
+                      key: 'autoModel',
+                      mode: 'agentGenerated',
+                      renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+                      value: 'ignored-agent-generated'
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      onReference: ({ source, reference, agentTool }) => {
+        editorVisited.push({ source, modelId: reference.modelId, inputKey: agentTool?.inputKey });
+      }
+    });
+
+    expect(editorVisited).toEqual([
+      { source: 'agentToolConfig', modelId: 'expanded-llm-id', inputKey: 'model' }
+    ]);
+
+    const serverVisited: Array<{ source: string; modelId: unknown; inputKey?: string }> = [];
+
+    walkWorkflowModelReferences({
+      nodes: [
+        {
+          nodeId: 'agent',
+          flowNodeType: FlowNodeTypeEnum.agent,
+          inputs: [
+            {
+              key: NodeInputKeyEnum.selectedTools,
+              renderTypeList: [FlowNodeInputTypeEnum.hidden],
+              value: [
+                {
+                  id: 'systemTool-stored',
+                  inputs: [
+                    {
+                      key: 'prompt',
+                      renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+                      value: 'stale-plain-text'
+                    },
+                    { key: 'model', mode: 'manual' },
+                    { key: 'autoModel', mode: 'agentGenerated' }
+                  ],
+                  config: {
+                    model: 'stored-llm-id',
+                    autoModel: 'ignored-stored-agent-generated',
+                    prompt: 'stale-plain-text'
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      getSelectedToolModelKeys: (tool) =>
+        tool.id === 'systemTool-stored' ? ['model', 'autoModel'] : [],
+      onReference: ({ source, reference, agentTool }) => {
+        serverVisited.push({ source, modelId: reference.modelId, inputKey: agentTool?.inputKey });
+      }
+    });
+
+    expect(serverVisited).toEqual([
+      { source: 'agentToolConfig', modelId: 'stored-llm-id', inputKey: 'model' }
+    ]);
+  });
+
+  it('falls back to legacy input value when config[key] is null while keeping non-null config priority', () => {
+    const visited: Array<{ modelId: unknown; inputKey?: string; valueSource?: string }> = [];
+
+    walkWorkflowModelReferences({
+      nodes: [
+        {
+          nodeId: 'agent',
+          flowNodeType: FlowNodeTypeEnum.agent,
+          inputs: [
+            {
+              key: NodeInputKeyEnum.selectedTools,
+              renderTypeList: [FlowNodeInputTypeEnum.hidden],
+              value: [
+                {
+                  id: 'systemTool-null-config',
+                  inputs: [
+                    { key: 'model', value: 'legacy-null-fallback-llm' },
+                    { key: 'backupModel', defaultValue: 'legacy-default-fallback-llm' },
+                    { key: 'explicitModel', value: 'stale-input-llm' }
+                  ],
+                  config: {
+                    model: null,
+                    backupModel: undefined,
+                    explicitModel: 'explicit-config-llm'
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      getSelectedToolModelKeys: (tool) =>
+        tool.id === 'systemTool-null-config' ? ['model', 'backupModel', 'explicitModel'] : [],
+      onReference: ({ reference, agentTool }) => {
+        visited.push({
+          modelId: reference.modelId,
+          inputKey: agentTool?.inputKey,
+          valueSource: agentTool?.valueSource
+        });
+      }
+    });
+
+    expect(visited).toEqual([
+      { modelId: 'legacy-null-fallback-llm', inputKey: 'model', valueSource: 'input' },
+      { modelId: 'legacy-default-fallback-llm', inputKey: 'backupModel', valueSource: 'input' },
+      { modelId: 'explicit-config-llm', inputKey: 'explicitModel', valueSource: 'config' }
+    ]);
+  });
+
+  it('matches duplicate input keys by occurrence order and keeps valid inputs beside malformed siblings', () => {
+    const visited: unknown[] = [];
+
+    walkWorkflowModelReferences({
+      nodes: [
+        {
+          nodeId: 'custom',
+          flowNodeType: FlowNodeTypeEnum.pluginInput,
+          inputs: [
+            { key: 'bad', renderTypeList: 1 },
+            {
+              key: 'model',
+              renderTypeList: 1,
+              value: ['upstream', 'model']
+            },
+            {
+              key: 'model',
+              renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+              value: 'static-second-model'
+            }
+          ]
+        }
+      ],
+      referenceNodes: [
+        {
+          nodeId: 'custom',
+          name: 'Custom',
+          flowNodeType: FlowNodeTypeEnum.pluginInput,
+          outputs: [],
+          inputs: [
+            {
+              key: 'bad',
+              label: 'bad',
+              renderTypeList: [FlowNodeInputTypeEnum.reference]
+            },
+            {
+              key: 'model',
+              label: 'ref',
+              renderTypeList: [
+                FlowNodeInputTypeEnum.reference,
+                FlowNodeInputTypeEnum.selectLLMModel
+              ],
+              selectedType: FlowNodeInputTypeEnum.reference,
+              value: ['upstream', 'model']
+            },
+            {
+              key: 'model',
+              label: 'static',
+              renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+              selectedType: FlowNodeInputTypeEnum.selectLLMModel,
+              value: 'static-second-model'
+            }
+          ]
+        }
+      ],
+      includeCustomSelectors: true,
+      onReference: ({ reference }) => {
+        visited.push(reference.modelId);
+      }
+    });
+
+    expect(visited).toEqual(['static-second-model']);
   });
 });
 
@@ -514,6 +720,13 @@ describe('formatModels', () => {
             label: 'Business model parameter',
             value: 'gpt-4',
             renderTypeList: [FlowNodeInputTypeEnum.select]
+          },
+          {
+            key: NodeInputKeyEnum.aiModel,
+            label: 'Plugin reverse invoke model',
+            value: models[0].modelId,
+            selectedType: FlowNodeInputTypeEnum.selectLLMModel,
+            renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel]
           }
         ],
         outputs: []
@@ -521,9 +734,15 @@ describe('formatModels', () => {
     ];
 
     formatModels({ nodes, models, modelReferencePolicy: 'fallback' });
+    addModelNamesToWorkflow({ nodes, models });
 
     expect(nodes[0].inputs).toEqual([
-      expect.objectContaining({ key: NodeInputKeyEnum.aiModel, value: 'gpt-4' })
+      expect.objectContaining({ key: NodeInputKeyEnum.aiModel, value: 'gpt-4' }),
+      expect.objectContaining({
+        key: NodeInputKeyEnum.aiModel,
+        value: models[0].modelId,
+        renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel]
+      })
     ]);
   });
 
@@ -1098,5 +1317,121 @@ describe('formatModels', () => {
         modelReferencePolicy: 'validate'
       })
     ).toThrow('Model model is unavailable');
+  });
+
+  it('matches and canonicalizes uppercase 24-hex modelId across format, parse, and export', () => {
+    const otherLlmId = '6b23a389681a1ecb8ac18a70';
+    const llmId = '6b23a389681a1ecb8ac18a73';
+    const rerankId = '6b23a389681a1ecb8ac18a74';
+    const ttsId = '6b23a389681a1ecb8ac18a75';
+    const hexModels: WorkflowModelCatalogItem[] = [
+      { modelId: otherLlmId, model: 'other-llm', type: ModelTypeEnum.llm, isSystem: true },
+      { modelId: llmId, model: 'deepseek-v4.1-flash', type: ModelTypeEnum.llm, isSystem: true },
+      { modelId: rerankId, model: 'bge-reranker', type: ModelTypeEnum.rerank, isSystem: true },
+      { modelId: ttsId, model: 'tts-1', type: ModelTypeEnum.tts, isSystem: true }
+    ];
+    const nodes: StoreNodeItemType[] = [
+      {
+        nodeId: 'chat-hex',
+        flowNodeType: FlowNodeTypeEnum.chatNode,
+        name: 'Chat Hex',
+        inputs: [
+          {
+            key: NodeInputKeyEnum.aiModelId,
+            label: '',
+            value: llmId.toUpperCase(),
+            renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel]
+          }
+        ],
+        outputs: []
+      },
+      {
+        nodeId: 'agent-hex',
+        flowNodeType: FlowNodeTypeEnum.agent,
+        name: 'Agent Hex',
+        inputs: [
+          {
+            key: NodeInputKeyEnum.datasetParams,
+            label: '',
+            value: {
+              datasets: [{ datasetId: '6b23a389681a1ecb8ac18a99' }],
+              usingReRank: true,
+              rerankModelId: rerankId.toUpperCase()
+            },
+            renderTypeList: [FlowNodeInputTypeEnum.hidden]
+          }
+        ],
+        outputs: []
+      }
+    ];
+    const chatConfig: AppChatConfigType = {
+      ttsConfig: { type: 'model', modelId: ttsId.toUpperCase() }
+    };
+
+    expect(() =>
+      formatModels({
+        nodes,
+        chatConfig,
+        models: hexModels,
+        defaultModelIds: { [ModelTypeEnum.llm]: llmId.toUpperCase() },
+        modelReferencePolicy: 'validate'
+      })
+    ).not.toThrow();
+    expect(nodes[0].inputs[0].value).toBe(llmId);
+    expect((nodes[1].inputs[0].value as Record<string, unknown>).rerankModelId).toBe(rerankId);
+    expect(chatConfig.ttsConfig?.modelId).toBe(ttsId);
+
+    const fallbackNodes: StoreNodeItemType[] = [
+      {
+        nodeId: 'chat-fallback',
+        flowNodeType: FlowNodeTypeEnum.chatNode,
+        name: 'Chat Fallback',
+        inputs: [
+          {
+            key: NodeInputKeyEnum.aiModelId,
+            label: '',
+            value: 'missing-model',
+            renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel]
+          }
+        ],
+        outputs: []
+      }
+    ];
+    formatModels({
+      nodes: fallbackNodes,
+      models: hexModels,
+      defaultModelIds: { [ModelTypeEnum.llm]: llmId.toUpperCase() },
+      modelReferencePolicy: 'fallback'
+    });
+    expect(fallbackNodes[0].inputs[0].value).toBe(llmId);
+
+    expect(
+      findWorkflowModelReference({
+        references: [{ modelId: llmId, type: ModelTypeEnum.llm }],
+        type: ModelTypeEnum.llm,
+        modelId: llmId.toUpperCase()
+      })
+    ).toMatchObject({ modelId: llmId });
+
+    const exportNodes: StoreNodeItemType[] = [
+      {
+        nodeId: 'chat-export',
+        flowNodeType: FlowNodeTypeEnum.chatNode,
+        name: 'Chat Export',
+        inputs: [
+          {
+            key: NodeInputKeyEnum.aiModelId,
+            label: '',
+            value: llmId.toUpperCase(),
+            renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel]
+          }
+        ],
+        outputs: []
+      }
+    ];
+    addModelNamesToWorkflow({ nodes: exportNodes, models: hexModels });
+    expect(exportNodes[0].inputs.find((i) => i.key === NodeInputKeyEnum.aiModel)?.value).toBe(
+      'deepseek-v4.1-flash'
+    );
   });
 });

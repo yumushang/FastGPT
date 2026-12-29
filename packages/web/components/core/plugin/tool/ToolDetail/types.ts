@@ -1,3 +1,4 @@
+import type { MarketplacePluginTypeRead } from '@fastgpt/global/core/plugin/marketplace/type';
 import type { PluginTextType } from '@fastgpt/global/core/plugin/type';
 import type { GetMarketplaceToolDetailResponseType } from '@fastgpt/global/openapi/core/plugin/marketplace/api';
 import type { GetTeamToolDetailResponseType } from '@fastgpt/global/openapi/core/plugin/team/tool/api';
@@ -8,7 +9,8 @@ import type {
 import type { localeType } from '@fastgpt/global/common/i18n/type';
 import type {
   FlowNodeInputItemType,
-  FlowNodeOutputItemType
+  FlowNodeOutputItemType,
+  InputConfigType
 } from '@fastgpt/global/core/workflow/type/io';
 
 export type ToolDetailVersionType = {
@@ -17,7 +19,7 @@ export type ToolDetailVersionType = {
 };
 
 export type ToolDetailExtendedType = {
-  type?: 'tool' | 'moderation';
+  type?: MarketplacePluginTypeRead;
   pluginId: string;
   id?: string;
   toolId?: string;
@@ -34,8 +36,8 @@ export type ToolDetailExtendedType = {
   systemKeyCost?: number;
   hasSystemSecret?: boolean;
   secrets?: unknown[];
-  secretInputConfig?: unknown[];
-  inputList?: unknown[];
+  secretInputConfig?: InputConfigType[];
+  inputList?: InputConfigType[];
   inputSchema?: JSONSchemaInputType;
   outputSchema?: JSONSchemaOutputType;
   secretSchema?: JSONSchemaInputType;

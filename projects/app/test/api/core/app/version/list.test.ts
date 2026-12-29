@@ -1,5 +1,5 @@
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoAppVersion } from '@fastgpt/service/core/app/version/schema';
+import { insertAppDoc } from '@test/utils/appFixture';
+import { createAppVersionDoc } from '@test/utils/appVersionFixture';
 import { getRootUser } from '@test/datas/users';
 import { Call } from '@test/utils/request';
 import { describe, expect, it } from 'vitest';
@@ -12,17 +12,19 @@ import type {
 describe('app version list test', () => {
   it('should return app version list', async () => {
     const root = await getRootUser();
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       name: 'test',
       tmbId: root.tmbId,
       teamId: root.teamId
     });
-    await MongoAppVersion.create(
-      [...Array(10).keys()].map((i) => ({
-        tmbId: root.tmbId,
-        appId: app._id,
-        versionName: `v${i}`
-      }))
+    await Promise.all(
+      [...Array(10).keys()].map((i) =>
+        createAppVersionDoc({
+          tmbId: root.tmbId,
+          appId: app._id,
+          versionName: `v${i}`
+        })
+      )
     );
     const res = await Call<
       AppVersionListBodyType,
@@ -33,7 +35,7 @@ describe('app version list test', () => {
       body: {
         pageSize: 10,
         offset: 0,
-        appId: app._id
+        appId: String(app._id)
       }
     });
     expect(res.code).toBe(200);

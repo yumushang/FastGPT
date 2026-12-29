@@ -33,7 +33,6 @@ const withoutIgnoredPaths = (files) =>
 
     return !(
       relativePath.startsWith('document/') ||
-      relativePath.startsWith('projects/marketplace/') ||
       relativePath.startsWith('deploy/') ||
       relativePath.includes('/scripts/') ||
       relativePath.endsWith('/next-env.d.ts')
@@ -64,7 +63,7 @@ export default {
       'git add -u -- document/public/imgs'
     ];
   },
-  '**/*.{ts,tsx}': (files) => {
+  '**/*.{ts,tsx,mts,cts}': (files) => {
     const lintFiles = withoutIgnoredPaths(files);
     if (lintFiles.length === 0) return [];
 

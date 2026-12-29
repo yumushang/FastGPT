@@ -1,4 +1,8 @@
-import type { AgentPlanType } from '@fastgpt/global/core/ai/agent/type';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
+import type {
+  AgentPlanStepStatusReadType,
+  AgentPlanStepStatusType
+} from '@fastgpt/global/core/ai/agent/type';
 
 export const accordionButtonStyle = {
   w: 'auto',
@@ -22,7 +26,8 @@ const nativeClipSupport =
 
 /** 限制裁剪窗口的可视边界，避免补偿位移扩大滚动区域或覆盖后续处理项。 */
 export const processingItemClipStyle = {
-  [`@supports ${nativeClipSupport}`]: { overflow: 'clip' }
+  [`@supports ${nativeClipSupport}`]: { overflow: 'clip' },
+  '[data-no-sticky-clip] &': { overflow: 'visible' }
 } as const;
 
 /** 单项标题在所属内容内吸顶，外层标题存在时顺延；详情裁剪负责遮挡，标题保持透明。 */
@@ -32,7 +37,8 @@ export const processingItemHeaderStyle = {
   zIndex: 3,
   sx: {
     // 旧浏览器不启用透明吸顶，避免 JS 裁剪追不上合成线程滚动。
-    [`@supports not (${nativeClipSupport})`]: { position: 'static' }
+    [`@supports not (${nativeClipSupport})`]: { position: 'static' },
+    '[data-no-sticky-clip] &': { position: 'static' }
   }
 } as const;
 
@@ -67,15 +73,24 @@ export const processingContentClipStyle = {
         to: { transform: 'translateY(calc(0px - var(--processing-clip-height, 0px)))' }
       }
     }
+  },
+  '[data-no-sticky-clip] &': {
+    '--code-header-top': '0px',
+    overflow: 'visible',
+    pointerEvents: 'auto',
+    animation: 'none',
+    viewTimelineName: 'none',
+    willChange: 'auto',
+    '> [data-processing-content]': {
+      animation: 'none',
+      willChange: 'auto'
+    }
   }
 } as const;
 
 export const AGENT_PLAN_ASK_OTHER_OPTION_VALUE = '__fastgpt_agent_plan_ask_other__';
 
-export const planStepStatusStyle: Record<
-  AgentPlanType['steps'][number]['status'],
-  { dot: string; line?: string }
-> = {
+const planStepStatusStyle: Record<AgentPlanStepStatusType, { dot: string; line?: string }> = {
   pending: {
     dot: 'myGray.300'
   },
@@ -92,6 +107,20 @@ export const planStepStatusStyle: Record<
   skipped: {
     dot: 'orange.400'
   }
+};
+
+const UNKNOWN_PLAN_STEP_STATUS_STYLE: { dot: string; line?: string } = {
+  dot: 'myGray.300'
+};
+
+/** 将计划步骤状态（含跨版本未知状态）映射为视觉样式，避免渲染层直接字典索引抛出 TypeError。 */
+export const getPlanStepStatusStyle = (
+  status: AgentPlanStepStatusReadType
+): { dot: string; line?: string } => {
+  if (status === UNKNOWN_ENUM_VALUE) {
+    return UNKNOWN_PLAN_STEP_STATUS_STYLE;
+  }
+  return planStepStatusStyle[status] ?? UNKNOWN_PLAN_STEP_STATUS_STYLE;
 };
 
 export const planStepPulseAfterStyle = {

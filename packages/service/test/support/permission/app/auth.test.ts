@@ -1,3 +1,4 @@
+import type { AppRepository } from '@fastgpt/dal/db/repos/app/repo.type';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
 import {
@@ -13,20 +14,28 @@ import {
   WritePermissionVal
 } from '@fastgpt/global/support/permission/constant';
 import { describe, expect, it, vi } from 'vitest';
-import { Types } from '@fastgpt/service/common/mongo';
 import { ApiKeyTypeEnum } from '@fastgpt/global/support/openapi/constants';
+import { createNextHttpContext } from '@test/utils/httpFixture';
 
-const { mockFindOne, mockGetTmbInfoByTmbId, mockGetTmbPermission, mockCheckIsAgentUser } =
+const { mockFindActiveById, mockGetTmbInfoByTmbId, mockGetTmbPermission, mockCheckIsAgentUser } =
   vi.hoisted(() => ({
-    mockFindOne: vi.fn(),
+    mockFindActiveById: vi.fn<AppRepository['findActiveById']>(),
     mockGetTmbInfoByTmbId: vi.fn(),
     mockGetTmbPermission: vi.fn(),
     mockCheckIsAgentUser: vi.fn()
   }));
 
-vi.mock('@fastgpt/service/core/app/schema', () => ({
-  MongoApp: { findOne: mockFindOne }
-}));
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'AppRepository',
+    overrides: { findActiveById: mockFindActiveById }
+  });
+});
 
 vi.mock('@fastgpt/service/support/user/team/controller', () => ({
   getTmbInfoByTmbId: mockGetTmbInfoByTmbId
@@ -45,7 +54,7 @@ import { authApp, authAppByTmbId } from '@fastgpt/service/support/permission/app
 const appId = '507f1f77bcf86cd799439011';
 
 const mockAppQuery = (app: Record<string, unknown>) => {
-  mockFindOne.mockReturnValue({ lean: vi.fn().mockResolvedValue(app) });
+  mockFindActiveById.mockResolvedValue(app as any);
 };
 
 const setup = () => {
@@ -57,7 +66,7 @@ const setup = () => {
   mockCheckIsAgentUser.mockReturnValue(false);
   mockGetTmbPermission.mockResolvedValue(ReadPermissionVal);
   mockAppQuery({
-    _id: new Types.ObjectId(appId),
+    _id: appId,
     teamId: 'team-a',
     tmbId: 'owner-tmb',
     type: AppTypeEnum.simple,
@@ -93,7 +102,40 @@ describe('authApp', () => {
 
     expect(result.appId).toBe(appId);
     expect(String(result.app._id)).toBe(result.appId);
-    expect(mockFindOne).toHaveBeenCalledWith({ _id: requestedAppId, deleteTime: null });
+    expect(mockFindActiveById).toHaveBeenCalledWith({ id: requestedAppId });
+  });
+
+  it('enforces ReadRoleVal and AppReadChatLogRoleVal only for app API keys', async () => {
+    setup();
+    const makeReq = () =>
+      Object.assign(createNextHttpContext().req, {
+        auth: {
+          authType: AuthUserTypeEnum.apikey,
+          apiKeyType: ApiKeyTypeEnum.app,
+          apiKeyId: '507f1f77bcf86cd799439099',
+          boundAppId: appId,
+          teamId: 'team-a',
+          tmbId: 'member-tmb'
+        }
+      });
+
+    for (const per of [ReadPermissionVal, AppReadChatLogPerVal]) {
+      const result = await authApp({ req: makeReq(), authAppApiKey: true, per });
+      expect(result.appId).toBe(appId);
+      expect(result.permission).toMatchObject({
+        hasReadPer: true,
+        hasReadChatLogPer: true,
+        hasWritePer: false,
+        hasManagePer: false,
+        isOwner: false
+      });
+    }
+
+    for (const per of [WritePermissionVal, ManagePermissionVal, OwnerPermissionVal]) {
+      await expect(authApp({ req: makeReq(), authAppApiKey: true, per })).rejects.toBe(
+        AppErrEnum.unAuthApp
+      );
+    }
   });
 });
 
@@ -271,11 +313,11 @@ describe('authAppByTmbId', () => {
 
   it('rejects with unExist when app does not exist or is soft deleted', async () => {
     setup();
-    mockFindOne.mockReturnValue({ lean: vi.fn().mockResolvedValue(null) });
+    mockFindActiveById.mockResolvedValue(null);
 
     await expect(
       authAppByTmbId({ tmbId: 'member-tmb', appId, per: ReadPermissionVal })
     ).rejects.toBe(AppErrEnum.unExist);
-    expect(mockFindOne).toHaveBeenCalledWith({ _id: appId, deleteTime: null });
+    expect(mockFindActiveById).toHaveBeenCalledWith({ id: appId });
   });
 });

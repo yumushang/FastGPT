@@ -1,34 +1,20 @@
-import {
-  normalizeAgentLoopUsages,
-  type AgentLoopEvent
-} from '../../../../../../ai/llm/agentLoop/interface';
+import { SubAgentToolRefSchema } from '@fastgpt/global/core/chat/type';
+import type { AgentLoopEvent } from '../../../../../../ai/llm/agentLoop/interface';
 import type { AgentLoopCoreEventStream } from './type';
-import type { createAgentLoopCoreToolRunResponseCollector } from '../nodeResponse';
-import type { ChatHistoryItemResType } from '@fastgpt/global/core/chat/type';
-
-type ToolRunCollector = ReturnType<typeof createAgentLoopCoreToolRunResponseCollector>;
-
-const readToolNodeResponse = (metadata: unknown): ChatHistoryItemResType | undefined =>
-  metadata && typeof metadata === 'object' ? (metadata as ChatHistoryItemResType) : undefined;
 
 export type CreateAgentLoopCoreEventDispatcherParams = {
   eventStream: AgentLoopCoreEventStream;
-  toolRunCollector?: Pick<
-    ToolRunCollector,
-    'appendContextCompressNodeResponse' | 'appendToolNodeResponse'
-  >;
   shouldStreamTool?: (name: string) => boolean;
 };
 
 /**
  * 创建 agent-loop event 的 workflow 侧共享分发器。
  *
- * 这里只做通用事件路由：SSE 由 eventStream 处理，工具运行详情由 toolRunCollector 处理。
+ * 这里只做 SSE 事件路由，由 eventStream 处理实时推送。
  * assistantResponses/nodeResponses 等持久化 collector 仍由调用方按需要单独挂载。
  */
 export const createAgentLoopCoreEventDispatcher = ({
   eventStream,
-  toolRunCollector,
   shouldStreamTool = () => true
 }: CreateAgentLoopCoreEventDispatcherParams) => {
   const pendingToolCallMap = new Map<
@@ -40,18 +26,6 @@ export const createAgentLoopCoreEventDispatcher = ({
 
   const emitEvent = (event: AgentLoopEvent) => {
     switch (event.type) {
-      case 'after_message_compress': {
-        const [usage] = normalizeAgentLoopUsages(event.usages);
-        if (!usage) return;
-        toolRunCollector?.appendContextCompressNodeResponse({
-          modelName: event.modelName,
-          usage,
-          requestIds: event.requestIds,
-          contextCheckpoint: event.contextCheckpoint,
-          seconds: event.seconds
-        });
-        return;
-      }
       case 'reasoning_delta':
         eventStream.streamReasoning(event.text);
         return;
@@ -59,6 +33,8 @@ export const createAgentLoopCoreEventDispatcher = ({
         eventStream.streamAnswer(event.text);
         return;
       case 'llm_request_start':
+        // 每轮模型请求都需要独立的流式响应边界，避免经隐藏工具或 plan 工具后思考/正文粘连。
+        eventStream.startNewAnswerBlock();
         eventStream.streamFlowNodeStatus({
           status: 'running',
           name: event.modelName
@@ -112,39 +88,27 @@ export const createAgentLoopCoreEventDispatcher = ({
           if (!pendingToolCallMap.has(event.call.id) && !announcedActivityIds.has(event.call.id)) {
             eventStream.streamToolCall(event.call);
           }
+          const parsedSubAgentRef =
+            event.subAgentRef !== undefined
+              ? SubAgentToolRefSchema.safeParse(event.subAgentRef)
+              : undefined;
+          const subAgentRef = parsedSubAgentRef?.success ? parsedSubAgentRef.data : undefined;
           eventStream.streamToolResponse({
             toolCallId: event.call.id,
-            response: event.response
+            response: event.response,
+            ...(subAgentRef ? { subAgentRef } : {})
           });
         }
-        // 子工作流的多个 assistant value 已经在执行期间流出，父层下一段回答必须
-        // 使用新的 response id，否则前端会把它们拼成同一个 Markdown 段落。
-        if (event.assistantResponses?.length) {
-          eventStream.startNewAnswerBlock();
-        }
-        toolRunCollector?.appendToolNodeResponse({
-          call: event.call,
-          response: event.response,
-          errorMessage: event.errorMessage,
-          seconds: event.seconds,
-          usages: event.usages,
-          nodeResponse: readToolNodeResponse(event.metadata),
-          toolResponseCompress: event.toolResponseCompress
-        });
         return;
       }
-      case 'plan_status':
-        eventStream.streamPlanStatus(event.status);
-        return;
       case 'plan_operation':
         if (event.success) {
           eventStream.streamPlan(event.plan);
         }
         return;
       case 'llm_request_end':
+      case 'after_message_compress':
       case 'tool_interactive':
-      case 'ask':
-      case 'ask_resume':
         return;
     }
   };

@@ -1,11 +1,13 @@
 import { authModelViewer } from '@/service/core/ai/model/auth';
 import { NextAPI } from '@/service/middleware/entry';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import {
   GetModelSummariesBodySchema,
   GetModelSummariesResponseSchema,
   type GetModelSummariesBody,
   type GetModelSummariesResponse
 } from '@fastgpt/global/openapi/core/ai/model/summary';
+import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import { isSystemModel } from '@fastgpt/global/core/ai/model/utils';
 import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import type { ApiRequestProps } from '@fastgpt/next/type';
@@ -47,7 +49,7 @@ export async function handler(
       const baseline = await getAppDraftResourceBaseline({ appId, modelHandle });
       baseline.forEach((resource) => {
         if (resource.type === 'model') {
-          appBaselineModelIds.add(resource.id);
+          appBaselineModelIds.add(normalizeEntityId(resource.id));
         }
       });
     } catch (error) {
@@ -60,11 +62,18 @@ export async function handler(
     models: modelIds.map((modelId) => {
       const model = modelHandle.findModelData({ modelId });
       if (!model) return { modelId, status: 'deleted' };
-      const isPermitted = authorizedIds.has(modelId) || appBaselineModelIds.has(modelId);
+      const canonicalModelId = normalizeEntityId(model.modelId);
+      const isPermitted =
+        authorizedIds.has(canonicalModelId) || appBaselineModelIds.has(canonicalModelId);
       return {
         modelId,
         isUpcomingDeprecation: isSystemModel(model) ? model.isUpcomingDeprecation : undefined,
         type: model.type,
+        ...(model.type === ModelTypeEnum.llm && {
+          vision: Boolean(model.config.vision),
+          audio: Boolean(model.config.audio),
+          video: Boolean(model.config.video)
+        }),
         name: model.name,
         avatar: model.avatar,
         status: !isPermitted ? 'forbidden' : model.isActive ? 'active' : 'disabled'

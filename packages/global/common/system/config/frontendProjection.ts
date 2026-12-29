@@ -1,36 +1,34 @@
-import type {
-  FastGPTFeConfigsType,
-  FastGPTRegisterMethodCompatType,
-  FastGPTRegisterMethodType
-} from '../types';
+import type { FastGPTFeConfigsType, FastGPTRegisterMethodType } from '../types';
 import type { SystemInstanceConfig } from './schema';
 
 /** 公开配置仅暴露自定义域名开关及 CNAME，部署凭据始终留在服务端实例配置中。 */
 export const buildCustomDomainFeConfig = (
   config: SystemInstanceConfig['site']['customDomain']
 ): FastGPTFeConfigsType['customDomain'] => ({
-  enable: config.enable,
-  domain: config.domain
+  enable: config?.enable,
+  domain: config?.domain
 });
 
 /** 将实例配置中的登录凭据投影为前端 OAuth 入口；缺少完整凭据的 Provider 不展示。 */
 export const buildOauthFeConfig = (
   auth: SystemInstanceConfig['auth']
 ): FastGPTFeConfigsType['oauth'] => {
-  const providers = auth.loginProviders;
+  const providers = auth?.loginProviders;
 
   return {
-    github: providers.github.clientId || undefined,
-    google: providers.google.clientId || undefined,
+    github: providers?.github?.clientId || undefined,
+    google: providers?.google?.clientId || undefined,
     wechat:
-      providers.wechat.appId && providers.wechat.appSecret ? providers.wechat.appId : undefined,
-    microsoft: providers.microsoft.clientId
+      providers?.wechat?.appId && providers?.wechat?.appSecret
+        ? providers?.wechat?.appId
+        : undefined,
+    microsoft: providers?.microsoft?.clientId
       ? {
-          clientId: providers.microsoft.clientId,
-          tenantId: providers.microsoft.tenantId
+          clientId: providers?.microsoft?.clientId,
+          tenantId: providers?.microsoft?.tenantId
         }
       : undefined,
-    wecom: Boolean(providers.wecom.suiteId && providers.wecom.secret)
+    wecom: Boolean(providers?.wecom?.suiteId && providers?.wecom?.secret)
   };
 };
 
@@ -44,93 +42,78 @@ export const buildOauthFeConfig = (
 export const buildPayConfig = (
   commercial: SystemInstanceConfig['commercial']
 ): NonNullable<FastGPTFeConfigsType['payConfig']> => ({
-  wx: Boolean(commercial.payment.wx.privateKey),
-  alipay: Boolean(commercial.payment.alipay.rootCertContent),
-  bank: Boolean(commercial.payment.bank.description)
+  wx: Boolean(commercial?.payment?.wx?.privateKey),
+  alipay: Boolean(commercial?.payment?.alipay?.rootCertContent),
+  bank: Boolean(commercial?.payment?.bank?.description)
 });
 
 /** 是否至少配置了一个可用支付渠道；用于 show_pay 公开入口。 */
 export const hasPayChannel = (payConfig: ReturnType<typeof buildPayConfig>) =>
   Boolean(payConfig.wx || payConfig.alipay || payConfig.bank);
 
-const hasSmsTemplate = (template?: string) => Boolean(template?.trim());
+const hasSmsTemplate = (template?: string) =>
+  typeof template === 'string' && Boolean(template.trim());
 const hasPhoneSmsChannel = (auth: SystemInstanceConfig['auth']) => {
-  const phone = auth.loginProviders.phone;
-  return Boolean(phone.accessKeyId && phone.accessKeySecret && phone.signName);
+  const phone = auth?.loginProviders?.phone;
+  return Boolean(phone?.accessKeyId && phone?.accessKeySecret && phone?.signName);
 };
 const hasEmailService = (auth: SystemInstanceConfig['auth']) => {
-  const email = auth.loginProviders.email;
-  return Boolean(email.smtp && email.user && email.pass);
+  const email = auth?.loginProviders?.email;
+  return Boolean(email?.smtp && email?.user && email?.pass);
 };
 
 /**
- * 从当前认证配置推导注册方式。
- * 邮箱注册由显式开关决定；手机号注册必须同时具备短信模板和发送通道，
- * 不再沿用旧 register_method 中的手机号或默认手机号。
+ * 从当前认证配置推导可用的邮箱/手机号登录（含验证码登录与自动建号）渠道。
+ * - 邮箱：需开启邮箱开关（email.register）；
+ * - 手机号：需同时具备短信通道与登录模板（sms.login.zh）。
  */
-export const buildRegisterMethods = ({
-  legacyMethods,
+export const buildLoginMethods = ({
   auth
 }: {
-  legacyMethods?: FastGPTRegisterMethodCompatType[];
   auth: SystemInstanceConfig['auth'];
-}): FastGPTRegisterMethodCompatType[] => {
-  const methods: FastGPTRegisterMethodCompatType[] = [];
+}): FastGPTRegisterMethodType[] => {
+  const methods: FastGPTRegisterMethodType[] = [];
 
-  if (auth.loginProviders.email.register) {
+  if (auth?.loginProviders?.email?.register) {
     methods.push('email');
   }
-  if (hasPhoneSmsChannel(auth) && hasSmsTemplate(auth.loginProviders.sms.register.zh)) {
+  if (hasPhoneSmsChannel(auth) && hasSmsTemplate(auth?.loginProviders?.sms?.login?.zh)) {
     methods.push('phone');
   }
-  // 仅保留旧传输形状；调用侧根据 Pro ENV 的生效团队模式统一移除或补充 sync。
-  if (legacyMethods?.includes('sync')) {
-    methods.push('sync');
-  }
+
   return methods;
 };
 
 /**
- * 从当前认证配置推导四个兼容前端字段。
+ * 从当前认证配置推导前端认证能力字段。
  *
- * - 邮箱密码登录不依赖 SMTP，login_method 始终保留 email；
- * - 手机号登录/注册/找回/绑定入口必须同时具备短信通道和对应模板；
+ * - login_method 统一表示开放的邮箱/手机号登录与验证码登录渠道（用户名密码登录始终可用）；
  * - 邮箱找回/绑定通知需要可发送邮件的 SMTP 配置；
- * - legacyRegisterMethods 只用于保留 sync 历史兼容，不再提供 phone 默认值。
+ * - 手机找回/绑定通知需要短信通道及对应模板。
  */
 export const buildAuthMethodProjection = ({
-  auth,
-  legacyRegisterMethods
+  auth
 }: {
   auth: SystemInstanceConfig['auth'];
-  legacyRegisterMethods?: FastGPTRegisterMethodCompatType[];
 }): {
   login_method: FastGPTRegisterMethodType[];
-  register_method: FastGPTRegisterMethodCompatType[];
   find_password_method: FastGPTRegisterMethodType[];
   bind_notification_method: FastGPTRegisterMethodType[];
 } => {
-  const providers = auth.loginProviders;
-  const sms = providers.sms;
+  const providers = auth?.loginProviders;
+  const sms = providers?.sms;
   const phoneReady = hasPhoneSmsChannel(auth);
   const emailReady = hasEmailService(auth);
 
   return {
-    login_method: [
-      'email',
-      ...(phoneReady && hasSmsTemplate(sms.login.zh) ? (['phone'] as const) : [])
-    ],
-    register_method: buildRegisterMethods({
-      legacyMethods: legacyRegisterMethods,
-      auth
-    }),
+    login_method: buildLoginMethods({ auth }),
     find_password_method: [
       ...(emailReady ? (['email'] as const) : []),
-      ...(phoneReady && hasSmsTemplate(sms.resetPassword.zh) ? (['phone'] as const) : [])
+      ...(phoneReady && hasSmsTemplate(sms?.resetPassword?.zh) ? (['phone'] as const) : [])
     ],
     bind_notification_method: [
       ...(emailReady ? (['email'] as const) : []),
-      ...(phoneReady && hasSmsTemplate(sms.bindNotification.zh) ? (['phone'] as const) : [])
+      ...(phoneReady && hasSmsTemplate(sms?.bindNotification?.zh) ? (['phone'] as const) : [])
     ]
   };
 };

@@ -1,9 +1,12 @@
+import { XLSX_CONTENT_TYPE } from '../../../../../common/file/constants';
 import type { OpenAPIPath } from '../../../../type';
 import { DevApiTagsMap } from '../../../../tag';
 import {
   DeleteTeamMemberQuerySchema,
   ExportTeamMembersResponseSchema,
+  ForbidTeamMemberBodySchema,
   GetTeamMemberCountResponseSchema,
+  LeaveTeamQuerySchema,
   ListTeamMembersBodySchema,
   ListTeamMembersResponseSchema,
   RestoreTeamMemberBodySchema,
@@ -35,7 +38,8 @@ export const TeamMemberPath: OpenAPIPath = {
   '/proApi/support/user/team/member/delete': {
     delete: {
       summary: '删除团队成员',
-      description: '将指定团队成员移出当前团队',
+      description:
+        '将指定团队成员移出当前团队或确认待交接成员离开，必须通过 transferTmbId 指定资源与权限接收人',
       tags: [...TeamMemberTags],
       requestParams: {
         query: DeleteTeamMemberQuerySchema
@@ -47,16 +51,35 @@ export const TeamMemberPath: OpenAPIPath = {
       }
     }
   },
+  '/proApi/support/user/team/member/forbid': {
+    post: {
+      summary: '停用团队成员',
+      description: '在外部成员同步模式下停用指定活跃团队成员，保留其资源、权限与凭证',
+      tags: [...TeamMemberTags],
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: ForbidTeamMemberBodySchema
+          }
+        }
+      },
+      responses: {
+        200: {
+          description: '团队成员停用成功'
+        }
+      }
+    }
+  },
   '/proApi/support/user/team/member/export': {
     get: {
       summary: '导出团队成员',
-      description: '将当前团队成员信息导出为 CSV 文件',
+      description: '将当前团队成员信息导出为 XLSX 文件',
       tags: [...TeamMemberTags],
       responses: {
         200: {
-          description: '成功导出团队成员 CSV 文件',
+          description: '成功导出团队成员 XLSX 文件',
           content: {
-            'text/csv': {
+            [XLSX_CONTENT_TYPE]: {
               schema: ExportTeamMembersResponseSchema
             }
           }
@@ -67,8 +90,12 @@ export const TeamMemberPath: OpenAPIPath = {
   '/proApi/support/user/team/member/leave': {
     delete: {
       summary: '离开团队',
-      description: '当前用户主动离开当前团队，团队所有者不能执行此操作',
+      description:
+        '当前用户主动离开当前团队，必须通过 transferTmbId 指定资源与权限接收人；团队所有者不能执行此操作',
       tags: [...TeamMemberTags],
+      requestParams: {
+        query: LeaveTeamQuerySchema
+      },
       responses: {
         200: {
           description: '离开团队成功'
@@ -80,7 +107,7 @@ export const TeamMemberPath: OpenAPIPath = {
     post: {
       summary: '获取团队成员列表',
       description:
-        '分页获取当前团队成员，支持状态、关键词、组织、成员组和指定成员 ID 筛选，可将当前登录成员置顶',
+        '分页获取当前团队成员，支持状态、关键词、组织、成员组和指定成员 ID 筛选；默认按状态分组后按成员名首字母/拼音排序（同首字母中文优先于英文，数字和其他字符排在后面），可将当前登录成员置顶',
       tags: [...TeamMemberTags],
       requestBody: {
         content: {

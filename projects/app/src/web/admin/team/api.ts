@@ -6,20 +6,33 @@ import type {
   AdminTeamSelectorQueryType,
   AdminTeamSelectorResponseType,
   GetTeamMembersResponseType,
+  GetTeamsBodyType,
   GetTeamsResponseType
 } from '@fastgpt/global/openapi/admin/team/api';
-import type { PaginationProps } from '@fastgpt/global/openapi/api';
 
-export const getTeams = (data: PaginationProps<{ search?: string }>) =>
-  POST<GetTeamsResponseType>('/proApi/admin/team/getTeams', data, { maxQuantity: 1 });
+export const getTeams = (data: GetTeamsBodyType) =>
+  POST<GetTeamsResponseType>({
+    url: '/proApi/admin/team/getTeams',
+    data,
+    config: { maxQuantity: 1 }
+  });
 
 export const getTeamMembers = (teamId: string) =>
-  GET<GetTeamMembersResponseType>('/proApi/admin/team/getTeamMembers', { teamId });
+  GET<GetTeamMembersResponseType>({
+    url: '/proApi/admin/team/getTeamMembers',
+    params: { teamId },
+    config: { fallback: { members: [], team: { _id: teamId, name: '' } } }
+  });
 
 export const putAdminSwitchTeam = (data: AdminSwitchTeamBodyType) =>
-  appPUT<AdminSwitchTeamResponseType>('/admin/team/switch', data);
+  appPUT<AdminSwitchTeamResponseType>({ url: '/admin/team/switch', data });
 
 export const getAdminTeamSelectorList = (
   params?: AdminTeamSelectorQueryType,
   cancelToken?: AbortController
-) => appGET<AdminTeamSelectorResponseType>('/admin/team/list', params, { cancelToken });
+) =>
+  appGET<AdminTeamSelectorResponseType>({
+    url: '/admin/team/list',
+    params,
+    config: { cancelToken }
+  });

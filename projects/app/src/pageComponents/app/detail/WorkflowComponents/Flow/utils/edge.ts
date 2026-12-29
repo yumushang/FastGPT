@@ -4,7 +4,7 @@
  * @license MIT - Copyright (c) 2019-2025 webkid GmbH
  */
 
-import { type Node, Position, type XYPosition } from 'reactflow';
+import { type Node, Position, type XYPosition } from '@xyflow/react';
 import type { FlowNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -43,16 +43,19 @@ export const getHandleIndex = (
       | undefined;
     if (Array.isArray(ifElseList)) {
       const idx = ifElseList.findIndex((item) => {
-        const itemHandleId = getHandleId(
-          sourceNode.data.nodeId,
-          'source',
-          getIfElseBranchHandleKey(item)
-        );
+        const itemHandleId = getHandleId({
+          nodeId: sourceNode.data.nodeId,
+          type: 'source',
+          key: getIfElseBranchHandleKey(item)
+        });
         return itemHandleId === handleId;
       });
       if (idx >= 0) return idx;
     }
-    if (handleId === getHandleId(sourceNode.data.nodeId, 'source', IfElseResultEnum.ELSE)) {
+    if (
+      handleId ===
+      getHandleId({ nodeId: sourceNode.data.nodeId, type: 'source', key: IfElseResultEnum.ELSE })
+    ) {
       return 999;
     }
     return 998;

@@ -24,12 +24,9 @@ vi.mock('@/service/common/system', () => ({ initSystemConfig: mocks.init }));
 vi.mock('@/service/common/system/syncSiteAvatarLifecycle', () => ({
   syncSiteAvatarLifecycle: vi.fn()
 }));
-vi.mock('@fastgpt/service/common/logger', () => ({
-  getLogger: () => ({ error: vi.fn() }),
-  LogCategories: { SYSTEM: 'system' }
-}));
-vi.mock('@fastgpt/service/common/system/migrationCoverageLog', () => ({
-  logInstanceConfigWrite: vi.fn()
+vi.mock('@fastgpt/service/common/logger', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@fastgpt/service/common/logger')>()),
+  getLogger: () => ({ error: vi.fn() })
 }));
 vi.mock('@fastgpt/service/support/user/audit/util', () => ({
   addAuditLog: vi.fn().mockResolvedValue(undefined)
@@ -67,7 +64,11 @@ describe('instance config update: plan edition boundary', () => {
 
   it('keeps ordinary community configuration updates available when subPlans is omitted', async () => {
     const items = [
-      { domain: 'feature' as const, expectedRevision: 1, overrides: { agentEngine: 'piAgent' } }
+      {
+        domain: 'feature' as const,
+        expectedRevision: 1,
+        overrides: { multipleDataToBase64: true }
+      }
     ];
     await expect(callUpdate({ items })).resolves.toEqual({ results: [] });
     expect(mocks.save).toHaveBeenCalledExactlyOnceWith({

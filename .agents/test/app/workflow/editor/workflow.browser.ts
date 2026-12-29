@@ -1,19 +1,22 @@
 import { expect, type Page, type TestInfo } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { TextEditorNode } from '../../../../../packages/global/core/workflow/template/system/textEditor';
 import { WorkflowStart } from '../../../../../packages/global/core/workflow/template/system/workflowStart';
 import { NodeInputKeyEnum } from '../../../../../packages/global/core/workflow/constants';
+import type { AppChatConfigType } from '../../../../../packages/global/core/app/type';
+import type { StoreNodeItemType } from '../../../../../packages/global/core/workflow/type/node';
 
 type Edge = { source: string; sourceHandle: string; target: string; targetHandle: string };
-type Graph = {
+export type Graph = {
   type: 'advanced';
-  nodes: ReturnType<typeof buildWorkflowGraph>['nodes'];
+  nodes: StoreNodeItemType[];
   edges: Edge[];
-  chatConfig: Record<string, never>;
+  chatConfig: AppChatConfigType;
 };
 
 /** 用真实模板构造固定文本图；不调用模型、不伪造端口或运行时节点能力。 */
-export function buildWorkflowGraph(ids: string[], relations: [string, string][]) {
+export function buildWorkflowGraph(ids: string[], relations: [string, string][]): Graph {
   return {
     type: 'advanced' as const,
     nodes: ids.map((id, index) => {
@@ -39,10 +42,107 @@ export function buildWorkflowGraph(ids: string[], relations: [string, string][])
   };
 }
 
+/** 只对由本次真实创建接口返回的应用 ID 执行编辑和清理。 */
+export async function withWorkflowApp({
+  page,
+  testInfo,
+  graph,
+  run
+}: {
+  page: Page;
+  testInfo: TestInfo;
+  graph: Graph;
+  run: (appId: string) => Promise<void>;
+}) {
+  const runId = `FG-TEST-${randomUUID()}`;
+  const headers = { 'fastgpt-web-request': '1' };
+  const created = await page.request.post('/api/core/app/create', {
+    headers,
+    data: { ...graph, name: runId }
+  });
+  expect(created.status()).toBe(200);
+  const body = await created.json();
+  expect(body.code).toBe(200);
+  const appId = body.data;
+  expect(appId).toMatch(/^[a-f\d]{24}$/);
+  try {
+    await testInfo.attach('temporary-app', {
+      body: JSON.stringify({ appId, runId, createdAt: new Date().toISOString() }),
+      contentType: 'application/json'
+    });
+    await openWorkflowApp(page, appId);
+    await run(appId);
+  } finally {
+    const removed = await page.request.delete(`/api/core/app/del?appId=${appId}`, { headers });
+    const { code, data } = await removed.json();
+    await testInfo.attach('cleanup', {
+      body: JSON.stringify({ appId, http: removed.status(), code }),
+      contentType: 'application/json'
+    });
+    expect(removed.status()).toBe(200);
+    expect(code).toBe(200);
+    expect(data).toContain(appId);
+  }
+}
+
+/** 经实际提示按钮关闭可能初次展示的公告和两步引导，等画布入口可用。 */
+export async function openWorkflowApp(page: Page, appId: string) {
+  page.setDefaultTimeout(15_000);
+  await page.addLocatorHandler(
+    page.getByRole('dialog').filter({ hasText: '请绑定联系方式' }),
+    async (dialog) => {
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    }
+  );
+  await page.addLocatorHandler(
+    page.getByRole('dialog', { name: '系统消息', exact: true }),
+    async (dialog) => {
+      await dialog.getByRole('button', { name: '已读', exact: true }).click();
+    }
+  );
+  // 引导气泡位于弹窗层级之下，将“无可见模态框”放入触发条件，避免与高层弹窗互等或与显式点击竞争。
+  const visibleModal = page.locator('.chakra-modal__content-container').filter({ visible: true });
+  const unblockedPage = page.locator('body').filter({ hasNot: visibleModal });
+  for (const guideText of ['系统配置移到这里啦~', 'AI 辅助生成']) {
+    await page.addLocatorHandler(
+      unblockedPage.getByRole('dialog').filter({ hasText: guideText }),
+      async (dialog) => {
+        // 公告可能在命中引导与点击之间到达。引导被遮住时交还控制，让弹窗处理器先执行。
+        try {
+          await dialog
+            .getByRole('button', { name: '知道了', exact: true })
+            .click({ timeout: 2000 });
+        } catch (error) {
+          if (await dialog.isVisible()) throw error;
+        }
+      }
+    );
+  }
+  await page.goto(`/app/detail?appId=${appId}`, { timeout: 45_000 });
+  await expect(page.getByRole('button', { name: 'Expand', exact: true })).toBeVisible({
+    timeout: 30_000
+  });
+}
+
+/** 在视口内查找真实可命中的空白画布，避开节点、连线和控制器。 */
+export async function canvasBlankPoint(page: Page) {
+  return page.locator('.react-flow__pane').evaluate((pane) => {
+    const rect = pane.getBoundingClientRect();
+    for (const vertical of [0.7, 0.55, 0.85, 0.35]) {
+      for (const horizontal of [0.65, 0.45, 0.3, 0.75, 0.15]) {
+        const x = rect.x + rect.width * horizontal;
+        const y = rect.y + rect.height * vertical;
+        if (document.elementFromPoint(x, y) === pane) return { x, y };
+      }
+    }
+    throw new Error('视口内没有可命中的空白画布');
+  });
+}
+
 /** 工作流测试只经导入/导出 UI 准备和读取图，经原生指针建边；不写 React 状态或调用内部校验。 */
 export function workflowEditor(page: Page, testInfo: TestInfo) {
   const nodeById = (id: string) => page.locator('.react-flow__node[data-id="' + id + '"]');
-  const tupleSet = (graph: Graph) =>
+  const tupleSet = (graph: Pick<Graph, 'edges'>) =>
     graph.edges
       .map((edge) => [edge.source, edge.sourceHandle, edge.target, edge.targetHandle])
       .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
@@ -56,28 +156,45 @@ export function workflowEditor(page: Page, testInfo: TestInfo) {
 
   /** 从产品导出入口下载真实配置，避免把边数或临时 ID 当作语义一致。 */
   async function exportGraph() {
-    await page.getByRole('button', { name: 'Expand', exact: true }).hover();
+    const menu = page.getByRole('button', { name: 'Expand', exact: true });
+    const downloadOption = page.getByText('导出为 JSON', { exact: true });
+    // 下载不会自动收起悬浮菜单，离开后再操作画布或进行下一次导出。
+    const closeMenu = async () => {
+      await page.mouse.move(1, 1);
+      await expect(menu).toHaveAttribute('aria-expanded', 'false');
+      await expect(downloadOption).toHaveCount(0);
+    };
+    await closeMenu();
+    await menu.hover();
     await page.getByText('导出配置', { exact: true }).hover();
-    const download = page.waitForEvent('download');
-    await page.getByText('导出为 JSON', { exact: true }).click();
-    const file = await (await download).path();
+    const [download] = await Promise.all([page.waitForEvent('download'), downloadOption.click()]);
+    await closeMenu();
+    const file = await download.path();
     if (!file) throw new Error('导出 JSON 未产生文件');
-    return JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, '')) as Graph;
+    const parsed: unknown = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      !('nodes' in parsed) ||
+      !Array.isArray(parsed.nodes) ||
+      !('edges' in parsed) ||
+      !Array.isArray(parsed.edges)
+    ) {
+      throw new Error('导出 JSON 缺少有效的 nodes/edges 结构');
+    }
+    return parsed as Graph;
   }
 
   /** 每个独立变体恢复指定图；以节点/视口实际稳定为准，不复用旧端口坐标。 */
-  async function importGraph(graph: Graph) {
-    await page.getByRole('button', { name: 'Expand', exact: true }).hover();
-    await page.getByText('导入配置', { exact: true }).click();
-    const dialog = page.getByRole('dialog').filter({ has: page.locator('textarea') });
-    await dialog.locator('textarea').fill(JSON.stringify(graph));
-    await dialog.getByRole('button', { name: '保存', exact: true }).click();
-    await expect(dialog).toBeHidden();
-    await expect(page.locator('.react-flow__node')).toHaveCount(graph.nodes.length);
+  async function fitCanvas() {
     const panelClose = page
-      .locator('button')
-      .filter({ has: page.locator('svg[data-fastgpt-icon-scoped$="-common/backFill"]') });
-    if (await panelClose.first().isVisible()) await panelClose.first().click();
+      .getByText('系统配置', { exact: true })
+      .locator('xpath=..')
+      .getByRole('button', { name: '关闭', exact: true });
+    if (await panelClose.isVisible()) {
+      await panelClose.click();
+      await expect(panelClose).toBeHidden();
+    }
     await page.locator('.custom-workflow-fix_view').click();
     let previous = '',
       stable = 0;
@@ -89,13 +206,26 @@ export function workflowEditor(page: Page, testInfo: TestInfo) {
         return stable;
       })
       .toBeGreaterThanOrEqual(2);
-    expect(tupleSet(await exportGraph())).toEqual(tupleSet(graph));
+  }
+
+  async function importGraph(graph: Graph) {
+    await page.getByRole('button', { name: 'Expand', exact: true }).hover();
+    await page.getByText('导入配置', { exact: true }).click();
+    const dialog = page.getByRole('dialog').filter({ has: page.locator('textarea') });
+    await dialog.locator('textarea').fill(JSON.stringify(graph));
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('.react-flow__node')).toHaveCount(graph.nodes.length);
+    await fitCanvas();
+    const imported = await exportGraph();
+    expect(tupleSet(imported)).toEqual(tupleSet(graph));
+    return imported;
   }
 
   /** 有效起拖后检查目标，真实释放后以完整导出图验证唯一新增关系或完全不变。 */
   async function drag(source: string, target: string, allowed: boolean) {
     const before = await exportGraph();
-    await nodeById(source).getByText(source, { exact: true }).first().click();
+    await nodeById(source).getByText(source, { exact: true }).first().hover();
     const sourceHandle = nodeById(source).locator(
       '.react-flow__handle.source[data-handleid="' + source + '-source-right"]'
     );
@@ -118,24 +248,33 @@ export function workflowEditor(page: Page, testInfo: TestInfo) {
     expect(sourceHit).toBe(source + '-source-right');
     await page.mouse.move(x, y);
     await page.mouse.down();
+    let targetState;
     try {
       await page.mouse.move(x + 35, y + 12, { steps: 4 });
       await expect(page.locator('.react-flow__connection path')).toHaveCount(1);
-      await expect(targetHandle).toHaveCSS('visibility', allowed ? 'visible' : 'hidden');
-      if (allowed) await expect(targetHandle).toHaveClass(/connectableend/);
-      else await expect(targetHandle).not.toHaveClass(/connectableend/);
-      const end = await targetHandle.evaluate((element) => {
+      targetState = await targetHandle.evaluate((element) => {
         const rect = element.getBoundingClientRect();
-        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+        const x = rect.x + rect.width / 2;
+        const y = rect.y + rect.height / 2;
+        return {
+          x,
+          y,
+          hit: document
+            .elementFromPoint(x, y)
+            ?.closest('.react-flow__handle')
+            ?.getAttribute('data-handleid'),
+          visibility: getComputedStyle(element).visibility,
+          connectable: element.classList.contains('connectableend')
+        };
       });
-      await page.mouse.move(end.x, end.y, { steps: 10 });
+      await page.mouse.move(targetState.x, targetState.y, { steps: 10 });
     } finally {
       await page.mouse.up();
     }
     await expect(page.locator('.react-flow__connection path')).toHaveCount(0);
     const after = await exportGraph();
     await testInfo.attach(source + '-to-' + target, {
-      body: JSON.stringify({ sourceHit, allowed, before, after }),
+      body: JSON.stringify({ sourceHit, targetState, allowed, before, after }),
       contentType: 'application/json'
     });
     const expected = allowed
@@ -146,6 +285,11 @@ export function workflowEditor(page: Page, testInfo: TestInfo) {
       : tupleSet(before);
     expect(tupleSet(after)).toEqual(expected);
     expect(parents(after)).toEqual(parents(before));
+    expect(targetState).toMatchObject({
+      visibility: allowed ? 'visible' : 'hidden',
+      connectable: allowed
+    });
+    if (allowed) expect(targetState?.hit).toBe(target + '-target-left');
   }
 
   /** 从节点操作菜单删除，避免点击可编辑标题后将删除键发给文本框。 */
@@ -154,5 +298,12 @@ export function workflowEditor(page: Page, testInfo: TestInfo) {
     await nodeById(id).getByRole('button', { name: '删除', exact: true }).click();
     await expect(nodeById(id)).toHaveCount(0);
   }
-  return { importGraph, exportGraph, drag, deleteNode, tupleSet };
+
+  /** 经节点菜单折叠或展开，适用于实际会重算端口的节点。 */
+  async function setFolded(id: string, folded: boolean) {
+    const node = nodeById(id);
+    await node.hover();
+    await node.getByRole('button', { name: folded ? '折叠' : '展开', exact: true }).click();
+  }
+  return { importGraph, exportGraph, fitCanvas, drag, deleteNode, setFolded, tupleSet };
 }

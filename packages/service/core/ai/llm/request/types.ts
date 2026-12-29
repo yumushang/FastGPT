@@ -1,21 +1,32 @@
+import type { OpenAI } from 'openai';
 import type {
   ChatCompletionCreateParams,
   ChatCompletionCreateParamsNonStreaming,
-  ChatCompletionCreateParamsStreaming,
+  ChatCompletionCreateParamsStreaming
+} from 'openai/resources';
+import type {
   ChatCompletionMessageParam,
   ChatCompletionMessageToolCall,
   ChatCompletionTool,
   CompletionFinishReason,
-  CompletionUsage,
-  OpenAI,
+  DatasetCiteMode,
+  LLMCompletionUsage,
   StreamResponseType,
   UnStreamResponseType
 } from '@fastgpt/global/core/ai/llm/type';
+import type { ChatFileTypeEnum } from '@fastgpt/global/core/chat/constants';
 import type { LLMModelDataType } from '@fastgpt/global/core/ai/model/schema';
 import type { OpenaiAccountType } from '@fastgpt/global/support/user/team/type';
 import type { AIApiRequestMeta } from '../../config';
 import type { ToolCallEventType } from '../toolCall/type';
 import type { FileClassificationContext } from '../../../../common/file/classification';
+
+export type LLMAttachedMediaType =
+  | ChatFileTypeEnum.image
+  | ChatFileTypeEnum.audio
+  | ChatFileTypeEnum.video;
+
+export type LLMAttachedMediaMap = ReadonlyMap<string, LLMAttachedMediaType>;
 
 export type ResponseEvents = ToolCallEventType & {
   // 普通回答文本增量。非 stream 响应也会在解析完成后触发一次，保持上层处理一致。
@@ -47,7 +58,7 @@ export type LLMRequestBodyType<T> = Omit<
   tools?: ChatCompletionTool[];
 
   // Custom field
-  retainDatasetCite?: boolean;
+  retainDatasetCite?: DatasetCiteMode;
   toolCallMode?: 'toolChoice' | 'prompt';
   useVision?: boolean;
   useAudio?: boolean;
@@ -83,6 +94,8 @@ export type CreateLLMResponseProps<
   teamId: string;
 } & ResponseEvents;
 
+export type BlockedToolCallReason = 'moderation' | 'length' | 'invalid_args';
+
 export type LLMResponse = {
   requestId: string;
   error?: any;
@@ -90,12 +103,14 @@ export type LLMResponse = {
   answerText: string;
   reasoningText: string;
   toolCalls?: ChatCompletionMessageToolCall[];
-  moderatedToolCallIds?: string[];
+  blockedToolCalls?: Record<string, BlockedToolCallReason>;
   finish_reason: CompletionFinishReason;
   responseEmptyTip?: string;
   usage: {
     inputTokens: number;
     outputTokens: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
     // 只给上层计费判断使用，不保存到 LLM request detail。
     usedUserOpenAIKey: boolean;
   };
@@ -103,6 +118,8 @@ export type LLMResponse = {
 
   // 原始请求 messages 与最终 assistantMessage，供上层继续拼完整对话上下文。
   requestMessages: ChatCompletionMessageParam[];
+  /** 本轮实际归一化并出站送达模型的媒体原始 URL -> 媒体类型映射，供 read_files 等工具判断媒体是否已附带。 */
+  attachedMediaUrls?: LLMAttachedMediaMap;
   assistantMessage?: ChatCompletionMessageParam;
   completeMessages: ChatCompletionMessageParam[];
 };
@@ -113,9 +130,9 @@ export type CompleteParams = Pick<CreateLLMResponseProps<ChatCompletionCreatePar
 
 export type CompleteResponse = Pick<
   LLMResponse,
-  'answerText' | 'reasoningText' | 'toolCalls' | 'finish_reason'
+  'answerText' | 'reasoningText' | 'toolCalls' | 'blockedToolCalls' | 'finish_reason'
 > & {
-  usage?: CompletionUsage;
+  usage?: LLMCompletionUsage;
   error?: any;
 };
 
@@ -123,7 +140,6 @@ export type LLMAccumulatedUsage = {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
-  cached_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
 };

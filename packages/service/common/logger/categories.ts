@@ -12,16 +12,13 @@
 
 export const LogCategories = {
   // 应用层日志
-  SYSTEM: Object.assign(['system'], {
-    UPGRADE: Object.assign(['system', 'upgrade'], {
-      V4163: ['system', 'upgrade', '4163']
-    })
-  }),
+  SYSTEM: ['system'],
   NETWORK: ['system', 'network'],
 
   // 基础设施层
   INFRA: {
     MONGO: ['infra', 'mongo'],
+    OCEANBASE: ['infra', 'oceanbase'],
     POSTGRES: ['infra', 'postgres'],
     REDIS: ['infra', 'redis'],
     VECTOR: ['infra', 'vector'],
@@ -163,7 +160,8 @@ export const LogCategories = {
 
   // 事件层
   EVENT: {
-    TRACK: ['event', 'track']
+    TRACK: ['event', 'track'],
+    OPS_PERF: ['event', 'ops-perf']
   }
 };
 
@@ -175,8 +173,6 @@ export const moduleCategories: readonly ModuleCategory[] = Object.keys(LogCatego
 // 导出类型以供 TypeScript 类型推断
 export type LogCategory =
   | typeof LogCategories.SYSTEM
-  | typeof LogCategories.SYSTEM.UPGRADE
-  | (typeof LogCategories.SYSTEM.UPGRADE)[keyof typeof LogCategories.SYSTEM.UPGRADE]
   | (typeof LogCategories.INFRA)[keyof typeof LogCategories.INFRA]
   | (typeof LogCategories.HTTP)[keyof typeof LogCategories.HTTP]
   | (typeof LogCategories.REQUEST)[keyof typeof LogCategories.REQUEST]

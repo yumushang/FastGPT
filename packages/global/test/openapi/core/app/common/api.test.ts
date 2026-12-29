@@ -1,13 +1,34 @@
 import {
   AppChatConfigInputSchema,
+  AppListItemSchema,
   AppQuestionGuideInputSchema,
   AppTTSConfigInputSchema,
   CreateAppBodySchema,
   CreateAppRequestBodySchema,
+  GetAppDetailResponseSchema,
+  GetReferencedAppsQuerySchema,
+  OpenAPIAppChatConfigReadSchema,
   OpenAPIAppChatConfigSchema,
   OpenAPIAppScheduledTriggerConfigSchema,
   UpdateAppBodySchema
 } from '@fastgpt/global/openapi/core/app/common/api';
+import {
+  CreateAppFolderBodySchema,
+  GetAppFolderPathQuerySchema
+} from '@fastgpt/global/openapi/core/app/folder/api';
+import {
+  GetToolPathQuerySchema,
+  GetToolSetChildrenResponseSchema
+} from '@fastgpt/global/openapi/core/app/tool/api';
+import { ToolSetListItemSchema } from '@fastgpt/global/openapi/core/app/toolSet/api';
+import { InitChatResponseSchema } from '@fastgpt/global/openapi/core/chat/controler/api';
+import { InitOutLinkChatResponseSchema } from '@fastgpt/global/openapi/core/chat/outLink/api';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
+import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
+import { FlowNodeTemplateTypeEnum } from '@fastgpt/global/core/workflow/constants';
+import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import { openAPIDocument } from '@fastgpt/global/openapi/provider/devapi';
 import {
   PublishAppBodySchema,
   PublishAppRequestBodySchema
@@ -31,6 +52,20 @@ const currentNode = {
   outputs: []
 };
 
+it.each([
+  ['/core/app/detail', 'get'],
+  ['/core/app/version/detail', 'get'],
+  ['/core/app/version/publish', 'post']
+] as const)('documents a reference snapshot in the %s response', (path, method) => {
+  expect(JSON.stringify(openAPIDocument.paths?.[path]?.[method]?.responses)).toContain(
+    JSON.stringify({
+      example: [
+        { reference: ['removed-node', 'result'], sourceLabel: '历史代码节点', outputLabel: '结果' }
+      ]
+    }).slice(1, -1)
+  );
+});
+
 describe('UpdateAppBodySchema', () => {
   it('rejects workflow fields', () => {
     expect(UpdateAppBodySchema.safeParse({ nodes: [] }).success).toBe(false);
@@ -50,8 +85,119 @@ describe('CreateAppBodySchema', () => {
     ).toBe(true);
   });
 
+  it('preserves reference snapshots through create request migration', () => {
+    const referenceSnapshots = [
+      {
+        reference: ['deleted-node', 'output'],
+        sourceLabel: 'Deleted node'
+      }
+    ];
+    const result = CreateAppRequestBodySchema.parse({
+      name: 'snapshot app',
+      type: AppTypeEnum.workflow,
+      modules: [currentNode],
+      edges: [],
+      referenceSnapshots
+    });
+
+    expect(result.referenceSnapshots).toEqual(referenceSnapshots);
+  });
+
   it('preserves empty scheduled trigger compatibility', () => {
     expect(OpenAPIAppScheduledTriggerConfigSchema.parse({})).toBeUndefined();
+  });
+
+  it('validates scheduledTriggerConfig on write boundaries while keeping historical reads tolerant', () => {
+    expect(
+      AppChatConfigInputSchema.safeParse({
+        scheduledTriggerConfig: {
+          cronString: '0 */0 * * *',
+          timezone: 'Asia/Shanghai',
+          defaultPrompt: ''
+        }
+      }).success
+    ).toBe(false);
+
+    expect(
+      AppChatConfigInputSchema.safeParse({
+        scheduledTriggerConfig: {
+          cronString: '0 0 * * *',
+          timezone: 'Invalid/Zone',
+          defaultPrompt: ''
+        }
+      }).success
+    ).toBe(false);
+
+    expect(
+      PublishAppBodySchema.safeParse({
+        nodes: [currentNode],
+        edges: [],
+        chatConfig: {
+          scheduledTriggerConfig: {
+            cronString: '0 */0 * * *',
+            timezone: 'UTC',
+            defaultPrompt: ''
+          }
+        }
+      }).success
+    ).toBe(false);
+
+    const disabledByEmpty = AppChatConfigInputSchema.parse({
+      scheduledTriggerConfig: {
+        cronString: '   ',
+        timezone: 'Asia/Shanghai',
+        defaultPrompt: ''
+      }
+    });
+    expect(disabledByEmpty.scheduledTriggerConfig?.cronString).toBe('');
+
+    const validInput = AppChatConfigInputSchema.parse({
+      scheduledTriggerConfig: {
+        cronString: '0 */2 * * *',
+        timezone: 'Asia/Shanghai',
+        defaultPrompt: 'ping'
+      }
+    });
+    expect(validInput.scheduledTriggerConfig).toEqual({
+      cronString: '0 */2 * * *',
+      timezone: 'Asia/Shanghai',
+      defaultPrompt: 'ping'
+    });
+
+    // 拒绝 Jenkins H 随机语法（含星期 H#n，无 hashSeed 导致调度漂移），保留标准星期别名（含 THU / THU#2）。
+    for (const hashedCron of ['0 H * * *', '0 9 * * H#2']) {
+      expect(
+        AppChatConfigInputSchema.safeParse({
+          scheduledTriggerConfig: {
+            cronString: hashedCron,
+            timezone: 'UTC',
+            defaultPrompt: ''
+          }
+        }).success
+      ).toBe(false);
+    }
+    for (const standardCron of ['0 9 * * THU', '0 9 * * THU#2']) {
+      expect(
+        AppChatConfigInputSchema.safeParse({
+          scheduledTriggerConfig: {
+            cronString: standardCron,
+            timezone: 'UTC',
+            defaultPrompt: ''
+          }
+        }).success
+      ).toBe(true);
+    }
+
+    // 历史已落库版本读取仍需容忍脏表达式，避免详情页与版本历史读取报错。
+    expect(
+      OpenAPIAppChatConfigSchema.safeParse({
+        scheduledTriggerConfig: {
+          cronString: '0 */0 * * *',
+          timezone: 'UTC',
+          defaultPrompt: ''
+        }
+      }).success
+    ).toBe(true);
   });
 
   it('normalizes null optional chat config fields', () => {
@@ -144,6 +290,23 @@ describe('CreateAppBodySchema', () => {
 });
 
 describe('PublishAppBodySchema', () => {
+  it.each([
+    { reference: ['removed-node'] },
+    { reference: ['removed-node', ''] },
+    { reference: ['', 'result'] }
+  ])('rejects a snapshot without both reference IDs ($reference)', ({ reference }) => {
+    const referenceSnapshots = [{ reference }];
+    const workflow = { nodes: [currentNode], edges: [], referenceSnapshots };
+    expect(PublishAppRequestBodySchema.safeParse(workflow).success).toBe(false);
+    expect(
+      CreateAppRequestBodySchema.safeParse({
+        name: 'Invalid snapshot',
+        type: 'workflow',
+        ...workflow
+      }).success
+    ).toBe(false);
+  });
+
   it('accepts current NodeIO and strips unknown workflow fields', () => {
     expect(
       PublishAppBodySchema.safeParse({ nodes: [currentNode], edges: [], chatConfig: {} }).success
@@ -464,5 +627,154 @@ describe('legacy chat model input schemas', () => {
     expect(
       AppTTSConfigInputSchema.parse({ type: 'model', modelId: 'tts-id', voice: 'alloy' })
     ).toMatchObject({ modelId: 'tts-id' });
+  });
+});
+
+describe('App, folder, tool, toolSet, and chat controller enum read/write boundaries', () => {
+  it('enforces write-strict enums and preserves CreateAppToolReferenceSchema.strict()', () => {
+    expect(
+      CreateAppBodySchema.safeParse({
+        name: 'bad type',
+        type: 'future_app_type'
+      }).success
+    ).toBe(false);
+    expect(UpdateAppBodySchema.safeParse({ type: 'future_app_type' }).success).toBe(false);
+    expect(AppTTSConfigInputSchema.safeParse({ type: 'future_tts' }).success).toBe(false);
+    expect(
+      GetReferencedAppsQuerySchema.safeParse({
+        resourceType: 'future_resource',
+        resourceId: '68ad85a7463006c963799a05'
+      }).success
+    ).toBe(false);
+    expect(
+      CreateAppFolderBodySchema.safeParse({ name: 'bad', type: AppTypeEnum.simple }).success
+    ).toBe(false);
+    expect(CreateAppFolderBodySchema.safeParse({ name: 'ok', type: 'toolFolder' }).success).toBe(
+      true
+    );
+    expect(GetAppFolderPathQuerySchema.safeParse({ type: 'ancestors' }).success).toBe(false);
+    expect(GetToolPathQuerySchema.safeParse({ type: 'ancestors' }).success).toBe(false);
+
+    // CreateAppBodyBaseSchema.chatConfig 移除 .strict() 后应剔除未知字段而非整体拒收。
+    const parsedCreate = CreateAppBodySchema.parse({
+      name: 'tolerant chatConfig',
+      type: AppTypeEnum.simple,
+      chatConfig: { welcomeText: 'hi', futureChatField: true }
+    });
+    expect(parsedCreate.chatConfig).toEqual({ welcomeText: 'hi' });
+  });
+
+  it('degrades unknown app type, version, and ttsConfig.type safely across OpenAPI read schemas', () => {
+    const appId = '64a000000000000000000001';
+    const teamId = '64a000000000000000000002';
+    const tmbId = '64a000000000000000000003';
+    const permission = {
+      role: 0,
+      isOwner: true,
+      hasManagePer: true,
+      hasWritePer: true,
+      hasReadPer: true,
+      hasManageRole: true,
+      hasWriteRole: true,
+      hasReadRole: true,
+      hasReadChatLogPer: true,
+      hasReadChatLogRole: true
+    };
+    const listItem = AppListItemSchema.parse({
+      _id: appId,
+      tmbId,
+      avatar: '/a.png',
+      type: 'future_app_type',
+      name: 'Future App',
+      intro: '',
+      createTime: '2026-01-01T00:00:00.000Z',
+      updateTime: '2026-01-01T00:00:00.000Z',
+      permission,
+      sourceMember: { name: 'Owner', avatar: '/u.png', status: 'active' },
+      private: false
+    });
+    expect(listItem.type).toBe(UNKNOWN_ENUM_VALUE);
+
+    const detail = GetAppDetailResponseSchema.parse({
+      _id: appId,
+      teamId,
+      tmbId,
+      name: 'Future Detail',
+      type: 'future_app_type',
+      version: 'v3',
+      avatar: '/a.png',
+      intro: '',
+      updateTime: '2026-01-01T00:00:00.000Z',
+      chatConfig: {
+        ttsConfig: { type: 'future_tts', model: 'legacy-tts' }
+      },
+      permission
+    });
+    expect(detail.type).toBe(UNKNOWN_ENUM_VALUE);
+    expect(detail.version).toBeUndefined();
+    expect(detail.chatConfig.ttsConfig?.type).toBe('none');
+    expect(
+      OpenAPIAppChatConfigReadSchema.parse({ ttsConfig: { type: 'future_tts' } }).ttsConfig?.type
+    ).toBe('none');
+    expect(
+      OpenAPIAppChatConfigSchema.safeParse({ ttsConfig: { type: 'future_tts' } }).success
+    ).toBe(false);
+
+    expect(GetToolSetChildrenResponseSchema.parse({ type: 'future_toolset', tools: [] }).type).toBe(
+      UNKNOWN_ENUM_VALUE
+    );
+    expect(
+      ToolSetListItemSchema.parse({
+        id: 't1',
+        avatar: '/t.png',
+        name: 'Tool 1',
+        intro: '',
+        flowNodeType: FlowNodeTypeEnum.tool,
+        templateType: FlowNodeTemplateTypeEnum.teamApp,
+        appType: 'future_toolset',
+        isTool: true,
+        isFolder: false
+      }).appType
+    ).toBe(UNKNOWN_ENUM_VALUE);
+
+    const initChat = InitChatResponseSchema.parse({
+      chatId: 'chat-1',
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: appId,
+      appId,
+      title: 'Hello',
+      app: {
+        name: 'Future App',
+        intro: '',
+        type: 'future_app_type',
+        pluginInputs: [],
+        chatConfig: {
+          ttsConfig: { type: 'future_tts' }
+        }
+      }
+    });
+    expect(initChat.app.type).toBe(UNKNOWN_ENUM_VALUE);
+    expect(initChat.app.chatConfig?.ttsConfig?.type).toBe('none');
+
+    const initOutLink = InitOutLinkChatResponseSchema.parse({
+      branding: { enabled: false, showBrand: false },
+      uploadLimits: { maxUploadFileSize: 50, maxUploadFileCount: 10 },
+      chatId: 'chat-1',
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: appId,
+      appId,
+      title: 'Share',
+      app: {
+        name: 'Future Shared App',
+        intro: '',
+        type: 'future_app_type',
+        pluginInputs: [],
+        chatConfig: {
+          ttsConfig: { type: 'future_tts' }
+        }
+      }
+    });
+    expect(initOutLink.app.type).toBe(UNKNOWN_ENUM_VALUE);
+    expect(initOutLink.app.chatConfig?.ttsConfig?.type).toBe('none');
   });
 });

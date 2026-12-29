@@ -1,16 +1,20 @@
 import { ChatIdSchema } from '../../../core/chat/schema';
 import z from 'zod';
+import { strictEnum } from '../../../common/zod/enum';
 import { ChatCompletionMessageParamSchema } from '../../../core/ai/llm/type';
 import { ObjectIdSchema } from '../../../common/type/mongo';
+import { LanguageSchema } from '../../../common/i18n/type';
+import { WorkflowTemplateBundleSchema } from '../../../core/workflow/template/type';
 import {
-  ChatItemMiniSchema,
+  ClientChatItemMiniSchema,
   UserChatItemValueItemSchema,
   type ChatHistoryItemResType
 } from '../../../core/chat/type';
 import { AppChatConfigInputSchema } from '../app/common/api';
 import { RuntimeEdgeItemTypeSchema } from '../../../core/workflow/type/edge';
 import type { RuntimeNodeItemType } from '../../../core/workflow/runtime/type';
-import type { InteractiveNodeResponseType } from '../../../core/workflow/template/system/interactive/type';
+import type { ClientInteractiveCard } from '../../../core/workflow/template/system/interactive/type';
+import { DebugCheckpointSchema } from '../../../core/workflow/checkpoint/type';
 
 /* ============================================================================
  * API: 调试工作流
@@ -44,22 +48,57 @@ const DynamicObjectOpenApiMeta = {
 const WorkflowDebugRuntimeNodeSchema = z
   .custom<RuntimeNodeItemType>()
   .meta(DynamicObjectOpenApiMeta);
+// 旧调试节点仍允许动态字段，只校验本接口新增的字面量标记。
+const WorkflowDebugRequestNodeSchema = WorkflowDebugRuntimeNodeSchema.superRefine((node, ctx) => {
+  if (!Array.isArray(node?.inputs)) return;
+  node.inputs.forEach((input, index) => {
+    const marker = input?.debugValueOverride;
+    if (marker !== undefined && typeof marker !== 'boolean') {
+      ctx.addIssue({
+        code: 'invalid_type',
+        expected: 'boolean',
+        path: ['inputs', index, 'debugValueOverride']
+      });
+    }
+  });
+}).meta({
+  override: {
+    ...DynamicObjectOpenApiMeta.override,
+    properties: {
+      inputs: {
+        type: 'array',
+        description: '运行时节点的输入列表，保留节点及插件的扩展字段',
+        items: {
+          ...DynamicObjectOpenApiMeta.override,
+          properties: {
+            debugValueOverride: {
+              type: 'boolean',
+              example: false,
+              description: 'true 使用手填字面值，false 解析文档引用，省略时沿用旧客户端解析规则'
+            }
+          }
+        }
+      }
+    }
+  }
+});
 const WorkflowDebugNodeResponseDataSchema = z
   .custom<ChatHistoryItemResType>()
   .meta(DynamicObjectOpenApiMeta);
 const WorkflowDebugInteractiveResponseSchema = z
-  .custom<InteractiveNodeResponseType>()
+  .custom<ClientInteractiveCard>()
   .meta(DynamicObjectOpenApiMeta);
 
 export const WorkflowDebugBodySchema = z.object({
-  nodes: z.array(WorkflowDebugRuntimeNodeSchema).default([]).meta({
+  nodes: z.array(WorkflowDebugRequestNodeSchema).default([]).meta({
     description: '待调试的运行时节点列表'
   }),
   edges: z.array(WorkflowDebugRuntimeEdgeSchema).default([]).meta({
     description: '待调试的运行时连线列表'
   }),
   skipNodeQueue: z.array(WorkflowDebugSkipNodeQueueItemSchema).optional().meta({
-    description: '跨轮调试时需要保留的节点跳过状态'
+    deprecated: true,
+    description: '兼容旧客户端，服务端忽略此字段。续跑请回传 debugCheckpoint.schedule'
   }),
   variables: z
     .record(z.string(), z.any())
@@ -75,7 +114,7 @@ export const WorkflowDebugBodySchema = z.object({
   query: z.array(UserChatItemValueItemSchema).default([]).meta({
     description: '本轮调试的用户输入内容'
   }),
-  history: z.array(ChatItemMiniSchema).default([]).meta({
+  history: z.array(ClientChatItemMiniSchema).default([]).meta({
     description: '调试所需的历史对话消息'
   }),
   chatConfig: AppChatConfigInputSchema.optional().meta({
@@ -88,6 +127,12 @@ export const WorkflowDebugBodySchema = z.object({
   chatId: ChatIdSchema.min(1).optional().meta({
     example: 'debug-session-chat-id',
     description: '调试会话内文件上传使用的 chatId；调试运行会沿用该值，保证上传文件归属校验通过'
+  }),
+  interruptId: z.string().min(1).optional().meta({
+    description: '单步调试响应交互节点时传入的服务端中断 ID'
+  }),
+  debugCheckpoint: DebugCheckpointSchema.optional().meta({
+    description: '单步调试时回传的轮次、信号与交互断点'
   })
 });
 export type WorkflowDebugBody = z.input<typeof WorkflowDebugBodySchema>;
@@ -97,7 +142,10 @@ const WorkflowDebugNodeResponseSchema = z.object({
     example: 'node-1',
     description: '节点 ID'
   }),
-  type: z.enum(['skip', 'run']).meta({
+  type: strictEnum(['skip', 'run'] as const, {
+    reason:
+      '工作流单步调试节点执行结果状态机协议强校验，仅允许 run 与 skip，防止未知状态被误判为执行成功'
+  }).meta({
     example: 'run',
     description: '节点本轮是执行还是跳过'
   }),
@@ -124,7 +172,8 @@ export const WorkflowDebugResponseSchema = z.object({
     description: '按节点 ID 聚合的本轮调试响应'
   }),
   skipNodeQueue: z.array(WorkflowDebugSkipNodeQueueItemSchema).optional().meta({
-    description: '下一轮调试需要携带的节点跳过状态'
+    deprecated: true,
+    description: '兼容旧客户端，固定返回空数组。调度状态保存在 debugCheckpoint.schedule'
   }),
   newVariables: z.record(z.string(), z.any()).meta({
     example: { result: 'success' },
@@ -133,6 +182,9 @@ export const WorkflowDebugResponseSchema = z.object({
   usageId: z.string().meta({
     example: 'usage_debug_123',
     description: '本次调试对应的用量记录 ID'
+  }),
+  debugCheckpoint: DebugCheckpointSchema.optional().meta({
+    description: '本轮调试返回的调度或交互断点，供下一轮调试续跑回传'
   })
 });
 export type WorkflowDebugResponse = z.infer<typeof WorkflowDebugResponseSchema>;
@@ -193,3 +245,25 @@ export const GetSandboxPackagesResponseSchema = z.object({
   })
 });
 export type GetSandboxPackagesResponse = z.infer<typeof GetSandboxPackagesResponseSchema>;
+
+/* ============================================================================
+ * API: 获取工作流构建模板包
+ * Route: GET /api/core/workflow/getTemplateBundle
+ * Method: GET
+ * Description: 返回当前成员可用的完整工具模板、内置节点和团队模板默认值
+ * Tags: ['工作流辅助生成', '系统工具', 'Read']
+ * ============================================================================ */
+export const GetWorkflowTemplateBundleQuerySchema = z.object({
+  locale: LanguageSchema.optional().meta({
+    description: '模板文案语言。省略时使用请求语言',
+    example: 'zh-CN'
+  })
+});
+export type GetWorkflowTemplateBundleQuery = z.infer<typeof GetWorkflowTemplateBundleQuerySchema>;
+
+export const GetWorkflowTemplateBundleResponseSchema = WorkflowTemplateBundleSchema.meta({
+  description: '可供本地工作区和 Pro Builder 使用的完整工作流模板包'
+});
+export type GetWorkflowTemplateBundleResponse = z.infer<
+  typeof GetWorkflowTemplateBundleResponseSchema
+>;

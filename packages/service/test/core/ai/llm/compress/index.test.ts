@@ -1,5 +1,6 @@
 import {
   ChatCompletionRequestMessageRoleEnum,
+  ModelScopeEnum,
   ModelTypeEnum
 } from '@fastgpt/global/core/ai/constants';
 import type {
@@ -30,11 +31,15 @@ vi.mock('@fastgpt/service/core/ai/llm/request', () => ({
 
 vi.mock('@fastgpt/service/common/string/tiktoken', () => ({
   countGptMessagesTokens: countGptMessagesTokensMock,
+  countGptMessagesTokensBatch: (groups: ChatCompletionMessageParam[][]) =>
+    Promise.all(groups.map((messages) => countGptMessagesTokensMock({ messages }))),
   countPromptTokens: countPromptTokensMock
 }));
 
 vi.mock('@fastgpt/service/common/string/tiktoken/index', () => ({
   countGptMessagesTokens: countGptMessagesTokensMock,
+  countGptMessagesTokensBatch: (groups: ChatCompletionMessageParam[][]) =>
+    Promise.all(groups.map((messages) => countGptMessagesTokensMock({ messages }))),
   countPromptTokens: countPromptTokensMock
 }));
 
@@ -67,21 +72,15 @@ import { extractExactAnchors } from '@fastgpt/service/core/ai/llm/compress/promp
 import { countGptMessagesTokensInWorker } from '@fastgpt/service/worker/countGptMessagesTokens/count';
 
 const testTeamId = 'team_1';
-const compressLargeContent: typeof rawCompressLargeContent = ((args: any) =>
-  rawCompressLargeContent({
-    teamId: testTeamId,
-    ...args
-  })) as typeof rawCompressLargeContent;
-const compressRequestMessages: typeof rawCompressRequestMessages = ((args: any) =>
-  rawCompressRequestMessages({
-    teamId: testTeamId,
-    ...args
-  })) as typeof rawCompressRequestMessages;
-const compressToolResponse: typeof rawCompressToolResponse = ((args: any) =>
-  rawCompressToolResponse({
-    teamId: testTeamId,
-    ...args
-  })) as typeof rawCompressToolResponse;
+// 测试夹具统一注入团队，保持其余参数与正式入口同步。
+type TestInput<T> = Omit<T, 'teamId'> & { teamId?: string };
+const compressLargeContent = (args: TestInput<Parameters<typeof rawCompressLargeContent>[0]>) =>
+  rawCompressLargeContent({ teamId: testTeamId, ...args });
+const compressRequestMessages = (
+  args: TestInput<Parameters<typeof rawCompressRequestMessages>[0]>
+) => rawCompressRequestMessages({ teamId: testTeamId, ...args });
+const compressToolResponse = (args: TestInput<Parameters<typeof rawCompressToolResponse>[0]>) =>
+  rawCompressToolResponse({ teamId: testTeamId, ...args });
 
 const model: LLMModelDataType = {
   modelId: '507f1f77bcf86cd799439016',
@@ -89,7 +88,7 @@ const model: LLMModelDataType = {
   provider: 'openai',
   model: 'gpt-4',
   name: 'GPT-4',
-  scope: 'system' as const,
+  scope: ModelScopeEnum.system,
   isActive: true,
   config: {
     maxContext: 4000,
@@ -659,6 +658,7 @@ describe('compressRequestMessages', () => {
 
     expect(result).toEqual({ messages, messageTokens: 100 });
     expect(countGptMessagesTokensMock).toHaveBeenCalledWith({
+      source: 'agent_compression',
       messages,
       tools: [searchTool]
     });
@@ -1012,10 +1012,12 @@ describe('compressRequestMessages', () => {
     expect(result.contextCheckpoint).toContain('tool schema counted summary');
     expect(createLLMResponseMock.mock.calls[0][0].body.tools).toBeUndefined();
     expect(countGptMessagesTokensMock).toHaveBeenNthCalledWith(1, {
+      source: 'agent_compression',
       messages,
       tools: [searchTool]
     });
     expect(countGptMessagesTokensMock).toHaveBeenNthCalledWith(2, {
+      source: 'agent_compression',
       messages: [messages[0], expect.objectContaining({ hideInUI: true })],
       tools: [searchTool]
     });
@@ -1122,6 +1124,7 @@ describe('compressRequestMessages', () => {
 
     expect(createLLMResponseMock).toHaveBeenCalledTimes(1);
     expect(countGptMessagesTokensMock).toHaveBeenCalledWith({
+      source: 'agent_compression',
       messages
     });
     expect(result.messages).toEqual([
@@ -1686,7 +1689,12 @@ describe('compressToolResponse', () => {
       model
     });
 
-    expect(result).toEqual({ compressed: '' });
+    expect(result).toEqual({
+      compressed: '',
+      compressionKind: 'none',
+      isLossy: false,
+      sourceFormat: 'text'
+    });
     expect(countPromptTokensMock).not.toHaveBeenCalled();
     expect(createLLMResponseMock).not.toHaveBeenCalled();
   });
@@ -1711,7 +1719,12 @@ describe('compressToolResponse', () => {
       model
     });
 
-    expect(result).toEqual({ compressed: response });
+    expect(result).toEqual({
+      compressed: response,
+      compressionKind: 'none',
+      isLossy: false,
+      sourceFormat: 'text'
+    });
     expect(countPromptTokensMock).toHaveBeenCalledTimes(1);
     expect(createLLMResponseMock).not.toHaveBeenCalled();
   });
@@ -1914,5 +1927,105 @@ describe('compressToolResponse', () => {
         requestIds: ['req_tool']
       })
     );
+  });
+
+  it('should abort tool response compression immediately when signal is aborted', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const skipped = await compressToolResponse({
+      response: 'large tool response',
+      model: toolCompressionModel,
+      signal: preAborted.signal
+    });
+    expect(skipped).toEqual({
+      compressed: 'large tool response',
+      compressionKind: 'none',
+      isLossy: false,
+      sourceFormat: 'text'
+    });
+    expect(createLLMResponseMock).not.toHaveBeenCalled();
+
+    const midRun = new AbortController();
+    countPromptTokensMock.mockResolvedValue(7000);
+    createLLMResponseMock.mockImplementationOnce(async ({ signal }) => {
+      expect(signal).toBe(midRun.signal);
+      midRun.abort();
+      return {
+        answerText: '',
+        finish_reason: 'close',
+        usage: { inputTokens: 10, outputTokens: 0 },
+        requestId: 'req_tool_aborted'
+      };
+    });
+
+    const abortedResult = await compressToolResponse({
+      response: 'large tool response',
+      model: toolCompressionModel,
+      signal: midRun.signal
+    });
+
+    expect(createLLMResponseMock).toHaveBeenCalledTimes(1);
+    expect(abortedResult.compressed).toBe('large tool response');
+    expect(abortedResult.requestIds).toEqual(['req_tool_aborted']);
+  });
+
+  it('strips inline base64 and remote media from actual retry messages in buildEmergencyRecovery', async () => {
+    countGptMessagesTokensMock.mockResolvedValueOnce(9500).mockResolvedValueOnce(220);
+    createLLMResponseMock.mockResolvedValueOnce({
+      answerText: '',
+      usage: { inputTokens: 100, outputTokens: 0 },
+      requestId: 'req_emergency_empty',
+      finish_reason: 'error'
+    });
+
+    const messages: ChatCompletionMessageParam[] = [
+      { role: ChatCompletionRequestMessageRoleEnum.System, content: 'system prompt' },
+      { role: ChatCompletionRequestMessageRoleEnum.User, content: 'older turn' },
+      { role: ChatCompletionRequestMessageRoleEnum.Assistant, content: 'older answer' },
+      {
+        role: ChatCompletionRequestMessageRoleEnum.User,
+        content: [
+          { type: 'text', text: 'Please analyze these large attachments.' },
+          {
+            type: 'image_url',
+            image_url: { url: `data:image/png;base64,${'A'.repeat(2048)}` }
+          },
+          {
+            type: 'image_url',
+            image_url: { url: 'https://example.com/huge-diagram.png' }
+          },
+          {
+            type: 'input_audio',
+            input_audio: { data: 'B'.repeat(2048), format: 'mp3' }
+          },
+          {
+            type: 'video_url',
+            video_url: { url: 'https://example.com/long-clip.mp4' }
+          }
+        ]
+      }
+    ];
+
+    const result = await compressRequestMessages({
+      teamId: testTeamId,
+      messages,
+      model: toolCompressionModel,
+      force: true,
+      aggressive: true
+    });
+
+    const serializedMessages = JSON.stringify(result.messages);
+    expect(serializedMessages).not.toContain('data:image/png;base64');
+    expect(serializedMessages).not.toContain('huge-diagram.png');
+    expect(serializedMessages).not.toContain('long-clip.mp4');
+    expect(serializedMessages).not.toContain('"type":"image_url"');
+    expect(serializedMessages).not.toContain('"type":"input_audio"');
+    expect(serializedMessages).not.toContain('"type":"video_url"');
+    expect(serializedMessages).toContain('Please analyze these large attachments.');
+    expect(serializedMessages).toContain('[image omitted during emergency overflow recovery]');
+    expect(serializedMessages).toContain('[audio omitted during emergency overflow recovery]');
+    expect(serializedMessages).toContain('[video omitted during emergency overflow recovery]');
+    expect(result.contextCheckpoint).toContain('Please analyze these large attachments.');
+    expect(result.messages.slice(2)).toEqual(result.contextCheckpointTail);
   });
 });

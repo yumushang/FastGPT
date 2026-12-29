@@ -150,6 +150,53 @@ describe('llmCompletionsBodyFormat', () => {
     expect(requestBody).not.toHaveProperty('tools');
   });
 
+  it('should preserve allowed reasoning_effort, strip unsupported caller levels, and keep defaultConfig/fieldMap precedence', async () => {
+    const model = createModel({
+      config: {
+        reasoning: true,
+        reasoningEffort: true,
+        reasoningEffortList: ['low', 'high']
+      }
+    });
+
+    const allowedResult = await llmCompletionsBodyFormat({
+      model,
+      messages,
+      stream: false,
+      reasoning_effort: 'high'
+    });
+    expect(allowedResult.requestBody).toHaveProperty('reasoning_effort', 'high');
+
+    const disallowedResult = await llmCompletionsBodyFormat({
+      model,
+      messages,
+      stream: false,
+      reasoning_effort: 'none'
+    });
+    expect(disallowedResult.requestBody).not.toHaveProperty('reasoning_effort');
+
+    // fieldMap 映射已通过能力裁剪的调用方参数，defaultConfig 始终保持最高优先级原样覆盖
+    const overrideModel = createModel({
+      config: {
+        reasoning: true,
+        reasoningEffort: true,
+        reasoningEffortList: ['low', 'high'],
+        fieldMap: { reasoning_effort: 'effort_level' },
+        defaultConfig: { reasoning_effort: 'none' }
+      }
+    });
+    const overrideResult = await llmCompletionsBodyFormat({
+      model: overrideModel,
+      messages,
+      stream: false,
+      reasoning_effort: 'low'
+    });
+    expect(overrideResult.requestBody).toMatchObject({
+      effort_level: 'low',
+      reasoning_effort: 'none'
+    });
+  });
+
   it('should remove FastGPT private tool schema fields before sending tools to model', async () => {
     const model = createModel();
 
@@ -447,6 +494,48 @@ describe('llmCompletionsBodyFormat', () => {
     expect(requestBody).toHaveProperty('target', 'override');
   });
 
+  it('should keep an empty object parameters schema for zero-parameter tools', async () => {
+    const model = createModel();
+
+    const { requestBody } = await llmCompletionsBodyFormat({
+      model,
+      messages,
+      stream: false,
+      tools: [
+        {
+          type: 'function',
+          // 零入参工具（如零参数 MCP 工具）：运行时不会产出 parameters
+          function: { name: 'list_graphs', description: 'no params' }
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'search',
+            description: 'with params',
+            parameters: {
+              type: 'object',
+              properties: { query: { type: 'string' } },
+              required: ['query']
+            }
+          }
+        }
+      ],
+      toolCallMode: 'toolChoice'
+    });
+
+    // 零入参工具必须带空对象 schema，否则严格实现的上游会 400 missing field parameters
+    expect(requestBody.tools?.[0].function.parameters).toEqual({
+      type: 'object',
+      properties: {}
+    });
+    // 已有 parameters 的工具不被改写
+    expect(requestBody.tools?.[1].function.parameters).toEqual({
+      type: 'object',
+      properties: { query: { type: 'string' } },
+      required: ['query']
+    });
+  });
+
   it('should throw when json schema cannot be parsed', async () => {
     const model = createModel();
 
@@ -461,5 +550,77 @@ describe('llmCompletionsBodyFormat', () => {
         }
       })
     ).rejects.toThrow('Json schema error');
+  });
+
+  it('should emit a single completion budget field across defaultConfig, fieldMap, and max_completion_tokens inputs', async () => {
+    // 1) Model declares defaultConfig.max_completion_tokens and caller passes max_completion_tokens -> no max_tokens emitted
+    const oSeriesDefaultModel = createModel({
+      config: {
+        maxContext: 8192,
+        maxResponse: 4096,
+        quoteMaxToken: 4096,
+        defaultConfig: {
+          max_completion_tokens: 2048
+        }
+      }
+    });
+    const res1 = await llmCompletionsBodyFormat({
+      model: oSeriesDefaultModel,
+      messages,
+      stream: false,
+      max_completion_tokens: 1024
+    });
+    expect(res1.requestBody.max_completion_tokens).toBe(2048);
+    expect(res1.requestBody).not.toHaveProperty('max_tokens');
+
+    // 2) Model declares defaultConfig.max_completion_tokens and caller passes max_tokens -> no max_tokens emitted
+    const res2 = await llmCompletionsBodyFormat({
+      model: oSeriesDefaultModel,
+      messages,
+      stream: false,
+      max_tokens: 1024
+    });
+    expect(res2.requestBody.max_completion_tokens).toBe(2048);
+    expect(res2.requestBody).not.toHaveProperty('max_tokens');
+
+    // 3) Model declares defaultConfig.max_tokens and caller passes max_completion_tokens -> no max_completion_tokens emitted
+    const legacyDefaultModel = createModel({
+      config: {
+        maxContext: 8192,
+        maxResponse: 4096,
+        quoteMaxToken: 4096,
+        defaultConfig: {
+          max_tokens: 1500
+        }
+      }
+    });
+    const res3 = await llmCompletionsBodyFormat({
+      model: legacyDefaultModel,
+      messages,
+      stream: false,
+      max_completion_tokens: 1024
+    });
+    expect(res3.requestBody.max_tokens).toBe(1500);
+    expect(res3.requestBody).not.toHaveProperty('max_completion_tokens');
+
+    // 4) Model maps max_tokens via fieldMap and caller passes max_completion_tokens -> only mapped target field emitted
+    const mappedModel = createModel({
+      config: {
+        maxContext: 8192,
+        maxResponse: 4096,
+        quoteMaxToken: 4096,
+        fieldMap: {
+          max_tokens: 'max_completion_tokens'
+        }
+      }
+    });
+    const res4 = await llmCompletionsBodyFormat({
+      model: mappedModel,
+      messages,
+      stream: false,
+      max_completion_tokens: 9999
+    });
+    expect(res4.requestBody.max_completion_tokens).toBe(4096);
+    expect(res4.requestBody).not.toHaveProperty('max_tokens');
   });
 });

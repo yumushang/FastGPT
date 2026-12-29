@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { SystemMigrationStatusEnum } from '@fastgpt/global/migration/constants';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import { systemMigrationDefaultTiming, systemMigrationIndependentConcurrency } from './constants';
 import {
   LeaseCache,
@@ -11,21 +12,32 @@ import {
   SystemMigrationFailedRecordsSchema,
   SystemMigrationFailureInputSchema,
   SystemMigrationProgressInputSchema,
-  SystemMigrationResultDataSchema
+  SystemMigrationResultDataSchema,
+  type SystemMigrationResultData
 } from '@fastgpt/global/migration/schema';
+import { isDbTransientConflictError } from '@fastgpt/dal/db/errors';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import type {
+  ActiveSystemMigrationRunInput,
+  ClaimSystemMigrationLeaseInput,
+  RenewSystemMigrationLeaseInput,
+  SaveSystemMigrationCheckpointInput,
+  SaveSystemMigrationStageProgressInput,
+  SystemMigrationClaimedLeaseDTO,
+  SystemMigrationStateDTO
+} from '@fastgpt/dal/db/repos/systemMigrationState/repo.type';
+import { hasLegacyMongoSource } from '@fastgpt/service/common/db/dialect';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 import {
-  claimMigrationLease,
   completeMigration,
-  ensureMigrationStates,
+  ensureSystemMigrationStates,
   failMigration,
   getMigrationFailedRecords,
-  getMigrationStates,
-  isMigrationLeaseActive,
-  renewMigrationLease,
-  saveMigrationCheckpoint,
+  getSystemMigrationStates,
+  resolveSystemMigrationStateRepo,
   saveMigrationFailedRecords,
-  saveMigrationProgress
+  type SystemMigrationOwnedEnsureEntry,
+  type SystemMigrationStoreRegistration
 } from './entity';
 import {
   systemMigrations,
@@ -34,7 +46,6 @@ import {
   type SystemMigrationLogger
 } from './registry';
 import { createSystemMigrationPlan } from './plan';
-import type { SystemMigrationStateSchemaType } from './mongoSchema';
 import { assertMigrationCheckpointSize, normalizeMigrationFailure } from './utils';
 
 type SystemMigrationTiming = {
@@ -43,31 +54,70 @@ type SystemMigrationTiming = {
 
 type SystemMigrationExecutionOutcome = 'succeeded' | 'failed' | 'interrupted';
 
+type SystemMigrationStoreParams<T extends { migrationId: string }> = Omit<T, 'migrationId'> & {
+  migration: SystemMigrationStoreRegistration;
+};
+
 export type SystemMigrationRunnerStore = {
-  ensureStates: typeof ensureMigrationStates;
-  getStates: (migrationIds: string[]) => Promise<SystemMigrationStateSchemaType[]>;
+  ensureStates: (params: {
+    migrations: readonly SystemMigrationOwnedEnsureEntry[];
+  }) => Promise<void>;
+  getStates: (params: {
+    migrationIds: readonly string[];
+    registry: readonly SystemMigrationStoreRegistration[];
+  }) => Promise<SystemMigrationStateDTO[]>;
   getFailedRecords: typeof getMigrationFailedRecords;
-  claimLease: typeof claimMigrationLease;
-  renewLease: typeof renewMigrationLease;
-  isLeaseActive: typeof isMigrationLeaseActive;
-  saveCheckpoint: typeof saveMigrationCheckpoint;
+  claimLease: (
+    params: SystemMigrationStoreParams<ClaimSystemMigrationLeaseInput>
+  ) => Promise<SystemMigrationClaimedLeaseDTO | null>;
+  renewLease: (
+    params: SystemMigrationStoreParams<RenewSystemMigrationLeaseInput>
+  ) => Promise<boolean>;
+  isLeaseActive: (
+    params: SystemMigrationStoreParams<ActiveSystemMigrationRunInput>
+  ) => Promise<boolean>;
+  saveCheckpoint: (
+    params: SystemMigrationStoreParams<SaveSystemMigrationCheckpointInput>
+  ) => Promise<boolean>;
   saveFailedRecords: typeof saveMigrationFailedRecords;
-  saveProgress: typeof saveMigrationProgress;
+  saveProgress: (
+    params: SystemMigrationStoreParams<SaveSystemMigrationStageProgressInput>
+  ) => Promise<boolean>;
   complete: typeof completeMigration;
   fail: typeof failMigration;
 };
 
-/** 默认生产存储；测试通过注入同形 store 精确模拟 lease 竞争和失权。 */
-const defaultStore: SystemMigrationRunnerStore = {
-  ensureStates: ensureMigrationStates,
-  getStates: getMigrationStates,
+/** 默认生产存储：按任务注册归属路由到主库或伴生 Mongo，跨集合事务协调委托 entity。 */
+export const defaultSystemMigrationRunnerStore: SystemMigrationRunnerStore = {
+  ensureStates: (params) => ensureSystemMigrationStates(params),
+  getStates: (params) => getSystemMigrationStates(params),
   getFailedRecords: getMigrationFailedRecords,
-  claimLease: claimMigrationLease,
-  renewLease: renewMigrationLease,
-  isLeaseActive: isMigrationLeaseActive,
-  saveCheckpoint: saveMigrationCheckpoint,
+  claimLease: ({ migration, ...params }) =>
+    resolveSystemMigrationStateRepo(migration).claimLease({
+      ...params,
+      migrationId: migration.id
+    }),
+  renewLease: ({ migration, ...params }) =>
+    resolveSystemMigrationStateRepo(migration).renewLease({
+      ...params,
+      migrationId: migration.id
+    }),
+  isLeaseActive: ({ migration, ...params }) =>
+    resolveSystemMigrationStateRepo(migration).isLeaseActive({
+      ...params,
+      migrationId: migration.id
+    }),
+  saveCheckpoint: ({ migration, ...params }) =>
+    resolveSystemMigrationStateRepo(migration).saveCheckpoint({
+      ...params,
+      migrationId: migration.id
+    }),
   saveFailedRecords: saveMigrationFailedRecords,
-  saveProgress: saveMigrationProgress,
+  saveProgress: ({ migration, ...params }) =>
+    resolveSystemMigrationStateRepo(migration).saveStageProgress({
+      ...params,
+      migrationId: migration.id
+    }),
   complete: completeMigration,
   fail: failMigration
 };
@@ -143,7 +193,7 @@ export const createSystemMigrationRunner = ({
   migrations = systemMigrations,
   runnerId = `${hostname()}:${process.pid}:${randomUUID()}`,
   timing,
-  store = defaultStore,
+  store = defaultSystemMigrationRunnerStore,
   logger = getLogger(LogCategories.SYSTEM),
   createRunId = randomUUID
 }: {
@@ -175,10 +225,7 @@ export const createSystemMigrationRunner = ({
   const confirmedResumableIds = new Set<string>();
 
   /** 每个节点针对同一次失败只输出一组错误与人工处理提示，避免轮询刷屏。 */
-  const logObservedFailure = (
-    migration: SystemMigration,
-    state: SystemMigrationStateSchemaType
-  ) => {
+  const logObservedFailure = (migration: SystemMigration, state: SystemMigrationStateDTO) => {
     const failureKey = `${migration.id}:${state.lastError?.runId ?? 'unknown'}`;
     if (loggedFailures.has(failureKey)) return;
 
@@ -209,7 +256,7 @@ export const createSystemMigrationRunner = ({
     concurrencyLease
   }: {
     migration: SystemMigration;
-    claimedState: SystemMigrationStateSchemaType;
+    claimedState: SystemMigrationClaimedLeaseDTO;
     concurrencyLease?: RedisLeaseContext;
   }): Promise<SystemMigrationExecutionOutcome> => {
     const runId = claimedState.runId;
@@ -232,7 +279,7 @@ export const createSystemMigrationRunner = ({
     let currentCheckpoint = claimedState.checkpoint;
     const progressStepKeys = new Set(migration.progressSteps.map((step) => step.key));
     const progressState = new Map(
-      (claimedState.progress ?? []).map((progress) => [progress.key, progress])
+      (claimedState.progress ?? []).map((progress) => [progress.key, progress.status])
     );
     let currentProgressKey = claimedState.progress?.find(
       (progress) => progress.status === SystemMigrationStatusEnum.running
@@ -248,7 +295,7 @@ export const createSystemMigrationRunner = ({
       migrationLogger.warn(message, error ? { error } : undefined);
     };
 
-    const runFencedMutation = async (mutation: () => Promise<boolean>) => {
+    const runFencedMutation = async (mutation: () => Promise<boolean>, tx?: DbSession) => {
       // 停止后 lease 可能尚未到期，但本地执行者不能再开始新的批次或状态写入。
       if (abortController.signal.aborted) throw new SystemMigrationLeaseLostError();
       try {
@@ -259,6 +306,8 @@ export const createSystemMigrationRunner = ({
         }
       } catch (error) {
         if (error instanceof SystemMigrationLeaseLostError) throw error;
+        // 心跳续租与事务内的断点可能写同一行。由外层事务重试冲突，每次仍校验 runId。
+        if (tx && isDbTransientConflictError(error)) throw error;
         loseLease('Unable to verify system migration lease', error);
         throw new SystemMigrationLeaseLostError('Unable to verify system migration lease', {
           cause: error
@@ -284,21 +333,52 @@ export const createSystemMigrationRunner = ({
       migrationId: migration.id,
       runId,
       signal: abortController.signal,
-      getCheckpoint: async (schema) =>
-        currentCheckpoint === undefined ? undefined : schema.parse(currentCheckpoint),
-      getFailedRecords: () => store.getFailedRecords(migration.id),
+      getCheckpoint: async (schema, options) => {
+        // 提交结果未知时 afterCommit 未必执行，仅在调用方要求核实时从任务归属库重读。
+        if (options?.refresh) {
+          const [persisted] = await store.getStates({
+            migrationIds: [migration.id],
+            registry: migrations
+          });
+          if (
+            persisted?.runId !== runId ||
+            persisted.status !== SystemMigrationStatusEnum.running
+          ) {
+            loseLease('System migration checkpoint belongs to another run');
+            throw new SystemMigrationLeaseLostError();
+          }
+          currentCheckpoint = persisted.checkpoint;
+        }
+        return currentCheckpoint === undefined ? undefined : schema.parse(currentCheckpoint);
+      },
+      getFailedRecords: () => store.getFailedRecords({ migration }),
       reportFailedRecords: async (input) => {
         const failedRecords = parseFailedRecordSnapshot(input);
         await runFencedMutation(() =>
-          store.saveFailedRecords({ migrationId: migration.id, runId, failedRecords })
+          store.saveFailedRecords({
+            migration,
+            runId,
+            failedRecords
+          })
         );
       },
-      saveCheckpoint: async (checkpoint) => {
+      saveCheckpoint: async (checkpoint, tx) => {
         assertMigrationCheckpointSize(checkpoint);
-        await runFencedMutation(() =>
-          store.saveCheckpoint({ migrationId: migration.id, runId, checkpoint })
+        await runFencedMutation(
+          () =>
+            store.saveCheckpoint({
+              migration,
+              runId,
+              checkpoint,
+              tx
+            }),
+          tx
         );
-        currentCheckpoint = checkpoint;
+        const committed = () => {
+          currentCheckpoint = checkpoint;
+        };
+        if (tx) tx.afterCommit(committed);
+        else committed();
       },
       reportProgress: async (input) => {
         const progress = SystemMigrationProgressInputSchema.parse(input);
@@ -308,12 +388,13 @@ export const createSystemMigrationRunner = ({
           );
         }
         await runFencedMutation(() =>
-          store.saveProgress({ migrationId: migration.id, runId, progress })
+          store.saveProgress({
+            migration,
+            runId,
+            progress
+          })
         );
-        progressState.set(progress.key, {
-          ...progress,
-          updatedAt: new Date()
-        });
+        progressState.set(progress.key, progress.status);
         if (
           progress.status === SystemMigrationStatusEnum.running &&
           progress.key !== currentProgressKey
@@ -333,7 +414,12 @@ export const createSystemMigrationRunner = ({
         }
       },
       assertActive: async () => {
-        await runFencedMutation(() => store.isLeaseActive({ migrationId: migration.id, runId }));
+        await runFencedMutation(() =>
+          store.isLeaseActive({
+            migration,
+            runId
+          })
+        );
       },
       fail: async (input) => {
         // 先持久化再抛出专用异常；若此时失去 lease，runFencedMutation 会转成失权错误。
@@ -347,7 +433,7 @@ export const createSystemMigrationRunner = ({
               };
         await runFencedMutation(() =>
           store.fail({
-            migrationId: migration.id,
+            migration,
             runId,
             stageKey: currentProgressKey,
             error
@@ -363,7 +449,7 @@ export const createSystemMigrationRunner = ({
 
       try {
         const renewed = await store.renewLease({
-          migrationId: migration.id,
+          migration,
           runId,
           leaseDurationMs: resolvedTiming.leaseDurationMs,
           allowFailed: startupIds.has(migration.id)
@@ -401,8 +487,56 @@ export const createSystemMigrationRunner = ({
 
     let executionStartedAt = Date.now();
 
+    const commitSucceeded = async (
+      result?: SystemMigrationResultData
+    ): Promise<SystemMigrationExecutionOutcome> => {
+      // 提交成功状态前排空续租请求；若提交失败，启动链仍需恢复续租并等待人工处理。
+      heartbeatStopped = true;
+      await heartbeatPromise;
+
+      if (abortController.signal.aborted) return 'interrupted';
+
+      concurrencyLease?.assertValid();
+      const completed = await store.complete({
+        migration,
+        runId,
+        result
+      });
+      if (!completed) {
+        loseLease('System migration completed after its lease was lost');
+        return 'interrupted';
+      }
+
+      // 只有本轮跑完才算确认；resumable 任务据此区分「历史成功」与「本次补建成功」。
+      if (migration.resumable) confirmedResumableIds.add(migration.id);
+
+      migrationLogger.info('System migration execution succeeded', {
+        durationMs: Date.now() - executionStartedAt,
+        // 最终结果同时写入数据库和结构化日志，便于页面展示与终端排障相互核对。
+        result
+      });
+      return 'succeeded';
+    };
+
     try {
       if (abortController.signal.aborted) return 'interrupted';
+
+      // 纯 OceanBase 等无旧 Mongo 数据源场景下跳过旧迁移脚本，仍同步推进阶段与终态以放行依赖门禁。
+      if (migration.requiresLegacyMongo && !hasLegacyMongoSource()) {
+        migrationLogger.info(
+          'Skipping legacy Mongo migration because legacy Mongo source is disabled'
+        );
+        for (const step of migration.progressSteps) {
+          await context.reportProgress({
+            key: step.key,
+            current: 0,
+            total: 0,
+            status: SystemMigrationStatusEnum.succeeded
+          });
+        }
+        return await commitSucceeded();
+      }
+
       if (migration.delay && resolvedTiming.delayMs > 0) {
         migrationLogger.info('System migration execution delayed by configuration', {
           delayMs: resolvedTiming.delayMs
@@ -416,35 +550,14 @@ export const createSystemMigrationRunner = ({
       // 先校验任务返回值，再与 succeeded 一起提交，避免提前暴露尚未成功的结果。
       const result = SystemMigrationResultDataSchema.optional().parse(await migration.run(context));
       const incompleteProgressStep = migration.progressSteps.find(
-        (step) => progressState.get(step.key)?.status !== SystemMigrationStatusEnum.succeeded
+        (step) => progressState.get(step.key) !== SystemMigrationStatusEnum.succeeded
       );
       if (incompleteProgressStep) {
         throw new Error(
           `System migration ${migration.id} returned before completing progress step: ${incompleteProgressStep.key}`
         );
       }
-      // 提交成功状态前排空续租请求；若提交失败，启动链仍需恢复续租并等待人工处理。
-      heartbeatStopped = true;
-      await heartbeatPromise;
-
-      if (abortController.signal.aborted) return 'interrupted';
-
-      concurrencyLease?.assertValid();
-      const completed = await store.complete({ migrationId: migration.id, runId, result });
-      if (!completed) {
-        loseLease('System migration completed after its lease was lost');
-        return 'interrupted';
-      }
-
-      // 只有本轮跑完才算确认；resumable 任务据此区分「历史成功」与「本次补建成功」。
-      if (migration.resumable) confirmedResumableIds.add(migration.id);
-
-      migrationLogger.info('System migration execution succeeded', {
-        durationMs: Date.now() - executionStartedAt,
-        // 最终结果同时写入 Mongo 和结构化日志，便于页面展示与终端排障相互核对。
-        result
-      });
-      return 'succeeded';
+      return await commitSucceeded(result);
     } catch (error) {
       if (abortController.signal.aborted || error instanceof SystemMigrationLeaseLostError) {
         return 'interrupted';
@@ -457,7 +570,7 @@ export const createSystemMigrationRunner = ({
       } else {
         try {
           const failed = await store.fail({
-            migrationId: migration.id,
+            migration,
             runId,
             stageKey: currentProgressKey,
             error: normalizeMigrationFailure(error)
@@ -503,7 +616,7 @@ export const createSystemMigrationRunner = ({
 
   /**
    * 每个队列单独防重入和探活，长任务或 delay 只占用自己的队列。
-   * 依赖状态仍从主库读取，普通任务可以等待已注册的独立前置任务成功。
+   * 依赖状态按各任务注册归属读取，普通任务可以等待已注册的独立前置任务成功。
    */
   const createQueue = (queueMigrations: readonly SystemMigration[], startup = false) => {
     const migrationIds = [
@@ -526,10 +639,11 @@ export const createSystemMigrationRunner = ({
        */
       const executedResumableIds = new Set<string>();
       while (!stopped) {
-        const states = await store.getStates(migrationIds);
+        const states = await store.getStates({ migrationIds, registry: migrations });
         const stateMap = new Map(states.map((state) => [state._id, state]));
         let migration: SystemMigration | undefined;
         let hasActiveDependencies = false;
+        let hasUnknownState = false;
 
         for (const item of queueMigrations) {
           const state = stateMap.get(item.id);
@@ -537,8 +651,14 @@ export const createSystemMigrationRunner = ({
           if (state?.status === SystemMigrationStatusEnum.succeeded) {
             if (!item.resumable || executedResumableIds.has(item.id)) continue;
           }
-          // waiting 只接受管理员显式入队；已触发的手动任务仍使用正常 lease 接管机制。
-          if (state?.status === SystemMigrationStatusEnum.waiting || (!state && item.manual))
+          // waiting 只接受管理员显式入队；但无旧 Mongo 源时直接跳过并收敛需要旧 Mongo 的手动任务。
+          const shouldSkipLegacyMongo = Boolean(
+            item.requiresLegacyMongo && !hasLegacyMongoSource()
+          );
+          if (
+            !shouldSkipLegacyMongo &&
+            (state?.status === SystemMigrationStatusEnum.waiting || (!state && item.manual))
+          )
             continue;
 
           // 执行前再次校验显式依赖，覆盖旧节点已入队或绕过入口的情况；前置未成功不能执行。
@@ -546,12 +666,13 @@ export const createSystemMigrationRunner = ({
             (id) => stateMap.get(id)?.status !== SystemMigrationStatusEnum.succeeded
           );
           if (incompleteDependencies?.length) {
-            // 独立前置任务可能仍在另一个队列执行，保留探活才能在其成功后自动推进。
+            // 独立前置任务可能仍在另一个队列执行或处于新版未知状态，保留探活才能在其恢复/成功后自动推进。
             hasActiveDependencies ||= incompleteDependencies.some((id) => {
               const status = stateMap.get(id)?.status;
               return (
                 status === SystemMigrationStatusEnum.pending ||
-                status === SystemMigrationStatusEnum.running
+                status === SystemMigrationStatusEnum.running ||
+                status === UNKNOWN_ENUM_VALUE
               );
             });
             continue;
@@ -563,13 +684,20 @@ export const createSystemMigrationRunner = ({
             if (!startup) continue;
           }
 
+          // 未知状态来自更高版本或脏数据，调度层保守跳过，不抢占也不阻断后续可执行任务，
+          // 但保留低频重扫，确保状态恢复为 pending 后可自动推进而无需显式 wake。
+          if (state?.status === UNKNOWN_ENUM_VALUE) {
+            hasUnknownState = true;
+            continue;
+          }
+
           migration = item;
           // 选中即记账：首次从 pending 跑成 succeeded 的同一轮也不该再被补跑。
           if (item.resumable) executedResumableIds.add(item.id);
           break;
         }
-        // 仍有其他队列中的前置任务执行时保留探活；仅等待人工操作时停止扫描。
-        if (!migration) return hasActiveDependencies;
+        // 仍有其他队列中的前置任务执行或未知状态待观察恢复时保留探活；仅等待人工操作时停止扫描。
+        if (!migration) return hasActiveDependencies || hasUnknownState;
 
         /** 先取得共享名额再领取任务，避免排队期间持有未执行任务的 Mongo lease。 */
         const claimAndExecute = async (
@@ -578,12 +706,13 @@ export const createSystemMigrationRunner = ({
           if (stopped) return 'interrupted';
           concurrencyLease?.assertValid();
           const claimedState = await store.claimLease({
-            migrationId: migration.id,
+            migration,
             runId: createRunId(),
             leaseDurationMs: resolvedTiming.leaseDurationMs,
             allowFailed: startup,
             // resumable 任务的成功态不是终态，允许重新领取以补写注册表后来新增的成员。
-            allowSucceeded: migration.resumable
+            allowSucceeded: migration.resumable,
+            allowWaiting: Boolean(migration.requiresLegacyMongo && !hasLegacyMongoSource())
           });
           // stop 或共享名额丢失可能发生在 claim 期间，不能再开始业务执行。
           if (stopped) return 'interrupted';
@@ -626,7 +755,7 @@ export const createSystemMigrationRunner = ({
       scanTimer = undefined;
     };
 
-    /** 仅在存在 pending/running 时保留分钟级扫描器。 */
+    /** 仅在存在 pending/running/未知状态时保留分钟级扫描器。 */
     const ensureScanTimer = () => {
       if (scanTimer || stopped) return;
       scanTimer = setInterval(() => void tick(), resolvedTiming.scanIntervalMs);
@@ -698,7 +827,7 @@ export const createSystemMigrationRunner = ({
       started = true;
       stopped = false;
       runnerAbortController = new AbortController();
-      await store.ensureStates(migrations);
+      await store.ensureStates({ migrations });
       /**
        * resumable 的 blockStartup 任务必须先补跑完再放行：库里残留的 succeeded 可能来自上一轮进程，
        * 只读的门禁会立刻判定通过，导致本节点在补写注册表新增成员之前就进入 ready（Pro 侧表现为断言失败）。
@@ -719,7 +848,10 @@ export const createSystemMigrationRunner = ({
       });
       while (!stopped) {
         try {
-          const states = await store.getStates([...startupIds]);
+          const states = await store.getStates({
+            migrationIds: [...startupIds],
+            registry: migrations
+          });
           if (stopped) break;
           const stateMap = new Map(states.map((state) => [state._id, state]));
           for (const migration of startupMigrations) {

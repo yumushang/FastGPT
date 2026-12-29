@@ -10,11 +10,14 @@ import {
   GetAppDetailResponseSchema,
   type GetAppDetailResponseType
 } from '@fastgpt/global/openapi/core/app/common/api';
-import { getAppDraftWorkflow } from '@fastgpt/service/core/app/version/controller';
+import {
+  getAppDraftWorkflow,
+  getAppLatestVersion
+} from '@fastgpt/service/core/app/version/controller';
 
 /* 获取应用详情 */
 async function handler(req: NextApiRequest): Promise<GetAppDetailResponseType> {
-  const { appId } = parseApiInput({
+  const { appId, version } = parseApiInput({
     req,
     querySchema: GetAppDetailQuerySchema
   }).query;
@@ -34,11 +37,14 @@ async function handler(req: NextApiRequest): Promise<GetAppDetailResponseType> {
       intro: app.intro ?? '',
       nodes: [],
       edges: [],
-      chatConfig: undefined
+      chatConfig: undefined,
+      referenceSnapshots: undefined
     });
   }
 
-  const workflow = await getAppDraftWorkflow(app._id, app);
+  const workflow = await (version === 'published'
+    ? getAppLatestVersion(app._id, app)
+    : getAppDraftWorkflow(app._id, app));
   await rewriteAppWorkflowToDetail({
     nodes: workflow.nodes,
     teamId,
@@ -51,11 +57,13 @@ async function handler(req: NextApiRequest): Promise<GetAppDetailResponseType> {
 
   return GetAppDetailResponseSchema.parse({
     ...app,
+    versionId: workflow.versionId,
     avatar: app.avatar,
     intro: app.intro ?? '',
     nodes: workflow.nodes,
     edges: workflow.edges,
-    chatConfig: workflow.chatConfig
+    chatConfig: workflow.chatConfig,
+    referenceSnapshots: workflow.referenceSnapshots
   });
 }
 

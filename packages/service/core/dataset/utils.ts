@@ -1,6 +1,6 @@
 import { authDatasetByTmbId } from '../../support/permission/dataset/auth';
 import { getTmbInfoByTmbId } from '../../support/user/team/controller';
-import { getWorkflowResourceContext } from '../workflow/utils/context';
+import { getWorkflowResourceContext } from '../workflow/dispatch/context';
 import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import { getLogger, LogCategories } from '../../common/logger';
 import { isImageEmbeddingModel } from '@fastgpt/global/core/ai/model/utils';
@@ -25,7 +25,7 @@ export const filterDatasetsByTmbId = async ({
   const context = getWorkflowResourceContext();
   let tmbInfo: Awaited<ReturnType<typeof getTmbInfoByTmbId>> | undefined;
   try {
-    tmbInfo = await getTmbInfoByTmbId({ tmbId });
+    tmbInfo = await getTmbInfoByTmbId({ tmbId, allowPendingLeave: true });
   } catch (error) {
     logger.warn('Dataset access denied for member', { tmbId, error });
     return [];

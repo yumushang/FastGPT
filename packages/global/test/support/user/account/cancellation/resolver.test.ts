@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { AccountCancellationVerificationCapabilities } from '@fastgpt/global/support/user/account/cancellation/type';
-import { resolveAccountCancellationByUsername } from '@fastgpt/global/support/user/account/cancellation/resolver';
+import {
+  resolveAccountCancellationByBindings,
+  resolveAccountCancellationByUsername
+} from '@fastgpt/global/support/user/account/cancellation/resolver';
 
 const capabilities: AccountCancellationVerificationCapabilities = {
   emailCode: true,
@@ -51,7 +54,7 @@ describe('resolveAccountCancellationByUsername', () => {
     });
   });
 
-  it('does not expose a provider that is unavailable', () => {
+  it('treats unbound prefixed usernames as local instead of inferring providers', () => {
     expect(
       resolveAccountCancellationByUsername({
         username: 'git-octocat',
@@ -62,7 +65,44 @@ describe('resolveAccountCancellationByUsername', () => {
       })
     ).toMatchObject({
       status: 'unsupported',
-      accountKind: 'github',
+      accountKind: 'local',
+      unsupportedReason: 'password_verification_not_allowed'
+    });
+  });
+});
+
+describe('resolveAccountCancellationByBindings', () => {
+  it('routes wecom-saas strictly to oauth/wecom and wecom SSO strictly to oauth/sso', () => {
+    expect(
+      resolveAccountCancellationByBindings({
+        externalAccountTypes: ['wecom-saas'],
+        username: 'wecom-u1',
+        capabilities
+      })
+    ).toEqual({ status: 'supported', accountKind: 'wecom', method: 'oauth/wecom' });
+
+    expect(
+      resolveAccountCancellationByBindings({
+        externalAccountTypes: ['wecom'],
+        username: 'wecom-u1',
+        capabilities
+      })
+    ).toEqual({ status: 'supported', accountKind: 'sso', method: 'oauth/sso' });
+  });
+
+  it('rejects password fallback when bound provider is disabled', () => {
+    expect(
+      resolveAccountCancellationByBindings({
+        externalAccountTypes: ['wecom-saas'],
+        username: 'wecom-u1',
+        capabilities: {
+          ...capabilities,
+          oauth: { ...capabilities.oauth, wecom: false }
+        }
+      })
+    ).toEqual({
+      status: 'unsupported',
+      accountKind: 'wecom',
       unsupportedReason: 'password_verification_not_allowed'
     });
   });

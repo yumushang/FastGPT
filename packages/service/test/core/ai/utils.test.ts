@@ -7,7 +7,7 @@ import {
   parseReasoningContent
 } from '@fastgpt/service/core/ai/utils';
 import type { CompletionFinishReason } from '@fastgpt/global/core/ai/llm/type';
-import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
+import { ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import type { LLMModelDataType } from '@fastgpt/global/core/ai/model/schema';
 
 const mockModel = (maxResponse: number, maxTemperature?: number) =>
@@ -17,7 +17,7 @@ const mockModel = (maxResponse: number, maxTemperature?: number) =>
     model: 'test-llm',
     name: 'test-llm',
     type: ModelTypeEnum.llm,
-    scope: 'system' as const,
+    scope: ModelScopeEnum.system,
     isActive: true,
     config: {
       maxContext: 8192,
@@ -100,12 +100,15 @@ describe('parseReasoningContent', () => {
     expect(parseReasoningContent('<think>reasoning</think>')).toEqual(['reasoning', '']);
   });
 
-  it('should remove separator whitespace after think tag', () => {
-    expect(parseReasoningContent('<think>reasoning</think>\n')).toEqual(['reasoning', '']);
+  it('should preserve raw answer content after think tag', () => {
+    expect(parseReasoningContent('<think>reasoning</think>\n')).toEqual(['reasoning', '\n']);
     expect(parseReasoningContent('<think>reasoning</think>\n\nanswer')).toEqual([
       'reasoning',
-      'answer'
+      '\n\nanswer'
     ]);
+    expect(
+      parseReasoningContent('<think>reasoning</think>\n\u3000\u3000第一段\n\n\u3000\u3000第二段')
+    ).toEqual(['reasoning', '\n\u3000\u3000第一段\n\n\u3000\u3000第二段']);
   });
 
   it('should handle multiline think content', () => {
@@ -215,19 +218,32 @@ describe('parseLLMStreamResponse', () => {
       },
       {
         data: [{ content: '<think>这是' }, { content: '思考过程</think>\n' }],
-        correct: { answer: '', reasoning: '这是思考过程' }
+        correct: { answer: '\n', reasoning: '这是思考过程' }
       },
       {
         data: [{ content: '<think>这是' }, { content: '思考过程</think>\n' }, { content: '你好1' }],
-        correct: { answer: '你好1', reasoning: '这是思考过程' }
+        correct: { answer: '\n你好1', reasoning: '这是思考过程' }
       },
       {
         data: [{ content: '<think>这是' }, { content: '思考过程</think>\n\n你好1' }],
-        correct: { answer: '你好1', reasoning: '这是思考过程' }
+        correct: { answer: '\n\n你好1', reasoning: '这是思考过程' }
       },
       {
         data: [{ reasoning_content: '这是思考过程' }, { content: '\n' }, { content: '你好1' }],
-        correct: { answer: '你好1', reasoning: '这是思考过程' }
+        correct: { answer: '\n你好1', reasoning: '这是思考过程' }
+      },
+      {
+        data: [
+          { reasoning_content: '这是思考过程' },
+          { content: '\n' },
+          { content: '\u3000' },
+          { content: '\u3000第一段' },
+          { content: '\n\n\u3000\u3000第二段' }
+        ],
+        correct: {
+          answer: '\n\u3000\u3000第一段\n\n\u3000\u3000第二段',
+          reasoning: '这是思考过程'
+        }
       },
       {
         data: [
@@ -253,6 +269,41 @@ describe('parseLLMStreamResponse', () => {
           { content: '你好3' }
         ],
         correct: { answer: '', reasoning: '这是思考过程</th假的你好2你好3' }
+      },
+      // 思考内容中的 "<" 不能吞掉随后到达的 </think>
+      {
+        data: [
+          { content: '<think>' },
+          { content: 'check a <' },
+          { content: 'b.</think>' },
+          { content: 'Answer' }
+        ],
+        correct: { answer: 'Answer', reasoning: 'check a <b.' }
+      },
+      {
+        data: [
+          { content: '<think>' },
+          { content: 'if n<' },
+          { content: '5 then ok</think>The answer is 4' }
+        ],
+        correct: { answer: 'The answer is 4', reasoning: 'if n<5 then ok' }
+      },
+      {
+        data: [
+          { content: '<think>' },
+          { content: 'so x' },
+          { content: '<' },
+          { content: 'y' },
+          { content: '.</' },
+          { content: 'think' },
+          { content: '>' },
+          { content: '\n\nThe answer is 4' }
+        ],
+        correct: { answer: '\n\nThe answer is 4', reasoning: 'so x<y.' }
+      },
+      {
+        data: [{ content: '<think>这是思考过程</think>你好1' }, { content: '你好2' }],
+        correct: { answer: '你好1你好2', reasoning: '这是思考过程' }
       }
     ];
 
@@ -287,6 +338,72 @@ describe('parseLLMStreamResponse', () => {
         expect(reasoning).toBe(part.correct.reasoning);
       });
     });
+
+    it('flushes a buffered partial </think> as reasoning when the stream ends', () => {
+      const { parsePart } = parseLLMStreamResponse();
+      const parts = [
+        { content: '<think>' },
+        { content: '思考 a<' },
+        { content: '', finish_reason: 'stop' as const }
+      ];
+
+      let answer = '';
+      let reasoning = '';
+      parts.forEach(({ content, finish_reason }) => {
+        const result = parsePart({
+          part: { choices: [{ delta: { content }, finish_reason }] },
+          parseThinkTag: true,
+          retainDatasetCite: false
+        });
+        answer += result.content;
+        reasoning += result.reasoningContent;
+      });
+
+      expect(answer).toBe('');
+      expect(reasoning).toBe('思考 a<');
+    });
+
+    it('emits a short non-think prefix immediately without waiting for <think> length', () => {
+      const { parsePart } = parseLLMStreamResponse();
+      const first = parsePart({
+        part: { choices: [{ delta: { content: 'OK' } }] },
+        parseThinkTag: true,
+        retainDatasetCite: false
+      });
+
+      expect(first).toMatchObject({
+        reasoningContent: '',
+        content: 'OK',
+        responseContent: 'OK'
+      });
+    });
+
+    it.each([
+      { label: 'partial </think>', content: '<think>a<', reasoning: '<', answer: '', stream: '' },
+      { label: 'partial <think>', content: '<t', reasoning: '', answer: '<t', stream: '<t' },
+      { label: 'dataset cite', content: 'see more [1', reasoning: '', answer: '', stream: '[1' }
+    ])(
+      'settles a buffered $label once when the consumer closes the stream',
+      ({ content, reasoning, answer, stream }) => {
+        const { parsePart, getResponseData } = parseLLMStreamResponse();
+        const options = { parseThinkTag: true, retainDatasetCite: false };
+        parsePart({ part: { choices: [{ delta: { content } }] }, ...options });
+
+        const rest = parsePart({ part: {}, ...options, isStreamClosed: true });
+        expect(rest).toMatchObject({
+          reasoningContent: reasoning,
+          content: answer,
+          responseContent: stream,
+          finishReason: null
+        });
+        expect(parsePart({ part: {}, ...options, isStreamClosed: true })).toMatchObject({
+          reasoningContent: '',
+          content: '',
+          responseContent: ''
+        });
+        expect(getResponseData().finish_reason).toBeNull();
+      }
+    );
   });
 
   describe('Parse dataset cite content test', async () => {
@@ -552,6 +669,63 @@ describe('parseLLMStreamResponse', () => {
         correct: {
           content: '知识库问答系统[id](CITE)',
           responseContent: '知识库问答系统'
+        }
+      },
+      {
+        // 中文标题后的跨分片引用不被已闭合括号截断
+        data: [
+          { content: '【资料】[' },
+          { content: '0123456789abcdef01234567](C' },
+          { content: 'ITE) end' }
+        ],
+        correct: {
+          content: '【资料】[0123456789abcdef01234567](CITE) end',
+          responseContent: '【资料】 end'
+        }
+      },
+      {
+        // 混合中文括号、普通 Markdown 链接与连续跨分片引用
+        data: [
+          { content: '【资料】[docs](https://example.com)[' },
+          { content: '0123456789abcdef01234567](C' },
+          { content: 'ITE)[67e517e74767063e882d6861](CITE) end' }
+        ],
+        correct: {
+          content:
+            '【资料】[docs](https://example.com)[0123456789abcdef01234567](CITE)[67e517e74767063e882d6861](CITE) end',
+          responseContent: '【资料】[docs](https://example.com) end'
+        }
+      },
+      {
+        // streamed <video data-cite-ids="..."> tag split across chunks
+        data: [
+          { content: '第一段\n<vi' },
+          { content: 'deo data-cite-id' },
+          { content: 's="67e517e74767063e882d6861"></v' },
+          { content: 'ideo>\n第二段' }
+        ],
+        correct: {
+          content: '第一段\n<video data-cite-ids="67e517e74767063e882d6861"></video>\n第二段',
+          responseContent: '第一段\n第二段'
+        }
+      },
+      {
+        // external <video src="..."> tag should pass through untouched
+        data: [
+          { content: '外链：<vi' },
+          { content: 'deo src="https://example.com/a.mp4"></video>' }
+        ],
+        correct: {
+          content: '外链：<video src="https://example.com/a.mp4"></video>',
+          responseContent: '外链：<video src="https://example.com/a.mp4"></video>'
+        }
+      },
+      {
+        // normal ts code block should pass through untouched
+        data: [{ content: '示例：\n```ts\nconst a = 1;\n```' }],
+        correct: {
+          content: '示例：\n```ts\nconst a = 1;\n```',
+          responseContent: '示例：\n```ts\nconst a = 1;\n```'
         }
       }
     ];

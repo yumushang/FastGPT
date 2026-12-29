@@ -1,19 +1,19 @@
+import { RemainingPoints } from '@/components/support/wallet/ResourceAmount';
+import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import { getStandardPlanLabel } from '@fastgpt/global/support/wallet/sub/utils';
 import { useUserStore } from '@/web/support/user/useUserStore';
 import { useSystemStore } from '@/web/common/system/useSystemStore';
-import {
-  StandardSubLevelEnum,
-  standardSubLevelMap
-} from '@fastgpt/global/support/wallet/sub/constants';
+import { StandardSubLevelEnum } from '@fastgpt/global/support/wallet/sub/constants';
 import { useLocalStorageState } from 'ahooks';
-import { useCallback, useMemo, useEffect, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import { useCallback, useEffect, useState } from 'react';
+import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { Box, Button, Flex } from '@chakra-ui/react';
 import { useRouter } from 'next/router';
 import { webPushTrack } from '@/web/common/middle/tracks/utils';
 
 const TeamPlanStatusCard = () => {
-  const { t } = useTranslation();
+  const { t } = useSafeTranslation();
   const { teamPlanStatus, userInfo } = useUserStore();
   const { operationalAd, loadOperationalAd, feConfigs, subPlans } = useSystemStore();
   const router = useRouter();
@@ -42,42 +42,12 @@ const TeamPlanStatusCard = () => {
 
   const isWecomTeam = userInfo?.team.isWecomTeam;
 
-  const planName = useMemo(() => {
-    if (!teamPlanStatus?.standard?.currentSubLevel) return '';
-    if (isWecomTeam && teamPlanStatus.standard.currentSubLevel === StandardSubLevelEnum.free)
-      return t('common:support.wallet.subscription.standardSubLevel.trial');
-    return (
-      subPlans?.standard?.[teamPlanStatus.standard.currentSubLevel]?.name ||
-      standardSubLevelMap[teamPlanStatus.standard.currentSubLevel]?.label
-    );
-  }, [teamPlanStatus?.standard?.currentSubLevel, isWecomTeam, t, subPlans?.standard]);
-
-  const aiPointsUsageMap = useMemo(() => {
-    if (
-      !teamPlanStatus ||
-      teamPlanStatus.usedPoints === null ||
-      teamPlanStatus.totalPoints === null
-    ) {
-      return {
-        value: t('account_info:unlimited'),
-        max: t('account_info:unlimited'),
-        rate: 0
-      };
-    }
-
-    return {
-      value: Math.round(teamPlanStatus.usedPoints),
-      max: teamPlanStatus.totalPoints,
-      rate: (teamPlanStatus.usedPoints / teamPlanStatus.totalPoints) * 100
-    };
-  }, [t, teamPlanStatus]);
-
-  const valueColorSchema = useCallback((val: number) => {
-    if (val < 50) return 'primary';
-    if (val < 80) return 'yellow';
-    return 'red';
-  }, []);
-
+  const standardLevel = teamPlanStatus?.standard?.currentSubLevel;
+  const planName = !standardLevel
+    ? ''
+    : isWecomTeam && standardLevel === StandardSubLevelEnum.free
+      ? i18nT('common:support.wallet.subscription.standardSubLevel.trial')
+      : getStandardPlanLabel(standardLevel, subPlans?.standard);
   const [currentTime, setCurrentTime] = useState<number>();
   useEffect(() => {
     if (!hiddenUntil) return;
@@ -179,22 +149,9 @@ const TeamPlanStatusCard = () => {
       )}
 
       <Flex flexDirection={'column'} gap={1}>
-        <Flex color={'myGray.500'} flexWrap={'wrap'} gap={1}>
-          <Box whiteSpace={'noWrap'}>{t('app:used_points')}</Box>
-          <Flex gap={'1px'} alignItems={'center'} flexShrink={0}>
-            <Box color={`${valueColorSchema(aiPointsUsageMap.rate)}.500`}>
-              {aiPointsUsageMap.value}
-            </Box>
-            /<Box>{aiPointsUsageMap.max}</Box>
-          </Flex>
-        </Flex>
-        <Flex h={2} w={'full'} p={0.5} bg={'primary.50'} borderRadius={'md'}>
-          <Box
-            borderRadius={'sm'}
-            transition="width 0.3s"
-            w={`${aiPointsUsageMap.rate}%`}
-            bg={`${valueColorSchema(aiPointsUsageMap.rate)}.500`}
-          />
+        <Flex color="myGray.600" wrap="wrap" gap={2}>
+          <Box>{t('account_info:remaining_points')}</Box>
+          <RemainingPoints status={teamPlanStatus} />
         </Flex>
         <Flex>
           <Box color={'myGray.500'}> {t('app:current_package')}</Box>
@@ -205,7 +162,7 @@ const TeamPlanStatusCard = () => {
               router.push('/price');
             }}
           >
-            {t(planName as any)}
+            {t(planName)}
           </Box>
         </Flex>
         <Button
@@ -218,9 +175,7 @@ const TeamPlanStatusCard = () => {
             router.push('/price');
           }}
         >
-          {teamPlanStatus.standard?.currentSubLevel === StandardSubLevelEnum.free
-            ? t('app:upgrade')
-            : t('app:recharge')}
+          {t('app:recharge')}
         </Button>
       </Flex>
     </Box>

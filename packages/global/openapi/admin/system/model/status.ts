@@ -1,11 +1,9 @@
-import { ModelStatusProbeStatusSchema } from '../../../../core/ai/model/status';
+import {
+  ModelStatusProbeStatusReadSchema,
+  ModelStatusProbeTypeReadSchema
+} from '../../../../core/ai/model/status';
 import { IntSchema } from '../../../../common/zod';
 import z from 'zod';
-
-/** 模型当前状态，未探测过时为 unknown */
-const ModelStatusSchema = z.union([ModelStatusProbeStatusSchema, z.literal('unknown')]);
-/** 支持探测的模型类型 */
-const ModelTypeSchema = z.enum(['llm', 'embedding', 'tts', 'stt', 'rerank']);
 
 /**
  * 模型探测配置响应 Schema。
@@ -54,8 +52,8 @@ export const ModelStatusProbeRecordSchema = z.object({
   name: z.string(),
   model: z.string(),
   provider: z.string(),
-  type: ModelTypeSchema,
-  status: ModelStatusProbeStatusSchema,
+  type: ModelStatusProbeTypeReadSchema,
+  status: ModelStatusProbeStatusReadSchema,
   latencyMs: z.number().nonnegative().optional(),
   attempts: IntSchema.min(1).max(4),
   error: z.string().optional(),
@@ -69,7 +67,7 @@ export type ModelStatusProbeRecord = z.infer<typeof ModelStatusProbeRecordSchema
 export const ModelStatusProbeTimelinePointSchema = z.object({
   startTime: z.string().meta({ description: '时间窗口开始时间 (ISO 8601)' }),
   endTime: z.string().meta({ description: '时间窗口结束时间 (ISO 8601)' }),
-  status: ModelStatusProbeStatusSchema.meta({ description: '时间窗口内综合健康状态' }),
+  status: ModelStatusProbeStatusReadSchema.meta({ description: '时间窗口内综合健康状态' }),
   latencyMs: z
     .number()
     .nonnegative()
@@ -88,8 +86,8 @@ export const ModelStatusProbeModelSchema = z.object({
   model: z.string(),
   provider: z.string(),
   avatar: z.string().optional(),
-  type: ModelTypeSchema,
-  status: ModelStatusSchema,
+  type: ModelStatusProbeTypeReadSchema,
+  status: ModelStatusProbeStatusReadSchema,
   latest: ModelStatusProbeRecordSchema.nullable(),
   points: z.array(ModelStatusProbeTimelinePointSchema).meta({ description: '聚合后的时间柱列表' }),
   stabilityPercent: z.number().min(0).max(100),

@@ -1,6 +1,7 @@
 import z from 'zod';
+import { strictEnum } from '../../../common/zod/enum';
 import { AppChatConfigTypeSchema } from '../../app/type';
-import { FlowNodeInputItemTypeSchema } from '../type/io';
+import { FlowNodeInputItemTypeSchema, WorkflowReferenceSnapshotsSchema } from '../type/io';
 import { AgentToolInputModeEnum } from '../../app/tool/constants';
 import { NodeToolConfigTypeSchema, StoreNodeItemTypeSchema } from '../type/node';
 import { StoreEdgeItemTypeSchema } from '../type/edge';
@@ -20,7 +21,9 @@ export const CanonicalAgentToolInputConfigSchema = z.object({
   key: z.string().meta({
     description: '工具输入字段的稳定 key，对应当前工具定义中的 NodeIO key'
   }),
-  mode: z.enum(AgentToolInputModeEnum).meta({
+  mode: strictEnum(AgentToolInputModeEnum, {
+    reason: '规范版 Agent 工具输入来源模式强校验，拒绝未定义模式写入或进入执行边界'
+  }).meta({
     description: '该输入的值来源：agentGenerated 由模型生成，manual 使用 Agent 配置中的固定值'
   })
 });
@@ -54,6 +57,9 @@ export const CanonicalSelectedToolsValueSchema = z.union([
 export const CanonicalWorkflowDataSchema = z.object({
   nodes: z.array(StoreNodeItemTypeSchema),
   edges: z.array(StoreEdgeItemTypeSchema),
-  chatConfig: AppChatConfigTypeSchema.default({})
+  chatConfig: AppChatConfigTypeSchema.default({}),
+  referenceSnapshots: WorkflowReferenceSnapshotsSchema.default([]).meta({
+    description: '已删除引用来源的历史展示元数据；旧数据没有该字段时按空数组处理'
+  })
 });
 export type CanonicalWorkflowData = z.infer<typeof CanonicalWorkflowDataSchema>;

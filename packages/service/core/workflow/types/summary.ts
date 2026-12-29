@@ -13,6 +13,8 @@ export type WorkflowRuntimeSummaryFields = {
   errorText?: string;
   /** 本轮未捕获的错误响应数量；大于 0 表示流程失败，不承担日志上报控制。 */
   errorCount: number;
+  /** 无在途回调且无法汇合时的缺边诊断。 */
+  blocked?: { target: string[]; missing: string[] }[];
   /** loopRunBreak 节点是否命中。 */
   hasLoopRunBreak: boolean;
   /** stopTool 是否命中。 */
@@ -29,8 +31,6 @@ export type WorkflowRuntimeSummaryFields = {
   totalPoints?: number;
   /** 当前 workflow 响应数量，包含嵌套 childResponseCount。 */
   childResponseCount?: number;
-  /** 当前 workflow 或子应用/子工具是否启用了 Agent Sandbox。 */
-  hasAgentSandbox?: boolean;
   /** 工具调用子流程内是否命中了未捕获的内容审核拦截（由上层工具适配层转换为统一脱敏工具返回结果，不作为节点失败上报）。 */
   hasModerationBlock?: boolean;
   /** 工具调用子流程内的输出是否已完成工具结果内容审核（用于避免外层重复触发审核插件调用）。 */

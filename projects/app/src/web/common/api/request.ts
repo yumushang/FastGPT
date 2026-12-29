@@ -5,7 +5,6 @@ import axios, {
   type AxiosProgressEvent
 } from 'axios';
 import { clearToken } from '@/web/support/user/auth';
-import { TOKEN_ERROR_CODE } from '@fastgpt/global/common/error/errorCode';
 import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
 import { useSystemStore } from '../system/useSystemStore';
 import { getWebReqUrl, subRoute } from '@fastgpt/web/common/system/utils';
@@ -16,10 +15,21 @@ import { getAuthLoginRedirectPath } from '@/web/support/user/loginRedirect/url';
 import { getLanguageRequestHeaders } from '@fastgpt/web/i18n/utils';
 import { ToastHandledError } from '@fastgpt/global/common/error/utils';
 import { isLogoutInProgress } from '@/web/support/user/logoutState';
+import { browserSession, observeSessionHeader } from '@fastgpt/web/common/auth/session';
+import {
+  shouldCoordinateSession,
+  isSessionLoginResponse
+} from '@fastgpt/web/common/auth/session/request';
+import { SESSION_CONTEXT_HEADER_NAME } from '@fastgpt/global/support/user/session/constants';
+import {
+  isSessionInvalid,
+  SessionRequestContextChangedError
+} from '@fastgpt/web/common/auth/session/coordinator';
 import {
   FASTGPT_WEB_REQUEST_HEADER,
   FASTGPT_WEB_REQUEST_VALUE
 } from '@fastgpt/global/common/system/constants';
+import { getCurrentRequestAbortController } from '@fastgpt/web/hooks/usePaginatedRequest';
 
 type ConfigType = {
   headers?: { [key: string]: string };
@@ -148,9 +158,7 @@ function requestFinish({ signId, url }: { signId?: string; url: string }) {
 function startInterceptors(config: InternalAxiosRequestConfig): InternalAxiosRequestConfig {
   const languageHeaders = getLanguageRequestHeaders();
   config.headers ??= {} as InternalAxiosRequestConfig['headers'];
-  if (config.method?.toUpperCase() === 'GET') {
-    config.headers[FASTGPT_WEB_REQUEST_HEADER] = FASTGPT_WEB_REQUEST_VALUE;
-  }
+  config.headers[FASTGPT_WEB_REQUEST_HEADER] = FASTGPT_WEB_REQUEST_VALUE;
   if (Object.keys(languageHeaders).length > 0) {
     Object.assign(config.headers, languageHeaders);
   }
@@ -162,6 +170,9 @@ function startInterceptors(config: InternalAxiosRequestConfig): InternalAxiosReq
  * 请求成功,检查请求头
  */
 function responseSuccess(response: AxiosResponse<ResponseDataType>) {
+  observeSessionHeader(response.headers['x-fastgpt-session'], {
+    login: isSessionLoginResponse(response.config?.url ?? '')
+  });
   return response;
 }
 /**
@@ -180,7 +191,9 @@ function checkRes(data: ResponseDataType) {
 /**
  * 响应错误
  */
-function responseError(err: any) {
+function responseError(err: any, usesBrowserSession = true) {
+  if (err instanceof SessionRequestContextChangedError)
+    return Promise.reject(new ToastHandledError('Ignore request from an old session context'));
   console.log('error->', 'Request failed', err);
   const pathname = window.location.pathname;
   const isOutlinkPage = {
@@ -201,8 +214,8 @@ function responseError(err: any) {
     return Promise.reject(data);
   }
 
-  // Token error
-  if (data?.code in TOKEN_ERROR_CODE) {
+  // 只有当前浏览器会话明确失效才清理登录态，其他凭据和业务错误交给调用方。
+  if (usesBrowserSession && data?.code === 401 && isSessionInvalid(data.statusText)) {
     if (isLogoutInProgress()) {
       return Promise.reject(new ToastHandledError('Ignore auth errors during logout'));
     }
@@ -260,12 +273,17 @@ instance.interceptors.request.use(startInterceptors, (err) => Promise.reject(err
 /* 响应拦截 */
 instance.interceptors.response.use(responseSuccess, (err) => Promise.reject(err));
 
-function request(
-  url: string,
-  data: any,
-  { cancelToken, maxQuantity, withCredentials, dataAsBody, deduplicate, ...config }: ConfigType,
-  method: Method
-): any {
+function request({
+  url,
+  data = {},
+  config: { cancelToken, maxQuantity, withCredentials, dataAsBody, deduplicate, ...config } = {},
+  method
+}: {
+  url: string;
+  data?: any;
+  config?: ConfigType;
+  method: Method;
+}): any {
   // 只归一化普通参数对象和数组，避免改写 File、Blob 等原始请求体的只读属性。
   const dataPrototype = data && typeof data === 'object' ? Object.getPrototypeOf(data) : undefined;
   if (Array.isArray(data) || dataPrototype === Object.prototype || dataPrototype === null) {
@@ -279,11 +297,18 @@ function request(
     }
   }
 
-  const { id: signId, abortSignal } = checkMaxQuantity({ url, maxQuantity, cancelToken });
+  // 显式 cancelToken 优先；未显式传入时读取同步分页作用域注入的 AbortController。
+  const effectiveCancelToken = cancelToken ?? getCurrentRequestAbortController();
+  const effectiveMaxQuantity = effectiveCancelToken ? undefined : maxQuantity;
+  const { id: signId, abortSignal } = checkMaxQuantity({
+    url,
+    maxQuantity: effectiveMaxQuantity,
+    cancelToken: effectiveCancelToken
+  });
   const shouldSendBody = ['POST', 'PUT'].includes(method) || dataAsBody;
   // 共享请求不接管取消语义，避免一个调用方取消所有等待者。
   const deduplicatedRequestKey =
-    deduplicate && !cancelToken && !maxQuantity
+    deduplicate && !effectiveCancelToken && !effectiveMaxQuantity
       ? getDeduplicatedRequestKey({
           method,
           url,
@@ -299,19 +324,59 @@ function request(
     return existingRequest;
   }
 
-  const requestPromise = instance
-    .request({
-      baseURL: getWebReqUrl('/api'),
-      url,
-      method,
-      data: shouldSendBody ? data : undefined,
-      params: shouldSendBody ? undefined : data,
-      signal: cancelToken?.signal ?? abortSignal,
-      withCredentials,
-      ...config // 用户自定义配置，可以覆盖前面的配置
-    })
-    .then((res) => checkRes(res.data))
-    .catch((err) => responseError(err))
+  const send = (sessionContext?: string) => {
+    const requestConfig = sessionContext
+      ? {
+          ...config,
+          headers: {
+            ...config.headers,
+            [SESSION_CONTEXT_HEADER_NAME]: sessionContext
+          }
+        }
+      : config;
+    return instance
+      .request({
+        baseURL: getWebReqUrl('/api'),
+        url,
+        method,
+        data: shouldSendBody ? data : undefined,
+        params: shouldSendBody ? undefined : data,
+        signal: effectiveCancelToken?.signal ?? abortSignal,
+        withCredentials,
+        ...requestConfig
+      })
+      .then((res) => checkRes(res.data));
+  };
+
+  const usesBrowserSession = shouldCoordinateSession(url, {
+    headers: config.headers,
+    data,
+    origin: typeof window === 'undefined' ? undefined : window.location.origin
+  });
+  const perform = async () => {
+    if (!usesBrowserSession) return send();
+    const snapshot = await browserSession.beforeRequest({
+      initialize: /\/(?:tokenLogin|whoami)$/.test(url),
+      signal: effectiveCancelToken?.signal ?? abortSignal
+    });
+    try {
+      return await send(snapshot.context);
+    } catch (error) {
+      if (
+        await browserSession.recover(error, {
+          snapshot,
+          signal: effectiveCancelToken?.signal ?? abortSignal
+        })
+      )
+        return send(snapshot.context).catch((retryError) => {
+          browserSession.assertContext(snapshot);
+          throw retryError;
+        });
+      throw error;
+    }
+  };
+  const requestPromise = perform()
+    .catch((err) => responseError(err, usesBrowserSession))
     .finally(() => {
       requestFinish({ signId, url });
       if (
@@ -331,17 +396,29 @@ function request(
 
 /**
  * api请求方式
- * @param {String} url
- * @param {Any} params
- * @param {Object} config
- * @returns
  */
-export function GET<T = undefined>(url: string, params = {}, config: ConfigType = {}): Promise<T> {
-  return request(url, params, config, 'GET');
+export function GET<T = undefined>({
+  url,
+  params = {},
+  config = {}
+}: {
+  url: string;
+  params?: any;
+  config?: ConfigType;
+}): Promise<T> {
+  return request({ url, data: params, config, method: 'GET' });
 }
 
-export function POST<T = undefined>(url: string, data = {}, config: ConfigType = {}): Promise<T> {
-  return request(url, data, config, 'POST');
+export function POST<T = undefined>({
+  url,
+  data = {},
+  config = {}
+}: {
+  url: string;
+  data?: any;
+  config?: ConfigType;
+}): Promise<T> {
+  return request({ url, data, config, method: 'POST' });
 }
 
 /** 将 File 作为原始请求体上传，对象类型 query 参数按 JSON 序列化。 */
@@ -363,21 +440,41 @@ export function POSTRawFile<T = undefined>({
     }
   });
 
-  return POST<T>(`${url}?${searchParams.toString()}`, file, {
-    ...config,
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      ...config.headers
+  return POST<T>({
+    url: `${url}?${searchParams.toString()}`,
+    data: file,
+    config: {
+      ...config,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        ...config.headers
+      }
     }
   });
 }
 
-export function PUT<T = undefined>(url: string, data = {}, config: ConfigType = {}): Promise<T> {
-  return request(url, data, config, 'PUT');
+export function PUT<T = undefined>({
+  url,
+  data = {},
+  config = {}
+}: {
+  url: string;
+  data?: any;
+  config?: ConfigType;
+}): Promise<T> {
+  return request({ url, data, config, method: 'PUT' });
 }
 
-export function DELETE<T = undefined>(url: string, data = {}, config: ConfigType = {}): Promise<T> {
-  return request(url, data, config, 'DELETE');
+export function DELETE<T = undefined>({
+  url,
+  data = {},
+  config = {}
+}: {
+  url: string;
+  data?: any;
+  config?: ConfigType;
+}): Promise<T> {
+  return request({ url, data, config, method: 'DELETE' });
 }
 
 export {

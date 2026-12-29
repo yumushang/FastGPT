@@ -2,6 +2,7 @@ import { LangEnum, type localeType } from '@fastgpt/global/common/i18n/type';
 import { parseI18nString } from '@fastgpt/global/common/i18n/utils';
 import { withTimeout } from '@fastgpt/global/common/system/utils';
 import { ChatCompletionRequestMessageRoleEnum } from '@fastgpt/global/core/ai/constants';
+import { getLowestReasoningEffort } from '@fastgpt/global/core/ai/llm/utils';
 import { chatValue2RuntimePrompt } from '@fastgpt/global/core/chat/adapt';
 import type { UserChatItemType } from '@fastgpt/global/core/chat/type';
 import type { SseResponseEventEnum } from '@fastgpt/global/core/workflow/runtime/constants';
@@ -12,14 +13,15 @@ import { getLogger, LogCategories } from '../../common/logger';
 import { createLLMResponse } from '../ai/llm/request';
 import { getSystemModelHandle } from '../ai/model/catalog/service';
 
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { ChatRepoToken } from '@fastgpt/dal/db/repos/chat/repo';
 import {
   AUTO_EXECUTE_QUERY_SENTINEL,
   CHAT_FIXED_TITLE_I18N,
   ChatSourceTypeEnum,
   type ChatFixedTitleKey
 } from '@fastgpt/global/core/chat/constants';
-import { MongoChat } from './chatSchema';
-import { buildChatSourceQuery, type ChatSourceParams } from './source';
+import type { ChatSourceParams } from './source';
 
 const logger = getLogger(LogCategories.MODULE.CHAT);
 const titleGenerationLease = new LeaseCache();
@@ -164,7 +166,7 @@ export const canWriteGeneratedTitle = (
  * 设计考量：
  * - 截取问题前 1000 字符，避免长文本耗尽上下文或大幅增加延迟；
  * - 标题生成作为辅助链路，设置 throwError: false 且不保存模型调用记录，失败时不阻塞对话流程；
- * - 若标题模型支持深度思考（reasoning），显式关闭（reasoning_effort: 'none'）以最大化响应速度；
+ * - 若标题模型支持可配置思考，自动选择模型支持的最低思考等级（优先 'none'，不支持关闭则降为最低等级）以最大化响应速度；
  * - 对生成结果统一规范化清洗，若模型输出了空字符串或占位符文案（如「新对话」），则视为生成失败；
  * - 若当前系统未配置标题模型，则直接降级截取问题前 20 字符。
  */
@@ -188,6 +190,7 @@ ${questionForTitle}
 </user_message>
 
 Return only the title.`;
+  const lowestReasoningEffort = getLowestReasoningEffort(titleModel);
   let answerText = '';
   try {
     const response = await createLLMResponse({
@@ -209,7 +212,7 @@ Return only the title.`;
             content: userPrompt
           }
         ],
-        ...(titleModel.config.reasoning ? { reasoning_effort: 'none' as const } : {})
+        ...(lowestReasoningEffort ? { reasoning_effort: lowestReasoningEffort } : {})
       }
     });
     answerText = response.answerText;
@@ -274,12 +277,12 @@ export const syncGeneratedChatTitleFromUserContent = async ({
       // TTL 是异常退出后的回收期限，长任务由 LeaseCache 自动续租。
       ttlMs: CHAT_TITLE_GENERATION_TIMEOUT_MS,
       fn: async ({ signal, assertValid }) => {
-        const chat = await MongoChat.findOne({
-          ...buildChatSourceQuery({ sourceType, sourceId }),
+        const chatRepo = injectRepo(ChatRepoToken);
+        const chat = await chatRepo.findTitleStateBySourceChatId({
+          sourceType,
+          sourceId: String(sourceId),
           chatId
-        })
-          .select('title customTitle')
-          .lean();
+        });
         if (!chat || !canWriteGeneratedTitle(chat)) return;
 
         const questionText = chatValue2RuntimePrompt(userContent.value).text.trim();
@@ -305,20 +308,15 @@ export const syncGeneratedChatTitleFromUserContent = async ({
 
         // 续租失败后旧任务可能仍返回结果，写库前必须确认 lease 仍有效。
         assertValid();
-        const result = await MongoChat.updateOne(
-          {
-            ...buildChatSourceQuery({ sourceType, sourceId }),
-            chatId
-          },
-          {
-            $set: {
-              title: nextTitle
-            }
-          }
-        );
+        const updated = await chatRepo.updateGeneratedTitle({
+          sourceType,
+          sourceId: String(sourceId),
+          chatId,
+          title: nextTitle
+        });
 
         // 记录已删除或标题未变化时，不重复下发 chatTitle 事件。
-        if (result.matchedCount === 0 || result.modifiedCount === 0) return;
+        if (!updated) return;
 
         return nextTitle;
       }
@@ -369,11 +367,11 @@ export const createGeneratedChatTitleSender = ({
       return titleResultPromise;
     }
 
-    return withTimeout(
-      titleResultPromise,
+    return withTimeout({
+      promise: titleResultPromise,
       timeoutMs,
-      `Send chat title timed out after ${timeoutMs}ms`
-    ).catch(() => undefined);
+      timeoutMessage: `Send chat title timed out after ${timeoutMs}ms`
+    }).catch(() => undefined);
   };
 
   const sendTitle = (timeoutMs?: number) => {

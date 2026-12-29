@@ -1,11 +1,19 @@
-import { ChatIdSchema } from '../../../../core/chat/schema';
+import { ChatIdSchema, ChatSourceWriteSchema } from '../../../../core/chat/schema';
 import { createAppApiKeyInputSchema } from '../../chat/api';
 import { ChatPublishSourceResponseSchema } from '../../../../core/chat/publishSource/type';
 import z from 'zod';
 import { PaginationResponseSchema, createPaginationSchema } from '../../../api';
 import { AppLogKeysEnum, AppLogTimespanEnum } from '../../../../core/app/logs/constants';
 import { ChatSourceEnum } from '../../../../core/chat/constants';
-import { AppChatLogSchema, AppLogKeysSchema } from '../../../../core/app/logs/type';
+import {
+  AppChatLogSchema,
+  AppLogErrorFilterWriteSchema,
+  AppLogFeedbackTypeWriteSchema,
+  AppLogKeysSchema,
+  AppLogKeyWriteSchema,
+  AppLogSearchTypeWriteSchema,
+  AppLogTimespanWriteSchema
+} from '../../../../core/app/logs/type';
 import { SourceMemberSchema } from '../../../../support/user/type';
 import { BoolSchema, DateSchema, IntSchema, NumSchema } from '../../../../common/zod';
 
@@ -126,7 +134,7 @@ export type AppLogsListItemType = z.infer<typeof ChatLogItemSchema>;
 
 /* Get chat logs */
 const FeedbackLogParamSchema = z.object({
-  feedbackType: z.enum(['all', 'has_feedback', 'good', 'bad']).optional().meta({
+  feedbackType: AppLogFeedbackTypeWriteSchema.optional().meta({
     example: 'good',
     description: '反馈类型：all-全部记录，has_feedback-包含反馈，good-包含赞，bad-包含踩'
   }),
@@ -134,7 +142,7 @@ const FeedbackLogParamSchema = z.object({
     example: false,
     description: '是否仅显示未读反馈（当 feedbackType 为 all 时忽略）'
   }),
-  errorFilter: z.enum(['all', 'has_error']).optional().meta({
+  errorFilter: AppLogErrorFilterWriteSchema.optional().meta({
     example: 'has_error',
     description: '报错筛选：all-全部记录，has_error-仅看报错'
   })
@@ -154,7 +162,7 @@ const AppChatLogsFilterSchema = FeedbackLogParamSchema.extend({
     description: '结束时间'
   }),
   sources: z
-    .array(z.nativeEnum(ChatSourceEnum))
+    .array(ChatSourceWriteSchema)
     .optional()
     .meta({
       example: [ChatSourceEnum.api, ChatSourceEnum.online],
@@ -194,15 +202,80 @@ export const GetAppChatLogsResponseSchema = z
   .meta({ example: { total: 100, list: [] }, description: '应用对话日志列表' });
 export type getAppChatLogsResponseType = z.infer<typeof GetAppChatLogsResponseSchema>;
 
+/* ============================================================================
+ * API: 搜索应用对话日志
+ * Route: POST /api/core/app/logs/search
+ * Method: POST
+ * Description: 按复合游标搜索指定应用的对话日志，每页固定返回 50 条且不查询总数
+ * Tags: ['App', 'Log', 'Read']
+ * ============================================================================ */
+export const AppChatLogsSearchCursorSchema = z.object({
+  timestamp: IntSchema.meta({
+    example: 1735689600000,
+    description: '游标时间戳（毫秒）'
+  }),
+  id: z
+    .string()
+    .regex(/^[a-f\d]{24}$/i)
+    .meta({
+      example: '68ad85a7463006c963799a05',
+      description: '游标日志 ID'
+    })
+});
+export type AppChatLogsSearchCursor = z.infer<typeof AppChatLogsSearchCursorSchema>;
+
+const { appId: appIdSchema, ...appChatLogsFilterShape } = AppChatLogsFilterSchema.shape;
+const AppChatLogSearchTypeSchema = AppLogSearchTypeWriteSchema.optional().meta({
+  description: '搜索类型：title 搜索标题，chatId 精确匹配会话 ID；省略时兼容旧搜索',
+  example: 'title'
+});
+export type AppChatLogSearchType = NonNullable<z.infer<typeof AppChatLogSearchTypeSchema>>;
+export const SearchAppChatLogsBodySchema = z.intersection(
+  createAppApiKeyInputSchema(z.object({ appId: appIdSchema })),
+  z.object(appChatLogsFilterShape).extend({
+    chatSearch: AppChatLogsFilterSchema.shape.chatSearch.meta({
+      description: '搜索关键词；与 searchType 共同指定标题搜索或会话 ID 精确匹配',
+      example: 'chat123'
+    }),
+    searchType: AppChatLogSearchTypeSchema,
+    cursor: AppChatLogsSearchCursorSchema.optional().meta({
+      example: {
+        timestamp: 1735689600000,
+        id: '68ad85a7463006c963799a05'
+      },
+      description: '上一页响应中的 nextCursor；首屏请求省略，后续请求原样传入'
+    })
+  })
+);
+export type SearchAppChatLogsBody = z.infer<typeof SearchAppChatLogsBodySchema>;
+
+export const SearchAppChatLogsResponseSchema = z
+  .object({
+    list: z.array(ChatLogItemSchema).meta({
+      description: '对话日志记录列表，固定返回 50 条'
+    }),
+    nextCursor: AppChatLogsSearchCursorSchema.optional().meta({
+      description: '下一页游标；省略表示已加载全部'
+    })
+  })
+  .meta({ example: { list: [], nextCursor: undefined }, description: '应用对话日志搜索结果' });
+export type SearchAppChatLogsResponse = z.infer<typeof SearchAppChatLogsResponseSchema>;
+
 export const ExportChatLogsResponseSchema = z.string().meta({
+  format: 'binary',
   description:
-    '导出的 CSV 文件内容；鉴权者及回落到 tmbId 的使用者以 id:成员名 展示，无成员名时仅展示 ID；outLinkUid 保留原值'
+    '导出的 XLSX 文件；鉴权者及回落到 tmbId 的使用者以 id:成员名 展示，无成员名时仅展示 ID；outLinkUid 保留原值；IP及属地列显示 属地: IP，缺失 IP 时显示 -'
 });
 export type exportChatLogsResponseType = z.infer<typeof ExportChatLogsResponseSchema>;
 
 /* Export chat log */
 export const ExportChatLogsBodySchema = createAppApiKeyInputSchema(
   AppChatLogsFilterSchema.safeExtend({
+    chatSearch: AppChatLogsFilterSchema.shape.chatSearch.meta({
+      description: '搜索关键词；与 searchType 共同指定标题搜索或会话 ID 精确匹配',
+      example: 'chat123'
+    }),
+    searchType: AppChatLogSearchTypeSchema,
     title: z.string().meta({
       example: 'chat logs',
       description: '标题'
@@ -221,7 +294,7 @@ export const ExportChatLogsBodySchema = createAppApiKeyInputSchema(
         example: { api: { label: 'API' }, online: { label: '在线' } },
         description: '来源映射'
       }),
-    logKeys: z.array(z.enum(AppLogKeysEnum)).meta({
+    logKeys: z.array(AppLogKeyWriteSchema).meta({
       example: [AppLogKeysEnum.SOURCE, AppLogKeysEnum.CREATED_TIME],
       description: '日志键'
     })
@@ -246,7 +319,7 @@ export const GetChartDataBodySchema = createAppApiKeyInputSchema(
       description: '结束时间（包含），未带偏移时按服务器时区；保持客户端选择的边界，不额外扩展日期'
     }),
     source: z
-      .array(z.nativeEnum(ChatSourceEnum))
+      .array(ChatSourceWriteSchema)
       .optional()
       .meta({
         example: [ChatSourceEnum.api, ChatSourceEnum.online],
@@ -257,15 +330,15 @@ export const GetChartDataBodySchema = createAppApiKeyInputSchema(
       description:
         '用户留存偏移量，单位随 userTimespan 变化；未传时默认 1；仅统计所选时间范围内的后续活跃'
     }),
-    userTimespan: z.nativeEnum(AppLogTimespanEnum).meta({
+    userTimespan: AppLogTimespanWriteSchema.meta({
       example: AppLogTimespanEnum.day,
       description: '用户数据时间跨度'
     }),
-    chatTimespan: z.nativeEnum(AppLogTimespanEnum).meta({
+    chatTimespan: AppLogTimespanWriteSchema.meta({
       example: AppLogTimespanEnum.day,
       description: '对话数据时间跨度'
     }),
-    appTimespan: z.nativeEnum(AppLogTimespanEnum).meta({
+    appTimespan: AppLogTimespanWriteSchema.meta({
       example: AppLogTimespanEnum.day,
       description: '应用数据时间跨度'
     })

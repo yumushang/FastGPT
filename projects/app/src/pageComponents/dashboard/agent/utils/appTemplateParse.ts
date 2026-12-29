@@ -1,13 +1,24 @@
+import { isPlainRecord } from '@fastgpt/global/common/system/utils';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { getAppType, getDefaultAppForm } from '@fastgpt/global/core/app/utils';
-import type { AppFormEditFormType } from '@fastgpt/global/core/app/formEdit/type';
+import {
+  AppFormEditFormV1ReadSchema,
+  type AppFormEditFormType
+} from '@fastgpt/global/core/app/formEdit/type';
+import { ReasoningEffortLevelReadSchema } from '@fastgpt/global/core/ai/model/schema';
+import { parseAiChatQuoteRole } from '@fastgpt/global/core/workflow/template/system/aiChat/type';
 import type { StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 import type { StoreEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
-import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
+import type { WorkflowReferenceSnapshot } from '@fastgpt/global/core/workflow/type/io';
+import type { AppChatConfigType, AppTemplateSchemaType } from '@fastgpt/global/core/app/type';
 import { form2AppWorkflow } from '@/pageComponents/app/detail/Edit/SimpleApp/utils';
-import { migrateWorkflowToCurrent } from '@fastgpt/global/core/workflow/migration';
-import { formatModels } from '@fastgpt/global/common/workflow/model';
+import { validateAgentImportWorkflow } from '@/pageComponents/app/detail/Edit/ChatAgent/utils';
+import { filterWorkflowEdgesWithExistingNodes } from '@fastgpt/global/common/workflow/connection';
+import { isLegacyVariableUpdateVersion } from '@fastgpt/global/core/workflow/migration/legacy/variableUpdate';
+import { migrateWorkflowToCurrent } from '@fastgpt/global/common/workflow/migration';
+import { formatModels } from '@fastgpt/global/common/workflow/model/format';
 import type { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
+import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 
 export type JsonImportModalScene = 'agent' | 'tool';
 
@@ -15,14 +26,28 @@ type ImportWorkflowConfig = {
   nodes: StoreNodeItemType[];
   edges: StoreEdgeItemType[];
   chatConfig?: AppChatConfigType;
+  referenceSnapshots?: WorkflowReferenceSnapshot[];
+};
+
+const supportedImportAppTypes = [
+  AppTypeEnum.simple,
+  AppTypeEnum.chatAgent,
+  AppTypeEnum.workflow,
+  AppTypeEnum.workflowTool
+] as const;
+
+type SupportedImportAppType = (typeof supportedImportAppTypes)[number];
+type WorkflowImportAppType = Exclude<SupportedImportAppType, AppTypeEnum.simple>;
+
+const workflowImportEntryNodeTypes = {
+  [AppTypeEnum.workflow]: FlowNodeTypeEnum.workflowStart,
+  [AppTypeEnum.workflowTool]: FlowNodeTypeEnum.pluginInput
 };
 
 type ParsedImportConfig = {
   workflow: ImportWorkflowConfig;
-  appType: AppTypeEnum.simple | AppTypeEnum.workflow | AppTypeEnum.workflowTool;
+  appType: SupportedImportAppType;
 };
-
-type SupportedImportAppType = ParsedImportConfig['appType'];
 
 type ParseAppImportConfigOptions = {
   config: unknown;
@@ -38,17 +63,11 @@ type ParseAppImportConfigOptions = {
   modelReferencePolicy?: 'preserve' | 'fallback' | 'validate' | 'import';
 };
 
-const supportedImportAppTypes = [
-  AppTypeEnum.simple,
-  AppTypeEnum.workflow,
-  AppTypeEnum.workflowTool
-] as const;
-
 const dashboardImportAppTypesByScene: Record<
   JsonImportModalScene,
   readonly SupportedImportAppType[]
 > = {
-  agent: [AppTypeEnum.simple, AppTypeEnum.workflow],
+  agent: [AppTypeEnum.simple, AppTypeEnum.chatAgent, AppTypeEnum.workflow],
   tool: [AppTypeEnum.workflowTool]
 };
 
@@ -75,6 +94,84 @@ export const isDashboardImportAppTypeAllowed = ({
   scene: JsonImportModalScene;
 }) => dashboardImportAppTypesByScene[scene].includes(appType);
 
+const omitNullishEntries = (record: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.entries(record).filter(([, value]) => value !== null && value !== undefined)
+  );
+
+/**
+ * 解析模板市场详情中的工作流：简单应用模板先核验核心结构（`aiSettings` 对象与含数组 `datasets` 的 `dataset` 对象），
+ * 再用 `getDefaultAppForm()` 补齐历史/社区模板可安全缺省的默认值并将 `null` 归一化为 `undefined`，
+ * 最后经 `AppFormEditFormV1ReadSchema` 校验并转换为完整工作流；校验失败直接抛错终止创建，避免写入空节点。
+ */
+export function resolveTemplateCreateWorkflow(params: {
+  type: AppTypeEnum.simple;
+  workflow: AppTemplateSchemaType['workflow'] | Record<string, unknown>;
+  t: any;
+}): AppTemplateSchemaType['workflow'];
+export function resolveTemplateCreateWorkflow(params: {
+  type: AppTypeEnum | string;
+  workflow: AppTemplateSchemaType['workflow'];
+  t: any;
+}): AppTemplateSchemaType['workflow'];
+export function resolveTemplateCreateWorkflow({
+  type,
+  workflow,
+  t
+}: {
+  type: AppTypeEnum | string;
+  workflow: AppTemplateSchemaType['workflow'] | Record<string, unknown>;
+  t: any;
+}): AppTemplateSchemaType['workflow'] {
+  if (type !== AppTypeEnum.simple) {
+    return workflow as AppTemplateSchemaType['workflow'];
+  }
+
+  const rawWorkflow: unknown = workflow;
+  if (
+    !isPlainRecord(rawWorkflow) ||
+    !isPlainRecord(rawWorkflow.aiSettings) ||
+    !isPlainRecord(rawWorkflow.dataset) ||
+    !Array.isArray(rawWorkflow.dataset.datasets)
+  ) {
+    throw new Error(t('common:create_failed'));
+  }
+
+  const defaultForm = getDefaultAppForm();
+  const rawChatConfig = rawWorkflow.chatConfig;
+  const normalizedChatConfig =
+    rawChatConfig === undefined || rawChatConfig === null
+      ? defaultForm.chatConfig
+      : isPlainRecord(rawChatConfig)
+        ? { ...defaultForm.chatConfig, ...omitNullishEntries(rawChatConfig) }
+        : rawChatConfig;
+
+  const normalizedWorkflow = {
+    aiSettings: {
+      ...defaultForm.aiSettings,
+      ...omitNullishEntries(rawWorkflow.aiSettings),
+      // aiChatReasoningEffort 的显式 null 表示“跟随模型默认”，不能被 omitNullishEntries 抹为 undefined，交由 ReadSchema 统一处理。
+      ...('aiChatReasoningEffort' in rawWorkflow.aiSettings
+        ? { aiChatReasoningEffort: rawWorkflow.aiSettings.aiChatReasoningEffort }
+        : {})
+    },
+    dataset: {
+      ...defaultForm.dataset,
+      ...omitNullishEntries(rawWorkflow.dataset)
+    },
+    selectedTools: rawWorkflow.selectedTools ?? defaultForm.selectedTools,
+    selectedAgentSkills: rawWorkflow.selectedAgentSkills ?? defaultForm.selectedAgentSkills,
+    chatConfig: normalizedChatConfig
+  };
+
+  const parsed = AppFormEditFormV1ReadSchema.safeParse(normalizedWorkflow);
+  if (!parsed.success) {
+    throw new Error(t('common:create_failed'));
+  }
+
+  return form2AppWorkflow(parsed.data, t);
+}
+
 /**
  * 归一化 simple 应用表单配置。
  *
@@ -84,12 +181,28 @@ export const isDashboardImportAppTypeAllowed = ({
 export const normalizeSimpleImportForm = (config: Record<string, unknown>) => {
   const { type: _type, name: _name, intro: _intro, ...formConfig } = config;
   const defaultForm = getDefaultAppForm();
+  const rawAiSettings = (config.aiSettings as Record<string, unknown> | undefined) || {};
+  /** @deprecated 兼容旧简易应用模板的引用角色。 */
+  const aiChatQuoteRole = parseAiChatQuoteRole(rawAiSettings.aiChatQuoteRole);
+  const aiChatReasoningEffort = ReasoningEffortLevelReadSchema.parse(
+    rawAiSettings.aiChatReasoningEffort
+  );
+  const {
+    aiChatQuoteRole: _ignoredQuoteRole,
+    aiChatReasoningEffort: _ignoredReasoningEffort,
+    // 内部编辑器保留键仅允许由已持久化工作流派生，外部导入 JSON 一律剔除防止注入脏值。
+    rawAiChatReasoningEffort: _ignoredRawReasoningEffort,
+    rawQuoteInputs: _ignoredQuoteInputs,
+    ...restAiSettings
+  } = rawAiSettings;
   const form = {
     ...defaultForm,
     ...formConfig,
     aiSettings: {
       ...defaultForm.aiSettings,
-      ...((config.aiSettings as Record<string, unknown> | undefined) || {})
+      ...restAiSettings,
+      ...(aiChatQuoteRole !== undefined ? { aiChatQuoteRole } : {}),
+      ...(aiChatReasoningEffort !== undefined ? { aiChatReasoningEffort } : {})
     },
     dataset: {
       ...defaultForm.dataset,
@@ -195,6 +308,12 @@ const parseSimpleImportWorkflow = ({
     throw new Error(t('app:type_not_recognized'));
   }
 
+  /** @deprecated 兼容旧简易应用模板的引用角色。 */
+  const rawQuoteRole = (config.aiSettings as Record<string, unknown>).aiChatQuoteRole;
+  if (rawQuoteRole !== undefined && parseAiChatQuoteRole(rawQuoteRole) === undefined) {
+    throw new Error(t('app:type_not_recognized'));
+  }
+
   const form = normalizeSimpleImportForm(config);
   const workflow = form2AppWorkflow(form, t);
 
@@ -208,33 +327,42 @@ const parseWorkflowLikeImportConfig = async ({
   t
 }: {
   config: Record<string, unknown>;
-  appType: Exclude<SupportedImportAppType, AppTypeEnum.simple>;
+  appType: WorkflowImportAppType;
   migrateWorkflow: boolean;
   t: any;
 }): Promise<ImportWorkflowConfig> => {
-  if (!Array.isArray(config.nodes)) {
-    throw new Error(t('app:type_not_recognized'));
-  }
-
-  const matchedStartNodeType = appType === AppTypeEnum.workflow ? 'workflowStart' : 'pluginInput';
-  const hasMatchedStartNode = config.nodes.some(
-    (node) =>
-      !!node &&
-      typeof node === 'object' &&
-      (node as { flowNodeType?: unknown }).flowNodeType === matchedStartNodeType
-  );
-
-  if (!hasMatchedStartNode) {
+  const { nodes } = config;
+  if (
+    !Array.isArray(nodes) ||
+    (appType !== AppTypeEnum.chatAgent &&
+      !nodes.some(
+        (node) => isPlainRecord(node) && node.flowNodeType === workflowImportEntryNodeTypes[appType]
+      ))
+  ) {
     throw new Error(t('app:type_not_recognized'));
   }
 
   const workflow = {
-    nodes: config.nodes as StoreNodeItemType[],
-    edges: Array.isArray(config.edges) ? (config.edges as StoreEdgeItemType[]) : [],
-    chatConfig: (config.chatConfig ?? {}) as AppChatConfigType
+    nodes,
+    edges: Array.isArray(config.edges) ? config.edges : [],
+    chatConfig: config.chatConfig ?? {},
+    ...(Array.isArray(config.referenceSnapshots)
+      ? { referenceSnapshots: config.referenceSnapshots }
+      : {})
   };
 
-  return migrateWorkflow ? migrateWorkflowToCurrent(workflow) : workflow;
+  // 仅识别导入包显式提供的源端版本，节点 version 和应用 version 都不是产品版本。
+  const sourceVersion = isLegacyVariableUpdateVersion(config.sourceVersion)
+    ? config.sourceVersion
+    : undefined;
+  if (migrateWorkflow || appType === AppTypeEnum.chatAgent || sourceVersion) {
+    const migrated = migrateWorkflowToCurrent(workflow, { sourceVersion });
+    if (appType === AppTypeEnum.chatAgent) validateAgentImportWorkflow(migrated, t);
+    return migrated;
+  }
+
+  // 历史工作流和工具仍由创建接口迁移，保留原始字段。
+  return workflow as ImportWorkflowConfig;
 };
 
 /**
@@ -300,8 +428,8 @@ export const parseAppImportConfig = async ({
  * 解析工作台 JSON 导入配置。
  *
  * 顶层 `type` 存在时按导出元信息校验业务结构；无 `type` 时回退
- * 现有 `getAppType` 结构识别逻辑，以兼容老版本导出 JSON。新建应用由服务端
- * 创建接口统一迁移，这里保留原始工作流，避免客户端和服务端重复维护写入规则。
+ * 现有 `getAppType` 结构识别逻辑，以兼容老版本导出 JSON。V2 文件在前端校验图并迁移，
+ * 历史工作流继续由创建接口统一迁移。
  */
 export const parseDashboardImportConfig = async ({
   config,
@@ -316,7 +444,7 @@ export const parseDashboardImportConfig = async ({
   models?: Array<{ modelId: string; model: string; type: ModelTypeEnum }>;
   modelCatalogLoaded?: boolean;
 }): Promise<ParsedImportConfig> => {
-  return await parseAppImportConfig({
+  const result = await parseAppImportConfig({
     config,
     t,
     resolveScene: scene,
@@ -325,6 +453,18 @@ export const parseDashboardImportConfig = async ({
     models,
     modelCatalogLoaded
   });
+  const { workflow, appType } = result;
+  // 保留无效结构供创建接口拒绝，只清理端点 ID 合法但对应节点已不存在的边。
+  if (
+    (appType === AppTypeEnum.workflow || appType === AppTypeEnum.workflowTool) &&
+    workflow.nodes.every((node) => typeof node?.nodeId === 'string') &&
+    workflow.edges.every(
+      (edge) => typeof edge?.source === 'string' && typeof edge?.target === 'string'
+    )
+  ) {
+    workflow.edges = filterWorkflowEdgesWithExistingNodes(workflow);
+  }
+  return result;
 };
 
 /**

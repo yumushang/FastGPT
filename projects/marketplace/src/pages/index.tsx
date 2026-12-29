@@ -1,3 +1,4 @@
+import ScrollList from '@fastgpt/web/components/common/ScrollList';
 import { serviceSideProps } from '@/web/common/i18n/utils';
 import { useTranslation } from 'next-i18next';
 import { Box, Button, Flex, Grid, Input, InputGroup, Text, VStack } from '@chakra-ui/react';
@@ -12,8 +13,8 @@ import ToolTagFilterBox, {
 } from '@fastgpt/web/components/core/plugin/tool/TagFilterBox';
 import ToolDetailDrawer from '@fastgpt/web/components/core/plugin/tool/ToolDetailDrawer';
 import EmptyTip from '@fastgpt/web/components/common/EmptyTip';
-import { usePagination } from '@fastgpt/web/hooks/usePagination';
-import { useVirtualGridList } from '@fastgpt/web/hooks/useVirtualGridList';
+import { useScrollPagination } from '@fastgpt/web/hooks/useScrollPagination';
+import { useVirtualGridView } from '@fastgpt/web/hooks/useVirtualView';
 import { parseI18nString } from '@fastgpt/global/common/i18n/utils';
 import {
   MarketplaceCommunitySource,
@@ -26,12 +27,12 @@ import {
   getMarketplaceTools,
   getToolTags
 } from '@/web/api';
+import type { SystemPluginToolTagType } from '@fastgpt/global/core/plugin/type';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import I18nLngSelector from '@/web/common/Select/I18nLngSelector';
 import Head from 'next/head';
 import {
   buildMarketplacePageUrl,
-  getMarketplaceDetailQueryFromSearch,
   getSingleQueryValue,
   type MarketplaceDetailQuery,
   type MarketplaceTab
@@ -87,23 +88,45 @@ const isSameBrowserUrl = (nextUrl: string) => {
 const TOOL_GRID_TEMPLATE_COLUMNS =
   'repeat(auto-fill, minmax(min(max(300px, calc((100% - 6.25rem) / 6)), 100%), 1fr))';
 
-const ToolkitMarketplace = () => {
+type ToolkitMarketplaceContentProps = {
+  pathname: string;
+  queryTab: MarketplaceTab;
+  querySource?: MarketplaceSourceFilterValue;
+  querySearch: string;
+  queryTags: string[];
+  queryPluginId?: string;
+  queryVersion?: string;
+  toolTags: SystemPluginToolTagType[];
+};
+
+const ToolkitMarketplaceContent = ({
+  pathname,
+  queryTab,
+  querySource,
+  querySearch,
+  queryTags,
+  queryPluginId,
+  queryVersion,
+  toolTags
+}: ToolkitMarketplaceContentProps) => {
   const { t, i18n } = useTranslation();
-  const router = useRouter();
-  const { search, tags, pluginId, version, source, type, tab } = router.query;
-  const queryPluginId = getSingleQueryValue(pluginId);
-  const queryVersion = getSingleQueryValue(version);
-  const querySource = getSourceFilterValue(source);
-  const queryTab = getTabFilterValue(type, tab);
   const [activeTab, setActiveTab] = useState<MarketplaceTab>(queryTab);
-  const [inputValue, setInputValue] = useState('');
-  const [searchText, setSearchText] = useState('');
-  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [inputValue, setInputValue] = useState(querySearch);
+  const [searchText, setSearchText] = useState(querySearch);
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>(queryTags);
   const [selectedSource, setSelectedSource] = useState<MarketplaceSourceFilterValue | undefined>(
     querySource
   );
-  const [selectedTool, setSelectedTool] = useState<ToolCardItemType | null>(null);
-  const [isSearchExpanded, setIsSearchExpanded] = useState(false);
+  const [isSearchExpanded, setIsSearchExpanded] = useState(Boolean(querySearch));
+  const [rawSelectedTool, setRawSelectedTool] = useState<ToolCardItemType | null>(() =>
+    queryPluginId
+      ? createQuerySelectedTool({
+          pluginId: queryPluginId,
+          version: queryVersion,
+          type: queryTab
+        })
+      : null
+  );
   const [showCompactSearch, setShowCompactSearch] = useState(false);
   const heroSectionRef = useRef<HTMLDivElement>(null);
   const detailQueryRef = useRef<MarketplaceDetailQuery | null>(
@@ -115,50 +138,17 @@ const ToolkitMarketplace = () => {
       : null
   );
 
-  // 从 URL 初始化状态
+  // debounce 后更新 searchText 进行实时搜索
   useEffect(() => {
-    try {
-      setActiveTab(queryTab);
-      if (search && typeof search === 'string') {
-        setInputValue(search);
-        setSearchText(search);
-        setIsSearchExpanded(true);
-      }
-      if (tags) {
-        const tagArray =
-          typeof tags === 'string'
-            ? tags
-                .split(',')
-                .filter(Boolean)
-                .map((tag) => tag.trim())
-            : [];
-        setSelectedTagIds(tagArray);
-      } else {
-        setSelectedTagIds([]);
-      }
-      setSelectedSource(querySource);
-    } catch (error) {
-      console.warn('Failed to initialize URL params:', error);
-    }
-  }, [querySource, queryTab, search, tags]);
-
-  // 使用自定义 debounce 进行实时搜索
-  const [debouncedSearchText, setDebouncedSearchText] = useState(inputValue);
-
-  useEffect(() => {
+    if (inputValue === searchText) return;
     const handler = setTimeout(() => {
-      setDebouncedSearchText(inputValue);
+      setSearchText(inputValue);
     }, 500);
 
     return () => {
       clearTimeout(handler);
     };
-  }, [inputValue]);
-
-  // debounce 后更新 searchText 进行实时搜索
-  useEffect(() => {
-    setSearchText(debouncedSearchText);
-  }, [debouncedSearchText]);
+  }, [inputValue, searchText]);
 
   // 更新 URL 的函数
   const updateUrlParams = useCallback(
@@ -177,7 +167,7 @@ const ToolkitMarketplace = () => {
     } = {}) => {
       try {
         const newUrl = buildMarketplacePageUrl({
-          pathname: router.pathname,
+          pathname,
           search: newSearch,
           tags: newTab === 'tool' ? newTags : [],
           source: newSource,
@@ -208,21 +198,8 @@ const ToolkitMarketplace = () => {
         // 如果 URL 操作失败，跳过更新
       }
     },
-    [activeTab, router.pathname, searchText, selectedSource, selectedTagIds]
+    [activeTab, pathname, searchText, selectedSource, selectedTagIds]
   );
-
-  const getCurrentDetailQuery = useCallback(() => {
-    if (typeof window === 'undefined') {
-      return queryPluginId
-        ? {
-            pluginId: queryPluginId,
-            version: queryVersion
-          }
-        : {};
-    }
-
-    return getMarketplaceDetailQueryFromSearch(window.location.search);
-  }, [queryPluginId, queryVersion]);
 
   // 处理搜索框失焦,更新 URL
   const handleSearchBlur = useCallback(() => {
@@ -247,7 +224,7 @@ const ToolkitMarketplace = () => {
     (nextTab: MarketplaceTab) => {
       if (nextTab === activeTab) return;
       detailQueryRef.current = null;
-      setSelectedTool(null);
+      setRawSelectedTool(null);
       setActiveTab(nextTab);
       if (nextTab === 'moderation') {
         setSelectedTagIds([]);
@@ -266,27 +243,15 @@ const ToolkitMarketplace = () => {
   const {
     data: tools,
     isLoading: loadingTools,
-    ScrollData
-  } = usePagination(
-    ({ pageNum = 1, pageSize = 20 }) =>
-      getMarketplaceTools({
-        pageNum,
-        pageSize,
-        type: activeTab,
-        searchKey: searchText || undefined,
-        tags: activeTab === 'tool' && selectedTagIds.length > 0 ? selectedTagIds : undefined,
-        source: selectedSource
-      }),
-    {
-      type: 'scroll',
-      pageSizeCacheKey: `marketplace-tools-${activeTab}`,
-      throttleWait: 500,
-      refreshDeps: [activeTab, searchText, selectedTagIds, selectedSource]
-    }
-  );
-
-  const { data: toolTags = [] } = useRequest(getToolTags, {
-    manual: false
+    scrollProps
+  } = useScrollPagination(getMarketplaceTools, {
+    params: {
+      type: activeTab,
+      searchKey: searchText || undefined,
+      tags: activeTab === 'tool' && selectedTagIds.length > 0 ? selectedTagIds : undefined,
+      source: selectedSource
+    },
+    throttleWait: 500
   });
 
   const displayTools: ToolCardItemType[] = useMemo(() => {
@@ -314,7 +279,7 @@ const ToolkitMarketplace = () => {
   const selectedTagKey = selectedTagIds.join(',');
   const selectedSourceKey = selectedSource ?? 'all';
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const { gridRef, renderVirtualGridItems } = useVirtualGridList({
+  const { gridRef, renderVirtualGridItems } = useVirtualGridView({
     list: displayTools,
     listKey: `${activeTab}-${searchText}-${selectedTagKey}-${selectedSourceKey}-${i18n.language}`,
     scrollContainerRef,
@@ -322,42 +287,19 @@ const ToolkitMarketplace = () => {
     estimatedRowGap: 20
   });
 
+  const selectedTool = useMemo(() => {
+    if (!rawSelectedTool) return null;
+    const matchedTool = displayTools.find((tool) => tool.id === rawSelectedTool.id);
+    if (!matchedTool) return rawSelectedTool;
+    return {
+      ...matchedTool,
+      version: rawSelectedTool.version || matchedTool.version
+    };
+  }, [displayTools, rawSelectedTool]);
+
   useEffect(() => {
-    const currentDetailQuery = getCurrentDetailQuery();
-    if (!currentDetailQuery.pluginId) return;
-
-    const queryDetail = {
-      pluginId: currentDetailQuery.pluginId,
-      version: currentDetailQuery.version,
-      type: activeTab
-    };
-    const matchedTool = displayTools.find((tool) => tool.id === currentDetailQuery.pluginId);
-    const queryTool = matchedTool
-      ? {
-          ...matchedTool,
-          version: currentDetailQuery.version || matchedTool.version
-        }
-      : createQuerySelectedTool(queryDetail);
-
-    detailQueryRef.current = {
-      pluginId: queryTool.id,
-      version: queryTool.version
-    };
-
-    setSelectedTool((prev) => {
-      if (
-        prev?.id === queryTool.id &&
-        prev.version === queryTool.version &&
-        prev.name === queryTool.name &&
-        prev.icon === queryTool.icon &&
-        prev.type === queryTool.type
-      ) {
-        return prev;
-      }
-
-      return queryTool;
-    });
-  }, [activeTab, displayTools, getCurrentDetailQuery]);
+    detailQueryRef.current = getToolQuery(selectedTool);
+  }, [selectedTool]);
 
   // 监听 selectedTagIds 变化,更新 URL
   useEffect(() => {
@@ -399,7 +341,7 @@ const ToolkitMarketplace = () => {
       const detailQuery = getToolQuery(tool);
 
       detailQueryRef.current = detailQuery;
-      setSelectedTool(tool);
+      setRawSelectedTool(tool);
       updateUrlParams({ search: searchText, tags: selectedTagIds, detailQuery });
     },
     [searchText, selectedTagIds, updateUrlParams]
@@ -407,7 +349,7 @@ const ToolkitMarketplace = () => {
 
   const handleCloseToolDetail = useCallback(() => {
     detailQueryRef.current = null;
-    setSelectedTool(null);
+    setRawSelectedTool(null);
     updateUrlParams({ search: searchText, tags: selectedTagIds, detailQuery: null });
   }, [searchText, selectedTagIds, updateUrlParams]);
 
@@ -421,7 +363,7 @@ const ToolkitMarketplace = () => {
       };
 
       detailQueryRef.current = detailQuery;
-      setSelectedTool((prev) => (prev ? { ...prev, version: nextVersion } : prev));
+      setRawSelectedTool({ ...selectedTool, version: nextVersion });
       updateUrlParams({ search: searchText, tags: selectedTagIds, detailQuery });
     },
     [searchText, selectedTagIds, selectedTool, updateUrlParams]
@@ -687,8 +629,9 @@ const ToolkitMarketplace = () => {
           </Box>
         </Box>
 
-        <ScrollData
-          ScrollContainerRef={scrollContainerRef}
+        <ScrollList
+          {...scrollProps}
+          scrollContainerRef={scrollContainerRef}
           flex={1}
           minHeight={0}
           height="auto"
@@ -861,7 +804,7 @@ const ToolkitMarketplace = () => {
               <EmptyTip />
             )}
           </Box>
-        </ScrollData>
+        </ScrollList>
       </MyBox>
 
       {!!selectedTool && (
@@ -870,7 +813,6 @@ const ToolkitMarketplace = () => {
           showPoint={false}
           mode="marketplace"
           selectedTool={selectedTool}
-          // @ts-ignore
           onFetchDetail={async (toolId: string, version?: string) =>
             await getMarketplaceToolDetail({
               toolId,
@@ -892,6 +834,54 @@ const ToolkitMarketplace = () => {
         />
       )}
     </>
+  );
+};
+
+const ToolkitMarketplace = () => {
+  const router = useRouter();
+  const { search, tags, pluginId, version, source, type, tab } = router.query;
+  const queryPluginId = getSingleQueryValue(pluginId);
+  const queryVersion = getSingleQueryValue(version);
+  const querySearch = typeof search === 'string' ? search : '';
+  const queryTags = useMemo(
+    () =>
+      typeof tags === 'string'
+        ? tags
+            .split(',')
+            .filter(Boolean)
+            .map((tag) => tag.trim())
+        : [],
+    [tags]
+  );
+  const querySource = getSourceFilterValue(source);
+  const queryTab = getTabFilterValue(type, tab);
+
+  // 同页查询切换时通过 key 重置本地筛选与详情状态，避免 A → B → A 导航命中上次访问的过期编辑。
+  const routeQueryKey = JSON.stringify([
+    queryTab,
+    querySource ?? '',
+    querySearch,
+    queryTags,
+    queryPluginId ?? '',
+    queryVersion ?? ''
+  ]);
+
+  const { data: toolTags = [] } = useRequest(getToolTags, {
+    manual: false
+  });
+
+  return (
+    <ToolkitMarketplaceContent
+      key={routeQueryKey}
+      pathname={router.pathname}
+      queryTab={queryTab}
+      querySource={querySource}
+      querySearch={querySearch}
+      queryTags={queryTags}
+      queryPluginId={queryPluginId}
+      queryVersion={queryVersion}
+      toolTags={toolTags}
+    />
   );
 };
 

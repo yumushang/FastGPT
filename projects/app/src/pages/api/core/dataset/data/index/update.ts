@@ -4,7 +4,7 @@ import {
 } from '@fastgpt/service/core/dataset/model';
 import { updateDatasetDataIndex } from '@/service/core/dataset/data/dataIndex';
 import { NextAPI } from '@/service/middleware/entry';
-import { pushGenerateVectorUsage } from '@/service/support/wallet/usage/push';
+import { createVectorUsageRecorder } from '@/service/support/wallet/usage/push';
 import {
   DatasetDataIndexResponseSchema,
   UpdateDatasetDataIndexBodySchema,
@@ -18,6 +18,7 @@ import { getTeamModelHandle } from '@fastgpt/service/core/ai/model/catalog/servi
 import { getAuthorizedModelIds } from '@fastgpt/service/support/permission/model/auth';
 import { authDatasetData } from '@fastgpt/service/support/permission/dataset/auth';
 import { addAuditLog, getI18nDatasetType } from '@fastgpt/service/support/user/audit/util';
+import { buildCollectionAuditResource } from '@fastgpt/global/support/user/audit/type';
 
 async function handler(req: ApiRequestProps): Promise<DatasetDataIndexResponse> {
   const { dataId, indexDataId, type, text } = parseApiInput({
@@ -48,27 +49,20 @@ async function handler(req: ApiRequestProps): Promise<DatasetDataIndexResponse> 
     embeddingModels,
     String(collection.datasetId)
   );
-  const { index, tokens } = await updateDatasetDataIndex({
+  const { index } = await updateDatasetDataIndex({
     data: datasetData,
     indexDataId,
     type,
     text,
+    recordUsage: createVectorUsageRecorder({ teamId, tmbId, model: embeddingModel }),
     model: embeddingModel
   });
-
-  if (tokens > 0) {
-    pushGenerateVectorUsage({
-      teamId,
-      tmbId,
-      inputTokens: tokens,
-      model: embeddingModel
-    });
-  }
 
   addAuditLog({
     tmbId,
     teamId,
     event: AuditEventEnum.UPDATE_DATA,
+    resources: [buildCollectionAuditResource(collection)],
     params: {
       collectionName: collection.name,
       datasetName: collection.dataset?.name || '',

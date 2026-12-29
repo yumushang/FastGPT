@@ -1,9 +1,6 @@
-import z from 'zod';
+import { createEntityIdSchema } from '../string/entityId';
 
-export const ObjectIdSchema = z.preprocess(
-  (value) => (value && typeof value === 'object' ? String(value) : value),
-  z
-    .string()
-    .regex(/^[0-9a-fA-F]{24}$/)
-    .meta({ example: '68ee0bd23d17260b7829b137', description: 'ObjectId' })
-);
+/** 24 位十六进制实体 ID Schema（与 EntityIdSchema 对齐，入口统一归一 BSON ObjectId 与十六进制大小写）。 */
+export const ObjectIdSchema = createEntityIdSchema({
+  description: 'ObjectId'
+});

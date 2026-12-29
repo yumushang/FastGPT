@@ -2,14 +2,20 @@ import { describe, expect, it } from 'vitest';
 import {
   getErrorMessage,
   getErrText,
+  isExpectedBusinessError,
+  isServerConfigError,
   isUserConfigError,
+  ServerConfigError,
   ToastHandledError,
   UserError,
   UserConfigError
 } from '@fastgpt/global/common/error/utils';
 import { ERROR_ENUM, ERROR_RESPONSE } from '@fastgpt/global/common/error/errorCode';
+import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { ModelErrEnum } from '@fastgpt/global/common/error/code/model';
+import { OutLinkErrEnum } from '@fastgpt/global/common/error/code/outLink';
 import { PluginErrEnum } from '@fastgpt/global/common/error/code/plugin';
+import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
 
 describe('getErrText', () => {
   it('maps the moderation uninstall refusal string to the admin i18n key', () => {
@@ -102,7 +108,7 @@ describe('getErrText', () => {
       }
     };
 
-    expect(getErrText(err, '', 'zh-CN')).toBe('中文原因');
+    expect(getErrText(err, { lang: 'zh-CN' })).toBe('中文原因');
   });
 
   it('should keep existing nested object behavior when locale is not provided', () => {
@@ -187,6 +193,61 @@ describe('isUserConfigError', () => {
       expect(isUserConfigError(error)).toBe(false);
     }
   );
+});
+
+describe('ServerConfigError & isServerConfigError', () => {
+  it('inherits UserError, preserves displayMessage, and rejects spoofed plain objects', () => {
+    const error = new ServerConfigError(ModelErrEnum.unExist, 'Model is disabled: Default LLM');
+
+    expect(error).toBeInstanceOf(ServerConfigError);
+    expect(error).toBeInstanceOf(UserError);
+    expect(error.name).toBe('ServerConfigError');
+    expect(error.message).toBe(ModelErrEnum.unExist);
+    expect(getErrText(error)).toBe('Model is disabled: Default LLM');
+    expect(isServerConfigError(error)).toBe(true);
+
+    expect(isServerConfigError(new UserError(ModelErrEnum.unExist))).toBe(false);
+    expect(isServerConfigError({ name: 'ServerConfigError' })).toBe(false);
+    expect(
+      isServerConfigError(Object.assign(new Error('boom'), { name: 'ServerConfigError' }))
+    ).toBe(false);
+  });
+});
+
+describe('isExpectedBusinessError', () => {
+  it.each([
+    new UserError('链接超出使用限制'),
+    new UserError('每个团队，每 30 分钟仅可导出一次。'),
+    new UserError('The current file extension is "xml".'),
+    new UserError(TeamErrEnum.aiPointsNotEnough),
+    new UserConfigError('invalid key'),
+    new UserConfigError(CommonErrEnum.pdfParseFailed),
+    { name: 'UserError', message: 'cross-bundle error' },
+    TeamErrEnum.aiPointsNotEnough,
+    TeamErrEnum.datasetSizeNotEnough,
+    new Error(TeamErrEnum.aiPointsNotEnough),
+    {
+      statusText: TeamErrEnum.aiPointsNotEnough,
+      code: ERROR_RESPONSE[TeamErrEnum.aiPointsNotEnough].code
+    }
+  ])('classifies expected business/user errors as true: %j', (error) => {
+    expect(isExpectedBusinessError(error)).toBe(true);
+  });
+
+  it.each([
+    new ServerConfigError(ModelErrEnum.unExist, 'Model is disabled'),
+    new UserError(CommonErrEnum.pdfParseFailed),
+    { name: 'UserError', message: CommonErrEnum.pdfParseFailed },
+    new UserError(OutLinkErrEnum.mcpWorkflowFailed),
+    new Error('unexpected runtime failure'),
+    OutLinkErrEnum.mcpWorkflowFailed,
+    new Error(OutLinkErrEnum.mcpWorkflowFailed),
+    'unregistered plain error',
+    null,
+    undefined
+  ])('keeps server config and unexpected/5xx errors as false: %j', (error) => {
+    expect(isExpectedBusinessError(error)).toBe(false);
+  });
 });
 
 describe('ToastHandledError', () => {

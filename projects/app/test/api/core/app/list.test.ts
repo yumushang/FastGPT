@@ -1,6 +1,12 @@
 import handler from '@/pages/api/core/app/list';
 import handlerV2 from '@/pages/api/core/app/listV2';
-import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import { answerGraph, startEdge, startNode } from '#fastgpt/app/test/utils/workflowFixture';
+import { NodeInputKeyEnum, WorkflowIOValueTypeEnum } from '@fastgpt/global/core/workflow/constants';
+import {
+  FlowNodeInputTypeEnum,
+  FlowNodeOutputTypeEnum,
+  FlowNodeTypeEnum
+} from '@fastgpt/global/core/workflow/node/constant';
 import { AppListSortEnum, AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import {
   ReadPermissionVal,
@@ -12,10 +18,20 @@ import type {
   ListAppV2BodyType,
   ListAppV2ResponseType
 } from '@fastgpt/global/openapi/core/app/common/api';
-import { Types } from '@fastgpt/service/common/mongo';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoAppVersion } from '@fastgpt/service/core/app/version/schema';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
+import {
+  APP_COLLECTION_NAME,
+  findAppById,
+  getAppCollection,
+  insertAppDoc,
+  insertAppDocs,
+  updateOneAppDoc
+} from '@test/utils/appFixture';
+import { getAppVersionCollection } from '@test/utils/appVersionFixture';
+import {
+  insertResourcePermissionDoc,
+  insertResourcePermissionDocs
+} from '@test/utils/resourcePermissionFixture';
 import { updateAppPin } from '@fastgpt/service/core/app/controller';
 import { onCreateApp } from '@/pages/api/core/app/create';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
@@ -28,7 +44,7 @@ describe('POST /api/core/app/list', () => {
     'does not read an unpinned app twice after the first database read (V2=%s)',
     async (useV2) => {
       const user = await getUser(`pin-concurrent-${getNanoid(6)}`);
-      const [pinned, normal] = await MongoApp.create([
+      const [pinned, normal] = await insertAppDocs([
         {
           name: 'Pinned',
           type: AppTypeEnum.workflow,
@@ -52,28 +68,32 @@ describe('POST /api/core/app/list', () => {
         changed = true;
         await updateAppPin({ teamId: user.teamId, appId: String(pinned._id), isPinned: false });
       };
-      const find = MongoApp.find.bind(MongoApp);
-      const aggregate = MongoApp.aggregate.bind(MongoApp);
-      const findSpy = vi.spyOn(MongoApp, 'find').mockImplementation((...args) => {
-        const query = find(...args);
-        const exec = query.exec.bind(query);
-        query.exec = async () => {
-          const result = await exec();
-          await unpinAfterRead();
-          return result;
-        };
-        return query;
-      });
-      const aggregateSpy = vi.spyOn(MongoApp, 'aggregate').mockImplementation((...args) => {
-        const query = aggregate(...args);
-        const exec = query.exec.bind(query);
-        query.exec = async () => {
-          const result = await exec();
-          await unpinAfterRead();
-          return result;
-        };
-        return query;
-      });
+      const appsCollection = connectionMongo.connection.collection(APP_COLLECTION_NAME);
+      const wrapCursorToArray = <T extends { toArray?: () => Promise<unknown[]> }>(
+        cursor: T
+      ): T => {
+        if (typeof cursor?.toArray === 'function') {
+          const origToArray = cursor.toArray.bind(cursor);
+          cursor.toArray = async () => {
+            const result = await origToArray();
+            await unpinAfterRead();
+            return result;
+          };
+        }
+        return cursor;
+      };
+      const find = appsCollection.find.bind(appsCollection);
+      const aggregate = appsCollection.aggregate.bind(appsCollection);
+      const findSpy = vi
+        .spyOn(appsCollection, 'find')
+        .mockImplementation((...args: Parameters<typeof appsCollection.find>) =>
+          wrapCursorToArray(find(...args))
+        );
+      const aggregateSpy = vi
+        .spyOn(appsCollection, 'aggregate')
+        .mockImplementation((...args: Parameters<typeof appsCollection.aggregate>) =>
+          wrapCursorToArray(aggregate(...args))
+        );
       try {
         const list = await (async () => {
           if (useV2) {
@@ -116,7 +136,7 @@ describe('POST /api/core/app/list', () => {
 
   it.each([false, true])('restores an unpinned app among missing flags (V2=%s)', async (useV2) => {
     const user = await getUser(`pin-restore-${getNanoid(6)}`);
-    const [older, newer] = await MongoApp.create([
+    const [older, newer] = await insertAppDocs([
       {
         name: 'Older',
         type: AppTypeEnum.workflow,
@@ -163,7 +183,7 @@ describe('POST /api/core/app/list', () => {
     'omits pin fields from V2 default responses (%s)',
     async (pinnedFirst) => {
       const user = await getUser(`pin-contract-${getNanoid(6)}`);
-      await MongoApp.create(
+      await insertAppDocs(
         [true, false, undefined].map((isPinned) => ({
           name: 'App',
           teamId: user.teamId,
@@ -195,7 +215,7 @@ describe('POST /api/core/app/list', () => {
 
   it('paginates across pinned folders and normal apps without duplicate or missing items', async () => {
     const user = await getUser(`pin-pages-${getNanoid(6)}`);
-    await MongoApp.create(
+    await insertAppDocs(
       Array.from({ length: 6 }, (_, index) => ({
         name: `Page ${index}`,
         teamId: user.teamId,
@@ -226,7 +246,7 @@ describe('POST /api/core/app/list', () => {
 
   it('searches and filters before pin pagination without the V1 50-hit cap', async () => {
     const user = await getUser(`pin-search-pages-${getNanoid(6)}`);
-    await MongoApp.create(
+    await insertAppDocs(
       Array.from({ length: 65 }, (_, index) => ({
         name: `Match ${index}`,
         teamId: user.teamId,
@@ -264,19 +284,35 @@ describe('POST /api/core/app/list', () => {
 
   it('reads hasInteractiveNode from published version nodes', async () => {
     const owner = await getUser(`app-list-interactive-${getNanoid(6)}`);
-    const startNode = {
-      nodeId: 'start-1',
-      flowNodeType: FlowNodeTypeEnum.workflowStart,
-      name: 'Start',
-      inputs: [],
-      outputs: []
-    };
     const formInputNode = {
       nodeId: 'form-1',
       flowNodeType: FlowNodeTypeEnum.formInput,
       name: 'Form',
-      inputs: [],
-      outputs: []
+      inputs: [
+        {
+          key: NodeInputKeyEnum.userInputForms,
+          label: 'Form fields',
+          renderTypeList: [FlowNodeInputTypeEnum.custom],
+          value: [
+            {
+              key: 'city',
+              label: 'City',
+              type: FlowNodeInputTypeEnum.input,
+              valueType: WorkflowIOValueTypeEnum.string,
+              required: true
+            }
+          ]
+        }
+      ],
+      outputs: [
+        {
+          id: 'city',
+          key: 'city',
+          label: 'City',
+          type: FlowNodeOutputTypeEnum.static,
+          valueType: WorkflowIOValueTypeEnum.string
+        }
+      ]
     };
     const interactiveAppId = await onCreateApp({
       name: 'interactive app',
@@ -284,7 +320,8 @@ describe('POST /api/core/app/list', () => {
       type: AppTypeEnum.workflow,
       teamId: owner.teamId,
       tmbId: owner.tmbId,
-      nodes: [startNode, formInputNode]
+      nodes: [startNode, formInputNode],
+      edges: [startEdge(formInputNode.nodeId)]
     });
     const leftoverModulesAppId = await onCreateApp({
       name: 'leftover modules app',
@@ -292,12 +329,12 @@ describe('POST /api/core/app/list', () => {
       type: AppTypeEnum.workflow,
       teamId: owner.teamId,
       tmbId: owner.tmbId,
-      nodes: [startNode]
+      ...answerGraph()
     });
-    await MongoApp.collection.updateOne(
-      { _id: new Types.ObjectId(leftoverModulesAppId) },
-      { $set: { modules: [formInputNode] } }
-    );
+    await updateOneAppDoc({
+      filter: { _id: leftoverModulesAppId },
+      update: { $set: { modules: [formInputNode] } }
+    });
     const res = await Call<ListAppBodyType, Record<string, never>, ListAppResponseType>(handler, {
       auth: owner,
       body: {}
@@ -311,7 +348,7 @@ describe('POST /api/core/app/list', () => {
 
   it('returns only apps covered by the current member resource permission group', async () => {
     const { owner, members } = await getFakeUsers(2);
-    const [permittedApp, inaccessibleApp] = await MongoApp.create([
+    const [permittedApp, inaccessibleApp] = await insertAppDocs([
       {
         name: 'Permitted app',
         type: AppTypeEnum.workflow,
@@ -327,7 +364,7 @@ describe('POST /api/core/app/list', () => {
         modules: []
       }
     ]);
-    await MongoResourcePermission.create([
+    await insertResourcePermissionDocs([
       {
         resourceType: PerResourceTypeEnum.app,
         teamId: owner.teamId,
@@ -360,7 +397,7 @@ describe('POST /api/core/app/list', () => {
   it('lists only the first navigable folder path without granting folder read access', async () => {
     const { owner, members } = await getFakeUsers(1);
     const [rootFolder, nestedFolder, readableApp, readableEmptyFolder, hiddenEmptyFolder] =
-      await MongoApp.create([
+      await insertAppDocs([
         { name: 'Root', type: AppTypeEnum.folder, teamId: owner.teamId, tmbId: owner.tmbId },
         {
           name: 'Nested',
@@ -383,9 +420,15 @@ describe('POST /api/core/app/list', () => {
         },
         { name: 'Hidden empty', type: AppTypeEnum.folder, teamId: owner.teamId, tmbId: owner.tmbId }
       ]);
-    await MongoApp.updateOne({ _id: nestedFolder._id }, { $set: { parentId: rootFolder._id } });
-    await MongoApp.updateOne({ _id: readableApp._id }, { $set: { parentId: nestedFolder._id } });
-    await MongoResourcePermission.create([
+    await updateOneAppDoc({
+      filter: { _id: nestedFolder._id },
+      update: { parentId: rootFolder._id }
+    });
+    await updateOneAppDoc({
+      filter: { _id: readableApp._id },
+      update: { parentId: nestedFolder._id }
+    });
+    await insertResourcePermissionDocs([
       {
         resourceType: PerResourceTypeEnum.app,
         teamId: owner.teamId,
@@ -489,7 +532,7 @@ describe('POST /api/core/app/list', () => {
       new Date('2024-01-01T00:00:00.000Z')
     ];
 
-    await MongoApp.create(
+    await insertAppDocs(
       updateTimes.map((updateTime, index) => ({
         name: `App ${index + 1}`,
         type: AppTypeEnum.simple,
@@ -511,7 +554,7 @@ describe('POST /api/core/app/list', () => {
 
   it('returns a stable paginated result from V2', async () => {
     const user = await getUser(`app-list-v2-${getNanoid(6)}`);
-    await MongoApp.create(
+    await insertAppDocs(
       [3, 2, 1].map((index) => ({
         name: `App ${index}`,
         type: AppTypeEnum.simple,
@@ -536,7 +579,7 @@ describe('POST /api/core/app/list', () => {
 
   it('applies permission filtering before the search limit', async () => {
     const { owner, members } = await getFakeUsers(2);
-    const [permittedApp] = await MongoApp.create([
+    const [permittedApp] = await insertAppDocs([
       {
         name: 'needle permitted app',
         type: AppTypeEnum.workflow,
@@ -544,7 +587,7 @@ describe('POST /api/core/app/list', () => {
         tmbId: owner.tmbId
       }
     ]);
-    await MongoApp.create(
+    await insertAppDocs(
       Array.from({ length: 60 }, (_, index) => ({
         name: `needle inaccessible app ${String(index).padStart(2, '0')}`,
         type: AppTypeEnum.workflow,
@@ -552,7 +595,7 @@ describe('POST /api/core/app/list', () => {
         tmbId: owner.tmbId
       }))
     );
-    await MongoResourcePermission.create({
+    await insertResourcePermissionDoc({
       resourceType: PerResourceTypeEnum.app,
       teamId: owner.teamId,
       resourceId: permittedApp._id,
@@ -573,7 +616,7 @@ describe('POST /api/core/app/list', () => {
     const { owner } = await getFakeUsers(1);
     const olderId = Types.ObjectId.createFromTime(1_700_000_000);
     const newerId = Types.ObjectId.createFromTime(1_800_000_000);
-    await MongoApp.create([
+    await insertAppDocs([
       {
         _id: olderId,
         name: '较早创建',
@@ -621,7 +664,7 @@ describe('POST /api/core/app/list', () => {
 
   it('filters by creator tmbIds and returns empty list for empty tmbIds', async () => {
     const { owner, members } = await getFakeUsers(2);
-    await MongoApp.create([
+    await insertAppDocs([
       {
         name: 'Owner app',
         type: AppTypeEnum.workflow,
@@ -659,7 +702,7 @@ describe('POST /api/core/app/list', () => {
 
   it('applies shared filters in V2', async () => {
     const { owner, members } = await getFakeUsers(2);
-    const [olderApp, newerApp] = await MongoApp.create([
+    const [olderApp, newerApp] = await insertAppDocs([
       {
         name: 'Older member app',
         type: AppTypeEnum.workflow,
@@ -708,7 +751,7 @@ describe('POST /api/core/app/list', () => {
 
   it('excludes an app before applying pagination in V2', async () => {
     const user = await getUser(`app-list-v2-exclude-${getNanoid(6)}`);
-    const [excludedApp] = await MongoApp.create(
+    const [excludedApp] = await insertAppDocs(
       [3, 2, 1].map((index) => ({
         name: `App ${index}`,
         type: AppTypeEnum.simple,
@@ -738,15 +781,15 @@ describe('POST /api/core/app/list', () => {
 
   it('normalizes nullish avatar and intro from legacy records in V2', async () => {
     const user = await getUser(`app-list-v2-legacy-${getNanoid(6)}`);
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       name: 'Legacy App',
       type: AppTypeEnum.simple,
       teamId: user.teamId,
       tmbId: user.tmbId,
       updateTime: new Date('2024-01-01T00:00:00.000Z')
     });
-    expect((await MongoApp.findById(app._id).lean())?.avatar).toBeUndefined();
-    await MongoApp.collection.updateOne(
+    expect((await findAppById(app._id))?.avatar).toBeUndefined();
+    await getAppCollection().updateOne(
       { _id: new Types.ObjectId(String(app._id)) },
       { $set: { avatar: null }, $unset: { intro: '' } }
     );
@@ -767,7 +810,7 @@ describe('POST /api/core/app/list', () => {
 
   describe('pinned ordering', () => {
     const createPinnedFixtures = async (user: Awaited<ReturnType<typeof getUser>>) => {
-      const [normal, pinnedEarlier, pinnedLatest] = await MongoApp.create([
+      const [normal, pinnedEarlier, pinnedLatest] = await insertAppDocs([
         {
           name: '普通应用',
           type: AppTypeEnum.workflow,
@@ -864,7 +907,7 @@ describe('POST /api/core/app/list', () => {
 
     it('promotes the pinned app among search hits', async () => {
       const user = await getUser(`app-list-pin-search-${getNanoid(6)}`);
-      await MongoApp.create([
+      await insertAppDocs([
         {
           name: '客服 普通',
           type: AppTypeEnum.workflow,
@@ -901,7 +944,7 @@ describe('POST /api/core/app/list', () => {
     const referencingAppId = new Types.ObjectId();
     const publishedVersionId = new Types.ObjectId();
     const now = new Date();
-    await MongoApp.create([
+    await insertAppDocs([
       {
         _id: folderAppId,
         name: 'App folder',
@@ -937,7 +980,7 @@ describe('POST /api/core/app/list', () => {
         deleteTime: null
       }
     ]);
-    await MongoAppVersion.collection.insertOne({
+    await getAppVersionCollection().insertOne({
       _id: publishedVersionId,
       appId: referencingAppId,
       tmbId: new Types.ObjectId(user.tmbId),
@@ -975,7 +1018,7 @@ describe('POST /api/core/app/list', () => {
   });
   it('omits related app counts when disabled or unspecified', async () => {
     const user = await getUser(`app-list-count-disabled-${getNanoid(6)}`);
-    const app = await MongoApp.create({
+    await insertAppDoc({
       name: 'App without requested count',
       type: AppTypeEnum.workflow,
       teamId: user.teamId,
@@ -1007,7 +1050,7 @@ describe('POST /api/core/app/list', () => {
 
   it('omits related app counts for shared apps when requested by non-owners', async () => {
     const { owner, members } = await getFakeUsers(1);
-    const [sharedApp] = await MongoApp.create([
+    const [sharedApp] = await insertAppDocs([
       {
         name: 'Shared app',
         type: AppTypeEnum.workflow,
@@ -1017,7 +1060,7 @@ describe('POST /api/core/app/list', () => {
         modules: []
       }
     ]);
-    await MongoResourcePermission.create({
+    await insertResourcePermissionDoc({
       resourceType: PerResourceTypeEnum.app,
       teamId: owner.teamId,
       resourceId: sharedApp._id,
@@ -1037,5 +1080,34 @@ describe('POST /api/core/app/list', () => {
     expect(response.data.list.map((item) => item.name)).toEqual(['Shared app']);
     expect(response.data.list[0]?.permission.isOwner).toBe(false);
     expect(response.data.list[0]?.relatedAppCount).toBeUndefined();
+  });
+
+  it('preserves null updateTime on legacy apps so both list and listV2 succeed', async () => {
+    const user = await getUser(`app-list-null-update-${getNanoid(6)}`);
+    const legacyApp = await insertAppDoc({
+      name: 'Legacy Null UpdateTime App',
+      type: AppTypeEnum.simple,
+      teamId: user.teamId,
+      tmbId: user.tmbId,
+      updateTime: null
+    });
+    expect((await findAppById(legacyApp._id))?.updateTime).toBeNull();
+
+    const [v1Res, v2Res] = await Promise.all([
+      Call<ListAppBodyType, Record<string, never>, ListAppResponseType>(handler, {
+        auth: user,
+        body: { type: AppTypeEnum.simple }
+      }),
+      Call<ListAppV2BodyType, Record<string, never>, ListAppV2ResponseType>(handlerV2, {
+        auth: user,
+        body: { type: AppTypeEnum.simple }
+      })
+    ]);
+
+    expect(v1Res.code).toBe(200);
+    expect(v1Res.data.map((item) => item.name)).toContain('Legacy Null UpdateTime App');
+    expect(v2Res.code).toBe(200);
+    expect(v2Res.data.total).toBe(1);
+    expect(v2Res.data.list.map((item) => item.name)).toEqual(['Legacy Null UpdateTime App']);
   });
 });

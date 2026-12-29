@@ -1,18 +1,26 @@
-import { ChatIdSchema } from '../../chat/schema';
+import { ChatFileTypeReadSchema, ChatIdSchema } from '../../chat/schema';
 import z from 'zod';
 import { ChatCompletionMessageParamSchema } from '../llm/type';
-import { ChatFileTypeEnum } from '../../chat/constants';
 import { SelectedAgentSkillItemTypeSchema } from '../../app/formEdit/type';
 import { ObjectIdSchema } from '../../../common/type/mongo';
+import { optionalNullToUndefined } from '../../../common/zod';
+import { optionalFallbackEnum } from '../../../common/zod/enum';
 import { ChatAgentHelperTypeEnum } from './constants';
 
 export const AuxiliaryGenerationChatFileSchema = z.object({
-  type: z.enum(ChatFileTypeEnum),
+  type: ChatFileTypeReadSchema,
   key: z.string(),
   url: z.string().optional(),
   name: z.string()
 });
 export type AuxiliaryGenerationChatFileType = z.infer<typeof AuxiliaryGenerationChatFileSchema>;
+
+export const ChatAgentPromptRefVersionSchema = optionalFallbackEnum(['v1', 'v2'] as const).meta({
+  description: '已弃用：客户端提示词引用协议版本，服务端已统一输出 V2 引用格式',
+  deprecated: true,
+  example: 'v2'
+});
+export type ChatAgentPromptRefVersion = z.infer<typeof ChatAgentPromptRefVersionSchema>;
 
 export const ChatAgentHelperMetadataSchema = z.object({
   role: z.string().nullish(),
@@ -23,6 +31,7 @@ export const ChatAgentHelperMetadataSchema = z.object({
   selectedAgentSkills: z.array(SelectedAgentSkillItemTypeSchema).nullish(),
   fileUpload: z.boolean().nullish(),
   enableSandbox: z.boolean().nullish(),
+  promptRefVersion: ChatAgentPromptRefVersionSchema.optional(),
   modelConfig: z
     .object({
       modelId: z.string().optional().meta({
@@ -37,7 +46,7 @@ export const AuxiliaryGenerationSelectedDatasetSchema = z.object({
   datasetId: z.string().meta({
     description: '可选知识库 ID'
   }),
-  avatar: z.string().meta({
+  avatar: optionalNullToUndefined(z.string()).meta({
     description: '可选知识库头像'
   }),
   name: z.string().meta({
@@ -78,6 +87,9 @@ export const ChatAgentHelperCompletionsParamsSchema = z
     metadata: z.object({
       type: z.literal(ChatAgentHelperTypeEnum.chatAgent),
       data: ChatAgentHelperMetadataSchema
+    }),
+    interruptId: optionalNullToUndefined(z.string().min(1)).meta({
+      description: '交互断点续跑时传入的服务端中断 ID'
     })
   })
   .superRefine(({ messages }, ctx) => {

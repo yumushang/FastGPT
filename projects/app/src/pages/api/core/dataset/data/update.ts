@@ -7,8 +7,12 @@ import {
   updateDatasetDataSystemIndexes
 } from '@/service/core/dataset/data/data';
 import { NextAPI } from '@/service/middleware/entry';
-import { pushGenerateVectorUsage } from '@/service/support/wallet/usage/push';
+import { createVectorUsageRecorder } from '@/service/support/wallet/usage/push';
 import { DatasetDataIndexTypeEnum } from '@fastgpt/global/core/dataset/data/constants';
+import {
+  isMediaCollectionType,
+  parseDatasetDataMediaMeta
+} from '@fastgpt/global/core/dataset/utils';
 import {
   UpdateDatasetDataBodySchema,
   UpdateDatasetDataResponseSchema,
@@ -24,10 +28,11 @@ import { getTeamModelHandle } from '@fastgpt/service/core/ai/model/catalog/servi
 import { getAuthorizedModelIds } from '@fastgpt/service/support/permission/model/auth';
 import { authDatasetData } from '@fastgpt/service/support/permission/dataset/auth';
 import { addAuditLog, getI18nDatasetType } from '@fastgpt/service/support/user/audit/util';
-import { addHours } from 'date-fns';
+import { buildCollectionAuditResource } from '@fastgpt/global/support/user/audit/type';
+import { normalizeDatasetDataImages } from '@fastgpt/service/core/dataset/data/inlineImages/service';
 
 async function handler(req: ApiRequestProps): Promise<UpdateDatasetDataResponse> {
-  const { dataId, q, a, indexes } = parseApiInput({
+  const { dataId, q, a, indexes, title } = parseApiInput({
     req,
     bodySchema: UpdateDatasetDataBodySchema
   }).body;
@@ -63,13 +68,52 @@ async function handler(req: ApiRequestProps): Promise<UpdateDatasetDataResponse>
     authorizedIds
   });
   const vectorModel = getAssertedDatasetEmbeddingModel(embeddingModels, String(dataset._id));
-  const nextQ = q ?? datasetData.q ?? '';
-  const nextA = a ?? datasetData.a ?? '';
+  // 仅转存本次提交字段；未提交字段只参与已有受管内联图计数，避免误处理未编辑的历史 Base64。
+  const normalized: { data: Array<{ q?: string; a?: string }>; imageUploadKeys: string[] } =
+    q !== undefined || a !== undefined
+      ? await normalizeDatasetDataImages({
+          teamId: String(teamId),
+          datasetId: String(collection.datasetId),
+          collectionId: String(collection._id),
+          data: [{ ...(q !== undefined && { q }), ...(a !== undefined && { a }) }],
+          existingContent: [
+            {
+              ...(q === undefined && { q: datasetData.q }),
+              ...(a === undefined && { a: datasetData.a })
+            }
+          ]
+        })
+      : { data: [{}], imageUploadKeys: [] };
+  const nextQ = normalized.data[0].q ?? datasetData.q ?? '';
+  const nextA = normalized.data[0].a ?? datasetData.a ?? '';
+  // 音视频分块时间区间由服务端锁定不可修改，仅允许更新章节标题与正文；q 仅持久化正文，默认索引由 data 层统一拼装。
+  const existingMediaMeta = isMediaCollectionType(collection.type)
+    ? parseDatasetDataMediaMeta(datasetData.metadata)
+    : undefined;
+  const nextTitle =
+    existingMediaMeta && title !== undefined ? title.trim() : (existingMediaMeta?.title ?? '');
+  const nextMetadata = existingMediaMeta
+    ? (() => {
+        const {
+          startTime: _legacyStartTime,
+          endTime: _legacyEndTime,
+          title: _prevTitle,
+          ...restMeta
+        } = datasetData.metadata ?? {};
+        return {
+          ...restMeta,
+          startSeconds: existingMediaMeta.startSeconds,
+          endSeconds: existingMediaMeta.endSeconds,
+          ...(nextTitle ? { title: nextTitle } : {})
+        };
+      })()
+    : undefined;
   const pushUpdateDataAuditLog = () => {
     addAuditLog({
       tmbId,
       teamId,
       event: AuditEventEnum.UPDATE_DATA,
+      resources: [buildCollectionAuditResource(collection)],
       params: {
         collectionName: collection.name,
         datasetName: collection.dataset?.name || '',
@@ -84,61 +128,50 @@ async function handler(req: ApiRequestProps): Promise<UpdateDatasetDataResponse>
     const manualIndexes = indexes?.filter(
       (index) => index.type !== DatasetDataIndexTypeEnum.imageEmbedding
     );
-    const { tokens } = await updateDatasetDataByIndexes({
+    await updateDatasetDataByIndexes({
       dataId,
       q: nextQ,
       a: nextA,
+      ...(nextMetadata !== undefined && { metadata: nextMetadata }),
+      ...(normalized.imageUploadKeys.length > 0 && { imageUploadKeys: normalized.imageUploadKeys }),
       imageId: datasetData.imageId,
       imageIndex: !!collection.imageIndex,
       indexes: manualIndexes || [],
+      recordUsage: createVectorUsageRecorder({ teamId, tmbId, model: vectorModel }),
       model: vectorModel,
       indexSize: collection.indexSize,
       indexPrefix: indexPrefixTitle ? `# ${name}` : undefined
     });
-
-    if (tokens > 0) {
-      pushGenerateVectorUsage({
-        teamId,
-        tmbId,
-        inputTokens: tokens,
-        model: vectorModel
-      });
-    }
   } else {
-    const { tokens } = await updateDatasetDataSystemIndexes({
+    await updateDatasetDataSystemIndexes({
       dataId,
       q: nextQ,
       a: nextA,
+      ...(nextMetadata !== undefined && { metadata: nextMetadata }),
+      ...(normalized.imageUploadKeys.length > 0 && { imageUploadKeys: normalized.imageUploadKeys }),
       imageId: datasetData.imageId,
       imageIndex: !!collection.imageIndex,
+      recordUsage: createVectorUsageRecorder({ teamId, tmbId, model: vectorModel }),
       model: vectorModel,
       indexSize: collection.indexSize,
       indexPrefix: indexPrefixTitle ? `# ${name}` : undefined
     });
-
-    if (tokens > 0) {
-      pushGenerateVectorUsage({
-        teamId,
-        tmbId,
-        inputTokens: tokens,
-        model: vectorModel
-      });
-    }
   }
 
   pushUpdateDataAuditLog();
 
-  const [responseQ, responseA] = await replaceS3KeysToPreviewUrls(
-    [nextQ, nextA],
-    addHours(new Date(), 1),
-    {
+  const [responseQ, responseA] = await replaceS3KeysToPreviewUrls({
+    documentQuoteTexts: [nextQ, nextA],
+    expiry: { ttlMs: 60 * 60 * 1000 },
+    options: {
       filter: createDatasetFileS3KeyFilter(collection.datasetId)
     }
-  );
+  });
 
   return UpdateDatasetDataResponseSchema.parse({
     q: responseQ,
-    a: nextA ? responseA : undefined
+    a: nextA ? responseA : undefined,
+    ...(nextMetadata !== undefined && { metadata: nextMetadata })
   });
 }
 

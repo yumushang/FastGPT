@@ -3,8 +3,8 @@ import { JSDOM } from 'jsdom';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SystemConfigsTypeEnum } from '@fastgpt/global/common/system/config/constants';
 import { SubTypeEnum } from '@fastgpt/global/support/wallet/sub/constants';
-import { MongoSystemConfigs } from '@fastgpt/service/common/system/config/schema';
-import { MongoSystemInstanceConfig } from '@fastgpt/service/common/system/systemInstanceConfig/schema';
+import { connectionMongo } from '@fastgpt/service/common/mongo';
+import { findOneSystemInstanceConfigDoc } from '@test/utils/systemInstanceConfigFixture';
 import { markDomainSecrets } from '@fastgpt/global/common/system/config/permission';
 
 const mocks = vi.hoisted(() => ({
@@ -64,7 +64,7 @@ vi.mock('@/web/common/api/request', async (importOriginal) => {
         effectiveConfig: markDomainSecrets('commercial', resolveSystemInstanceConfig({}).commercial)
       };
     },
-    POST: (_url: string, data: any) => {
+    POST: ({ data }: { url: string; data: any }) => {
       mocks.posts.push(data);
       mocks.pendingSave = batchUpdateDomainConfigs({
         items: data.items,
@@ -94,12 +94,29 @@ vi.mock('@/web/common/system/useSystemStore', () => ({
 vi.mock('next/dynamic', () => ({ default: () => () => null }));
 vi.mock('@fastgpt/web/components/common/MyTooltip/QuestionTip', () => ({ default: () => null }));
 vi.mock('@/pageComponents/admin/settings/AdminSettingPage', () => ({
-  default: ({ children, onSave }: { children: React.ReactNode; onSave?: () => void }) =>
+  default: ({
+    children,
+    onSave
+  }: {
+    children: React.ReactNode;
+    onSave?: () => void | Promise<unknown>;
+  }) =>
     React.createElement(
       'main',
       null,
       children,
-      React.createElement('button', { 'data-action': 'save', onClick: () => onSave?.() }, 'save')
+      React.createElement(
+        'button',
+        {
+          'data-action': 'save',
+          // 保存错误由真实页面处理，布局 mock 只保留异步事件的结算契约。
+          onClick: () =>
+            void Promise.resolve()
+              .then(() => onSave?.())
+              .catch(() => undefined)
+        },
+        'save'
+      )
     )
 }));
 vi.mock('@/pageComponents/admin/settings/AdminSettingSection', () => ({
@@ -131,24 +148,19 @@ const storedSubPlans = {
 };
 
 const seedStoredSubPlans = async () => {
-  await MongoSystemConfigs.create(
-    [
-      {
-        type: SystemConfigsTypeEnum.fastgpt,
-        value: { subPlans: structuredClone(storedSubPlans) },
-        // 与保存写入的新记录拉开时间差，保证按 createTime 取最新时不会歧义
-        createTime: new Date(Date.now() - 60_000)
-      }
-    ],
-    { ordered: true }
-  );
+  await connectionMongo.connection.collection('systemconfigs').insertOne({
+    type: SystemConfigsTypeEnum.fastgpt,
+    value: { subPlans: structuredClone(storedSubPlans) },
+    // 与保存写入的新记录拉开时间差，保证按 createTime 取最新时不会歧义
+    createTime: new Date(Date.now() - 60_000)
+  });
 };
 
 const readLatestSubPlans = async () => {
-  const doc = await MongoSystemConfigs.findOne({ type: SystemConfigsTypeEnum.fastgpt })
-    .sort({ createTime: -1 })
-    .lean();
-  return doc?.value?.subPlans as Record<string, unknown> | undefined;
+  const doc = await connectionMongo.connection
+    .collection('systemconfigs')
+    .findOne({ type: SystemConfigsTypeEnum.fastgpt }, { sort: { createTime: -1 } });
+  return (doc?.value as { subPlans?: Record<string, unknown> } | undefined)?.subPlans;
 };
 
 beforeAll(async () => {
@@ -293,7 +305,7 @@ describe('pay settings subPlans preservation', () => {
     expect('subPlans' in mocks.posts[0]).toBe(false);
     expect(await readLatestSubPlans()).toEqual(storedSubPlans);
     // 支付配置本身仍照常保存
-    expect(await MongoSystemInstanceConfig.findOne({ domain: 'commercial' }).lean()).toMatchObject({
+    expect(await findOneSystemInstanceConfigDoc({ domain: 'commercial' })).toMatchObject({
       overrides: { payment: { bank: { description: bankDescription } } }
     });
   });
@@ -313,6 +325,15 @@ describe('pay settings subPlans preservation', () => {
 
     expect(container.textContent).not.toContain('admin:plan_load_failed_tip');
     expect(planSwitch().disabled).toBe(false);
+    // 套餐明确未启用时隐藏下方支付与通知区块，开启开关后再展开编辑。
+    expect(container.querySelector('section#wxPay')).toBeNull();
+    expect(container.querySelector('section#bankPay')).toBeNull();
+    expect(container.querySelector('section#billingNotify')).toBeNull();
+
+    await act(async () => planSwitch().click());
+    expect(container.querySelector('section#wxPay')).not.toBeNull();
+    expect(container.querySelector('section#bankPay')).not.toBeNull();
+    expect(container.querySelector('section#billingNotify')).not.toBeNull();
 
     await fillBankDescription(bankDescription);
     await clickSave();

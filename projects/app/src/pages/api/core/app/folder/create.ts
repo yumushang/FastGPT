@@ -1,25 +1,31 @@
 import { NextAPI } from '@/service/middleware/entry';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { FolderImgUrl } from '@fastgpt/global/common/file/image/constants';
-import { parseParentIdInMongo } from '@fastgpt/global/common/parentFolder/utils';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import {
   PerResourceTypeEnum,
   WritePermissionVal
 } from '@fastgpt/global/support/permission/constant';
 import { TeamAppCreatePermissionVal } from '@fastgpt/global/support/permission/user/constant';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import { authApp } from '@fastgpt/service/support/permission/app/auth';
 import { createResourceDefaultCollaborators } from '@fastgpt/service/support/permission/controller';
 import { authUserPer } from '@fastgpt/service/support/permission/user/auth';
 import { type ApiRequestProps } from '@fastgpt/next/type';
 import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
+import { buildAppAuditResource } from '@fastgpt/global/support/user/audit/type';
 import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
-import { checkTeamAppTypeLimit } from '@fastgpt/service/support/permission/teamLimit';
+import {
+  checkTeamAppTypeLimit,
+  withTeamResourceQuotaLock
+} from '@fastgpt/service/support/permission/teamLimit';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { checkCreateFolderDepth } from '@fastgpt/service/common/parentFolder/depth';
 import { getFolderAncestorIdsFromParentId } from '@fastgpt/service/common/parentFolder/ancestorIds';
+import { resolveOptionalAppParentId } from '@fastgpt/service/core/app/controller';
 import { validateParentFolderType } from '@fastgpt/service/core/app/folderTree';
 import {
   CreateAppFolderBodySchema,
@@ -51,56 +57,72 @@ async function handler(req: ApiRequestProps<CreateAppFolderBodyType>): Promise<v
     ? await authApp({ req, appId: parentId, per: WritePermissionVal, authToken: true })
     : await authUserPer({ req, authToken: true, per: TeamAppCreatePermissionVal });
 
-  await checkTeamAppTypeLimit({ teamId, appCheckType: 'folder' });
-
   // 普通文件夹与工具文件夹是两棵独立的树，父文件夹类型必须与新建文件夹一致。
   await validateParentFolderType({ parentId, childType: type });
 
+  const appRepo = injectRepo(AppRepoToken);
+
   await checkCreateFolderDepth({
     parentId,
-    findResource: (id) => MongoApp.findOne({ _id: id, teamId }, '_id parentId type').lean(),
+    findResource: (id) => appRepo.findFolderStructureNode({ id: String(id), teamId }),
     isFolderType: (parentType) => parentType === type
   });
 
   // Create app
-  await mongoSessionRun(async (session) => {
-    // parentId 是权威来源，兼容尚未完成回填的历史目录。
-    const ancestorIds = await getFolderAncestorIdsFromParentId({
-      parentId: parentId ? String(parentId) : null,
-      findFolder: (id) =>
-        MongoApp.findOne({ _id: id, teamId, type }).select('_id parentId').session(session).lean()
-    });
+  const createdApp = await withTeamResourceQuotaLock(
+    { teamId, resource: 'appFolder' },
+    async (lease) => {
+      await checkTeamAppTypeLimit({ teamId, appCheckType: 'folder' });
 
-    const [app] = await MongoApp.create(
-      [
-        {
-          ...parseParentIdInMongo(parentId),
-          ancestorIds,
-          avatar: FolderImgUrl,
-          name,
-          intro,
-          teamId,
-          tmbId,
-          type,
-          // 独立态只写创建者 ACL，不合并父文件夹权限；未传时保持历史默认继承。
-          inheritPermission
-        }
-      ],
-      { session }
-    );
+      return runInTransaction(
+        async (tx) => {
+          // parentId 是权威来源，兼容尚未完成回填的历史目录。
+          const ancestorIds = await getFolderAncestorIdsFromParentId({
+            parentId: parentId ? String(parentId) : null,
+            findFolder: (id) =>
+              appRepo.findFolderParentLink({
+                id: String(id),
+                teamId,
+                type,
+                tx
+              })
+          });
 
-    await createResourceDefaultCollaborators({
-      tmbId,
-      session,
-      resource: app,
-      resourceType: PerResourceTypeEnum.app
-    });
-  });
+          const app = await appRepo.create({
+            data: {
+              parentId: resolveOptionalAppParentId(parentId),
+              ancestorIds,
+              avatar: FolderImgUrl,
+              name,
+              intro,
+              teamId,
+              tmbId,
+              type,
+              // 独立态只写创建者 ACL，不合并父文件夹权限；未传时保持历史默认继承。
+              inheritPermission
+            },
+            tx
+          });
+
+          await createResourceDefaultCollaborators({
+            tmbId,
+            tx,
+            resource: app,
+            resourceType: PerResourceTypeEnum.app
+          });
+          lease.assertValid();
+          return app;
+        },
+        { repos: [AppRepoToken, ResourcePermissionRepoToken] }
+      );
+    }
+  );
   (async () => {
     addAuditLog({
       tmbId,
       teamId,
       event: AuditEventEnum.CREATE_APP_FOLDER,
+      resources: [buildAppAuditResource(createdApp)],
       params: {
         folderName: name
       }

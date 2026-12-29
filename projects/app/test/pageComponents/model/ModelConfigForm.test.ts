@@ -66,6 +66,14 @@ beforeAll(async () => {
     vi.stubGlobal(key, value);
   }
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
   window.matchMedia = vi.fn().mockImplementation(() => ({
     matches: false,
     addListener() {},
@@ -105,13 +113,23 @@ const render = async ({
   document.body.appendChild(container);
   root = createRoot(container);
   const config =
-    type === ModelTypeEnum.embedding
-      ? { batchSize: 64, defaultToken: 512, maxToken: 8192 }
-      : type === ModelTypeEnum.rerank
-        ? { maxToken: 8192 }
+    type === ModelTypeEnum.llm
+      ? { maxContext: 64000, maxResponse: 16000 }
+      : type === ModelTypeEnum.embedding
+        ? { batchSize: 64, defaultToken: 512, maxToken: 8192 }
+        : type === ModelTypeEnum.rerank
+          ? { maxToken: 8192 }
+          : type === ModelTypeEnum.tts
+            ? { voices: [{ label: 'Default', value: 'default' }] }
+            : {};
+  const pricing =
+    type === ModelTypeEnum.llm
+      ? { tiers: [] }
+      : type === ModelTypeEnum.stt
+        ? { type: 'duration', unitPrice }
         : type === ModelTypeEnum.tts
-          ? { voices: [{ label: 'Default', value: 'default' }] }
-          : {};
+          ? { type: 'characters', unitPrice }
+          : { unitPrice };
   await act(async () =>
     root.render(
       React.createElement(
@@ -125,7 +143,7 @@ const render = async ({
             name: 'Price model',
             scope: channelType === 'team' ? ModelScopeEnum.team : ModelScopeEnum.system,
             config,
-            pricing: type === ModelTypeEnum.stt ? { type: 'duration', unitPrice } : { unitPrice },
+            pricing,
             ...(isUpcomingDeprecation !== undefined && { isUpcomingDeprecation })
           } as AIModelDocumentDataType,
           providers: [],
@@ -194,6 +212,35 @@ describe('ModelConfigForm comprehensive price', () => {
       type: 'tokens',
       inputPrice: 0.8,
       outputPrice: 2.7
+    });
+  });
+
+  it('saves separate input and output TTS prices and switches between characters and tokens', async () => {
+    await render({ type: ModelTypeEnum.tts, unitPrice: 3500 });
+    expect(container.textContent).toContain('/ 1M common:unit.character');
+    const select = Array.from(container.querySelectorAll('select')).find((element) =>
+      Array.from(element.options).some((option) => option.value === 'tokens')
+    )!;
+    await act(async () => {
+      select.value = 'tokens';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('/ 1M Tokens');
+    expect(container.querySelector('input[name="pricing.unitPrice"]')).toBeNull();
+    await fillAndBlur(
+      container.querySelector<HTMLInputElement>('input[name="pricing.inputPrice"]')!,
+      '1.5'
+    );
+    await fillAndBlur(
+      container.querySelector<HTMLInputElement>('input[name="pricing.outputPrice"]')!,
+      '12'
+    );
+    await act(async () => container.querySelector('form')!.requestSubmit());
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+    expect(save.mock.calls[0][0].pricing).toEqual({
+      type: 'tokens',
+      inputPrice: 1.5,
+      outputPrice: 12
     });
   });
 
@@ -267,4 +314,22 @@ describe('ModelConfigForm comprehensive price', () => {
     await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
     expect(save.mock.calls[0][0]).not.toHaveProperty('isUpcomingDeprecation');
   });
+
+  it.each([
+    [ModelTypeEnum.llm, 'auto'],
+    [ModelTypeEnum.embedding, '160px'],
+    [ModelTypeEnum.rerank, '160px'],
+    [ModelTypeEnum.tts, '160px'],
+    [ModelTypeEnum.stt, '160px']
+  ] as const)(
+    'uses %s price section title width %s for LLM vertical and non-LLM horizontal layout',
+    async (type, expectedWidth) => {
+      await render({ type });
+      const priceTitle = Array.from(container.querySelectorAll('div')).find(
+        (el) => el.textContent === 'config_model:model.price_config_section'
+      );
+      expect(priceTitle).toBeDefined();
+      expect(window.getComputedStyle(priceTitle!).width).toBe(expectedWidth);
+    }
+  );
 });

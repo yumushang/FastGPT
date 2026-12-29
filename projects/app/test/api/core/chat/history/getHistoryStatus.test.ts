@@ -14,8 +14,8 @@ import {
   getChatGenerationLeaseKey
 } from '@fastgpt/dal/redis/lease/chat/chatGenerationLease';
 import { FASTGPT_REDIS_PREFIX, getRedisRuntime } from '@fastgpt/dal/redis/runtime';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
+import { insertAppDoc } from '@test/utils/appFixture';
+import { insertChatDocs } from '@test/utils/chatFixture';
 import { getUser } from '@test/datas/users';
 import { Call } from '@test/utils/request';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -38,7 +38,7 @@ describe('getHistoryStatus lease polling', () => {
 
   beforeEach(async () => {
     user = await getUser('lease-polling-member');
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       name: 'Polling App',
       type: AppTypeEnum.simple,
       teamId: user.teamId,
@@ -46,7 +46,7 @@ describe('getHistoryStatus lease polling', () => {
     });
     appId = String(app._id);
     const other = await getUser('lease-polling-other', user.teamId);
-    await MongoChat.create(
+    await insertChatDocs(
       chatIds.map((chatId, index) => ({
         teamId: user.teamId,
         tmbId: index === 2 ? other.tmbId : user.tmbId,

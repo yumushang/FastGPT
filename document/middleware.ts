@@ -1,6 +1,10 @@
 import { createI18nMiddleware } from 'fumadocs-core/i18n';
 import { defaultHomePath, i18n } from '@/lib/i18n';
-import { getFastGPTDocsOriginForLocale, resolveDocsSiteVariant } from '@/lib/docs-locale';
+import {
+  DOCS_INDEXNOW_KEYS,
+  getFastGPTDocsOriginForLocale,
+  resolveDocsSiteVariant
+} from '@/lib/docs-locale';
 import docLastModifiedData from '@/data/doc-last-modified.json';
 import { type NextRequest, NextResponse } from 'next/server';
 
@@ -79,6 +83,7 @@ const exactMap: Record<string, string> = {
   '/self-host/signoz': '/self-host/config/signoz',
   '/self-host/config/json': '/self-host/config/env',
   '/self-host/config/sandbox/common': '/self-host/config/sandbox/opensandbox',
+  '/self-host/config/sandbox/sealosdevbox': '/self-host/config/sandbox/opensandbox',
   '/self-host/config/model/ai-proxy': '/self-host/config/model/intro',
   '/self-host/config/model/one-api': '/self-host/config/model/intro',
   '/development/one-api': '/self-host/config/model/intro',
@@ -151,7 +156,8 @@ const exactMap: Record<string, string> = {
   '/guide/plugins/design_plugin': '/plugin/intro',
   '/guide/plugins/dev_system_tool': '/plugin/system-tool-development',
   '/guide/build/tools/system-plugins/dev_system_tool': '/plugin/system-tool-development',
-  '/guide/build/tools/system-plugins/how_to_submit_system_plugin': '/plugin/system-tool-development',
+  '/guide/build/tools/system-plugins/how_to_submit_system_plugin':
+    '/plugin/system-tool-development',
   '/guide/build/tools/system-plugins/bing_search_plugin': '/plugin/team-installation',
   '/guide/build/tools/system-plugins/doc2x_plugin_guide': '/plugin/team-installation',
   '/guide/build/tools/system-plugins/google_search_plugin_guide': '/plugin/team-installation',
@@ -220,6 +226,7 @@ const exactMap: Record<string, string> = {
   '/openapi/app': '/openapi/best-practices/app-integration',
   '/openapi/chat': '/openapi/best-practices/app-integration',
   '/openapi/best-practices': '/openapi/intro',
+  '/openapi/reference': '/openapi/api-reference',
   '/openapi/swagger': '/openapi/intro',
   '/openapi/share': '/guide/build/publish/link',
   '/plugin': '/plugin/intro',
@@ -319,6 +326,7 @@ const PRODUCTION_HOST_LOCALES: Record<string, 'zh-CN' | 'en'> = {
   'doc.tryfastgpt.ai': 'en'
 };
 const CANONICAL_PRODUCTION_HOSTS = new Set(['doc.fastgpt.cn', 'doc.fastgpt.io']);
+const KNOWN_INDEXNOW_PATHS = new Set(Object.values(DOCS_INDEXNOW_KEYS).map((key) => `/${key}.txt`));
 
 function resolveContainerOwnerLocale(): 'zh-CN' | 'en' | undefined {
   const variant = resolveDocsSiteVariant({
@@ -493,8 +501,8 @@ function createGoneResponse(params: { lang: string; isOwnerMode: boolean }): Nex
 export default function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  // Pass static CLI skill specification straight through without locale routing.
-  if (pathname === '/cli/skill.md') {
+  // Pass static CLI and public skill specifications straight through without locale routing.
+  if (pathname === '/cli/skill.md' || pathname.startsWith('/skills/')) {
     return NextResponse.next();
   }
 
@@ -506,16 +514,53 @@ export default function middleware(request: NextRequest) {
   const ownerLocale = hostLocale ?? resolveContainerOwnerLocale();
   const isOwnerMode = ownerLocale !== undefined;
 
+  // Serve the active canonical host's isolated IndexNow key only when both build variant and Host match.
+  if (KNOWN_INDEXNOW_PATHS.has(pathname)) {
+    const containerLocale = resolveContainerOwnerLocale();
+    const expectedHost =
+      containerLocale === 'zh-CN'
+        ? 'doc.fastgpt.cn'
+        : containerLocale === 'en'
+          ? 'doc.fastgpt.io'
+          : undefined;
+    const expectedKey =
+      containerLocale === 'zh-CN'
+        ? DOCS_INDEXNOW_KEYS.cn
+        : containerLocale === 'en'
+          ? DOCS_INDEXNOW_KEYS.io
+          : undefined;
+
+    if (
+      expectedHost !== undefined &&
+      expectedKey !== undefined &&
+      host === expectedHost &&
+      pathname === `/${expectedKey}.txt`
+    ) {
+      return new NextResponse(expectedKey, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600, stale-while-revalidate=86400'
+        }
+      });
+    }
+    return new NextResponse('Not Found', {
+      status: 404,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'public, max-age=0, must-revalidate'
+      }
+    });
+  }
+
   // Redirect root discovery and search index endpoints on legacy domains to their canonical owner host,
   // while passing canonical and preview root endpoints straight through untouched.
   if (
-    /^\/(?:robots\.txt|sitemap[^/]*\.xml|llms(?:-(?:full|guide|openapi|self-host))?\.txt|pricing\.md|static\.json(?:\/.*)?)$/i.test(
+    /^\/(?:robots\.txt|sitemap[^/]*\.xml|llms(?:-(?:full|guide|openapi|self-host))?\.txt|pricing\.md|openapi\.json|static\.json(?:\/.*)?)$/i.test(
       pathname
     )
   ) {
-    const canonicalRootPath = /^\/static\.json/i.test(pathname)
-      ? pathname
-      : pathname.toLowerCase();
+    const canonicalRootPath = /^\/static\.json/i.test(pathname) ? pathname : pathname.toLowerCase();
     if (isLegacyProductionHost && hostLocale !== undefined) {
       return permanentRedirect(
         createRootRedirectUrl({
@@ -559,9 +604,9 @@ export default function middleware(request: NextRequest) {
     }
   }
   if (!hasLangPrefix) {
-    const legacyLocaleMatch = pathname.match(/^\/(zh-cn|zh|en)(?=\/|$)(.*)$/i);
+    const legacyLocaleMatch = pathname.match(/^\/(zh-cn|zh-hans|zh-sg|zh|en-us|en)(?=\/|$)(.*)$/i);
     if (legacyLocaleMatch !== null) {
-      lang = legacyLocaleMatch[1].toLowerCase() === 'en' ? 'en' : 'zh-CN';
+      lang = legacyLocaleMatch[1].toLowerCase().startsWith('en') ? 'en' : 'zh-CN';
       pathWithoutLang = legacyLocaleMatch[2];
       hasLegacyLocalePrefix = true;
     }
@@ -569,7 +614,7 @@ export default function middleware(request: NextRequest) {
 
   // Redirect locale-prefixed discovery endpoints on production hosts to their root owner paths.
   if (
-    /^\/(?:robots\.txt|sitemap[^/]*\.xml|llms(?:-(?:full|guide|openapi|self-host))?\.txt)$/i.test(
+    /^\/(?:robots\.txt|sitemap[^/]*\.xml|llms(?:-(?:full|guide|openapi|self-host))?\.txt|openapi\.json)$/i.test(
       pathWithoutLang
     )
   ) {
@@ -621,10 +666,7 @@ export default function middleware(request: NextRequest) {
       !isOwnerMode &&
       (!hasLangPrefix || hasLegacyLocalePrefix || hasDocsPrefix || mappedBase !== rawBase);
 
-    if (
-      requiresOwnerMdRedirect ||
-      requiresPreviewMdRedirect
-    ) {
+    if (requiresOwnerMdRedirect || requiresPreviewMdRedirect) {
       return permanentRedirect(
         createRedirectUrl({ target: `${mappedBase}.md`, request, lang, ownerLocale })
       );
@@ -657,17 +699,14 @@ export default function middleware(request: NextRequest) {
       const requestHeaders = new Headers(request.headers);
       requestHeaders.set('x-pathname', pathname);
       return applyDiscoveryHeaders({
-        response: NextResponse.rewrite(
-          createRewriteUrl(`/${ownerLocale}${finalPath}`, request),
-          { request: { headers: requestHeaders } }
-        ),
+        response: NextResponse.rewrite(createRewriteUrl(`/${ownerLocale}${finalPath}`, request), {
+          request: { headers: requestHeaders }
+        }),
         lang: ownerLocale,
         isOwnerMode: true
       });
     }
-    return permanentRedirect(
-      createRedirectUrl({ target: finalPath, request, lang, ownerLocale })
-    );
+    return permanentRedirect(createRedirectUrl({ target: finalPath, request, lang, ownerLocale }));
   }
 
   // Non-/docs paths still consult the same maps so that direct hits on old
@@ -692,13 +731,8 @@ export default function middleware(request: NextRequest) {
       (hasLangPrefix || hasLegacyLocalePrefix || mapped !== pathWithoutLang) &&
       knownSlugsByLocale[ownerLocale].has(mapped);
 
-    if (
-      requiresCrossHostRedirect ||
-      requiresSameHostRedirect
-    ) {
-      return permanentRedirect(
-        createRedirectUrl({ target: mapped, request, lang, ownerLocale })
-      );
+    if (requiresCrossHostRedirect || requiresSameHostRedirect) {
+      return permanentRedirect(createRedirectUrl({ target: mapped, request, lang, ownerLocale }));
     }
 
     if (prefersMarkdown) {
@@ -783,6 +817,6 @@ export default function middleware(request: NextRequest) {
 // Keep static search index, sitemaps, and public assets unprefixed without locale redirects.
 export const config = {
   matcher: [
-    '/((?!api|_next/static|_next/image|favicon(?:\\.ico|/)|cli/skill\\.md$|.*\\.(?:svg|png|jpe?g|webp)|deploy/.*|examples/.*).*)'
+    '/((?!api|_next/static|_next/image|favicon(?:\\.ico|/)|cli/skill\\.md$|.*\\.(?:svg|png|jpe?g|webp)|deploy/.*|examples/.*|skills/.*).*)'
   ]
 };

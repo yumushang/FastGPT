@@ -1,16 +1,24 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { SystemInstanceConfigRepoToken } from '@fastgpt/dal/db/repos/systemInstanceConfig/repo';
 import { LeaseCache, RedisLeaseUnavailableError } from '@fastgpt/dal/redis/caches';
 import { ModelErrEnum } from '@fastgpt/global/common/error/code/model';
+import { ERROR_RESPONSE } from '@fastgpt/global/common/error/errorCode';
 import { getErrText, UserError } from '@fastgpt/global/common/error/utils';
 import {
   ModelStatusProbeConfigDefaults,
   ModelStatusProbeConfigSchema,
   type ModelStatusProbeConfig
 } from '@fastgpt/global/common/system/config/modelStatus';
-import { batchRun, delay } from '@fastgpt/global/common/system/utils';
+import { batchRun, delay, toPlainRecord } from '@fastgpt/global/common/system/utils';
 import type { AIModelDataType } from '@fastgpt/global/core/ai/model/schema';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import {
+  isHealthyModelStatusProbe,
   ModelStatusProbeStatusEnum,
-  type ModelStatusProbeStatus
+  summarizeModelStatuses,
+  type ModelStatusProbeStatus,
+  type ModelStatusProbeStatusRead,
+  type ModelStatusProbeType
 } from '@fastgpt/global/core/ai/model/status';
 import type {
   GetModelStatusResponse,
@@ -24,19 +32,34 @@ import type {
   UpdateModelStatusProbeConfigBody
 } from '@fastgpt/global/openapi/admin/system/model/status';
 import { getLogger, LogCategories } from '../../../common/logger';
-import { MongoSystemInstanceConfig } from '../../../common/system/systemInstanceConfig/schema';
+import { isModelRequestError } from '../error';
+import { ApiRequestInputParseError } from '../../../common/zod/requestParseError';
 import { getSystemInstanceConfig } from '../../../common/system/systemInstanceConfig/runtime';
 import { systemInstanceConfig } from '../../../common/system/systemInstanceConfig/service';
 import {
   decryptDomainSecrets,
   encryptDomainSecrets
 } from '../../../common/system/systemInstanceConfig/secrets';
-import { MongoUser } from '../../../support/user/schema';
+import { validateSystemInstanceConfigOverrides } from '../../../common/system/systemInstanceConfig/validation';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
 import { getUserDefaultTeam } from '../../../support/user/team/controller';
+import { AdminAuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
+import { writeSystemModelAudit, type ModelAuditActor } from '../model/audit';
 import { getSystemModelHandle } from '../model/catalog/service';
 import { MODEL_TEST_TIMEOUT_MS, testModelConnection } from '../model/test';
-import { MongoModelStatusProbeRecord } from './schema';
-import type { ModelStatusProbeRecordType } from './type';
+import type { ModelStatusProbeRecordDomainDTO } from '@fastgpt/dal/db/repos/modelStatusProbeRecord/repo.type';
+import { modelStatusProbeRecordService } from './recordService';
+
+/** 单次模型探测产出的未落库记录结构，写路径模型类型与状态严格限定为已知枚举。 */
+export type ModelStatusProbeResult = Omit<
+  ModelStatusProbeRecordDomainDTO,
+  '_id' | 'type' | 'status'
+> & {
+  type: ModelStatusProbeType;
+  status: ModelStatusProbeStatus;
+};
+
+type ModelStatusProbeReadableRecord = Omit<ModelStatusProbeRecordDomainDTO, '_id'>;
 
 /** 模型探测单次调用的超时时间（复用模型测试统一超时常量） */
 const MODEL_STATUS_REQUEST_TIMEOUT_MS = MODEL_TEST_TIMEOUT_MS;
@@ -61,24 +84,6 @@ const MANUAL_MODEL_STATUS_PROBE_LEASE_TTL_MS = 30_000;
 /** 记录当前正在执行的探测 Promise，用于同一进程防并发重入 */
 let modelStatusProbeInFlight: Promise<RunModelStatusProbeResponse> | undefined;
 const manualModelStatusProbeLease = new LeaseCache();
-
-/**
- * 写入前从主库读取模型探测配置，以保留未修改的 URL 和令牌。
- * 缺失记录时使用默认值；现有记录无效时拒绝保存，避免覆盖无法安全合并的凭据。
- */
-const getStoredConfig = async () => {
-  const record = await MongoSystemInstanceConfig.findOne({ domain: 'modelStatusProbe' })
-    .read('primary')
-    .lean();
-
-  return {
-    config: ModelStatusProbeConfigSchema.parse({
-      ...ModelStatusProbeConfigDefaults,
-      ...decryptDomainSecrets('modelStatusProbe', record?.overrides ?? {})
-    }),
-    storedOverrides: record?.overrides
-  };
-};
 
 /**
  * 将内部配置结构转换为脱敏的外部响应对象。
@@ -106,49 +111,103 @@ export const getModelStatusProbeConfig = async () => {
  * 1. webhookUrl 未传时保持旧值，传入空串或新地址则覆盖；
  * 2. webhookToken 未传时保持旧值，仅在 clearWebhookToken=true 时彻底清除已保存 Token。
  */
-export const updateModelStatusProbeConfig = async (input: UpdateModelStatusProbeConfigBody) => {
-  const { config: current, storedOverrides } = await getStoredConfig();
-  const next: ModelStatusProbeConfig = {
+export const updateModelStatusProbeConfig = async (
+  input: UpdateModelStatusProbeConfigBody,
+  options?: { audit?: ModelAuditActor }
+) => {
+  const instanceConfigRepo = injectRepo(SystemInstanceConfigRepoToken);
+  // 读取主库的原值后再应用补丁。先严格校验旧值会让管理员无法替换损坏的凭据。
+  const record = await instanceConfigRepo.findByDomain({ domain: 'modelStatusProbe' });
+  const storedOverrides = record?.overrides;
+  const decrypted = decryptDomainSecrets('modelStatusProbe', storedOverrides ?? {});
+  const current = toPlainRecord(decrypted);
+  const currentWebhookUrl = 'webhookUrl' in current ? current.webhookUrl : undefined;
+  const currentWebhookToken = 'webhookToken' in current ? current.webhookToken : undefined;
+  const webhookUrl = input.webhookUrl === undefined ? currentWebhookUrl : input.webhookUrl;
+  const webhookToken = input.clearWebhookToken
+    ? undefined
+    : input.webhookToken === undefined
+      ? currentWebhookToken
+      : input.webhookToken;
+
+  // 仍对最终写入值严格校验，未提交的无效旧凭据需要明确修复或清除。
+  const result = ModelStatusProbeConfigSchema.safeParse({
     enabled: input.enabled,
     intervalMinutes: input.intervalMinutes,
-    ...(input.webhookUrl === undefined
-      ? current.webhookUrl
-        ? { webhookUrl: current.webhookUrl }
-        : {}
-      : input.webhookUrl
-        ? { webhookUrl: input.webhookUrl }
-        : {}),
-    ...(input.clearWebhookToken
-      ? {}
-      : input.webhookToken === undefined
-        ? current.webhookToken
-          ? { webhookToken: current.webhookToken }
-          : {}
-        : input.webhookToken
-          ? { webhookToken: input.webhookToken }
-          : {})
-  };
-
-  const value = ModelStatusProbeConfigSchema.parse(next);
+    ...(webhookUrl !== undefined && webhookUrl !== '' ? { webhookUrl } : {}),
+    ...(webhookToken !== undefined && webhookToken !== '' ? { webhookToken } : {})
+  });
+  if (!result.success) {
+    throw new ApiRequestInputParseError(result.error, { inputSource: 'body' });
+  }
+  const value = result.data;
   const encrypted = encryptDomainSecrets({
     domain: 'modelStatusProbe',
     data: value,
     previousStored: storedOverrides
   });
-  await MongoSystemInstanceConfig.updateOne(
-    { domain: 'modelStatusProbe' },
-    {
-      $set: { overrides: encrypted },
-      $inc: { revision: 1 },
-      $setOnInsert: { schemaVersion: 1, explicitDefaultPaths: [] }
-    },
-    { upsert: true, setDefaultsOnInsert: false }
-  );
+  validateSystemInstanceConfigOverrides({
+    domain: 'modelStatusProbe',
+    overrides: encrypted
+  });
+  await instanceConfigRepo.upsertDomainOverrides({
+    data: {
+      domain: 'modelStatusProbe',
+      mode: 'replace',
+      overrides: encrypted
+    }
+  });
 
   // 写入已经成功，刷新失败不能把提交结果误报为失败；轮询会继续重试。
   await systemInstanceConfig.refresh().catch((error) => {
     logger.error('Failed to refresh model status probe config; polling will retry', { error });
   });
+
+  if (options?.audit) {
+    const prevEnabled =
+      typeof current.enabled === 'boolean'
+        ? current.enabled
+        : ModelStatusProbeConfigDefaults.enabled;
+    const prevIntervalMinutes =
+      typeof current.intervalMinutes === 'number'
+        ? current.intervalMinutes
+        : ModelStatusProbeConfigDefaults.intervalMinutes;
+    const prevWebhookUrl = typeof currentWebhookUrl === 'string' ? currentWebhookUrl.trim() : '';
+    const nextWebhookUrl = typeof value.webhookUrl === 'string' ? value.webhookUrl.trim() : '';
+    const webhookUrlAction =
+      prevWebhookUrl === nextWebhookUrl
+        ? undefined
+        : nextWebhookUrl
+          ? ('updated' as const)
+          : ('cleared' as const);
+    const prevWebhookToken =
+      typeof currentWebhookToken === 'string' ? currentWebhookToken.trim() : '';
+    const nextWebhookToken =
+      typeof value.webhookToken === 'string' ? value.webhookToken.trim() : '';
+    const webhookTokenAction =
+      prevWebhookToken === nextWebhookToken
+        ? undefined
+        : nextWebhookToken
+          ? ('updated' as const)
+          : ('cleared' as const);
+    const changed =
+      prevEnabled !== value.enabled ||
+      prevIntervalMinutes !== value.intervalMinutes ||
+      webhookUrlAction !== undefined ||
+      webhookTokenAction !== undefined;
+    if (changed) {
+      await writeSystemModelAudit({
+        audit: options.audit,
+        event: AdminAuditEventEnum.ADMIN_UPDATE_MODEL_STATUS_CONFIG,
+        params: {
+          enabled: value.enabled,
+          intervalMinutes: value.intervalMinutes,
+          ...(webhookUrlAction ? { webhookUrlAction } : {}),
+          ...(webhookTokenAction ? { webhookTokenAction } : {})
+        }
+      });
+    }
+  }
 
   return toConfigResponse(value);
 };
@@ -158,11 +217,11 @@ export const updateModelStatusProbeConfig = async (input: UpdateModelStatusProbe
  * 部分模型（如 LLM）在通过标准链路调用时需要提供 teamId 上下文，优先使用 root 团队。
  */
 const getRootTeamId = async () => {
-  const root = await MongoUser.findOne({ username: 'root' }, { _id: 1 }).lean();
-  if (!root) return undefined;
+  const rootUserId = await injectRepo(UserRepoToken).findIdByUsername({ username: 'root' });
+  if (!rootUserId) return undefined;
 
   try {
-    return (await getUserDefaultTeam({ userId: String(root._id) })).teamId;
+    return (await getUserDefaultTeam({ userId: rootUserId })).teamId;
   } catch (error) {
     logger.warn('Unable to resolve root team for model status probe', { error });
     return undefined;
@@ -172,7 +231,7 @@ const getRootTeamId = async () => {
 /**
  * 将数据库探测记录转换为对齐 OpenAPI 契约的响应对象，时间格式化为 ISO 8601 字符串。
  */
-const toRecordResponse = (record: ModelStatusProbeRecordType): ModelStatusProbeRecord => ({
+const toRecordResponse = (record: ModelStatusProbeReadableRecord): ModelStatusProbeRecord => ({
   modelId: record.modelId,
   name: record.name,
   model: record.model,
@@ -193,19 +252,20 @@ const toRecordResponse = (record: ModelStatusProbeRecordType): ModelStatusProbeR
  * 桶内聚合规则：
  * 1. 存在任意一次 red（失败），则桶状态判定为 red；
  * 2. 无 red 但存在 yellow（高延迟），则判定为 yellow；
- * 3. 否则判定为 green；
- * 4. 记录该时间桶内的总次数、失败次数、最后一次有效延迟及最近一次报错。
+ * 3. 无 red/yellow 且存在 green（正常），则判定为 green；
+ * 4. 仅含无法识别的跨版本状态（unknown）时保留 unknown，不伪造为健康；
+ * 5. 记录该时间桶内的总次数、失败次数、最后一次有效延迟及最近一次报错。
  */
 export const aggregateRecordsToTimelinePoints = ({
   records,
   bucketStepMs = MODEL_STATUS_BUCKET_STEP_MS
 }: {
-  records: ModelStatusProbeRecordType[];
+  records: ModelStatusProbeReadableRecord[];
   bucketStepMs?: number;
 }): ModelStatusProbeTimelinePoint[] => {
   if (records.length === 0) return [];
 
-  const buckets = new Map<number, ModelStatusProbeRecordType[]>();
+  const buckets = new Map<number, ModelStatusProbeReadableRecord[]>();
   for (const record of records) {
     const time = record.requestEndedAt.getTime();
     const bucketKey = Math.floor(time / bucketStepMs) * bucketStepMs;
@@ -220,7 +280,8 @@ export const aggregateRecordsToTimelinePoints = ({
     const totalChecks = list.length;
     const failedChecks = list.filter((r) => r.status === ModelStatusProbeStatusEnum.red).length;
     const hasYellow = list.some((r) => r.status === ModelStatusProbeStatusEnum.yellow);
-    const latestSuccess = list.filter((r) => r.status !== ModelStatusProbeStatusEnum.red).at(-1);
+    const hasGreen = list.some((r) => r.status === ModelStatusProbeStatusEnum.green);
+    const latestSuccess = list.filter((r) => isHealthyModelStatusProbe(r.status)).at(-1);
     const latestError = list.filter((r) => !!r.error).at(-1)?.error;
 
     const status =
@@ -228,7 +289,9 @@ export const aggregateRecordsToTimelinePoints = ({
         ? ModelStatusProbeStatusEnum.red
         : hasYellow
           ? ModelStatusProbeStatusEnum.yellow
-          : ModelStatusProbeStatusEnum.green;
+          : hasGreen
+            ? ModelStatusProbeStatusEnum.green
+            : UNKNOWN_ENUM_VALUE;
 
     return {
       startTime: new Date(bucketStart).toISOString(),
@@ -254,11 +317,13 @@ const getModelStatusItem = ({
   records
 }: {
   model: AIModelDataType;
-  records: ModelStatusProbeRecordType[];
+  records: ModelStatusProbeRecordDomainDTO[];
 }): ModelStatusProbeModel => {
   const latest = records.at(-1);
-  const successfulCount = records.filter(
-    (record) => record.status !== ModelStatusProbeStatusEnum.red
+  // 保守 fail-closed 稳定率口径：分子仅计入显式识别为 green / yellow 的记录，
+  // 分母包含跨版本 unknown 探测（不虚高可用率，如 1 green + 1 unknown = 50%），时间线 failedChecks 仅计确认失败的 red。
+  const successfulCount = records.filter((record) =>
+    isHealthyModelStatusProbe(record.status)
   ).length;
   const stabilityPercent = records.length
     ? Number(((successfulCount / records.length) * 100).toFixed(2))
@@ -271,7 +336,7 @@ const getModelStatusItem = ({
     provider: model.provider,
     ...(model.avatar ? { avatar: model.avatar } : {}),
     type: model.type,
-    status: latest?.status ?? 'unknown',
+    status: latest?.status ?? UNKNOWN_ENUM_VALUE,
     latest: latest ? toRecordResponse(latest) : null,
     points: aggregateRecordsToTimelinePoints({ records }),
     stabilityPercent,
@@ -290,15 +355,13 @@ export const getModelStatus = async (): Promise<GetModelStatusResponse> => {
   const modelIds = models.map((model) => model.modelId);
   const since = new Date(Date.now() - MODEL_STATUS_WINDOW_MS);
   const records = modelIds.length
-    ? await MongoModelStatusProbeRecord.find({
-        modelId: { $in: modelIds },
-        requestEndedAt: { $gte: since }
+    ? await modelStatusProbeRecordService.findRecentByModelIds({
+        modelIds,
+        since
       })
-        .sort({ requestEndedAt: 1 })
-        .lean()
     : [];
 
-  const recordsByModelId = new Map<string, ModelStatusProbeRecordType[]>();
+  const recordsByModelId = new Map<string, ModelStatusProbeRecordDomainDTO[]>();
   for (const record of records) {
     const modelRecords = recordsByModelId.get(record.modelId) ?? [];
     modelRecords.push(record);
@@ -308,14 +371,7 @@ export const getModelStatus = async (): Promise<GetModelStatusResponse> => {
   const statusModels = models.map((model) =>
     getModelStatusItem({ model, records: recordsByModelId.get(model.modelId) ?? [] })
   );
-  const summary = statusModels.reduce(
-    (result, model) => {
-      if (model.status === 'unknown') result.unknown += 1;
-      else result[model.status] += 1;
-      return result;
-    },
-    { enabledModels: models.length, green: 0, yellow: 0, red: 0, unknown: 0 }
-  );
+  const summary = summarizeModelStatuses(statusModels);
   const lastProbeTime = records.at(-1)?.requestEndedAt.toISOString() ?? null;
 
   return {
@@ -324,6 +380,32 @@ export const getModelStatus = async (): Promise<GetModelStatusResponse> => {
     models: statusModels,
     lastProbeTime
   };
+};
+
+/**
+ * 格式化模型探活失败记录：日志与告警记录不需要经过 i18n 翻译，已登记业务错误直接输出错误码
+ * （携带上游状态码时附带 HTTP 状态），其余错误保留原有英文提示文本。
+ */
+const formatProbeErrorMessage = (error: unknown): string => {
+  if (isModelRequestError(error) && error.errorCode) {
+    return error.upstreamStatus !== undefined
+      ? `${error.errorCode} (HTTP ${error.upstreamStatus})`
+      : error.errorCode;
+  }
+
+  const errorCode =
+    typeof error === 'object' &&
+    error !== null &&
+    'message' in error &&
+    typeof error.message === 'string' &&
+    Object.hasOwn(ERROR_RESPONSE, error.message)
+      ? error.message
+      : typeof error === 'string' && Object.hasOwn(ERROR_RESPONSE, error)
+        ? error
+        : undefined;
+  if (errorCode) return errorCode;
+
+  return getErrText(error, 'Model test failed');
 };
 
 /**
@@ -343,7 +425,7 @@ export const probeModelStatus = async ({
   teamId?: string;
   signal?: AbortSignal;
   test?: typeof testModelConnection;
-}): Promise<ModelStatusProbeRecordType> => {
+}): Promise<ModelStatusProbeResult> => {
   let lastError: unknown;
   const startedAt = new Date();
   let requestStartedAt = startedAt;
@@ -401,7 +483,7 @@ export const probeModelStatus = async ({
     status: ModelStatusProbeStatusEnum.red,
     attempts: MODEL_STATUS_MAX_RETRIES + 1,
     // 告警接收端可能只展示 probe.error，因此错误文本也携带模型名称以便定位。
-    error: `${model.name}: ${getErrText(lastError, 'Model test failed')}`.slice(0, 1000),
+    error: `${model.name}: ${formatProbeErrorMessage(lastError)}`.slice(0, 1000),
     startedAt,
     requestStartedAt,
     requestEndedAt
@@ -463,15 +545,15 @@ const sendModelWebhook = async ({
   previousStatus
 }: {
   config: ModelStatusProbeConfig;
-  record: ModelStatusProbeRecordType;
-  previousStatus?: ModelStatusProbeStatus;
+  record: ModelStatusProbeRecordDomainDTO;
+  previousStatus?: ModelStatusProbeStatusRead;
 }) => {
   if (!config.webhookUrl) return;
 
   const event =
     record.status === ModelStatusProbeStatusEnum.red && previousStatus !== record.status
       ? 'model_status_error'
-      : record.status !== ModelStatusProbeStatusEnum.red &&
+      : isHealthyModelStatusProbe(record.status) &&
           previousStatus === ModelStatusProbeStatusEnum.red
         ? 'model_status_recovered'
         : undefined;
@@ -518,20 +600,25 @@ const saveProbeRecord = async ({
   record
 }: {
   config: ModelStatusProbeConfig;
-  record: ModelStatusProbeRecordType;
+  record: ModelStatusProbeResult;
 }) => {
-  const previous = await MongoModelStatusProbeRecord.findOne({ modelId: record.modelId })
-    .sort({ requestEndedAt: -1 })
-    .lean();
+  // 未配置告警 Webhook 时无需比对历史状态，直接写入本轮探测结果，避免无效回表与无关脏行阻断写入。
+  if (!config.webhookUrl) {
+    return modelStatusProbeRecordService.createRecord({ data: record });
+  }
 
-  await MongoModelStatusProbeRecord.create(record);
+  const previous = await modelStatusProbeRecordService.findLatestStatusByModelId({
+    modelId: record.modelId
+  });
+
+  const created = await modelStatusProbeRecordService.createRecord({ data: record });
   await sendModelWebhook({
     config,
-    record,
+    record: created,
     previousStatus: previous?.status
   });
 
-  return record;
+  return created;
 };
 
 /** 执行一轮探测；可选 lease 上下文用于让手动探测在失去租约时中止请求。 */
@@ -552,9 +639,9 @@ const executeModelStatusProbe = async ({
     teamId ? Promise.resolve(teamId) : getRootTeamId()
   ]);
   const models = modelHandle.getActiveModels();
-  const records = await batchRun(
-    models,
-    async (model) => {
+  const records = await batchRun({
+    arr: models,
+    fn: async (model) => {
       signal?.throwIfAborted();
       assertLeaseValid?.();
       const record = await probeModelStatus({ model, teamId: resolvedTeamId, signal });
@@ -562,8 +649,8 @@ const executeModelStatusProbe = async ({
       assertLeaseValid?.();
       return saveProbeRecord({ config, record });
     },
-    MODEL_STATUS_CONCURRENCY
-  );
+    batchSize: MODEL_STATUS_CONCURRENCY
+  });
 
   return {
     skipped: false,

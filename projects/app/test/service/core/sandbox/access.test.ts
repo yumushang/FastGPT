@@ -1,5 +1,6 @@
 import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
 import {
   APP_SANDBOX_ENABLED_CHAT_METADATA_KEY,
   SandboxUnavailableReasonEnum
@@ -7,9 +8,14 @@ import {
 import { ChatSourceEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
-import { Types } from '@fastgpt/service/common/mongo';
+import type { WorkflowResponseItemType } from '@fastgpt/global/core/workflow/runtime/sse';
+import { findOneChatDoc, insertChatDoc, updateOneChatDoc } from '@test/utils/chatFixture';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { ensureWorkflowSandboxReadyForUse } from '@fastgpt/service/core/workflow/dispatch/ai/sandbox';
+import {
+  createTestWorkflowFileContext,
+  runWithTestWorkflowContext
+} from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
 
 const mocks = vi.hoisted(() => ({
   assertSandboxAvailable: vi.fn(),
@@ -24,9 +30,6 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/service/core/sandbox/auth', () => ({
   authSandboxSession: mocks.authSandboxSession
 }));
-vi.mock('@fastgpt/service/core/ai/sandbox/application/runtime/upgrade', () => ({
-  ensureAppSandboxRuntimeReady: vi.fn(async () => false)
-}));
 
 vi.mock('@fastgpt/service/core/ai/sandbox/application/availability', () => ({
   assertSandboxAvailable: mocks.assertSandboxAvailable,
@@ -36,12 +39,17 @@ vi.mock('@fastgpt/service/core/ai/sandbox/error', () => ({
   createAgentSandboxPermissionDeniedError: mocks.createAgentSandboxPermissionDeniedError
 }));
 
-vi.mock('@fastgpt/service/core/app/schema', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@fastgpt/service/core/app/schema')>()),
-  MongoApp: {
-    findById: mocks.findAppById
-  }
-}));
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'AppRepository',
+    overrides: { findById: mocks.findAppById }
+  });
+});
 
 vi.mock('@fastgpt/service/core/app/version/controller', () => ({
   getAppLatestVersion: mocks.getAppLatestVersion,
@@ -53,8 +61,9 @@ import {
   resolveSandboxSessionAvailability
 } from '@/service/core/sandbox/access';
 
-const sandboxNode = (enabled: boolean) =>
+const sandboxNode = (enabled: boolean, nodeId = 'agent-1') =>
   ({
+    nodeId,
     flowNodeType: FlowNodeTypeEnum.agent,
     inputs: [{ key: NodeInputKeyEnum.useAgentSandbox, value: enabled }]
   }) as any;
@@ -69,34 +78,25 @@ const appSession = {
 describe('resolveSandboxSessionAvailability', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    getTestInstanceConfig().subservice.agentSandbox.provider = 'opensandbox';
+    getTestInstanceConfig().subservice.agentSandbox.enabled = true;
     mocks.resolveAppSandboxAvailability.mockImplementation(async ({ appEnabled }) =>
       appEnabled
         ? { available: true }
         : { available: false, reason: SandboxUnavailableReasonEnum.appDisabled }
     );
-    mocks.findAppById.mockReturnValue({
-      lean: vi.fn().mockResolvedValue({ _id: 'app_1', modules: [] })
-    });
+    mocks.findAppById.mockResolvedValue({ _id: 'app_1', modules: [] });
     mocks.getAppLatestVersion.mockResolvedValue({ nodes: [], edges: [], chatConfig: {} });
     mocks.getAppDraftWorkflow.mockResolvedValue({ nodes: [], edges: [], chatConfig: {} });
   });
 
   it('short-circuits before App queries when the system feature is disabled', async () => {
-    getTestInstanceConfig().subservice.agentSandbox.provider = 'none';
-    mocks.resolveAppSandboxAvailability.mockResolvedValueOnce({
-      available: false,
-      reason: SandboxUnavailableReasonEnum.systemDisabled
-    });
+    getTestInstanceConfig().subservice.agentSandbox.enabled = false;
 
     await expect(resolveSandboxSessionAvailability(appSession)).resolves.toEqual({
       available: false,
       reason: SandboxUnavailableReasonEnum.systemDisabled
     });
-    expect(mocks.resolveAppSandboxAvailability).toHaveBeenCalledWith({
-      appEnabled: true,
-      teamId: 'team_1'
-    });
+    expect(mocks.resolveAppSandboxAvailability).not.toHaveBeenCalled();
     expect(mocks.findAppById).not.toHaveBeenCalled();
     expect(mocks.getAppLatestVersion).not.toHaveBeenCalled();
   });
@@ -143,7 +143,7 @@ describe('resolveSandboxSessionAvailability', () => {
 
   it('uses the published version for non-test App sessions', async () => {
     const app = { _id: 'app_1', modules: [] };
-    mocks.findAppById.mockReturnValueOnce({ lean: vi.fn().mockResolvedValue(app) });
+    mocks.findAppById.mockResolvedValueOnce(app);
     mocks.getAppLatestVersion.mockResolvedValueOnce({
       nodes: [sandboxNode(true)],
       edges: [],
@@ -162,34 +162,14 @@ describe('resolveSandboxSessionAvailability', () => {
     });
   });
 
-  it('allows non-test App sessions when a nested child agent enabled sandbox in server chat summary', async () => {
-    await resolveSandboxSessionAvailability({
-      ...appSession,
-      chat: {
-        source: ChatSourceEnum.online,
-        summary: {
-          llmInputTokens: 0,
-          llmOutputTokens: 0,
-          hasAgentSandbox: true
-        }
-      } as any
-    });
-
-    expect(mocks.resolveAppSandboxAvailability).toHaveBeenCalledWith({
-      appEnabled: true,
-      teamId: 'team_1'
-    });
-    expect(mocks.findAppById).not.toHaveBeenCalled();
-    expect(mocks.getAppLatestVersion).not.toHaveBeenCalled();
-  });
-
-  it('ignores client-writable chat metadata on non-test App sessions', async () => {
+  it('ignores client-writable chat metadata and legacy v4.18.0 summary.hasAgentSandbox on non-test App sessions', async () => {
     await expect(
       resolveSandboxSessionAvailability({
         ...appSession,
         chat: {
           source: ChatSourceEnum.api,
-          metadata: { [APP_SANDBOX_ENABLED_CHAT_METADATA_KEY]: true }
+          metadata: { [APP_SANDBOX_ENABLED_CHAT_METADATA_KEY]: true },
+          summary: { hasAgentSandbox: true }
         } as any
       })
     ).resolves.toEqual({
@@ -223,26 +203,26 @@ describe('resolveSandboxSessionAvailability', () => {
 describe('authSandboxRuntimeSession', () => {
   const source = {
     sourceType: ChatSourceTypeEnum.app,
-    sourceId: new Types.ObjectId().toString(),
-    teamId: new Types.ObjectId().toString(),
-    userId: new Types.ObjectId().toString(),
+    sourceId: createEntityId(),
+    teamId: createEntityId(),
+    userId: createEntityId(),
     chatId: 'streaming-chat'
   };
-  const createChat = (teamId = source.teamId) =>
-    MongoChat.create({
+  const createChat = (appSandboxEnabled: boolean) =>
+    insertChatDoc({
       appId: source.sourceId,
       sourceType: source.sourceType,
-      teamId,
+      teamId: source.teamId,
       tmbId: source.userId,
       chatId: source.chatId,
       source: ChatSourceEnum.test,
-      metadata: { [APP_SANDBOX_ENABLED_CHAT_METADATA_KEY]: false, custom: 'keep' },
+      metadata: { [APP_SANDBOX_ENABLED_CHAT_METADATA_KEY]: appSandboxEnabled, custom: 'keep' },
       summary: { llmInputTokens: 10, llmOutputTokens: 5 }
     });
 
   beforeEach(() => {
     vi.clearAllMocks();
-    getTestInstanceConfig().subservice.agentSandbox.provider = 'opensandbox';
+    getTestInstanceConfig().subservice.agentSandbox.enabled = true;
     mocks.authSandboxSession.mockResolvedValue({
       ...appSession,
       chat: {
@@ -270,12 +250,46 @@ describe('authSandboxRuntimeSession', () => {
     ).rejects.toThrow('sandbox denied');
   });
 
-  it('allows access from the ready event through later rounds without replacing chat metadata or totals', async () => {
-    await createChat();
+  it('rejects missing uid with sandbox denied when unavailable and unAuthChat when available', async () => {
+    mocks.authSandboxSession.mockResolvedValue({
+      ...appSession,
+      uid: undefined,
+      chat: {
+        source: ChatSourceEnum.test,
+        metadata: { [APP_SANDBOX_ENABLED_CHAT_METADATA_KEY]: true }
+      }
+    });
+
+    mocks.resolveAppSandboxAvailability.mockResolvedValueOnce({
+      available: false,
+      reason: SandboxUnavailableReasonEnum.appDisabled
+    });
+    await expect(
+      authSandboxRuntimeSession({
+        req: {} as any,
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: 'app_1',
+        chatId: 'chat_1'
+      })
+    ).rejects.toThrow('sandbox denied');
+
+    mocks.resolveAppSandboxAvailability.mockResolvedValueOnce({ available: true });
+    await expect(
+      authSandboxRuntimeSession({
+        req: {} as any,
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: 'app_1',
+        chatId: 'chat_1'
+      })
+    ).rejects.toBe(ChatErrEnum.unAuthChat);
+  });
+
+  it('follows Chat Test metadata across ready streaming and immediately blocks when Round 2 toggles sandbox off', async () => {
+    await createChat(true);
     mocks.authSandboxSession.mockImplementation(async () => ({
       ...source,
       uid: source.userId,
-      chat: await MongoChat.findOne({ chatId: source.chatId }).lean()
+      chat: await findOneChatDoc({ chatId: source.chatId })
     }));
     mocks.resolveAppSandboxAvailability.mockImplementation(async ({ appEnabled }) =>
       appEnabled
@@ -283,41 +297,84 @@ describe('authSandboxRuntimeSession', () => {
         : { available: false, reason: SandboxUnavailableReasonEnum.appDisabled }
     );
     const authParams = { req: {} as any, ...source };
-    await expect(authSandboxRuntimeSession(authParams)).rejects.toThrow('sandbox denied');
 
     let runtimeAccess: ReturnType<typeof authSandboxRuntimeSession> | undefined;
-    await ensureWorkflowSandboxReadyForUse({
-      ...source,
-      prepareRuntime: async () => 'runtime',
-      workflowStreamResponse: (event) => {
-        if (event.event === 'sandboxStatus' && event.data.phase === 'ready') {
-          runtimeAccess = authSandboxRuntimeSession(authParams);
+    await runWithTestWorkflowContext(
+      {
+        checkIsStopping: () => false,
+        mcpClientMemory: {},
+        fileContext: await createTestWorkflowFileContext(),
+        workflowStreamResponse: (event: WorkflowResponseItemType) => {
+          if (
+            event.event === 'sandboxStatus' &&
+            typeof event.data === 'object' &&
+            event.data !== null &&
+            'phase' in event.data &&
+            event.data.phase === 'ready'
+          ) {
+            runtimeAccess = authSandboxRuntimeSession(authParams);
+          }
         }
-      }
-    });
+      },
+      () =>
+        ensureWorkflowSandboxReadyForUse({
+          sourceType: source.sourceType,
+          sourceId: source.sourceId,
+          userId: source.userId,
+          prepareRuntime: async () => 'runtime'
+        })
+    );
     expect(runtimeAccess).toBeDefined();
     await expect(runtimeAccess).resolves.toMatchObject({
       chat: {
-        summary: { hasAgentSandbox: true },
-        metadata: { [APP_SANDBOX_ENABLED_CHAT_METADATA_KEY]: false }
+        metadata: { [APP_SANDBOX_ENABLED_CHAT_METADATA_KEY]: true, custom: 'keep' }
       }
     });
 
-    await MongoChat.updateOne(
+    await updateOneChatDoc(
       { chatId: source.chatId },
       {
         $set: { [`metadata.${APP_SANDBOX_ENABLED_CHAT_METADATA_KEY}`]: false }
       }
     );
-    const nextRound = await authSandboxRuntimeSession(authParams);
-    expect(nextRound.chat?.summary).toEqual({
-      llmInputTokens: 10,
-      llmOutputTokens: 5,
-      hasAgentSandbox: true
-    });
-    expect(nextRound.chat?.metadata).toEqual({
-      [APP_SANDBOX_ENABLED_CHAT_METADATA_KEY]: false,
-      custom: 'keep'
-    });
+    await expect(authSandboxRuntimeSession(authParams)).rejects.toThrow('sandbox denied');
+  });
+
+  it('keeps root chat sandbox disabled when a child app prepares the shared container', async () => {
+    await createChat(false);
+    mocks.authSandboxSession.mockImplementation(async () => ({
+      ...source,
+      uid: source.userId,
+      chat: await findOneChatDoc({ chatId: source.chatId })
+    }));
+    mocks.resolveAppSandboxAvailability.mockImplementation(async ({ appEnabled }) =>
+      appEnabled
+        ? { available: true }
+        : { available: false, reason: SandboxUnavailableReasonEnum.appDisabled }
+    );
+    const workflowStreamResponse = vi.fn();
+
+    const runtime = await runWithTestWorkflowContext(
+      {
+        checkIsStopping: () => false,
+        mcpClientMemory: {},
+        fileContext: await createTestWorkflowFileContext(),
+        workflowStreamResponse
+      },
+      () =>
+        ensureWorkflowSandboxReadyForUse({
+          sourceType: source.sourceType,
+          sourceId: source.sourceId,
+          userId: source.userId,
+          isChildApp: true,
+          prepareRuntime: async () => 'shared-runtime'
+        })
+    );
+
+    expect(runtime).toBe('shared-runtime');
+    expect(workflowStreamResponse).not.toHaveBeenCalled();
+    await expect(authSandboxRuntimeSession({ req: {} as any, ...source })).rejects.toThrow(
+      'sandbox denied'
+    );
   });
 });

@@ -1,9 +1,18 @@
+import {
+  createTestWorkflowDispatch,
+  captureTestWorkflowContext,
+  getCapturedTestWorkflowContext
+} from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
-import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
+import {
+  DispatchNodeResponseKeyEnum,
+  SseResponseEventEnum
+} from '@fastgpt/global/core/workflow/runtime/constants';
 import { ChatRoleEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
-import { WorkflowVariableState } from '../../../../../core/workflow/dispatch/utils/variables';
+import { WorkflowVariableState } from '../../../../../core/workflow/dispatch/context/variables';
+import { createWorkflowCheckpointContext } from '@fastgpt/service/core/workflow/checkpoint/context';
 import { createNodeSummary } from '../../../../../core/workflow/dispatch/utils/summary';
 
 const mocks = vi.hoisted(() => ({
@@ -13,7 +22,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../../../core/workflow/dispatch/index', () => ({
-  runWorkflow: (args: any) => mocks.runWorkflow(args)
+  runWorkflow: (args: any) => mocks.runWorkflow(captureTestWorkflowContext(args))
 }));
 
 vi.mock('../../../../../core/workflow/resource/service', () => ({
@@ -24,7 +33,9 @@ vi.mock('../../../../../support/user/team/utils', () => ({
   getUserChatInfo: (args: any) => mocks.getUserChatInfo(args)
 }));
 
-import { dispatchRunAppNode } from '../../../../../core/workflow/dispatch/child/runApp';
+import { dispatchRunAppNode as dispatchRunAppNodeWithoutContext } from '../../../../../core/workflow/dispatch/child/runApp';
+
+const dispatchRunAppNode = createTestWorkflowDispatch(dispatchRunAppNodeWithoutContext);
 
 const createParentVariableState = () =>
   WorkflowVariableState.create({
@@ -106,7 +117,7 @@ describe('dispatchRunAppNode', () => {
       params: {
         userChatInput: 'hello to child'
       },
-      variableState: parentVariableState,
+      variableContext: parentVariableState,
       timezone: 'Asia/Shanghai',
       uid: 'caller-uid',
       chatId: 'chat-1',
@@ -166,8 +177,14 @@ describe('dispatchRunAppNode', () => {
     ];
     mocks.runWorkflow.mockImplementationOnce(async (args: any) => {
       expect(args.stream).toBe(true);
-      expect(args.workflowStreamResponse).toBe(workflowStreamResponse);
-      args.workflowStreamResponse?.({ event: 'toolResponse', data: 'nested tool delta' });
+      expect(args).not.toHaveProperty('workflowStreamResponse');
+      expect(getCapturedTestWorkflowContext(args).workflowStreamResponse).toBe(
+        workflowStreamResponse
+      );
+      getCapturedTestWorkflowContext(args).workflowStreamResponse?.({
+        event: SseResponseEventEnum.toolResponse,
+        data: 'nested tool delta'
+      });
       return {
         flowUsages: [{ moduleName: 'Child App', totalPoints: 10 }],
         assistantResponses: childAssistantResponses,
@@ -203,7 +220,7 @@ describe('dispatchRunAppNode', () => {
       query: [{ type: 'text', text: { content: 'hello' } }],
       node: { pluginId: 'child-app-id', version: 'v1' },
       params: { userChatInput: 'hello to child' },
-      variableState: parentVariableState,
+      variableContext: parentVariableState,
       timezone: 'Asia/Shanghai',
       uid: 'caller-uid',
       chatId: 'chat-1',
@@ -222,7 +239,6 @@ describe('dispatchRunAppNode', () => {
     expect(mocks.runWorkflow).toHaveBeenCalledWith(
       expect.objectContaining({
         stream: true,
-        workflowStreamResponse,
         runningAppInfo: expect.objectContaining({ isChildApp: true })
       })
     );
@@ -244,7 +260,7 @@ describe('dispatchRunAppNode', () => {
       query: [{ type: 'text', text: { content: 'hello' } }],
       node: { pluginId: 'child-app-id', version: 'v1' },
       params: { userChatInput: 'hello to child', system_forbid_stream: true },
-      variableState: parentVariableState,
+      variableContext: parentVariableState,
       timezone: 'Asia/Shanghai',
       uid: 'caller-uid',
       chatId: 'chat-1',
@@ -257,11 +273,13 @@ describe('dispatchRunAppNode', () => {
 
     expect(mocks.runWorkflow).toHaveBeenCalledWith(
       expect.objectContaining({
-        stream: false,
-        workflowStreamResponse: undefined
+        stream: false
       })
     );
     expect(workflowStreamResponse).not.toHaveBeenCalled();
+    expect(
+      getCapturedTestWorkflowContext(mocks.runWorkflow.mock.calls[0][0]).workflowStreamResponse
+    ).toBeUndefined();
   });
 
   it('should return error when input is empty', async () => {
@@ -273,7 +291,7 @@ describe('dispatchRunAppNode', () => {
       query: [],
       node: { pluginId: 'child-app-id', version: 'v1' },
       params: { userChatInput: '' },
-      variableState: parentVariableState,
+      variableContext: parentVariableState,
       usagePush: vi.fn()
     };
 
@@ -284,6 +302,24 @@ describe('dispatchRunAppNode', () => {
 
   it('does not return Input is empty error when resuming child interactive', async () => {
     const parentVariableState = await createParentVariableState();
+    const answeringInterrupt = {
+      interruptId: 'int_select_node',
+      scopePath: 'root/child',
+      rootEntryNodeId: 'child-node',
+      sourceNodeId: 'select_node',
+      priority: 1 as const,
+      prompt: {
+        type: 'userSelect' as const,
+        params: { description: 'Choose', userSelectOptions: [] }
+      }
+    };
+    const checkpointContext = createWorkflowCheckpointContext({
+      checkpoint: {
+        scopes: {},
+        pendingInterrupts: [answeringInterrupt]
+      },
+      answeringInterrupt
+    });
     const props: any = {
       runningAppInfo: { id: 'app', teamId: 't', tmbId: 'owner', name: 'App' },
       runningUserInfo: { tmbId: 'caller' },
@@ -291,16 +327,8 @@ describe('dispatchRunAppNode', () => {
       query: [{ type: 'text', text: { content: '{"selection":"Confirm"}' } }],
       node: { pluginId: 'child-app-id', version: 'v1' },
       params: { userChatInput: '' },
-      lastInteractive: {
-        type: 'childrenInteractive',
-        params: {
-          childrenResponse: {
-            type: 'userSelect',
-            entryNodeIds: ['select_node']
-          }
-        }
-      },
-      variableState: parentVariableState,
+      checkpointContext,
+      variableContext: parentVariableState,
       usagePush: vi.fn(),
       nodeSummary: createNodeSummary()
     };
@@ -308,20 +336,122 @@ describe('dispatchRunAppNode', () => {
     const result = await dispatchRunAppNode(props);
     expect(result.error).toBeUndefined();
     expect(mocks.runWorkflow).toHaveBeenCalledTimes(1);
-    expect(mocks.runWorkflow).toHaveBeenCalledWith(
-      expect.objectContaining({
-        lastInteractive: {
-          type: 'userSelect',
-          entryNodeIds: ['select_node']
-        }
-      })
-    );
+    const childCtx = getCapturedTestWorkflowContext(mocks.runWorkflow.mock.calls[0][0]);
+    expect(childCtx.checkpointContext?.scopePath).toBe('root/child');
+    expect(childCtx.checkpointContext?.isOnResumePath()).toBe(true);
     expect(result.data?.[NodeOutputKeyEnum.history]).toEqual([
       {
         obj: ChatRoleEnum.AI,
         value: [{ type: 'text', text: { content: 'child output' } }]
       }
     ]);
+  });
+
+  it('checkpoint 暂停恢复保留普通变量与显式清空值，不复用原始子应用入参', async () => {
+    const parent = await createParentVariableState();
+    await parent.set('a', 'parent');
+    const resource = await mocks.loadChildWorkflowWithResource();
+    resource.childVersion.chatConfig.variables = [
+      { key: 'a', label: 'displayed', type: 'input', valueType: 'string', defaultValue: 'A0' },
+      {
+        key: 'clearMe',
+        label: 'originalLabel',
+        type: 'input',
+        valueType: 'string',
+        defaultValue: 'fallback'
+      }
+    ];
+    mocks.loadChildWorkflowWithResource.mockResolvedValue(resource);
+    const completed = await mocks.runWorkflow();
+    mocks.runWorkflow.mockClear();
+    const formInterrupt = {
+      interruptId: 'int_form',
+      scopePath: 'root/child',
+      rootEntryNodeId: 'child-node',
+      sourceNodeId: 'Form',
+      priority: 1 as const,
+      prompt: {
+        type: 'userInput' as const,
+        params: { description: '', inputForm: [] }
+      }
+    };
+    mocks.runWorkflow.mockImplementationOnce(async (args: any) => {
+      const child = getCapturedTestWorkflowContext(args).variableContext;
+      expect(child.get('a')).toBe('original');
+      await child.set('a', 'checkpoint');
+      expect(child.get('clearMe')).toBe('before-clear');
+      await child.set('clearMe', undefined);
+      expect(child.get('clearMe')).toBeUndefined();
+      return {
+        ...completed,
+        workflowSuspendResult: {
+          scopes: {},
+          pendingInterrupts: [formInterrupt]
+        }
+      };
+    });
+    const pauseCheckpointContext = createWorkflowCheckpointContext();
+    const props: any = {
+      runningAppInfo: {
+        sourceType: 'app',
+        sourceId: 'parent-app',
+        teamId: 'team',
+        tmbId: 'owner',
+        name: 'Parent'
+      },
+      runningUserInfo: { teamId: 'team', tmbId: 'caller' },
+      node: { nodeId: 'child-node', pluginId: 'child-app-id' },
+      params: {
+        userChatInput: 'original question',
+        displayed: 'original',
+        originalLabel: 'before-clear'
+      },
+      query: [{ text: { content: 'original question' } }],
+      histories: [],
+      variableContext: parent,
+      checkpointContext: pauseCheckpointContext,
+      timezone: 'Asia/Shanghai',
+      uid: 'caller',
+      chatId: 'checkpoint-chat',
+      usagePush: vi.fn(),
+      nodeSummary: createNodeSummary()
+    };
+    const paused = await dispatchRunAppNode(props);
+    expect(paused.error).toBeUndefined();
+    expect(paused[DispatchNodeResponseKeyEnum.interactive]).toEqual({
+      type: 'suspended',
+      pendingInterrupts: [formInterrupt]
+    });
+    expect(parent.get('a')).toBe('parent');
+
+    // 经 JSON 序列化反序列化模拟数据库持久化和恢复；不约束编码格式，只验收恢复结果。
+    const persistedScopes = JSON.parse(JSON.stringify(pauseCheckpointContext.snapshotScopes()));
+    const resumeCheckpointContext = createWorkflowCheckpointContext({
+      checkpoint: {
+        scopes: persistedScopes,
+        pendingInterrupts: [formInterrupt]
+      },
+      answeringInterrupt: formInterrupt
+    });
+
+    const resumedVariables = vi.fn();
+    mocks.runWorkflow.mockImplementationOnce(async (args: any) => {
+      const variables = getCapturedTestWorkflowContext(args).variableContext;
+      resumedVariables(variables.get('a'), variables.get('clearMe'));
+      expect(args.query).toEqual([{ text: { content: '{"value":"RESUME"}' } }]);
+      return completed;
+    });
+    const resumed = await dispatchRunAppNode({
+      ...props,
+      histories: [],
+      query: [{ text: { content: '{"value":"RESUME"}' } }],
+      checkpointContext: resumeCheckpointContext
+    });
+    expect(resumed.error).toBeUndefined();
+    expect(resumeCheckpointContext.snapshotScopes().root).toBeUndefined();
+    expect(mocks.runWorkflow).toHaveBeenCalledTimes(2);
+    expect(parent.get('a')).toBe('parent');
+    expect(resumedVariables).toHaveBeenCalledExactlyOnceWith('checkpoint', undefined);
   });
 
   it('propagates full histories, toolResponse text, and sandbox usage for nested chatAgent', async () => {
@@ -355,7 +485,6 @@ describe('dispatchRunAppNode', () => {
       workflowRuntimeSummary: {
         responseIds: [],
         finishedNodeIds: [],
-        hasAgentSandbox: true,
         childResponseCount: 1
       }
     });
@@ -389,6 +518,51 @@ describe('dispatchRunAppNode', () => {
       'before ask | resumed turn bubble'
     );
     expect(result.assistantResponses).toEqual([{ text: { content: 'resumed turn bubble' } }]);
-    expect(nodeSummary.hasAgentSandbox).toBe(true);
+
+    // 跨应用环路拦截（画布子应用入口）：祖先调用栈已含目标 appId 时直接报错且不启动子流程
+    mocks.runWorkflow.mockClear();
+    mocks.loadChildWorkflowWithResource.mockResolvedValueOnce({
+      appData: {
+        _id: 'child-chat-agent-id',
+        name: 'Child ChatAgent',
+        type: AppTypeEnum.chatAgent,
+        avatar: 'agent-avatar',
+        teamId: 'child-team-id',
+        tmbId: 'child-owner-tmb'
+      },
+      childVersion: { nodes: [], edges: [], chatConfig: { variables: [] }, resources: [] },
+      resourceContext: {}
+    });
+    const cycleRes = await dispatchRunAppNode({
+      runningAppInfo: {
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: 'middle-app-id',
+        teamId: 'parent-team',
+        tmbId: 'parent-owner-tmb',
+        name: 'Middle App'
+      },
+      runningUserInfo: { teamId: 'caller-team-id', tmbId: 'caller-tmb-id' },
+      histories: [],
+      query: [{ type: 'text', text: { content: 'loop' } }],
+      node: { nodeId: 'nested_agent_node', pluginId: 'child-chat-agent-id', version: 'v1' },
+      params: { userChatInput: 'loop' },
+      variableState: parentVariableState,
+      timezone: 'Asia/Shanghai',
+      uid: 'caller-uid',
+      chatId: 'chat-1',
+      responseChatItemId: 'resp-1',
+      usagePush: vi.fn(),
+      nodeSummary,
+      runtimeControl: {
+        callStack: [
+          { kind: 'root', appId: 'child-chat-agent-id' },
+          { kind: 'workflow', appId: 'middle-app-id' }
+        ]
+      }
+    } as any);
+    expect(cycleRes.error?.[NodeOutputKeyEnum.errorText]).toContain(
+      'Recursive workflow invocation'
+    );
+    expect(mocks.runWorkflow).not.toHaveBeenCalled();
   });
 });

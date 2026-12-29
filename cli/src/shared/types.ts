@@ -1,3 +1,4 @@
+import type { SessionLifecycle } from '@fastgpt/global/support/user/session/type';
 import pkg from '../../package.json';
 
 export type CliFormat = 'text' | 'json';
@@ -14,6 +15,31 @@ export const CliExitCode = {
 export type CliExitCodeValue = (typeof CliExitCode)[keyof typeof CliExitCode];
 
 export type AuthCredentialKind = 'token' | 'personalKey' | 'appKey';
+
+/** HTTP 传输层鉴权凭据的单一契约来源，ResolvedCredential 在此基础上扩展来源与类型元数据。 */
+export type HttpRequestAuth = {
+  authType: 'token' | 'apikey';
+  secret: string;
+  refreshToken?: string;
+  session?: SessionLifecycle;
+  localAccessExpiresAt?: number;
+  localRefreshExpiresAt?: number;
+};
+
+export type ResolvedCredential = HttpRequestAuth & {
+  source: 'flag' | 'env' | 'profile';
+  kind: AuthCredentialKind | 'unknownApiKey';
+  apiKeyType?: 'personal' | 'app';
+  boundAppId?: string;
+  sessionExpiresAt?: number;
+};
+
+export type WorkflowValueInput = {
+  value?: string;
+  valueJson?: string;
+  valueFile?: string;
+  valueEnv?: string;
+};
 
 export type CliAuthModeRequirement = AuthCredentialKind | 'none';
 

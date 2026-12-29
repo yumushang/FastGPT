@@ -1,16 +1,32 @@
-import { WorkflowIOValueTypeEnum, NodeInputKeyEnum, NodeOutputKeyEnum } from '../constants';
+import {
+  WorkflowIOValueTypeEnum,
+  WorkflowTimeGranularityValues,
+  NodeInputKeyEnum,
+  NodeOutputKeyEnum
+} from '../constants';
 import { FlowNodeInputTypeEnum, FlowNodeOutputTypeEnum } from '../node/constant';
 import { SecretValueTypeSchema } from '../../../common/secret/type';
 import z from 'zod';
-import { BoolSchema, IntSchema, NumSchema } from '../../../common/zod';
+import { BoolSchema, IntSchema, NumSchema, optionalNullToUndefined } from '../../../common/zod';
+import { strictEnum } from '../../../common/zod/enum';
 import { JsonValueOpenApiMeta } from '../../../common/zod/openapi';
+
+/** 工作流 IO 数据类型写契约（历史非法值由上游 migration/legacy/structure 归一化为 any 后进入）。 */
+export const WorkflowIOValueTypeWriteSchema = strictEnum(WorkflowIOValueTypeEnum, {
+  reason: '工作流 IO 数据类型规范契约强校验，拒绝未登记值类型写入或通过校验'
+});
+
+/** 工作流节点输入渲染组件类型写契约（历史非法值由上游 migration/legacy/structure 过滤后进入）。 */
+export const FlowNodeInputTypeWriteSchema = strictEnum(FlowNodeInputTypeEnum, {
+  reason: '工作流节点输入渲染组件类型规范契约强校验，拒绝未登记组件类型'
+});
 
 /* Dataset node */
 export const SelectedDatasetSchema = z.object({
   datasetId: z.string().meta({
     description: '可选知识库 ID'
   }),
-  avatar: z.string().meta({
+  avatar: optionalNullToUndefined(z.string()).meta({
     description: '可选知识库头像'
   }),
   name: z.string().meta({
@@ -33,7 +49,7 @@ export const StoredSelectedDatasetSchema = z.object({
   datasetId: z.string().meta({
     description: '知识库 ID'
   }),
-  avatar: z.string().optional().meta({
+  avatar: optionalNullToUndefined(z.string()).meta({
     description: '知识库头像快照'
   }),
   name: z.string().optional().meta({
@@ -49,12 +65,10 @@ export const StoredSelectedDatasetSchema = z.object({
       description: '知识库向量模型快照'
     })
 });
-export type StoredSelectedDatasetType = z.infer<typeof StoredSelectedDatasetSchema>;
-
 // Dynamic input field configuration
 export const CustomFieldConfigTypeSchema = z.object({
   // reference
-  selectValueTypeList: z.array(z.enum(WorkflowIOValueTypeEnum)).optional().meta({
+  selectValueTypeList: z.array(WorkflowIOValueTypeWriteSchema).optional().meta({
     description: '自定义输入允许选择的数据类型列表'
   }), // 可以选哪个数据类型, 只有1个的话,则默认选择
   showDefaultValue: BoolSchema.optional().meta({
@@ -69,15 +83,43 @@ export const CustomFieldConfigTypeSchema = z.object({
 });
 export type CustomFieldConfigType = z.infer<typeof CustomFieldConfigTypeSchema>;
 
-export const InputComponentPropsTypeSchema = z.object({
-  key: z.enum(NodeInputKeyEnum).or(z.string()).meta({
-    description: '变量键名，用于在提示词或工作流中引用该输入'
+const InputEnumOptionSchema = z.object({
+  value: z.string().meta({
+    description: '枚举项实际值'
   }),
+  label: z.string().optional().meta({
+    description: '枚举项展示名称'
+  })
+});
+
+const InputSelectOptionSchema = z.object({
+  label: z.string().optional().meta({
+    description: '变量选项展示名称'
+  }),
+  value: z.string().meta({
+    description: '变量选项实际值'
+  }),
+  icon: z.string().optional().meta({
+    description: '变量选项图标'
+  }),
+  description: z.string().optional().meta({
+    description: '变量选项说明'
+  })
+});
+
+export const InputComponentPropsTypeSchema = z.object({
+  key: strictEnum(NodeInputKeyEnum, {
+    reason: '输入键保留内置键枚举提示并通过 .or(z.string()) 兼容任意自定义输入键'
+  })
+    .or(z.string())
+    .meta({
+      description: '变量键名，用于在提示词或工作流中引用该输入'
+    }),
   label: z.string().meta({
     description: '变量展示名称'
   }),
 
-  valueType: z.enum(WorkflowIOValueTypeEnum).optional().meta({
+  valueType: WorkflowIOValueTypeWriteSchema.optional().meta({
     description: '变量值的数据类型'
   }),
   required: BoolSchema.optional().meta({
@@ -109,25 +151,10 @@ export const InputComponentPropsTypeSchema = z.object({
   }), // password
   list: z
     .array(
-      z
-        .object({
-          label: z.string().optional().meta({
-            description: '变量选项展示名称'
-          }),
-          value: z.string().meta({
-            description: '变量选项实际值'
-          }),
-          icon: z.string().optional().meta({
-            description: '变量选项图标'
-          }),
-          description: z.string().optional().meta({
-            description: '变量选项说明'
-          })
-        })
-        .transform((item) => ({
-          ...item,
-          label: item.label ?? item.value
-        }))
+      InputSelectOptionSchema.transform((item) => ({
+        ...item,
+        label: item.label ?? item.value
+      })).pipe(InputSelectOptionSchema.required({ label: true }))
     )
     .optional()
     .meta({
@@ -190,9 +217,14 @@ export const InputComponentPropsTypeSchema = z.object({
   }), // file select
 
   // Time
-  timeGranularity: z.enum(['day', 'hour', 'minute', 'second']).optional().meta({
-    description: '时间变量的选择粒度'
-  }), // time point select, time range select
+  timeGranularity: strictEnum(WorkflowTimeGranularityValues, {
+    reason:
+      '工作流时间输入与变量粒度规范契约强校验；历史非法粒度由上游 migration/legacy/structure 清理后进入'
+  })
+    .optional()
+    .meta({
+      description: '时间变量的选择粒度'
+    }), // time point select, time range select
   timeRangeStart: z.string().optional().meta({
     description: '时间范围变量的起始时间'
   }), // time range select
@@ -212,19 +244,10 @@ export const InputComponentPropsTypeSchema = z.object({
 
   enums: z
     .array(
-      z
-        .object({
-          value: z.string().meta({
-            description: '枚举项实际值'
-          }),
-          label: z.string().optional().meta({
-            description: '枚举项展示名称'
-          })
-        })
-        .transform((item) => ({
-          ...item,
-          label: item.label ?? item.value
-        }))
+      InputEnumOptionSchema.transform((item) => ({
+        ...item,
+        label: item.label ?? item.value
+      })).pipe(InputEnumOptionSchema.required({ label: true }))
     )
     .optional()
     .meta({
@@ -232,19 +255,14 @@ export const InputComponentPropsTypeSchema = z.object({
       deprecated: true
     })
 });
-export type InputComponentPropsType = z.infer<typeof InputComponentPropsTypeSchema>;
-
-export const InputConfigInputTypeSchema = z.enum([
-  'input',
-  'numberInput',
-  'secret',
-  'switch',
-  'select'
-]);
+export const InputConfigInputTypeSchema = strictEnum(
+  ['input', 'numberInput', 'secret', 'switch', 'select'] as const,
+  {
+    reason: '系统密钥输入配置控件类型强校验，供密钥迁移 safeParse 判定与配置契约共用'
+  }
+);
 
 export const InputConfigInputTypeEnum = InputConfigInputTypeSchema.enum;
-
-export type InputConfigInputTypeType = z.infer<typeof InputConfigInputTypeSchema>;
 
 /** 系统密钥输入配置 */
 export const InputConfigTypeSchema = z.object({
@@ -297,10 +315,10 @@ export type InputConfigType = z.infer<typeof InputConfigTypeSchema>;
 
 // Workflow node input
 export const FlowNodeInputItemTypeSchema = InputComponentPropsTypeSchema.extend({
-  selectedType: z.enum(FlowNodeInputTypeEnum).optional().meta({
+  selectedType: FlowNodeInputTypeWriteSchema.optional().meta({
     description: '多类型输入当前选中的渲染组件类型'
   }),
-  renderTypeList: z.array(z.enum(FlowNodeInputTypeEnum)).meta({
+  renderTypeList: z.array(FlowNodeInputTypeWriteSchema).meta({
     description: '该输入在编辑器中允许使用的渲染组件类型'
   }), // Node Type. Decide on a render style
   valueDesc: z.string().optional().meta({
@@ -368,13 +386,20 @@ export const FlowNodeOutputItemTypeSchema = z.object({
   id: z.string().meta({
     description: '节点输出 ID'
   }),
-  key: z.enum(NodeOutputKeyEnum).or(z.string()).meta({
-    description: '节点输出键名，用于被下游节点引用'
-  }),
-  type: z.enum(FlowNodeOutputTypeEnum).meta({
+  key: strictEnum(NodeOutputKeyEnum, {
+    reason: '输出键保留内置键枚举提示并通过 .or(z.string()) 兼容任意自定义输出键'
+  })
+    .or(z.string())
+    .meta({
+      description: '节点输出键名，用于被下游节点引用'
+    }),
+  type: strictEnum(FlowNodeOutputTypeEnum, {
+    reason:
+      '工作流节点输出类型规范契约强校验；历史非法值由上游 migration/legacy/structure 归一化为 static'
+  }).meta({
     description: '节点输出渲染和生成方式'
   }),
-  valueType: z.enum(WorkflowIOValueTypeEnum).optional().meta({
+  valueType: WorkflowIOValueTypeWriteSchema.optional().meta({
     description: '节点输出值的数据类型'
   }),
   valueDesc: z.string().optional().meta({
@@ -435,6 +460,35 @@ export const HttpParamAndHeaderItemTypeSchema = z.object({
   value: z.string()
 });
 export type HttpParamAndHeaderItemType = z.infer<typeof HttpParamAndHeaderItemTypeSchema>;
+
+/**
+ * 已删除引用来源的历史展示元数据（根级稀疏数组）。
+ * 只在来源消失时捕获，导出前按「来源仍缺失且仍有 consumer」压缩，因此不是全量引用表。
+ */
+export const WorkflowReferenceSnapshotSchema = z.object({
+  reference: z.tuple([z.string().min(1), z.string().min(1)]).meta({
+    description: '[来源节点 ID, 输出 ID]，指向已消失的引用来源',
+    example: ['removed-node', 'result']
+  }),
+  sourceLabel: z.string().optional().meta({
+    description: '来源节点被删除时的展示名'
+  }),
+  outputLabel: z.string().optional().meta({
+    description: '来源输出被删除时的展示名'
+  }),
+  localizeOutputLabel: z.literal(true).optional().meta({
+    description: '输出名称为内置模板翻译键时设置，省略则保留原文'
+  }),
+  icon: z.string().optional().meta({
+    description: '来源节点被删除时的图标'
+  })
+});
+export type WorkflowReferenceSnapshot = z.infer<typeof WorkflowReferenceSnapshotSchema>;
+export const WorkflowReferenceSnapshotsSchema = z.array(WorkflowReferenceSnapshotSchema).meta({
+  example: [
+    { reference: ['removed-node', 'result'], sourceLabel: '历史代码节点', outputLabel: '结果' }
+  ]
+});
 
 export type EditorVariablePickerType = {
   key: string;

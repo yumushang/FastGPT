@@ -3,9 +3,14 @@ import { FolderAccessModeSchema, ParentIdSchema } from '../../../../common/paren
 import { AppListSortEnum, AppListSortSchema, AppTypeEnum } from '../../../../core/app/constants';
 import {
   AppChatConfigTypeSchema,
+  AppStorageVersionOptionalReadSchema,
+  AppTTSConfigReadSchema,
   AppTTSConfigTypeSchema,
   AppScheduledTriggerConfigTypeSchema,
   AppSchemaTypeSchema,
+  AppTypeReadSchema,
+  AppTypeWriteSchema,
+  isKnownAppType,
   type AppDetailType,
   type AppListItemType
 } from '../../../../core/app/type';
@@ -26,17 +31,21 @@ import {
   OpenAPIFlowNodeInputItemTypeSchema,
   OpenAPIFlowNodeOutputItemTypeSchema,
   OpenAPIToolRefSchema,
+  OpenAPIStoreNodeItemReadSchema,
   OpenAPIStoreNodeItemTypeSchema,
   PersistedOpenAPIStoreNodeItemTypeSchema
 } from '../../workflow/node';
 import { StoreEdgeItemTypeSchema } from '../../../../core/workflow/type/edge';
+import { WorkflowReferenceSnapshotsSchema } from '../../../../core/workflow/type/io';
 import { BoolSchema, IntSchema, NumSchema, optionalNullToUndefined } from '../../../../common/zod';
+import { strictEnum } from '../../../../common/zod/enum';
 import {
   createPaginationSchema,
   PaginationPageSizeLimit,
   PaginationResponseSchema
 } from '../../../api';
-import { migrateWorkflowToCurrent } from '../../../../core/workflow/migration';
+import { migrateWorkflowToCurrent } from '../../../../common/workflow/migration';
+import { cronParser2Fields, parseCronNextTime } from '../../../../common/string/time';
 import z from 'zod';
 
 const AppIdSchema = ObjectIdSchema.meta({
@@ -57,26 +66,59 @@ const emptyObjectToUndefined = (value: unknown) => {
   return value;
 };
 
-const appTypeValues = new Set(Object.values(AppTypeEnum));
-
 const preprocessListAppType = (value: unknown) => {
-  const isAppType = (item: unknown): item is AppTypeEnum =>
-    typeof item === 'string' && appTypeValues.has(item as AppTypeEnum);
-
   if (value === '') {
     return undefined;
   }
 
   if (Array.isArray(value)) {
-    const validTypes = value.filter(isAppType);
+    const validTypes = value.filter(isKnownAppType);
     return validTypes.length > 0 ? validTypes : undefined;
   }
 
-  return isAppType(value) ? value : undefined;
+  return isKnownAppType(value) ? value : undefined;
 };
 
 export const OpenAPIAppScheduledTriggerConfigSchema = optionalNullToUndefined(
   z.preprocess(emptyObjectToUndefined, AppScheduledTriggerConfigTypeSchema.optional())
+).meta({
+  description: '应用定时触发配置'
+});
+
+/** 写入边界校验定时触发配置：空 cronString 表示关闭，非空时校验 Cron 表达式与时区合法性。 */
+const AppScheduledTriggerConfigInputSchema = optionalNullToUndefined(
+  z.preprocess(
+    emptyObjectToUndefined,
+    AppScheduledTriggerConfigTypeSchema.extend({
+      cronString: z.string().trim().meta({
+        description: '定时触发表达式；留空表示关闭定时触发'
+      }),
+      timezone: z.string().trim().meta({
+        description: '定时触发使用的时区'
+      })
+    })
+      .superRefine((config, ctx) => {
+        if (!config.cronString) return;
+
+        if (!cronParser2Fields(config.cronString)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['cronString'],
+            message: 'Invalid cron expression'
+          });
+          return;
+        }
+
+        if (!parseCronNextTime(config)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['timezone'],
+            message: 'Invalid timezone'
+          });
+        }
+      })
+      .optional()
+  )
 ).meta({
   description: '应用定时触发配置'
 });
@@ -178,6 +220,15 @@ export const OpenAPIAppChatConfigSchema = AppChatConfigTypeSchema.extend({
   description: '应用对话运行配置，例如欢迎语、变量、语音和定时触发配置'
 });
 
+/** 读响应专用对话配置：未知语音播报模式安全降级为 none，避免误启用播报。 */
+export const OpenAPIAppChatConfigReadSchema = OpenAPIAppChatConfigSchema.extend({
+  ttsConfig: optionalNullToUndefined(AppTTSConfigReadSchema).meta({
+    description: '语音播报配置'
+  })
+}).meta({
+  description: '应用对话运行配置（读响应归一化）'
+});
+
 /** 普通客户端新写入稳定 modelId，同时在迁移期接收存量 model 配置。 */
 export const AppChatConfigInputSchema = OpenAPIAppChatConfigSchema.extend({
   questionGuide: optionalNullToUndefined(AppQuestionGuideInputSchema).meta({
@@ -185,6 +236,9 @@ export const AppChatConfigInputSchema = OpenAPIAppChatConfigSchema.extend({
   }),
   ttsConfig: optionalNullToUndefined(AppTTSConfigInputSchema).meta({
     description: '语音播报配置'
+  }),
+  scheduledTriggerConfig: AppScheduledTriggerConfigInputSchema.meta({
+    description: '定时触发配置'
   })
 });
 
@@ -205,14 +259,18 @@ const migrateCreateAppBodyWorkflow = (value: unknown) => {
     const workflow = migrateWorkflowToCurrent({
       nodes: body.modules,
       edges: body.edges,
-      chatConfig: body.chatConfig
+      chatConfig: body.chatConfig,
+      referenceSnapshots: body.referenceSnapshots
     });
 
     const migratedBody: Record<string, unknown> = {
       ...body,
       nodes: workflow.nodes,
       edges: workflow.edges,
-      chatConfig: workflow.chatConfig
+      chatConfig: workflow.chatConfig,
+      ...(body.referenceSnapshots !== undefined
+        ? { referenceSnapshots: workflow.referenceSnapshots }
+        : {})
     };
     delete migratedBody.modules;
     return migratedBody;
@@ -269,92 +327,94 @@ const CreateAppNodeSchema = z.union([CreateAppPersistedNodeSchema, CreateAppRunt
 
 const CreateAppEdgesSchema = z.array(StoreEdgeItemTypeSchema);
 
-export const CreateAppBodySchema = z
-  .object({
-    parentId: ParentIdSchema.optional().meta({
-      example: '68ad85a7463006c963799a05',
-      description: '父级应用/文件夹 ID'
-    }),
-    inheritPermission: InheritPermissionSchema,
-    name: z.string().min(1).meta({
-      example: '新应用',
-      description: '应用名称'
-    }),
-    avatar: z.string().nullish().meta({
-      example: 'https://example.com/avatar.png',
-      description: '应用头像'
-    }),
-    intro: z.string().nullish().meta({
-      example: '应用介绍',
-      description: '应用介绍'
-    }),
-    type: z.enum(AppTypeEnum).meta({
-      example: AppTypeEnum.workflow,
-      description: '应用类型'
-    }),
-    nodes: z.array(CreateAppNodeSchema).optional().meta({
-      example: [],
-      description:
-        '应用节点配置。普通工作流仅传工具摘要；MCP/HTTP 工具集 App 的首个根节点可按 App 类型传入对应完整配置'
-    }),
-    // 旧 modules 只能在 preprocess 成功后被删除；残留时必须拒绝，避免静默创建空应用。
-    modules: z.never().optional().meta({
-      description: '已废弃：旧版节点配置，建议使用 nodes',
-      deprecated: true
-    }),
-    edges: CreateAppEdgesSchema.optional().meta({
-      example: [],
-      description: '应用连线'
-    }),
-    chatConfig: AppChatConfigInputSchema.strict().optional().meta({
-      description: '聊天配置'
-    }),
-    templateId: z.string().optional().meta({
-      example: 'template-123',
-      description: '模板 ID'
-    }),
-    utmParams: ShortUrlSchema.optional().meta({
-      description: 'UTM 参数'
-    })
+export const CreateAppBodyBaseSchema = z.object({
+  parentId: ParentIdSchema.optional().meta({
+    example: '68ad85a7463006c963799a05',
+    description: '父级应用/文件夹 ID'
+  }),
+  inheritPermission: InheritPermissionSchema,
+  name: z.string().min(1).meta({
+    example: '新应用',
+    description: '应用名称'
+  }),
+  avatar: z.string().nullish().meta({
+    example: 'https://example.com/avatar.png',
+    description: '应用头像'
+  }),
+  intro: z.string().nullish().meta({
+    example: '应用介绍',
+    description: '应用介绍'
+  }),
+  type: AppTypeWriteSchema.meta({
+    example: AppTypeEnum.workflow,
+    description: '应用类型'
+  }),
+  nodes: z.array(CreateAppNodeSchema).optional().meta({
+    example: [],
+    description:
+      '应用节点配置。普通工作流仅传工具摘要；MCP/HTTP 工具集 App 的首个根节点可按 App 类型传入对应完整配置'
+  }),
+  // 旧 modules 只能在 preprocess 成功后被删除；残留时必须拒绝，避免静默创建空应用。
+  modules: z.never().optional().meta({
+    description: '已废弃：旧版节点配置，建议使用 nodes',
+    deprecated: true
+  }),
+  edges: CreateAppEdgesSchema.optional().meta({
+    example: [],
+    description: '应用连线'
+  }),
+  chatConfig: AppChatConfigInputSchema.optional().meta({
+    description: '聊天配置'
+  }),
+  referenceSnapshots: WorkflowReferenceSnapshotsSchema.optional().meta({
+    description: '已删除引用来源的历史展示元数据'
+  }),
+  templateId: z.string().optional().meta({
+    example: 'template-123',
+    description: '模板 ID'
+  }),
+  utmParams: ShortUrlSchema.optional().meta({
+    description: 'UTM 参数'
   })
-  .superRefine(({ type, nodes }, ctx) => {
-    // 只有匹配类型的工具集 App 根节点保留完整 Schema；工作流节点继续使用持久化摘要。
-    nodes?.forEach((node, index) => {
-      if (PersistedOpenAPIStoreNodeItemTypeSchema.safeParse(node).success) return;
+});
 
-      const isMcpToolSetRoot =
-        type === AppTypeEnum.mcpToolSet &&
-        index === 0 &&
-        node.flowNodeType === FlowNodeTypeEnum.toolSet &&
-        !node.pluginId &&
-        node.toolConfig?.httpToolSet === undefined &&
-        McpToolSetRuntimeConfigSchema.safeParse(node.toolConfig?.mcpToolSet).success;
-      const isHttpToolSetRoot =
-        type === AppTypeEnum.httpToolSet &&
-        index === 0 &&
-        node.flowNodeType === FlowNodeTypeEnum.toolSet &&
-        !node.pluginId &&
-        node.toolConfig?.mcpToolSet === undefined &&
-        HttpToolSetRuntimeConfigSchema.safeParse(node.toolConfig?.httpToolSet).success;
+export const CreateAppBodySchema = CreateAppBodyBaseSchema.superRefine(({ type, nodes }, ctx) => {
+  // 只有匹配类型的工具集 App 根节点保留完整 Schema；工作流节点继续使用持久化摘要。
+  nodes?.forEach((node, index) => {
+    if (PersistedOpenAPIStoreNodeItemTypeSchema.safeParse(node).success) return;
 
-      if (!isMcpToolSetRoot && !isHttpToolSetRoot) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['nodes', index],
-          message: '完整工具集配置只允许匹配类型的工具集 App 根节点'
-        });
-      }
-    });
-  })
-  .meta({
-    example: {
-      name: '新应用',
-      type: AppTypeEnum.simple,
-      nodes: [],
-      edges: [],
-      parentId: '68ad85a7463006c963799a05'
+    const isMcpToolSetRoot =
+      type === AppTypeEnum.mcpToolSet &&
+      index === 0 &&
+      node.flowNodeType === FlowNodeTypeEnum.toolSet &&
+      !node.pluginId &&
+      node.toolConfig?.httpToolSet === undefined &&
+      McpToolSetRuntimeConfigSchema.safeParse(node.toolConfig?.mcpToolSet).success;
+    const isHttpToolSetRoot =
+      type === AppTypeEnum.httpToolSet &&
+      index === 0 &&
+      node.flowNodeType === FlowNodeTypeEnum.toolSet &&
+      !node.pluginId &&
+      node.toolConfig?.mcpToolSet === undefined &&
+      HttpToolSetRuntimeConfigSchema.safeParse(node.toolConfig?.httpToolSet).success;
+
+    if (!isMcpToolSetRoot && !isHttpToolSetRoot) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['nodes', index],
+        message: '完整工具集配置只允许匹配类型的工具集 App 根节点'
+      });
     }
   });
+}).meta({
+  example: {
+    name: '新应用',
+    type: AppTypeEnum.simple,
+    nodes: [],
+    edges: [],
+    parentId: '68ad85a7463006c963799a05'
+  }
+});
 
 export const CreateAppRequestBodySchema = z.preprocess(
   migrateCreateAppBodyWorkflow,
@@ -387,7 +447,7 @@ export const ListAppBodySchema = z
     type: z
       .preprocess(
         preprocessListAppType,
-        z.union([z.enum(AppTypeEnum), z.array(z.enum(AppTypeEnum))]).optional()
+        z.union([AppTypeWriteSchema, z.array(AppTypeWriteSchema)]).optional()
       )
       .optional()
       .meta({
@@ -475,7 +535,7 @@ export const AppListItemSchema = z
     name: z.string().meta({ example: '客服应用', description: '应用名称' }),
     avatar: AppSchemaTypeSchema.shape.avatar.meta({ description: '应用头像' }),
     intro: z.string().meta({ description: '应用介绍' }),
-    type: z.enum(AppTypeEnum).meta({ example: AppTypeEnum.workflow, description: '应用类型' }),
+    type: AppTypeReadSchema.meta({ example: AppTypeEnum.workflow, description: '应用类型' }),
     createTime: z.coerce.date().meta({ description: '创建时间' }),
     updateTime: z.coerce.date().meta({ description: '更新时间' }),
     pluginData: AppSchemaTypeSchema.shape.pluginData,
@@ -511,12 +571,22 @@ export const ListAppV2ResponseSchema = PaginationResponseSchema(AppListItemSchem
 export type ListAppV2ResponseType = z.infer<typeof ListAppV2ResponseSchema>;
 
 export const GetReferencedAppsQuerySchema = z.object({
-  resourceType: z.enum(['agent', 'tool', 'dataset', 'skill']).meta({
+  resourceType: strictEnum(['agent', 'tool', 'dataset', 'skill'] as const, {
+    reason: '资源反查查询入参决定权限鉴权与引用反查分支，仅允许已知资源类型'
+  }).meta({
     description: '目标资源类型: agent (应用), tool (工具), dataset (知识库), skill (技能)'
   }),
   resourceId: ObjectIdSchema.meta({
     example: '68ad85a7463006c963799a05',
     description: '目标资源 ID 或包含该类资源的文件夹 ID'
+  }),
+  offset: IntSchema.nonnegative().optional().meta({
+    description: '可读引用应用的分页偏移量，传入时启用分页，默认从 0 开始',
+    example: 0
+  }),
+  pageSize: IntSchema.positive().max(100).optional().meta({
+    description: '启用分页时每页条数，默认 20，最大 100',
+    example: 20
   })
 });
 export type GetReferencedAppsQuery = z.infer<typeof GetReferencedAppsQuerySchema>;
@@ -530,7 +600,11 @@ export type GetReferencedAppsQuery = z.infer<typeof GetReferencedAppsQuerySchema
  * ============================================================================ */
 
 export const GetAppDetailQuerySchema = z.object({
-  appId: AppIdSchema
+  appId: AppIdSchema,
+  version: z.literal('published').optional().meta({
+    example: 'published',
+    description: '读取当前发布版本的编排内容，省略时读取草稿'
+  })
 });
 export type GetAppDetailQueryType = z.infer<typeof GetAppDetailQuerySchema>;
 
@@ -542,8 +616,8 @@ export const GetAppDetailResponseSchema = AppSchemaTypeSchema.extend({
   }),
   teamId: ObjectIdSchema.meta({ description: '应用所属团队 ID' }),
   tmbId: ObjectIdSchema.meta({ description: '创建应用的团队成员 ID' }),
-  type: z.enum(AppTypeEnum).meta({ example: AppTypeEnum.workflow, description: '应用类型' }),
-  version: z.enum(['v1', 'v2']).optional().meta({
+  type: AppTypeReadSchema.meta({ example: AppTypeEnum.workflow, description: '应用类型' }),
+  version: AppStorageVersionOptionalReadSchema.meta({
     example: 'v2',
     description: '应用编排版本，v2 表示当前工作流编排结构'
   }),
@@ -555,13 +629,16 @@ export const GetAppDetailResponseSchema = AppSchemaTypeSchema.extend({
     description: '创建应用时使用的模板 ID'
   }),
   updateTime: z.coerce.date().meta({ description: '最后更新时间' }),
-  nodes: z.array(OpenAPIStoreNodeItemTypeSchema).default([]).meta({ description: '应用节点配置' }),
+  nodes: z.array(OpenAPIStoreNodeItemReadSchema).default([]).meta({ description: '应用节点配置' }),
   edges: z.array(StoreEdgeItemTypeSchema).default([]).meta({
     description: '应用连线'
   }),
   pluginData: AppSchemaTypeSchema.shape.pluginData,
-  chatConfig: OpenAPIAppChatConfigSchema.default({}).meta({
+  chatConfig: OpenAPIAppChatConfigReadSchema.default({}).meta({
     description: '应用对话运行配置'
+  }),
+  referenceSnapshots: WorkflowReferenceSnapshotsSchema.default([]).meta({
+    description: '已删除引用来源的历史展示元数据'
   }),
   scheduledTriggerConfig: OpenAPIAppScheduledTriggerConfigSchema.optional().meta({
     description: '应用级定时触发配置；发布后由定时任务使用'
@@ -571,6 +648,9 @@ export const GetAppDetailResponseSchema = AppSchemaTypeSchema.extend({
   }),
   publishedVersionId: ObjectIdSchema.optional().meta({
     description: '当前最新正式发布 Version ID'
+  }),
+  versionId: ObjectIdSchema.optional().meta({
+    description: '本次详情实际载入的编排版本 ID；历史未迁移应用或无写权限时省略'
   }),
   inheritPermission: BoolSchema.optional().meta({
     description: '是否继承父级文件夹权限'
@@ -616,16 +696,18 @@ export const UpdateAppBodySchema = z
       description: '新的父级应用/文件夹 ID；传入该字段表示移动应用'
     }),
     name: z.string().optional().meta({ example: '客服应用', description: '应用名称' }),
-    type: z
-      .enum(AppTypeEnum)
-      .optional()
-      .meta({ example: AppTypeEnum.workflow, description: '应用类型' }),
+    type: AppTypeWriteSchema.optional().meta({
+      example: AppTypeEnum.workflow,
+      description: '应用类型'
+    }),
     avatar: z.string().nullish().meta({ description: '应用头像' }),
     intro: z.string().nullish().meta({ description: '应用介绍' }),
     nodes: z.never().optional(),
     modules: z.never().optional(),
     edges: z.never().optional(),
-    chatConfig: z.never().optional()
+    chatConfig: z.never().optional(),
+    // 工作流内容只能走 publish 入口，更新应用基础信息时同样拒绝写入。
+    referenceSnapshots: z.never().optional()
   })
   .meta({
     example: {
@@ -721,7 +803,7 @@ export type GetAppBasicInfoBodyType = z.infer<typeof GetAppBasicInfoBodySchema>;
 export const AppBasicInfoSchema = z.object({
   id: ObjectIdSchema.meta({ description: '应用 ID' }),
   name: z.string().meta({ description: '应用名称' }),
-  avatar: z.string().meta({ description: '应用头像' })
+  avatar: z.string().optional().meta({ description: '应用头像' })
 });
 export const GetAppBasicInfoResponseSchema = z.array(AppBasicInfoSchema).meta({
   description: '应用基础信息列表'

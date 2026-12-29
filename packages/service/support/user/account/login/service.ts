@@ -3,11 +3,21 @@ import { UserErrEnum } from '@fastgpt/global/common/error/code/user';
 import { UserError } from '@fastgpt/global/common/error/utils';
 import type { LangEnum } from '@fastgpt/global/common/i18n/type';
 import type { FastGPTSemType } from '@fastgpt/global/support/marketing/type';
-import { UserStatusEnum } from '@fastgpt/global/support/user/constant';
+import { isUserStatusAllowedForAuth } from '@fastgpt/global/support/user/utils';
 import { getUserDetail } from '../../controller';
 import { createUserLoginTeam } from '../../team/controller';
 import { assertUserCanLogin } from '../cancellation/guard';
-import type { ClientSession } from '../../../../common/mongo';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { GroupMemberRepoToken } from '@fastgpt/dal/db/repos/groupMember/repo';
+import { MemberGroupRepoToken } from '@fastgpt/dal/db/repos/memberGroup/repo';
+import { OrgRepoToken } from '@fastgpt/dal/db/repos/org/repo';
+import { OrgMemberRepoToken } from '@fastgpt/dal/db/repos/orgMember/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
+import { TeamSubscriptionRepoToken } from '@fastgpt/dal/db/repos/teamSubscription/repo';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import type { PasswordVerificationUser } from '../verification/password/type';
 import { reportCRMVisitorIdentity, resolveCRMVisitorId } from '../../../marketing/attribution';
 import { createUserSession } from '../../session';
@@ -17,7 +27,10 @@ import { pushTrack } from '../../../../common/middle/tracks/utils';
 import { addAuditLog } from '../../audit/util';
 import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
 import type { NodeHttpRequest, NodeHttpResponse } from '../../../../types/http';
-import { MongoUser } from '../../schema';
+import { UserAccountRepoToken } from '@fastgpt/dal/db/repos/userAccount/repo';
+import { getPublicSessionCredentials } from '../../session/http';
+import { parseSessionDeviceInfo } from '../../session/device';
+import { isWecomExternalAccount } from '../password/service';
 
 /**
  * 登录流程内部传递的用户文档类型。
@@ -28,15 +41,43 @@ import { MongoUser } from '../../schema';
 export type PasswordLoginUser = Omit<PasswordVerificationUser, 'password'>;
 
 /**
+ * 完整密码登录事务（含 `assertPasswordLoginUser`、`getUserDetail`、`createUserLoginTeam`、`getTmbPermission` 与用户回写）
+ * 实际通过 `tx` 访问的全部仓储；供 `loginByPassword` 与二次验证 `verify` 共享声明，确保混合模式在回调前 fail-closed。
+ */
+export const COMPLETE_PASSWORD_LOGIN_TX_REPOS = [
+  UserRepoToken,
+  UserAccountRepoToken,
+  TeamRepoToken,
+  TeamMemberRepoToken,
+  MemberGroupRepoToken,
+  GroupMemberRepoToken,
+  OrgRepoToken,
+  OrgMemberRepoToken,
+  ResourcePermissionRepoToken,
+  TeamSubscriptionRepoToken
+] as const;
+
+/**
  * 校验密码登录用户是否可以继续进入普通登录或二次验证阶段。
  * 该检查必须发生在创建登录 Challenge 之前，避免禁用账号获得可继续使用的 Challenge。
  */
-export const assertPasswordLoginUser = async ({ user }: { user: PasswordLoginUser }) => {
-  if (user.status === UserStatusEnum.forbidden) {
+export const assertPasswordLoginUser = async ({
+  user,
+  tx
+}: {
+  user: PasswordLoginUser;
+  tx?: DbSession;
+}) => {
+  if (!isUserStatusAllowedForAuth(user.status)) {
     return Promise.reject('Invalid account!');
   }
 
-  if (user.username.startsWith('wecom-')) {
+  // 仅依据 user_external_accounts 中的 wecom 绑定判定，不再回退 username 前缀。
+  const bindings = await injectRepo(UserAccountRepoToken).listByUserId({
+    userId: String(user._id),
+    tx
+  });
+  if (isWecomExternalAccount({ bindings })) {
     return Promise.reject(new UserError('Wecom user can not login with password'));
   }
 
@@ -52,12 +93,15 @@ export const assertPasswordLoginUser = async ({ user }: { user: PasswordLoginUse
  */
 export const getPasswordLoginUser = async ({
   userId,
-  session
+  tx
 }: {
   userId: string;
-  session: ClientSession;
+  tx: DbSession;
 }): Promise<PasswordLoginUser> => {
-  const user = await MongoUser.findById(userId).session(session);
+  const user = await injectRepo(UserRepoToken).findLoginById({
+    id: userId,
+    tx
+  });
   if (!user) {
     throw new UserError(UserErrEnum.invalidVerificationCode);
   }
@@ -73,44 +117,54 @@ export const completePasswordLogin = async ({
   username,
   language,
   fastgpt_sem,
-  session
+  tx
 }: {
   user: PasswordLoginUser;
   username: string;
   language: `${LangEnum}`;
   fastgpt_sem?: FastGPTSemType;
-  session: ClientSession;
+  tx: DbSession;
 }) => {
-  await assertPasswordLoginUser({ user });
+  await assertPasswordLoginUser({ user, tx });
 
   const userDetail = await getUserDetail({
     tmbId: user.lastLoginTmbId,
     userId: user._id,
     isRoot: username === 'root',
-    session,
+    tx,
     createTeamIfUnavailable:
       username !== 'root' && getSystemInstanceConfig().proEnv.teamMode === 'multi'
-        ? ({ userId }) =>
+        ? ({ userId, tx: fallbackTx }) =>
             createUserLoginTeam({
               userId,
               username: user.username,
-              session
+              tx: fallbackTx ?? tx
             })
         : undefined
   });
 
-  user.lastLoginTmbId = userDetail.team.tmbId;
-  user.language = language;
   const visitorIdentity = resolveCRMVisitorId({
     storedFastgptSem: user.fastgpt_sem,
     incomingVisitorId: fastgpt_sem?.visitor_id
   });
-  if (visitorIdentity.shouldPersist) {
-    user.fastgpt_sem = visitorIdentity.fastgptSem;
-  }
-  await user.save({ session });
+  await injectRepo(UserRepoToken).updateProfileById({
+    id: user._id,
+    data: {
+      lastLoginTmbId: userDetail.team.tmbId,
+      language,
+      ...(visitorIdentity.shouldPersist ? { fastgpt_sem: visitorIdentity.fastgptSem } : {})
+    },
+    tx
+  });
 
-  return { user, userDetail, visitorIdentity };
+  const updatedUser: PasswordLoginUser = {
+    ...user,
+    lastLoginTmbId: userDetail.team.tmbId,
+    language,
+    ...(visitorIdentity.shouldPersist ? { fastgpt_sem: visitorIdentity.fastgptSem } : {})
+  };
+
+  return { user: updatedUser, userDetail, visitorIdentity };
 };
 
 /**
@@ -132,15 +186,17 @@ export const finishPasswordLogin = async ({
   req: NodeHttpRequest;
   res: NodeHttpResponse;
 }) => {
+  const clientIp = getClientIpFromRequest(req);
   const token = await createUserSession({
     userId: user._id,
     teamId: userDetail.team.teamId,
     tmbId: userDetail.team.tmbId,
     isRoot: username === 'root',
-    ip: getClientIpFromRequest(req)
+    ip: clientIp,
+    device: parseSessionDeviceInfo(req)
   });
 
-  setCookie(res, token);
+  setCookie({ res, credentials: token, req });
 
   void reportCRMVisitorIdentity({
     visitorId: visitorIdentity.visitorId,
@@ -151,16 +207,17 @@ export const finishPasswordLogin = async ({
 
   pushTrack.login({
     type: 'password',
-    uid: user._id
+    uid: String(user._id)
   });
   void addAuditLog({
     tmbId: userDetail.team.tmbId,
     teamId: userDetail.team.teamId,
-    event: AuditEventEnum.LOGIN
+    event: AuditEventEnum.LOGIN,
+    ...(clientIp ? { params: { ip: clientIp } } : {})
   });
 
   return {
     user: userDetail,
-    token
+    ...getPublicSessionCredentials(token, req)
   };
 };

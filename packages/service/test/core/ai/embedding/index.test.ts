@@ -1,10 +1,21 @@
 import { decodeEmbedding, formatVectors } from '@fastgpt/service/core/ai/embedding/index';
+import { EmbeddingRequestError } from '@fastgpt/service/core/ai/embedding/error';
+import { ModelErrEnum } from '@fastgpt/global/common/error/code/model';
+import { getErrText } from '@fastgpt/global/common/error/utils';
+import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 import type {
   EmbeddingModelConfigType,
   EmbeddingModelDataType
 } from '@fastgpt/global/core/ai/model/schema';
-import { EmbeddingTypeEnm, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
+import { EmbeddingTypeEnm, ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ZodError } from 'zod';
+import { withPerfContext } from '@fastgpt/service/common/opsPerf/context';
+import {
+  getOpsPerfBufferSnapshotForTest,
+  resetOpsPerfBufferForTest
+} from '@fastgpt/service/common/opsPerf/collector';
+import * as systemConstants from '@fastgpt/service/common/system/constants';
 
 // Mock the AI API client factory so tests don't hit the real network.
 // We control the embeddings.create implementation per-test via `mockCreate`.
@@ -39,14 +50,12 @@ vi.mock('@fastgpt/service/core/ai/config', async (importOriginal) => {
   };
 });
 
-// Skip retryFn backoff so failure-path tests don't wait 3×500ms each.
-// The real retryFn retries 3 times with 500ms gaps; for tests we only need to
-// verify that errors surface, not the retry cadence.
+// 保留 getVectors 的重试逻辑，只跳过退避等待。
 vi.mock('@fastgpt/global/common/system/utils', async (importOriginal) => {
-  const actual = (await importOriginal()) as any;
+  const actual = await importOriginal<typeof import('@fastgpt/global/common/system/utils')>();
   return {
     ...actual,
-    retryFn: <T>(fn: () => Promise<T>) => fn()
+    delay: vi.fn().mockResolvedValue(undefined)
   };
 });
 
@@ -422,7 +431,7 @@ describe('getVectors function test', () => {
       model: 'text-embedding-3-small',
       name: 'text-embedding-3-small',
       type: ModelTypeEnum.embedding,
-      scope: 'system' as const,
+      scope: ModelScopeEnum.system,
       isActive: true,
       ...commonOverrides,
       config: {
@@ -453,20 +462,27 @@ describe('getVectors function test', () => {
   const imageInput = (input: string) => ({ type: 'image' as const, input });
 
   describe('input validation', () => {
-    it('should reject with "input is empty" when input is an empty string', async () => {
-      await expect(
-        getVectors({ model: buildModel(), inputs: [textInput('')] })
-      ).rejects.toMatchObject({
-        code: 500,
-        message: 'input is empty'
+    it('should reject with non-retryable emptyInput error when input is an empty string', async () => {
+      const err = await getVectors({ model: buildModel(), inputs: [textInput('')] }).catch(
+        (e) => e
+      );
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'emptyInput',
+        retryable: false,
+        message: ModelErrEnum.embeddingEmptyInput
       });
+      expect(getErrText(err)).toBe('common:code_error.model_error.embedding_empty_input');
       expect(mockCreate).not.toHaveBeenCalled();
     });
 
-    it('should reject when inputs is empty', async () => {
-      await expect(getVectors({ model: buildModel(), inputs: [] })).rejects.toMatchObject({
-        code: 500,
-        message: 'input is empty'
+    it('should reject with non-retryable emptyInput error when inputs is empty', async () => {
+      const err = await getVectors({ model: buildModel(), inputs: [] }).catch((e) => e);
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'emptyInput',
+        retryable: false,
+        message: ModelErrEnum.embeddingEmptyInput
       });
       expect(mockCreate).not.toHaveBeenCalled();
     });
@@ -772,7 +788,8 @@ describe('getVectors function test', () => {
         headers: {
           Authorization: 'Bearer secret-token',
           'X-Custom': 'yes'
-        }
+        },
+        maxRetries: 0
       });
     });
 
@@ -788,11 +805,12 @@ describe('getVectors function test', () => {
       // 否则客户端会用 AIPROXY_API_TOKEN 补一个 Authorization 发给自定义地址。
       expect(mockCreate.mock.calls[0][1]).toEqual({
         path: 'https://custom.example/v1/embeddings',
-        headers: { Authorization: null }
+        headers: { Authorization: null },
+        maxRetries: 0
       });
     });
 
-    it('should only pass headers (no path) when requestUrl is not set', async () => {
+    it('should preserve the default path and forward headers when requestUrl is not set', async () => {
       mockCreate.mockResolvedValue(
         makeResponse([[0.1, 0.2, 0.3, 0.4]], { usage: { total_tokens: 1 } })
       );
@@ -803,7 +821,10 @@ describe('getVectors function test', () => {
         headers: { 'X-Trace': 't1' }
       });
 
-      expect(mockCreate.mock.calls[0][1]).toEqual({ headers: { 'X-Trace': 't1' } });
+      expect(mockCreate.mock.calls[0][1]).toEqual({
+        headers: { 'X-Trace': 't1' },
+        maxRetries: 0
+      });
     });
   });
 
@@ -820,29 +841,317 @@ describe('getVectors function test', () => {
   });
 
   describe('error paths', () => {
-    it('should reject when API response has no data', async () => {
+    it('should retry and reject with invalidResponse error when API response has no data', async () => {
       mockCreate.mockResolvedValue({ data: null });
 
-      await expect(getVectors({ model: buildModel(), inputs: [textInput('x')] })).rejects.toBe(
-        'Embedding API is not responding'
+      const err = await getVectors({ model: buildModel(), inputs: [textInput('x')] }).catch(
+        (e) => e
       );
+      expect(mockCreate).toHaveBeenCalledTimes(3);
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'invalidResponse',
+        retryable: true,
+        message: ModelErrEnum.invalidResponse
+      });
     });
 
-    it('should reject when API response data exists but has no embedding', async () => {
+    it('should retry and reject with invalidResponse error when API response has no embedding', async () => {
       mockCreate.mockResolvedValue({ data: [{}] });
 
-      await expect(getVectors({ model: buildModel(), inputs: [textInput('x')] })).rejects.toBe(
-        'Embedding API is not responding'
+      const err = await getVectors({ model: buildModel(), inputs: [textInput('x')] }).catch(
+        (e) => e
       );
+      expect(mockCreate).toHaveBeenCalledTimes(3);
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'invalidResponse',
+        retryable: true,
+        message: ModelErrEnum.invalidResponse
+      });
     });
 
-    it('should reject with underlying error when embeddings.create throws', async () => {
-      const apiErr = new Error('network boom');
+    it('should stop immediately when an HTTP 200 payload carries a deterministic structured error', async () => {
+      mockCreate.mockResolvedValue({
+        error: {
+          code: 'insufficient_quota',
+          message: 'You exceeded your current quota'
+        }
+      });
+
+      const err = await getVectors({ model: buildModel(), inputs: [textInput('x')] }).catch(
+        (e) => e
+      );
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'quotaExceeded',
+        retryable: false,
+        message: ModelErrEnum.upstreamQuotaExceeded
+      });
+    });
+
+    it('should stop immediately without inner retries for non-retryable upstream 4xx errors', async () => {
+      const rawErr = Object.assign(new Error('401 Incorrect API key provided'), {
+        status: 401,
+        code: 'invalid_api_key'
+      });
+      mockCreate.mockRejectedValue(rawErr);
+
+      const err = await getVectors({ model: buildModel(), inputs: [textInput('x')] }).catch(
+        (e) => e
+      );
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'authFailed',
+        retryable: false,
+        message: ModelErrEnum.authFailed,
+        cause: rawErr
+      });
+      expect(getErrText(err)).toBe('common:code_error.model_error.auth_failed');
+    });
+
+    it('should retry bounded attempts on 500 upstream errors while marking error retryable for outer queues', async () => {
+      const rawErr = Object.assign(
+        new Error('500 failed to get group: failed to connect to postgres 10.96.188.19:5432'),
+        {
+          status: 500,
+          type: 'aiproxy_error'
+        }
+      );
+      mockCreate.mockRejectedValue(rawErr);
+
+      const err = await getVectors({ model: buildModel(), inputs: [textInput('x')] }).catch(
+        (e) => e
+      );
+      expect(mockCreate).toHaveBeenCalledTimes(3);
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'upstreamUnavailable',
+        retryable: true,
+        message: ModelErrEnum.serviceUnavailable,
+        cause: rawErr
+      });
+      expect(getErrText(err)).toBe('common:code_error.model_error.service_unavailable');
+    });
+
+    it('should retry transient 400 image download failures and recover when subsequent attempt succeeds', async () => {
+      const transientDownloadErr = Object.assign(
+        new Error("400 Failed to download images: 500, message='Internal Server Error'"),
+        {
+          status: 400,
+          code: 'BadRequest',
+          type: 'upstream_error'
+        }
+      );
+      mockCreate
+        .mockRejectedValueOnce(transientDownloadErr)
+        .mockResolvedValueOnce(
+          makeResponse([[0.1, 0.2, 0.3, 0.4]], { usage: { total_tokens: 1 } })
+        );
+
+      const result = await getVectors({
+        model: buildModel(),
+        inputs: [imageInput('https://example.com/a.png')]
+      });
+
+      expect(mockCreate).toHaveBeenCalledTimes(2);
+      expect(result.vectors).toHaveLength(1);
+    });
+
+    it('should not retry aborted requests and should preserve the original abort error', async () => {
+      const abortErr = new Error('Request was aborted.');
+      mockCreate.mockRejectedValue(abortErr);
+
+      await expect(getVectors({ model: buildModel(), inputs: [textInput('x')] })).rejects.toBe(
+        abortErr
+      );
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+    });
+
+    it('should fall back to underlying error when embeddings.create throws an unclassified error', async () => {
+      const apiErr = new Error('unexpected runtime failure');
       mockCreate.mockRejectedValue(apiErr);
 
       await expect(getVectors({ model: buildModel(), inputs: [textInput('x')] })).rejects.toBe(
         apiErr
       );
+      expect(mockCreate).toHaveBeenCalledTimes(3);
+    });
+
+    it('should record dataset.embedding perf metrics only inside an active dataset.search context', async () => {
+      const proSpy = vi.spyOn(systemConstants, 'isProVersion').mockReturnValue(true);
+      resetOpsPerfBufferForTest();
+
+      try {
+        mockCreate.mockImplementation(async ({ input }: { input: unknown[] }) =>
+          makeResponse(
+            input.map(() => [0.1, 0.2, 0.3, 0.4]),
+            { usage: { total_tokens: 15 } }
+          )
+        );
+
+        // 非搜索链路调用不记录 dataset.embedding
+        await getVectors({ model: buildModel(), inputs: [textInput('ingest')] });
+        expect(getOpsPerfBufferSnapshotForTest().buckets).toHaveLength(0);
+
+        // 活跃 dataset.search 上下文内记录成功与失败
+        await withPerfContext(
+          {
+            domain: 'dataset.search',
+            teamId: '507f1f77bcf86cd799439011',
+            dims: {
+              searchMode: 'embedding',
+              indexScale: 's_10k',
+              usingReRank: false,
+              usingExtension: true,
+              searchEngine: 'pg'
+            },
+            recordEvent: false
+          },
+          async () => {
+            await getVectors({ model: buildModel(), inputs: [textInput('q1'), textInput('q2')] });
+
+            const failErr = Object.assign(new Error('upstream rejected'), {
+              headers: { 'x-should-retry': 'false' }
+            });
+            mockCreate.mockRejectedValueOnce(failErr);
+            await expect(
+              getVectors({ model: buildModel(), inputs: [textInput('q3')] })
+            ).rejects.toBe(failErr);
+          }
+        );
+
+        const bucket = getOpsPerfBufferSnapshotForTest().buckets.find(
+          (b) => b.domain === 'dataset.embedding'
+        );
+        expect(bucket).toBeDefined();
+        expect(bucket?.dims).toEqual({ model: 'text-embedding-3-small' });
+        expect(bucket?.total.count).toBe(2);
+        expect(bucket?.total.errorCount).toBe(1);
+        expect(bucket?.metrics).toMatchObject({ totalInputs: 3 });
+      } finally {
+        proSpy.mockRestore();
+        resetOpsPerfBufferForTest();
+      }
+    });
+
+    it('should log warn instead of error for fixed upstream image/content errors', async () => {
+      const logger = getLogger(LogCategories.MODULE.AI.EMBEDDING);
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+
+      const rawErr = Object.assign(new Error('400 get feature error: Failed to process image'), {
+        status: 400,
+        code: 'BadRequest',
+        type: 'upstream_error'
+      });
+      mockCreate.mockRejectedValue(rawErr);
+
+      const err = await getVectors({
+        model: buildModel(),
+        inputs: [imageInput('https://example.com/bad.png')]
+      }).catch((e) => e);
+
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'invalidImage',
+        message: ModelErrEnum.invalidImage,
+        retryable: false
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Embedding request failed',
+        expect.objectContaining({ errorCode: ModelErrEnum.invalidImage })
+      );
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('get feature error');
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    });
+
+    it('should still log error when retryable 500 image download fails after retries are exhausted', async () => {
+      const logger = getLogger(LogCategories.MODULE.AI.EMBEDDING);
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+
+      const transientErr = Object.assign(
+        new Error("400 Failed to download images: 500, message='Internal Server Error'"),
+        {
+          status: 400,
+          code: 'BadRequest',
+          type: 'upstream_error'
+        }
+      );
+      mockCreate.mockRejectedValue(transientErr);
+
+      const err = await getVectors({
+        model: buildModel(),
+        inputs: [imageInput('https://example.com/transient.png')]
+      }).catch((e) => e);
+
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'imageDownloadFailed',
+        message: ModelErrEnum.imageDownloadFailed,
+        retryable: true
+      });
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Embedding request failed',
+        expect.objectContaining({ errorCode: ModelErrEnum.imageDownloadFailed, retryable: true })
+      );
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    });
+
+    it('should still log error for invalid_argument / invalidRequest instead of downgrading to warn', async () => {
+      const logger = getLogger(LogCategories.MODULE.AI.EMBEDDING);
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+
+      const invalidArgErr = Object.assign(new Error('400 inner error'), {
+        status: 400,
+        code: 'invalid_argument',
+        type: 'invalid_request_error'
+      });
+      mockCreate.mockRejectedValue(invalidArgErr);
+
+      const err = await getVectors({
+        model: buildModel(),
+        inputs: [imageInput('https://example.com/bad-arg.png')]
+      }).catch((e) => e);
+
+      expect(err).toBeInstanceOf(EmbeddingRequestError);
+      expect(err).toMatchObject({
+        category: 'invalidRequest',
+        message: ModelErrEnum.invalidRequest,
+        retryable: false
+      });
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Embedding request failed',
+        expect.objectContaining({ errorCode: ModelErrEnum.invalidRequest, retryable: false })
+      );
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    });
+
+    it('should reject invalid embedding input modality before requesting upstream', async () => {
+      const err = await getVectors({
+        model: buildModel(),
+        inputs: [{ type: 'audio' as any, input: 'https://example.com/a.mp3' }]
+      }).catch((e) => e);
+
+      expect(err).toBeInstanceOf(ZodError);
+      expect((err as ZodError).issues[0]).toMatchObject({
+        path: [0, 'type'],
+        code: 'invalid_value'
+      });
+      expect(mockCreate).not.toHaveBeenCalled();
     });
   });
 });

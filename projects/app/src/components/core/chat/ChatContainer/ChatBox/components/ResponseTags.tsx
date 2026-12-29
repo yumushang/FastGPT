@@ -6,11 +6,12 @@ import type { SearchDataResponseQuoteListItemType } from '@fastgpt/global/core/d
 import dynamic from 'next/dynamic';
 import MyTag from '@fastgpt/web/components/common/Tag/index';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
-import { getSourceNameIcon } from '@fastgpt/global/core/dataset/utils';
+import { getCollectionIcon } from '@fastgpt/global/core/dataset/utils';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { useSystem } from '@fastgpt/web/hooks/useSystem';
 import type { ChatSiteItemType } from '../type';
 import { addStatisticalDataToHistoryItem } from '@/global/core/chat/utils';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { useSize } from 'ahooks';
 import { useContextSelector } from 'use-context-selector';
 import { ChatBoxContext } from '../Provider';
@@ -238,8 +239,9 @@ const ResponseTags = ({
     // Dataset citations
     const datasetItems = Object.values(
       quoteList.reduce((acc: Record<string, SearchDataResponseQuoteListItemType[]>, cur) => {
-        if (!acc[cur.collectionId]) {
-          acc[cur.collectionId] = [cur];
+        const collectionKey = normalizeEntityId(cur.collectionId);
+        if (!acc[collectionKey]) {
+          acc[collectionKey] = [cur];
         }
         return acc;
       }, {})
@@ -252,8 +254,11 @@ const ResponseTags = ({
         icon:
           'imageId' in item && item.imageId
             ? 'core/dataset/imageFill'
-            : getSourceNameIcon({ sourceId: item.sourceId, sourceName: item.sourceName }) ||
-              'core/chat/quoteFill',
+            : getCollectionIcon({
+                type: item.collectionType,
+                sourceId: item.sourceId,
+                name: item.sourceName
+              }) || 'core/chat/quoteFill',
         onClick: () => {
           onOpenCiteModal({
             collectionId: item.collectionId,

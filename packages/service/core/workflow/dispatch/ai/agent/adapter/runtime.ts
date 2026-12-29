@@ -5,20 +5,28 @@ import type {
 import type { ChatNodeUsageType } from '@fastgpt/global/support/wallet/bill/type';
 import type { AgentLoopRuntime } from '../../../../../ai/llm/agentLoop/interface';
 import { getExecuteTool, type ToolDispatchContext } from '../sub/utils';
-import type { WorkflowResponseType } from '@fastgpt/global/core/workflow/runtime/sse';
 import { createWorkflowAgentLoopToolCatalog } from './toolCatalog';
 import type { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import type { SandboxClient } from '../../../../../ai/sandbox/application/runtime/client';
 import type { UseUserContextResult } from './userContext';
-import type { WorkflowInteractiveResponseType } from '@fastgpt/global/core/workflow/template/system/interactive/type';
+import type { PendingInterruptEntry } from '@fastgpt/global/core/workflow/checkpoint/type';
 import {
   createAgentLoopCoreNodeRuntime,
   getAgentLoopCoreSystemToolInfo
 } from '../../agentLoopCore/interface';
+import { createAgentLoopCoreToolOutputSpill } from '../../agentLoopCore/application/runtime/systemTools';
 import { createWorkflowAgentToolProvider } from '../toolProvider';
 import type { AgentLoopCoreToolRunResult } from '../../agentLoopCore/interface';
 import { getDispatchModerationContext } from '../../../utils/runtime';
-import { getWorkflowFileContext } from '../../../../utils/context';
+import {
+  consumeWorkflowBudgetStep,
+  createWorkflowToolSchedulerScope,
+  getWorkflowContext,
+  getWorkflowFileContext,
+  getWorkflowLeafConcurrencyLimiter,
+  isInsideToolCall
+} from '../../../context';
+import { createWorkflowLeafConcurrencyRunner } from '../../../context/concurrency';
 
 type WorkflowAgentLoopRuntimeContext = ToolDispatchContext & {
   node: {
@@ -50,7 +58,6 @@ type WorkflowAgentLoopRuntimeArtifacts = {
 export const createWorkflowAgentLoopRuntime = ({
   context,
   usagePush,
-  workflowStreamResponse,
   assistantResponses = [],
   nodeResponses = [],
   appendNodeResponse,
@@ -59,16 +66,19 @@ export const createWorkflowAgentLoopRuntime = ({
 }: {
   context: WorkflowAgentLoopRuntimeContext;
   usagePush: (usages: ChatNodeUsageType[]) => void;
-  workflowStreamResponse?: WorkflowResponseType;
   assistantResponses?: AIChatItemValueItemType[];
   nodeResponses?: ChatHistoryItemResType[];
   appendNodeResponse?: (nodeResponse: ChatHistoryItemResType) => void;
-  onToolResult?: (result: AgentLoopCoreToolRunResult<WorkflowInteractiveResponseType>) => void;
+  onToolResult?: (result: AgentLoopCoreToolRunResult<PendingInterruptEntry[]>) => void;
   executeToolFactory?: typeof getExecuteTool;
 }): {
-  runtime: AgentLoopRuntime<WorkflowInteractiveResponseType>;
+  runtime: AgentLoopRuntime<PendingInterruptEntry[]>;
   artifacts: WorkflowAgentLoopRuntimeArtifacts;
 } => {
+  const workflowContext = getWorkflowContext();
+  // Tool 模式子 Agent 禁止直接向终端用户发起 ask_user，问题通过终态答复回传给父 Agent 决策并可带 resumeAgentId 续跑。
+  const askEnabled = !isInsideToolCall(workflowContext.runtimeControl);
+
   // 工具目录只在 workflow adapter 层生成，agentLoop 后续只依赖通用 toolCatalog。
   const toolCatalog = createWorkflowAgentLoopToolCatalog({
     completionTools: context.completionTools
@@ -80,7 +90,7 @@ export const createWorkflowAgentLoopRuntime = ({
     nodeResponses,
     setPlanToolName: toolCatalog.setPlanTool?.function.name,
     updatePlanToolName: toolCatalog.updatePlanTool?.function.name,
-    askToolName: toolCatalog.askTool?.function.name
+    askToolName: askEnabled ? toolCatalog.askTool?.function.name : undefined
   };
 
   const getToolInfo = (name: string) => {
@@ -117,7 +127,7 @@ export const createWorkflowAgentLoopRuntime = ({
       fileContext: getWorkflowFileContext(),
       environment: {
         node: context.node,
-        workflowStreamResponse,
+        workflowStreamResponse: workflowContext.workflowStreamResponse,
         streamAnswer: context.params.isResponseAnswerText !== false,
         streamReasoning:
           context.params.isResponseAnswerText !== false && context.params.aiChatReasoning !== false,
@@ -143,7 +153,7 @@ export const createWorkflowAgentLoopRuntime = ({
       lang: context.lang,
       systemTools: {
         planEnabled: true,
-        askEnabled: true,
+        askEnabled,
         sandboxClient: context.sandboxClient,
         datasetSearch: toolProvider.datasetSearchExecutor
           ? {
@@ -158,9 +168,26 @@ export const createWorkflowAgentLoopRuntime = ({
               maxFileAmount: toolProvider.readFileMaxFileAmount,
               execute: toolProvider.readFileExecutor
             }
-          : undefined
+          : undefined,
+        toolOutputSpill: createAgentLoopCoreToolOutputSpill({
+          teamId: context.runningAppInfo?.teamId ?? context.runningUserInfo.teamId,
+          sourceType: context.runningAppInfo?.sourceType,
+          sourceId: context.runningAppInfo?.sourceId,
+          chatId: context.chatId,
+          signal: workflowContext.stopSignal
+        })
       },
-      checkIsStopping: context.checkIsStopping,
+      checkIsStopping: workflowContext.checkIsStopping,
+      stopSignal: workflowContext.stopSignal,
+      leafStopGraceMs: workflowContext.runtimeControl.leafStopGraceMs,
+      consumeStep: () => consumeWorkflowBudgetStep(workflowContext.runtimeControl, 1),
+      enterChildScheduler: workflowContext.childSchedulerTracker?.enter,
+      runInToolSchedulerScope: createWorkflowToolSchedulerScope(workflowContext),
+      runWithLeafConcurrency: createWorkflowLeafConcurrencyRunner({
+        limiter: getWorkflowLeafConcurrencyLimiter(workflowContext.runtimeControl),
+        stopSignal: workflowContext.stopSignal,
+        checkIsStopping: workflowContext.checkIsStopping
+      }),
       toolRuntime: {
         toolProvider,
         context: getDispatchModerationContext(context),

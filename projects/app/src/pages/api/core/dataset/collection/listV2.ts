@@ -1,6 +1,10 @@
-import { Types } from '@fastgpt/service/common/mongo';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
-import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import type {
+  DatasetCollectionListFilter,
+  DatasetCollectionListItemDTO,
+  DatasetCollectionListParentScope
+} from '@fastgpt/dal/db/repos/datasetCollection/repo.type';
 import {
   authDataset,
   authDatasetCollection
@@ -8,35 +12,25 @@ import {
 import { NextAPI } from '@/service/middleware/entry';
 import { normalizePagination } from '@fastgpt/service/common/api/pagination';
 import {
+  AuthUserTypeEnum,
   ManageRoleVal,
   NullRoleVal,
   OwnerRoleVal,
   ReadPermissionVal
 } from '@fastgpt/global/support/permission/constant';
-import { readFromSecondary } from '@fastgpt/service/common/mongo/utils';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 import { collectionTagsToTagLabel } from '@fastgpt/service/core/dataset/collection/utils';
+import { queryDatasetCollectionListPage } from '@fastgpt/service/core/dataset/collection/mongo/collectionQuery';
 import { getDescendantFolderIds } from '@fastgpt/global/common/parentFolder/subtree';
-import { buildCollectionListTagMatch } from '@fastgpt/service/core/dataset/collection/tagFilter';
-import {
-  type DatasetCollectionSchemaType,
-  type CollectionTagLabelType
-} from '@fastgpt/global/core/dataset/type';
-import { MongoDatasetData } from '@fastgpt/service/core/dataset/data/schema';
-import { MongoDatasetTraining } from '@fastgpt/service/core/dataset/training/schema';
-import { replaceRegChars } from '@fastgpt/global/common/string/tools';
+import { type CollectionTagLabelType } from '@fastgpt/global/core/dataset/type';
+import { countDatasetQaTrainingByCollection } from '@fastgpt/service/core/dataset/training/qaService';
 import type { ApiRequestProps } from '@fastgpt/next/type';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
+import { getDatasetTrainingPausedStatus } from '@fastgpt/global/core/dataset/training/utils';
+import { getCollectionTrainingStatusFromCounts } from '@fastgpt/service/core/dataset/training/query';
+import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import {
-  getCollectionTrainingStatusFromCounts,
-  getCollectionTrainingModeCountsPipeline,
-  type CollectionTrainingModeCount
-} from '@fastgpt/service/core/dataset/training/query';
-import {
-  datasetDataRebuildStatusCountFields,
-  type DatasetDataRebuildStatusCounts
-} from '@fastgpt/service/core/dataset/data/query';
-import {
+  DatasetCollectionListPageSizeLimit,
   ListCollectionV2BodySchema,
   ListCollectionV2ResponseSchema,
   type ListCollectionV2ResponseType
@@ -50,6 +44,8 @@ import { getGroupsByTmbId } from '@fastgpt/service/support/permission/memberGrou
 import { getTmbInfoByTmbId } from '@fastgpt/service/support/user/team/controller';
 import { getOrgIdSetWithParentByTmbId } from '@fastgpt/service/support/permission/org/controllers';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
+import { isPermissionSyncDataset } from '@fastgpt/global/core/dataset/apiDataset/utils';
+import { isDisableSuperAdmin } from '@fastgpt/service/support/permission/dataset/disableSuperAdmin';
 import { CollectionPermission } from '@fastgpt/global/support/permission/collection/controller';
 import type { FolderAccessMode } from '@fastgpt/global/common/parentFolder/type';
 import {
@@ -60,18 +56,13 @@ import {
 
 const defaultCollectionTrainingStatus = getCollectionTrainingStatusFromCounts({});
 
-type TrainingAmountAggregateItem = {
-  _id: string;
-  modeCounts: CollectionTrainingModeCount[];
-};
-
 /**
- * 列表范围谓词。
+ * 列表父级范围构造。
  * - 浏览（无搜索词）：只看直接子级，逐层导航。
  * - 搜索：当前路径自身 + 其下整个子树内的文件夹（不含祖先、不含路径外内容）；根目录即全库。
  * 权限候选集查询与主查询共用本函数，避免两处谓词再次分叉。
  */
-const parseCollectionScopeMatch = ({
+const buildCollectionListParentScope = ({
   parentId,
   searchText,
   subtreeFolderIds
@@ -79,21 +70,19 @@ const parseCollectionScopeMatch = ({
   parentId?: string | null;
   searchText?: string;
   subtreeFolderIds: string[];
-}) => {
+}): DatasetCollectionListParentScope | undefined => {
   if (!searchText) {
-    return { parentId: parentId ? new Types.ObjectId(parentId) : null };
+    if (parentId) return { kind: 'parent', parentId: String(parentId) };
+    // 根目录仅展示 parentId 为 null 的集合。
+    return { kind: 'root' };
   }
 
-  const nameMatch = { name: new RegExp(`${replaceRegChars(searchText)}`, 'i') };
-
   // 根目录：范围就是整个 dataset，不需要枚举子树
-  if (!parentId) return nameMatch;
+  if (!parentId) return undefined;
 
   return {
-    ...nameMatch,
-    parentId: {
-      $in: [new Types.ObjectId(parentId), ...subtreeFolderIds.map((id) => new Types.ObjectId(id))]
-    }
+    kind: 'parents',
+    parentIds: [String(parentId), ...subtreeFolderIds]
   };
 };
 
@@ -123,15 +112,11 @@ const findSubtreeFolderIds = async ({
   datasetId: string;
   collectionId: string;
 }): Promise<string[]> => {
-  const folders = await MongoDatasetCollection.find(
-    {
-      teamId: new Types.ObjectId(teamId),
-      datasetId: new Types.ObjectId(datasetId),
-      type: DatasetCollectionTypeEnum.folder
-    },
-    '_id parentId',
-    { ...readFromSecondary }
-  ).lean();
+  const folders = await injectRepo(DatasetCollectionRepoToken).listFolderLinksByDataset({
+    teamId: String(teamId),
+    datasetId: String(datasetId),
+    useReadReplica: true
+  });
 
   // 按 parentId 分桶。根级文件夹（parentId 为空）不会成为「谁的子级」的查询键，跳过。
   const childrenByParent = new Map<string, string[]>();
@@ -173,25 +158,40 @@ async function handler(req: ApiRequestProps): Promise<ListCollectionV2ResponseTy
   } = body;
   const { pageSize, offset } = normalizePagination({
     ...body,
-    pageSize: Math.min(body.pageSize ?? 20, 100)
+    pageSize: Math.min(body.pageSize ?? 20, DatasetCollectionListPageSizeLimit)
   });
   const searchText = rawSearchText?.replace(/'/g, '');
 
   // auth dataset and get my role
-  const { teamId, tmbId, permission, isRoot, dataset } = await authDataset({
+  const { teamId, tmbId, permission, isRoot, dataset, authType } = await authDataset({
     req,
     authToken: true,
     authApiKey: true,
     datasetId,
     per: ReadPermissionVal
   });
+  // 资源范围以 dataset 归属为准：root 可以跨团队，用 header 的 teamId 会把列表过滤成空。
+  const scopeTeamId = String(dataset.teamId);
+  const datasetCollectionRepo = injectRepo(DatasetCollectionRepoToken);
 
   // 搜索范围限定在当前路径及其子树，先枚举子树内的文件夹 ID（根目录搜索无需枚举）。
   const subtreeFolderIds =
     searchText && parentId
-      ? await findSubtreeFolderIds({ teamId, datasetId, collectionId: parentId })
+      ? await findSubtreeFolderIds({ teamId: scopeTeamId, datasetId, collectionId: parentId })
       : [];
-  const scopeMatch = parseCollectionScopeMatch({ parentId, searchText, subtreeFolderIds });
+  const parentScope = buildCollectionListParentScope({
+    parentId,
+    searchText,
+    subtreeFolderIds
+  });
+  const baseFilter: DatasetCollectionListFilter = {
+    teamId: scopeTeamId,
+    datasetId: String(datasetId),
+    ...(selectFolder ? { selectFolder: true } : {}),
+    ...(parentScope ? { parentScope } : {}),
+    ...(searchText ? { nameContains: searchText } : {}),
+    ...(tagFilters ? { tagFilters } : {})
+  };
 
   // 浏览具体目录前先校验目录本身可读；搜索模式不校验 —— 范围由 parentId 子树决定，
   // 命中项各自还要过权限过滤，父目录本身是否可读不影响结果正确性。
@@ -217,18 +217,30 @@ async function handler(req: ApiRequestProps): Promise<ListCollectionV2ResponseTy
 
   // Collection 级可见性过滤：团队 owner 或纯继承短路时跳过；
   // 否则以当前目录候选集合 `$in` 限定批量解析可读 ID（无 N+1）。
-  let collectionIdFilter = {};
+  let allowedCollectionIds: string[] | undefined;
   let groupIds: string[] = [];
   let orgIds: string[] = [];
   // 复用同一次 tmb 查询：短路判定与逐 Collection 返回权限都依赖是否团队 owner。
-  const tmbInfo = await getTmbInfoByTmbId({ tmbId });
-  const isTeamOwner = String(tmbInfo.teamId) === String(teamId) && tmbInfo.permission.isOwner;
-  const shortCircuitCollectionPermission = await canShortCircuitCollectionPermission({
-    teamId,
-    datasetIds: [datasetId],
+  const tmbInfo = await getTmbInfoByTmbId({
     tmbId,
-    tmbInfo
+    allowPendingLeave: authType === AuthUserTypeEnum.apikey
   });
+  // 全局开关 DISABLE_APIDATASET_SUPER_ADMIN 要求超管同样遵守文件 ACL：root 与团队 owner 的旁路全部关闭。
+  const disableSuperAdmin = isDisableSuperAdmin(dataset.apiDatasetServer);
+  const permissionSync = isPermissionSyncDataset(dataset.apiDatasetServer);
+  const isTeamOwner =
+    !disableSuperAdmin && String(tmbInfo.teamId) === String(teamId) && tmbInfo.permission.isOwner;
+  const shortCircuitCollectionPermission =
+    // root 在非托管库上可读全部 Collection（与 authDatasetCollection 短路一致）；
+    // canShortCircuitCollectionPermission 只识别团队 owner 与关闭态，不认跨团队的 root。
+    isRoot ||
+    (await canShortCircuitCollectionPermission({
+      teamId,
+      datasetIds: [datasetId],
+      tmbId,
+      tmbInfo,
+      ignoreTeamOwner: disableSuperAdmin
+    }));
   // 短路时所有 Collection 都可读，不存在导航目录；此时父目录鉴权失败只可能是跨知识库访问。
   if (parentRequiresNavigation && shortCircuitCollectionPermission) {
     return Promise.reject(DatasetErrEnum.unAuthDatasetCollection);
@@ -243,11 +255,14 @@ async function handler(req: ApiRequestProps): Promise<ListCollectionV2ResponseTy
 
     if (!searchText) {
       // 浏览模式：Collection 没有持久化祖先路径，需要整棵目录树才能判断哪些不可读目录通往可读后代。
-      const allCollections = await findDatasetCollectionsForVisibility({ teamId, datasetId });
+      const allCollections = await findDatasetCollectionsForVisibility({
+        teamId: scopeTeamId,
+        datasetId
+      });
       const readableIds = await getReadableCollectionIds({
         collections: allCollections,
         tmbId,
-        teamId,
+        teamId: scopeTeamId,
         groupIds,
         orgIds,
         datasetPermission: permission.role,
@@ -276,104 +291,47 @@ async function handler(req: ApiRequestProps): Promise<ListCollectionV2ResponseTy
       listedChildren.forEach(({ id, folderAccessMode }) => {
         if (folderAccessMode) folderAccessModeMap.set(id, folderAccessMode);
       });
-      collectionIdFilter = { _id: { $in: listedChildren.map(({ id }) => new Types.ObjectId(id)) } };
+      allowedCollectionIds = listedChildren.map(({ id }) => id);
     } else {
-      const candidates = await MongoDatasetCollection.find(
-        {
-          teamId: new Types.ObjectId(teamId),
-          datasetId: new Types.ObjectId(datasetId),
-          ...(selectFolder ? { type: DatasetCollectionTypeEnum.folder } : {}),
-          ...scopeMatch,
-          ...buildCollectionListTagMatch(tagFilters)
-        },
-        '_id type parentId tmbId inheritPermission datasetId',
-        { ...readFromSecondary }
-      ).lean();
+      const candidates = await datasetCollectionRepo.listPermissionCandidates({
+        filter: baseFilter,
+        useReadReplica: true
+      });
 
-      const readableIds = await getReadableCollectionIds({
+      allowedCollectionIds = await getReadableCollectionIds({
         collections: candidates,
         tmbId,
-        teamId,
+        teamId: scopeTeamId,
         groupIds,
         orgIds,
         datasetPermission: permission.role,
         collectionPermissionEnabled: dataset.collectionPermissionEnabled
       });
-      collectionIdFilter =
-        readableIds.length > 0
-          ? { _id: { $in: readableIds.map((id) => new Types.ObjectId(id)) } }
-          : { _id: { $in: [] } };
     }
   }
 
-  const match = {
-    teamId: new Types.ObjectId(teamId),
-    datasetId: new Types.ObjectId(datasetId),
-    ...(selectFolder ? { type: DatasetCollectionTypeEnum.folder } : {}),
-    ...scopeMatch,
-    ...buildCollectionListTagMatch(tagFilters),
-    ...collectionIdFilter
+  const listFilter: DatasetCollectionListFilter = {
+    ...baseFilter,
+    ...(allowedCollectionIds !== undefined ? { allowedCollectionIds } : {})
   };
 
-  const selectField = {
-    _id: 1,
-    parentId: 1,
-    tmbId: 1,
-    name: 1,
-    type: 1,
-    forbid: 1,
-    createTime: 1,
-    updateTime: 1,
-    trainingType: 1,
-    fileId: 1,
-    rawLink: 1,
-    tags: 1,
-    externalFileId: 1
-  };
-
-  const sortDirection = sortOrder === 'desc' ? -1 : 1;
-
-  /**
-   * 当前页集合。
-   * 名称排序用 lower(name) 聚合排序：大小写不敏感，中文按字符码点排序。
-   * 不使用 query 级 collation，避免它同时改变标签/搜索的匹配语义，导致列表与 countDocuments 不一致。
-   */
-  const queryCollectionPage = async (): Promise<DatasetCollectionSchemaType[]> => {
-    if (sortBy === 'name') {
-      return MongoDatasetCollection.aggregate<DatasetCollectionSchemaType>(
-        [
-          { $match: match },
-          { $addFields: { nameSortKey: { $toLower: '$name' } } },
-          // 名称忽略大小写后可能相同，用唯一 ID 固定同值顺序，避免跨页重复或漏项。
-          { $sort: { nameSortKey: sortDirection, _id: sortDirection } },
-          { $skip: offset },
-          { $limit: pageSize },
-          { $project: selectField }
-        ],
-        { ...readFromSecondary }
-      );
-    }
-
-    return (
-      MongoDatasetCollection.find(match, undefined, { ...readFromSecondary })
-        .select(selectField)
-        // 不加 _id 兜底键：默认 updateTime 排序依赖 (teamId,datasetId,parentId,updateTime) 索引，
-        // 追加非索引字段会让 Mongo 退化为阻塞排序，分页越深代价越高。
-        .sort({ [sortBy]: sortDirection })
-        .skip(offset)
-        .limit(pageSize)
-        .lean()
-    );
-  };
+  const queryCollectionPage = () =>
+    queryDatasetCollectionListPage({
+      filter: listFilter,
+      sortBy,
+      sortOrder,
+      offset,
+      pageSize
+    });
 
   /** 分页后批量读取逐 Collection 权限，避免权限查询随 Dataset 集合总量增长。 */
-  const loadCollectionPermissionMap = async (collections: DatasetCollectionSchemaType[]) => {
+  const loadCollectionPermissionMap = async (collections: DatasetCollectionListItemDTO[]) => {
     if (shortCircuitCollectionPermission) return undefined;
 
     const roleMap = await getCollectionPermissionMap({
       collections,
       tmbId,
-      teamId,
+      teamId: scopeTeamId,
       groupIds,
       orgIds
     });
@@ -382,7 +340,8 @@ async function handler(req: ApiRequestProps): Promise<ListCollectionV2ResponseTy
         String(item._id),
         new CollectionPermission({
           role: roleMap.get(String(item._id)) ?? NullRoleVal,
-          isOwner: String(item.tmbId) === tmbId
+          // 托管模式下 ACL 是唯一授权来源，创建者不再隐式 owner。
+          isOwner: !permissionSync && String(item.tmbId) === tmbId
         })
       ])
     );
@@ -390,7 +349,7 @@ async function handler(req: ApiRequestProps): Promise<ListCollectionV2ResponseTy
 
   /** 返回与详情鉴权一致的逐 Collection 权限；短路分支无需读取 ACL。导航目录不授予任何权限。 */
   const getCollectionPermission = (
-    item: Pick<DatasetCollectionSchemaType, '_id' | 'tmbId'>,
+    item: Pick<DatasetCollectionListItemDTO, '_id' | 'tmbId'>,
     collectionPermissionMap?: Map<string, CollectionPermission>
   ) => {
     if (folderAccessModeMap.get(String(item._id)) === 'navigate') {
@@ -401,18 +360,49 @@ async function handler(req: ApiRequestProps): Promise<ListCollectionV2ResponseTy
     const resolvedPermission = collectionPermissionMap?.get(String(item._id));
     if (resolvedPermission) return resolvedPermission;
 
+    // 非短路时 map 覆盖本页全部节点；走到这里只可能是关闭态短路（未加载 map），按 dataset 角色兜底。
     return new CollectionPermission({
       // 团队 owner 与详情鉴权一致返回 owner；dataset owner 的父级权限不透传，cap 为 manage。
       role: permission.role === OwnerRoleVal ? ManageRoleVal : permission.role,
-      isOwner: isTeamOwner || String(item.tmbId) === tmbId
+      isOwner: isTeamOwner || (!permissionSync && String(item.tmbId) === tmbId)
     });
+  };
+
+  /** 投影列表项并脱敏 navigate 导航目录：不向仅可导航的成员暴露标签、远端文件 ID 与同步范围配置。 */
+  const projectCollectionItem = ({
+    item,
+    tags,
+    dataAmount,
+    trainingStatus,
+    collectionPermissionMap
+  }: {
+    item: DatasetCollectionListItemDTO;
+    tags: CollectionTagLabelType[] | undefined;
+    dataAmount: number;
+    trainingStatus: typeof defaultCollectionTrainingStatus;
+    collectionPermissionMap?: Map<string, CollectionPermission>;
+  }) => {
+    const collectionId = String(item._id);
+    const folderAccessMode = folderAccessModeMap.get(collectionId);
+    const isNavigateFolder = folderAccessMode === 'navigate';
+    const { apiFileId: _apiFileId, syncChildren: _syncChildren, ...baseItem } = item;
+
+    return {
+      ...(isNavigateFolder ? baseItem : item),
+      parentId: item.parentId,
+      tags: isNavigateFolder ? [] : tags,
+      dataAmount,
+      ...trainingStatus,
+      permission: getCollectionPermission(item, collectionPermissionMap),
+      ...(folderAccessMode ? { folderAccessMode } : {})
+    };
   };
 
   // not count data amount
   if (simple) {
     const [collections, total] = await Promise.all([
       queryCollectionPage(),
-      MongoDatasetCollection.countDocuments(match)
+      datasetCollectionRepo.countByListFilter({ filter: listFilter })
     ]);
     const [collectionPermissionMap, tags] = await Promise.all([
       loadCollectionPermissionMap(collections),
@@ -422,84 +412,67 @@ async function handler(req: ApiRequestProps): Promise<ListCollectionV2ResponseTy
     ]);
 
     return ListCollectionV2ResponseSchema.parse({
-      list: collections.map((item, index) => ({
-        ...item,
-        tags: folderAccessModeMap.get(String(item._id)) === 'navigate' ? [] : tags[index],
-        dataAmount: 0,
-        ...defaultCollectionTrainingStatus,
-        permission: getCollectionPermission(item, collectionPermissionMap),
-        ...(folderAccessModeMap.has(String(item._id))
-          ? { folderAccessMode: folderAccessModeMap.get(String(item._id)) }
-          : {})
-      })),
+      list: collections.map((item, index) =>
+        projectCollectionItem({
+          item,
+          tags: tags[index],
+          dataAmount: 0,
+          trainingStatus: defaultCollectionTrainingStatus,
+          collectionPermissionMap
+        })
+      ),
       total
     });
   }
 
   const [collections, total] = await Promise.all([
     queryCollectionPage(),
-    MongoDatasetCollection.countDocuments(match, { ...readFromSecondary })
+    datasetCollectionRepo.countByListFilter({ filter: listFilter, useReadReplica: true })
   ]);
-  const collectionIds = collections.map((item) => new Types.ObjectId(item._id));
+  const collectionIds = collections.map(({ _id }) => String(_id));
+  const datasetDataRepo = injectRepo(DatasetDataRepoToken);
 
-  // Compute data amount
-  const [trainingAmount, dataAmount, collectionPermissionMap, tags]: [
-    TrainingAmountAggregateItem[],
-    (DatasetDataRebuildStatusCounts & { _id: string; count: number })[],
-    Map<string, CollectionPermission> | undefined,
-    (CollectionTagLabelType[] | undefined)[]
-  ] = await Promise.all([
-    MongoDatasetTraining.aggregate(
-      getCollectionTrainingModeCountsPipeline({
-        teamId: new Types.ObjectId(teamId),
-        datasetId: new Types.ObjectId(datasetId),
-        collectionId: { $in: collectionIds }
-      }),
-      readFromSecondary
-    ),
-    MongoDatasetData.aggregate(
-      [
-        {
-          $match: {
-            teamId: new Types.ObjectId(teamId),
-            datasetId: new Types.ObjectId(datasetId),
-            collectionId: { $in: collectionIds }
-          }
-        },
-        {
-          $group: {
-            _id: '$collectionId',
-            count: { $sum: 1 },
-            ...datasetDataRebuildStatusCountFields
-          }
-        }
-      ],
-      {
-        ...readFromSecondary
-      }
-    ),
+  const [dataAmount, dataTraining, qaAmount, collectionPermissionMap, tags] = await Promise.all([
+    datasetDataRepo.countByCollections({
+      teamId: String(scopeTeamId),
+      datasetId: String(datasetId),
+      collectionIds,
+      useReadReplica: true
+    }),
+    // 总量可从索引统计。只对仍在训练的数据回表读取逐条错误标记。
+    datasetDataRepo.countTrainingStatusByCollections({
+      teamId: String(scopeTeamId),
+      datasetId: String(datasetId),
+      collectionIds,
+      useReadReplica: true
+    }),
+    countDatasetQaTrainingByCollection({
+      teamId: scopeTeamId,
+      datasetId,
+      collectionIds,
+      useReadReplica: true
+    }),
     loadCollectionPermissionMap(collections),
     Promise.all(collections.map((item) => collectionTagsToTagLabel({ datasetId, tags: item.tags })))
   ]);
 
-  const trainingAmountMap = new Map(trainingAmount.map((item) => [String(item._id), item]));
-  const dataAmountMap = new Map(dataAmount.map((item) => [String(item._id), item]));
+  const dataAmountMap = new Map(dataAmount.map((item) => [item.collectionId, item]));
+  const dataTrainingMap = new Map(dataTraining.map((item) => [item.collectionId, item]));
+  const qaAmountMap = new Map(qaAmount.map((item) => [String(item._id), item]));
   const list = collections.map((item, index) => {
     const collectionId = String(item._id);
-    const dataCounts = dataAmountMap.get(collectionId);
-    return {
-      ...item,
-      tags: folderAccessModeMap.get(collectionId) === 'navigate' ? [] : tags[index],
-      dataAmount: dataCounts?.count ?? 0,
-      ...getCollectionTrainingStatusFromCounts({
-        modeCounts: trainingAmountMap.get(collectionId)?.modeCounts,
-        rebuildCounts: dataCounts
+    return projectCollectionItem({
+      item,
+      tags: tags[index],
+      dataAmount: dataAmountMap.get(collectionId)?.count ?? 0,
+      trainingStatus: getCollectionTrainingStatusFromCounts({
+        dataCounts: dataTrainingMap.get(collectionId),
+        qaCounts: qaAmountMap.get(collectionId),
+        parseStatus: item.training?.parse?.status,
+        pausedStatus: getDatasetTrainingPausedStatus(item.training?.status)
       }),
-      permission: getCollectionPermission(item, collectionPermissionMap),
-      ...(folderAccessModeMap.has(collectionId)
-        ? { folderAccessMode: folderAccessModeMap.get(collectionId) }
-        : {})
-    };
+      collectionPermissionMap
+    });
   });
 
   // count collections

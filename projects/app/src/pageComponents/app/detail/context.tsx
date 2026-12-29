@@ -1,17 +1,27 @@
-import {
+import React, {
   type Dispatch,
-  type ReactNode,
+  type PropsWithChildren,
   type SetStateAction,
   useCallback,
+  useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState
 } from 'react';
-import { createContext } from 'use-context-selector';
+import { useMemoizedFn } from 'ahooks';
+import { createContext, useContextSelector } from 'use-context-selector';
 import { defaultApp } from '@/web/core/app/constants';
 import { delAppById, getAppDetailById, putAppById } from '@/web/core/app/api';
 import { useRouter } from 'next/router';
 import { useTranslation } from 'next-i18next';
-import { type AppChatConfigType, type AppDetailType } from '@fastgpt/global/core/app/type';
+import {
+  isAgentAppType,
+  isKnownAppType,
+  type AppChatConfigType,
+  type AppDetailType
+} from '@fastgpt/global/core/app/type';
+import type { AppVersionSchemaType } from '@fastgpt/global/core/app/version/type';
 import { type PostPublishAppProps } from '@/global/core/app/api';
 import { type UpdateAppBodyType } from '@fastgpt/global/openapi/core/app/common/api';
 import { postPublishApp, getAppLatestVersion } from '@/web/core/app/api/version';
@@ -22,12 +32,14 @@ import type { StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node'
 import type { StoreEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
 import { useToast } from '@fastgpt/web/hooks/useToast';
-import { AppTypeList } from '@fastgpt/global/core/app/constants';
+import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
-import { hasDebugToolInNodes } from '@fastgpt/global/core/app/tool/utils';
+import { hasDebugToolInNodes } from '@fastgpt/global/core/app/utils';
 import { ToastHandledError } from '@fastgpt/global/common/error/utils';
+import type { WorkflowSaveRequest } from '@/web/core/workflow/editor/session/workflowPersistence';
 
 const InfoModal = dynamic(() => import('./InfoModal'));
+const useBrowserLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 export enum TabEnum {
   'appEdit' = 'appEdit',
@@ -40,35 +52,78 @@ type AppContextType = {
   currentTab: TabEnum;
   route2Tab: (currentTab: TabEnum) => void;
   appDetail: AppDetailType;
+  openPublishedVersion: boolean;
   setAppDetail: Dispatch<SetStateAction<AppDetailType>>;
+  /** 切换编辑快照（云端版本、本地草稿或历史回放）时同步推进文档世代与来源版本 ID，阻断飞行中旧保存回执污染。 */
+  setDocumentSourceVersion?: (versionId: string | undefined) => void;
   loadingApp: boolean;
   updateAppDetail: (data: UpdateAppBodyType) => Promise<void>;
   onOpenInfoEdit: () => void;
   onDelApp: () => void;
-  onSaveApp: (data: PostPublishAppProps) => Promise<void>;
+  onSaveApp: AppSaveHandler;
   appLatestVersion:
     | {
         nodes: StoreNodeItemType[];
         edges: StoreEdgeItemType[];
         chatConfig: AppChatConfigType;
+        referenceSnapshots?: AppVersionSchemaType['referenceSnapshots'];
       }
     | undefined;
   reloadAppLatestVersion: () => void;
   reloadApp: () => void;
 };
 
+type SaveAppScope = {
+  appId: string;
+  latestToken: number;
+  /** 文档编辑快照世代：切换应用、重载详情或切换历史/草稿时递增，防止旧保存回执覆写新文档来源。 */
+  documentEpoch: number;
+  /** 当前编辑快照线绑定的来源版本 ID（同步 ref，供排队中的连续保存即时读取最新推进值）。 */
+  sourceVersionId?: string;
+  /** 各编辑世代已由保存回执推进到的最新 versionId，供同世代排队中的后续保存即时继承。 */
+  advancedVersionByEpoch: Map<number, string>;
+};
+
+type SaveAppParams = {
+  scope: SaveAppScope;
+  data: PostPublishAppProps;
+  request?: WorkflowSaveRequest;
+  saveToken: number;
+  documentEpoch: number;
+  /** 入队时捕获的来源版本 ID：显式传入（含 undefined）优先，否则读取当前 scope 同步来源。 */
+  capturedSourceVersionId?: string;
+  /** 入队时刻该世代已推进到的 versionId；若出队时发生变化，说明前序排队保存已产出新版本。 */
+  enqueuedAdvancedVersion?: string;
+  /** 捕获入队时的配置引用；Runtime effect 可能晚于保存响应同步编辑。 */
+  chatConfigSnapshot: AppDetailType['chatConfig'];
+};
+
+type QueuedSaveApp = SaveAppParams & {
+  resolve: (saved: boolean) => void;
+  reject: (error: unknown) => void;
+};
+
+const isBackgroundSave = (data: PostPublishAppProps) =>
+  data.autoSave === true && data.isPublish !== true;
+
+export type AppSaveHandler = (
+  data: PostPublishAppProps,
+  request?: WorkflowSaveRequest
+) => Promise<boolean>;
+
 export const AppContext = createContext<AppContextType>({
   appId: '',
   currentTab: TabEnum.appEdit,
-  route2Tab: function (currentTab: TabEnum): void {
+  route2Tab: function (_currentTab: TabEnum): void {
     throw new Error('Function not implemented.');
   },
   appDetail: defaultApp,
+  openPublishedVersion: false,
   loadingApp: false,
-  updateAppDetail: function (data: UpdateAppBodyType): Promise<void> {
+  updateAppDetail: function (_data: UpdateAppBodyType): Promise<void> {
     throw new Error('Function not implemented.');
   },
-  setAppDetail: function (value: SetStateAction<AppDetailType>): void {
+  setAppDetail: function (_value: SetStateAction<AppDetailType>): void {
     throw new Error('Function not implemented.');
   },
   onOpenInfoEdit: function (): void {
@@ -77,7 +132,7 @@ export const AppContext = createContext<AppContextType>({
   onDelApp: function (): void {
     throw new Error('Function not implemented.');
   },
-  onSaveApp: function (data: PostPublishAppProps): Promise<void> {
+  onSaveApp: (_data: PostPublishAppProps, _request?: WorkflowSaveRequest) => {
     throw new Error('Function not implemented.');
   },
   appLatestVersion: undefined,
@@ -89,7 +144,25 @@ export const AppContext = createContext<AppContextType>({
   }
 });
 
-const AppContextProvider = ({ children }: { children: ReactNode }) => {
+/** 编辑器挂载后再提示，避免首屏加载时提示提前消失。 */
+export const usePublishedVersionToast = () => {
+  const { toast } = useToast();
+  const shouldNotify = useContextSelector(
+    AppContext,
+    (value) => value.openPublishedVersion && value.appDetail.permission.hasWritePer
+  );
+  const notified = useRef(false);
+  useEffect(() => {
+    if (!shouldNotify || notified.current) return;
+    notified.current = true;
+    toast({ status: 'success', title: i18nT('app:switched_to_published_version') });
+  }, [shouldNotify, toast]);
+};
+
+const AppContextProvider = ({
+  children,
+  openPublishedVersion = false
+}: PropsWithChildren<{ openPublishedVersion?: boolean }>) => {
   const { t } = useTranslation();
   const { toast } = useToast();
   const router = useRouter();
@@ -97,6 +170,45 @@ const AppContextProvider = ({ children }: { children: ReactNode }) => {
     appId: string;
     currentTab: TabEnum;
   };
+  const saveScopeRef = useRef<SaveAppScope>({
+    appId,
+    latestToken: 0,
+    documentEpoch: 0,
+    sourceVersionId: undefined,
+    advancedVersionByEpoch: new Map()
+  });
+  const saveQueuesRef = useRef(new Map<string, QueuedSaveApp[]>());
+
+  // layout effect 切换应用时立即废弃旧的保存作用域，即使之后回到同一 app。
+  useBrowserLayoutEffect(() => {
+    const scope: SaveAppScope = {
+      appId,
+      latestToken: 0,
+      documentEpoch: 0,
+      sourceVersionId: undefined,
+      advancedVersionByEpoch: new Map()
+    };
+    saveScopeRef.current = scope;
+    return () => {
+      saveScopeRef.current = {
+        appId,
+        latestToken: 0,
+        documentEpoch: 0,
+        sourceVersionId: undefined,
+        advancedVersionByEpoch: new Map()
+      };
+      const pending = saveQueuesRef.current.get(appId);
+      if (!pending) return;
+      // 已确认的显式保存和发布继续按原 appId 提交，离页只淘汰尚未提交的旧自动草稿。
+      for (let index = pending.length - 1; index >= 0; index--) {
+        const save = pending[index];
+        if (save.scope === scope && isBackgroundSave(save.data)) {
+          pending.splice(index, 1);
+          save.resolve(false);
+        }
+      }
+    };
+  }, [appId]);
 
   const {
     isOpen: isOpenInfoEdit,
@@ -116,35 +228,62 @@ const AppContextProvider = ({ children }: { children: ReactNode }) => {
   );
 
   const [appDetail, setAppDetail] = useState<AppDetailType>(defaultApp);
+
+  const setDocumentSourceVersion = useCallback((nextVersionId: string | undefined) => {
+    const scope = saveScopeRef.current;
+    scope.documentEpoch += 1;
+    scope.sourceVersionId = nextVersionId;
+    setAppDetail((state) => {
+      if (state._id !== scope.appId || state.versionId === nextVersionId) return state;
+      return { ...state, versionId: nextVersionId };
+    });
+  }, []);
+
   const { loading: loadingApp, runAsync: reloadApp } = useRequest(
     () => {
       if (appId) {
-        return getAppDetailById(appId);
+        return getAppDetailById(appId, { version: openPublishedVersion ? 'published' : undefined });
       }
       return Promise.resolve(defaultApp);
     },
     {
       manual: false,
-      refreshDeps: [appId],
+      refreshDeps: [appId, openPublishedVersion],
       errorToast: t('common:core.app.error.Get app failed'),
-      onError(err: any) {
+      onError(_err: any) {
         router.replace('/dashboard/agent');
       },
       onSuccess(res) {
+        if (saveScopeRef.current.appId === res._id) {
+          saveScopeRef.current.documentEpoch += 1;
+          saveScopeRef.current.sourceVersionId = res.versionId;
+        }
         setAppDetail(res);
+        const { version, ...query } = router.query;
+        if (openPublishedVersion && version === 'published' && query.appId === res._id) {
+          void router.replace(
+            { pathname: router.pathname, query, hash: window.location.hash },
+            undefined,
+            { shallow: true, scroll: false }
+          );
+        }
       }
     }
   );
 
+  const isKnownType = isKnownAppType(appDetail.type);
   const { data: appLatestVersion, run: reloadAppLatestVersion } = useRequest(
     () => getAppLatestVersion({ appId }),
     {
-      manual: !appDetail?.permission?.hasWritePer,
-      refreshDeps: [appDetail?.permission?.hasWritePer]
+      manual: !appDetail?.permission?.hasWritePer || !isKnownType,
+      refreshDeps: [appDetail?.permission?.hasWritePer, isKnownType]
     }
   );
 
   const { runAsync: updateAppDetail } = useRequest(async (data: UpdateAppBodyType) => {
+    if (!isKnownAppType(appDetail.type)) {
+      return Promise.reject(t('app:unknown_app_type_tip'));
+    }
     await putAppById(appId, data);
     const { avatar, intro, ...rest } = data;
     setAppDetail((state) => ({
@@ -155,39 +294,204 @@ const AppContextProvider = ({ children }: { children: ReactNode }) => {
     }));
   });
 
-  const { runAsync: onSaveApp } = useRequest(
-    async (data: PostPublishAppProps) => {
-      try {
-        if (!appDetail.permission.hasWritePer) return;
-        if (data.isPublish && hasDebugToolInNodes(data.nodes)) {
-          toast({
-            title: t('app:publish_remove_debug_tool_tip'),
-            status: 'warning'
-          });
-          return Promise.reject(new ToastHandledError('Debug tool cannot be published'));
-        }
-        await postPublishApp(appId, data);
-        reloadAppLatestVersion();
-      } catch (error: any) {
-        if (error.statusText == AppErrEnum.unExist) {
-          return;
-        }
-        return Promise.reject(error);
+  /** 处理一笔已出队的保存。调用方负责 loading 和提示，队列直接等待 API 结果。 */
+  const saveApp = useMemoizedFn(
+    async ({
+      scope,
+      data,
+      request,
+      saveToken,
+      documentEpoch,
+      capturedSourceVersionId,
+      enqueuedAdvancedVersion,
+      chatConfigSnapshot
+    }: SaveAppParams) => {
+      const isCurrentScope = () => scope === saveScopeRef.current;
+      const isCurrentDocument = () => isCurrentScope() && documentEpoch === scope.documentEpoch;
+      const isLatestSave = () => isCurrentScope() && saveToken === scope.latestToken;
+      if (!isCurrentScope() && isBackgroundSave(data)) return false;
+
+      if (data.isPublish && hasDebugToolInNodes(data.nodes)) {
+        toast({
+          title: t('app:publish_remove_debug_tool_tip'),
+          status: 'warning'
+        });
+        throw new ToastHandledError('Debug tool cannot be published');
       }
-    },
-    {
-      manual: true,
-      // 保存入口通常会再包一层 useRequest 处理按钮 loading 和 toast，这里只做共享保存动作，避免失败时重复提示。
-      errorToast: '',
-      refreshDeps: [appDetail.permission.hasWritePer, appId]
+
+      const currentAdvancedVersion = scope.advancedVersionByEpoch.get(documentEpoch);
+      // 同编辑世代的前序排队保存已产出新 versionId（如 V1 -> V2）：后续排队保存自动继承最新 versionId。
+      const resolvedSourceVersionId =
+        currentAdvancedVersion !== undefined && currentAdvancedVersion !== enqueuedAdvancedVersion
+          ? currentAdvancedVersion
+          : capturedSourceVersionId;
+
+      const { sourceVersionId: _ignoredSourceVersionId, ...restData } = data;
+      const requestPayload: PostPublishAppProps =
+        resolvedSourceVersionId !== undefined
+          ? { ...restData, sourceVersionId: resolvedSourceVersionId }
+          : restData;
+
+      let savedResult: Awaited<ReturnType<typeof postPublishApp>>;
+      try {
+        savedResult = await postPublishApp(scope.appId, requestPayload);
+      } catch (error) {
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          'statusText' in error &&
+          error.statusText === AppErrEnum.unExist
+        ) {
+          saveQueuesRef.current
+            .get(scope.appId)
+            ?.splice(0)
+            .forEach((save) => save.resolve(false));
+          if (isCurrentScope()) router.replace('/dashboard/agent');
+          return false;
+        }
+        if (!isCurrentScope()) return false;
+        throw error;
+      }
+
+      const savedVersionId = savedResult?.versionId ?? savedResult?.workflow?.versionId;
+      if (savedVersionId) {
+        if (scope.advancedVersionByEpoch.size >= 32) {
+          const oldestEpoch = scope.advancedVersionByEpoch.keys().next().value;
+          if (oldestEpoch !== undefined) {
+            scope.advancedVersionByEpoch.delete(oldestEpoch);
+          }
+        }
+        scope.advancedVersionByEpoch.set(documentEpoch, savedVersionId);
+      }
+
+      if (!isCurrentScope()) {
+        // 已卸载的 Workflow 编辑器仍需真实保存回执，以清理本次落库的本地备份。
+        return !isBackgroundSave(data) || request !== undefined;
+      }
+
+      // 仅当保存期间未发生文档/版本切换时推进当前编辑快照线的 sourceVersionId，防止迟到回执污染新文档。
+      if (savedVersionId && isCurrentDocument()) {
+        scope.sourceVersionId = savedVersionId;
+        request?.onSourceVersionAdvanced?.(savedVersionId, resolvedSourceVersionId);
+      }
+
+      if (isLatestSave() && isCurrentDocument()) {
+        // 配置会回灌 Runtime，等到更新执行时再次核对应用和请求快照。
+        setAppDetail((state) => {
+          if (state._id !== scope.appId || !isLatestSave() || !isCurrentDocument()) return state;
+          const nextVersionPatch = savedVersionId ? { versionId: savedVersionId } : {};
+          if (
+            request &&
+            (request.runtime.isDisposed() ||
+              request.runtime.getSavepoint().contentRevision !== request.contentRevision)
+          ) {
+            return savedVersionId ? { ...state, ...nextVersionPatch } : state;
+          }
+          return {
+            ...state,
+            ...nextVersionPatch,
+            nodes: data.nodes,
+            edges: data.edges,
+            ...(state.chatConfig === chatConfigSnapshot ? { chatConfig: data.chatConfig } : {}),
+            ...(data.referenceSnapshots !== undefined && {
+              referenceSnapshots: data.referenceSnapshots
+            })
+          };
+        });
+      } else if (savedVersionId && isCurrentDocument()) {
+        setAppDetail((state) =>
+          state._id === scope.appId ? { ...state, versionId: savedVersionId } : state
+        );
+      }
+      if (data.isPublish || isLatestSave()) reloadAppLatestVersion();
+      return true;
     }
   );
 
-  const isAgent = AppTypeList.includes(appDetail.type);
+  /** 每个应用按入队顺序保存，只有队尾连续自动草稿可以被最新草稿替换。 */
+  const onSaveApp = useCallback(
+    (data: PostPublishAppProps, request?: WorkflowSaveRequest) => {
+      const scope = saveScopeRef.current;
+      // 发布版另开编辑会话，后台保存不能覆盖原工作副本。
+      if (
+        (openPublishedVersion && isBackgroundSave(data)) ||
+        scope.appId !== appId ||
+        appDetail._id !== appId ||
+        !isKnownAppType(appDetail.type) ||
+        !appDetail.permission.hasWritePer ||
+        (request && request.appId !== appId)
+      ) {
+        return Promise.resolve(false);
+      }
+
+      return new Promise<boolean>((resolve, reject) => {
+        const queues = saveQueuesRef.current;
+        const runningQueue = queues.get(appId);
+        const pending = runningQueue ?? [];
+        const previous = pending.at(-1);
+        if (previous && isBackgroundSave(previous.data) && isBackgroundSave(data)) {
+          pending.pop();
+          previous.resolve(false);
+        }
+        // 统一以 request 自有 sourceVersionId 为准（保留显式 undefined，避免旧草稿误落回云端 versionId）。
+        const capturedSourceVersionId = (() => {
+          if (request && Object.hasOwn(request, 'sourceVersionId')) {
+            return request.sourceVersionId;
+          }
+          if (Object.hasOwn(data, 'sourceVersionId')) {
+            return data.sourceVersionId;
+          }
+          return scope.sourceVersionId;
+        })();
+        pending.push({
+          scope,
+          data,
+          request,
+          saveToken: ++scope.latestToken,
+          documentEpoch: scope.documentEpoch,
+          capturedSourceVersionId,
+          enqueuedAdvancedVersion: scope.advancedVersionByEpoch.get(scope.documentEpoch),
+          chatConfigSnapshot: appDetail.chatConfig,
+          resolve,
+          reject
+        });
+        if (runningQueue) return;
+
+        // 每项独立结算，失败后也继续提交后续显式操作。
+        queues.set(appId, pending);
+        void (async () => {
+          try {
+            for (let save = pending.shift(); save; save = pending.shift()) {
+              try {
+                save.resolve(await saveApp(save));
+              } catch (error) {
+                save.reject(error);
+              }
+            }
+          } finally {
+            queues.delete(appId);
+          }
+        })();
+      });
+    },
+    [
+      appDetail._id,
+      appDetail.chatConfig,
+      appDetail.permission.hasWritePer,
+      appDetail.type,
+      appId,
+      openPublishedVersion,
+      saveApp
+    ]
+  );
+
+  const isAgent = isAgentAppType(appDetail.type);
   const { openConfirm, ConfirmModal } = useConfirm();
   const { runAsync: deleteApp } = useRequest(
     async () => {
-      if (!appDetail) return Promise.reject('Not load app');
+      if (!appDetail || !isKnownAppType(appDetail.type)) {
+        return Promise.reject(t('app:unknown_app_type_tip'));
+      }
       return delAppById(appDetail._id);
     },
     {
@@ -203,6 +507,7 @@ const AppContextProvider = ({ children }: { children: ReactNode }) => {
     }
   );
   const onDelApp = useCallback(() => {
+    if (!isKnownAppType(appDetail.type)) return;
     openConfirm({
       title: t('common:delete_warning'),
       customContent: isAgent ? t('app:confirm_del_app_tip') : t('app:confirm_del_tool_tip'),
@@ -210,7 +515,7 @@ const AppContextProvider = ({ children }: { children: ReactNode }) => {
       confirmButtonVariant: 'dangerFill',
       inputConfirmText: appDetail.name
     })();
-  }, [openConfirm, isAgent, deleteApp, appDetail.name, t]);
+  }, [openConfirm, isAgent, deleteApp, appDetail.name, appDetail.type, t]);
 
   const contextValue: AppContextType = useMemo(
     () => ({
@@ -218,7 +523,9 @@ const AppContextProvider = ({ children }: { children: ReactNode }) => {
       currentTab,
       route2Tab,
       appDetail,
+      openPublishedVersion,
       setAppDetail,
+      setDocumentSourceVersion,
       loadingApp,
       updateAppDetail,
       onOpenInfoEdit,
@@ -237,9 +544,11 @@ const AppContextProvider = ({ children }: { children: ReactNode }) => {
       onDelApp,
       onOpenInfoEdit,
       onSaveApp,
+      openPublishedVersion,
       reloadApp,
       reloadAppLatestVersion,
       route2Tab,
+      setDocumentSourceVersion,
       updateAppDetail
     ]
   );

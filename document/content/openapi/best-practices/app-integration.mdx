@@ -11,7 +11,7 @@ import { ApiReferenceNotice } from '@/components/docs/ApiReferenceNotice';
 
 本文以“在自己的系统中提供 AI 助手”为例，串起应用调用、用户身份和聊天记录管理。
 
-示例使用绑定应用的 **应用 Key**，不需要传 `appId`；个人密钥的用法见 [API 文档介绍](/zh-CN/openapi/intro)。接口参数以你部署版本的 `/apidoc/systemopenapi` 为准。
+示例使用绑定应用的 **应用 Key**，不需要传 `appId`；个人密钥的用法见 [API 文档介绍](/openapi/intro)。接口参数以你部署版本的 `/apidoc/systemopenapi` 为准。
 
 FastGPT 的对话补全接口支持使用 **OpenAI SDK** 接入。将 SDK 的 `base_url` 指向 FastGPT 实例，通过 `extra_body` 传入 `chatId` 和 `customUid`，即可调用应用并管理多轮对话，见下文的 [Python SDK 示例](#使用-openai-sdk)。
 
@@ -45,6 +45,12 @@ export FASTGPT_APP_KEY='YOUR_APP_API_KEY'
 `FASTGPT_BASE_URL` 包含 `/api`。下面的对话接口再追加 `/v1/chat/completions`，聊天记录接口则追加 `/core/chat/...`，不要统一再加 `/v1`。
 
 ## 2. 对接自己的用户
+
+仅应用 Key 支持 `customUid`。传入该参数时，个人密钥会收到以下提示。
+
+`禁止个人 API Key 使用 customUid 参数，请使用应用 API Key。`
+
+请改用绑定同一应用的应用 Key，续聊时保留原来的 `chatId` 和 `customUid`。
 
 用 `customUid` 传入你平台的稳定用户标识。FastGPT 不需要为每位业务用户创建团队成员。
 

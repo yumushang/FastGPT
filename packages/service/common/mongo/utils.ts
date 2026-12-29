@@ -6,10 +6,3 @@ export const readFromSecondary = {
     level: 'local' as any
   } // local | majority | linearizable | available
 };
-
-export const writePrimary = {
-  writeConcern: {
-    w: 1,
-    journal: false
-  }
-};

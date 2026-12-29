@@ -17,7 +17,11 @@ const ask: AgentAskInteractive = {
   }
 };
 const askValue = {
-  interactive: { ...ask, entryNodeIds: [], memoryEdges: [], nodeOutputs: [] }
+  interactive: {
+    ...ask,
+    interruptId: 'int-ask-1',
+    status: 'pending'
+  }
 } satisfies AIChatItemValueItemType;
 const before: AIChatItemValueItemType = { text: { content: 'Before ask' } };
 const after: AIChatItemValueItemType = { text: { content: 'After ask' } };
@@ -34,26 +38,35 @@ const preview: WorkflowBuilderPreviewInteractive = {
   }
 };
 const previewValue = {
-  interactive: { ...preview, entryNodeIds: [], memoryEdges: [], nodeOutputs: [] }
+  interactive: {
+    ...preview,
+    interruptId: 'int-preview-1',
+    status: 'pending'
+  }
 } satisfies AIChatItemValueItemType;
 
 describe('getAIChatDisplayGroups', () => {
   it('ignores invalid old Ask payloads without losing surrounding text', () => {
     const legacy = {
       interactive: { type: 'agentAsk', params: { options: ['A', 'B'] } }
-    } as unknown as AIChatItemValueItemType;
-    const result = getAIChatDisplayGroups({
-      chatValue: [before, legacy, after],
-      isLastChild: true,
-      isChatting: false
-    });
+    };
+    const result: ReturnType<typeof getAIChatDisplayGroups> = Reflect.apply(
+      getAIChatDisplayGroups,
+      undefined,
+      [
+        {
+          chatValue: [before, legacy, after],
+          isLastChild: true,
+          isChatting: false
+        }
+      ]
+    );
     expect(result.flatMap((group) => group.values).filter((value) => value.text)).toEqual([
       before,
       after
     ]);
   });
 
-  const runtime = { entryNodeIds: [], memoryEdges: [], nodeOutputs: [] };
   const getGroups = (
     chatValue: AIChatItemValueItemType[],
     overrides: Partial<Parameters<typeof getAIChatDisplayGroups>[0]> = {}
@@ -68,7 +81,8 @@ describe('getAIChatDisplayGroups', () => {
     const select: AIChatItemValueItemType = {
       interactive: {
         type: 'userSelect',
-        ...runtime,
+        interruptId: 'int-select-1',
+        status: 'pending',
         params: { description: '', userSelectOptions: [] }
       }
     };
@@ -142,21 +156,20 @@ describe('getAIChatDisplayGroups', () => {
   });
 
   it.each([askValue, previewValue])(
-    'preserves nested $interactive.type plan bodies while hiding Ask interactions',
+    'preserves sub-tool $interactive.type plan bodies while hiding Ask interactions',
     (value) => {
-      const nested: AIChatItemValueItemType = {
+      const subToolValue: AIChatItemValueItemType = {
         interactive: {
-          type: 'childrenInteractive',
-          ...runtime,
-          params: { childrenResponse: value.interactive }
+          ...value.interactive,
+          parentToolCallId: 'parent-call-1'
         }
       };
       const previewGroups =
         value.interactive.type === 'workflowBuilderPreview'
-          ? [{ type: 'ai', values: [nested] }]
+          ? [{ type: 'ai', values: [subToolValue] }]
           : [];
-      expect(getGroups([nested])).toEqual(previewGroups);
-      expect(getGroups([before, nested, after])).toEqual([
+      expect(getGroups([subToolValue])).toEqual(previewGroups);
+      expect(getGroups([before, subToolValue, after])).toEqual([
         { type: 'ai', values: [before] },
         ...previewGroups,
         { type: 'ai', values: [after] }
@@ -182,5 +195,19 @@ describe('getAIChatDisplayGroups', () => {
     expect(groups.flatMap((group) => group.values)).toMatchObject([
       { text: { content: 'Visible' }, tools: [] }
     ]);
+  });
+
+  it('omits empty tool-only bubble before Ask when showRunningStatus is false', () => {
+    const visibleTool = {
+      id: 'sub-1',
+      functionName: 'researcher',
+      params: '{}',
+      response: 'ok',
+      toolName: 'Researcher',
+      toolAvatar: ''
+    };
+    expect(getGroups([{ tools: [visibleTool] }, askValue], { showRunningStatus: false })).toEqual(
+      []
+    );
   });
 });

@@ -3,6 +3,8 @@ import {
   NodeOutputKeyEnum,
   WorkflowIOValueTypeEnum
 } from '@fastgpt/global/core/workflow/constants';
+import { Input_Template_File_Link } from '@fastgpt/global/core/workflow/template/input';
+import { userFilesInput } from '@fastgpt/global/core/workflow/template/output';
 import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
 import type { RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import {
@@ -21,11 +23,15 @@ const AGENT_NODE_ID = 'skill-debug-agent';
  * 运行态只包含 workflowStart -> agent 两个节点；agent 通过 editSkillId 进入当前
  * Skill 的编辑沙盒，避免调试链路依赖真实应用配置。
  */
-export function buildDebugRuntimeNodes(
-  skillId: string,
-  modelId: string,
-  systemPrompt: string
-): {
+export function buildDebugRuntimeNodes({
+  skillId,
+  modelId,
+  systemPrompt
+}: {
+  skillId: string;
+  modelId: string;
+  systemPrompt: string;
+}): {
   runtimeNodes: RuntimeNodeItemType[];
   runtimeEdges: RuntimeEdgeItemType[];
 } {
@@ -56,7 +62,9 @@ export function buildDebugRuntimeNodes(
           label: 'User Question',
           type: FlowNodeOutputTypeEnum.static,
           valueType: WorkflowIOValueTypeEnum.string
-        }
+        },
+        // 与正常应用一致：Start 节点声明 userFiles 输出，下游 fileUrlList 引用才有值
+        { ...userFilesInput }
       ]
     },
     {
@@ -104,6 +112,11 @@ export function buildDebugRuntimeNodes(
           valueType: WorkflowIOValueTypeEnum.string,
           label: 'Edit Skill ID',
           value: skillId
+        },
+        {
+          ...Input_Template_File_Link,
+          // 复用 Workflow Start 的 userFiles 输出（query 文件 + fileUrlList 变量）
+          value: [START_NODE_ID, NodeOutputKeyEnum.userFiles]
         }
       ],
       outputs: [
@@ -121,9 +134,9 @@ export function buildDebugRuntimeNodes(
   const runtimeEdges: RuntimeEdgeItemType[] = [
     {
       source: START_NODE_ID,
-      sourceHandle: getHandleId(START_NODE_ID, 'source', 'right'),
+      sourceHandle: getHandleId({ nodeId: START_NODE_ID, type: 'source', key: 'right' }),
       target: AGENT_NODE_ID,
-      targetHandle: getHandleId(AGENT_NODE_ID, 'target', 'left'),
+      targetHandle: getHandleId({ nodeId: AGENT_NODE_ID, type: 'target', key: 'left' }),
       status: 'waiting'
     }
   ];

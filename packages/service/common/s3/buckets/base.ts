@@ -14,9 +14,12 @@ import {
   type createPreviewUrlParams,
   CreateGetPresignedUrlParamsSchema,
   CreatePostPresignedUrlOptionsSchema,
-  CreatePostPresignedUrlParamsSchema
+  CreatePostPresignedUrlParamsSchema,
+  type UploadFileByBodyParams,
+  UploadFileByBodySchema
 } from '../contracts/type';
 import {
+  getStorageFileUrlExpiredDays,
   getSystemMaxFileSize,
   MAX_MULTIPART_PART_COUNT,
   S3_MULTIPART_CONCURRENCY,
@@ -33,14 +36,18 @@ import {
   assertCompletableMultipartSession,
   assertCompleteMultipartParts,
   getExpectedMultipartPartLength,
-  isFileNotFoundError
+  getStorageKeyCandidates,
+  isFileNotFoundError,
+  withStorageKeyFallback
 } from '../utils/assert';
 import path from 'node:path';
-import { MongoS3TTL } from '../models/ttl';
+import type { Readable } from 'node:stream';
+import { getAbortError, throwIfAborted } from '@fastgpt/global/common/system/utils';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { addHours, addMinutes, differenceInHours, differenceInSeconds } from 'date-fns';
 import { getLogger, LogCategories } from '../../logger';
-import { addS3DelJob } from '../queue/delete';
-import { type UploadFileByBodyParams, UploadFileByBodySchema } from '../contracts/type';
+import { flushS3TtlRecords } from '../lifecycle/dispatcher';
 import type {
   CompleteMultipartUploadResult,
   UploadMultipartPartResult,
@@ -51,7 +58,6 @@ import { getContentDisposition } from '@fastgpt/global/common/file/tools';
 import {
   createS3DownloadAccessUrl,
   createS3UploadAccessUrl,
-  deleteS3DownloadAliasByObjects,
   markS3MultipartUploadAborted,
   markS3MultipartUploadCompleteFailed,
   markS3MultipartUploadCompleting,
@@ -59,6 +65,8 @@ import {
   retryS3MultipartUploadCompleting,
   verifyS3MultipartUploadSessionToken
 } from '../accessLink';
+import { s3DownloadAliasService } from '../accessLink/downloadAlias/aliasService';
+import { resolveS3DownloadMimeFallbackExtension } from '../accessLink/utils';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { MULTIPART_OBJECT_MARKER_METADATA_KEY } from '@fastgpt/global/common/file/constants';
 import { randomUUID } from 'node:crypto';
@@ -66,44 +74,16 @@ import { decodeS3Filename, encodeS3Filename, getS3UploadContentDisposition } fro
 
 const logger = getLogger(LogCategories.INFRA.S3);
 
-const getStorageKeyCandidates = (key: string): string[] => {
-  assertStorageObjectKey(key);
-  const decodedSegments = key.split('/').map((segment) => {
-    try {
-      return decodeURIComponent(segment);
-    } catch {
-      return segment;
-    }
-  });
-
-  // Legacy fallback 只能还原段内字符，不能让编码内容改变对象路径层级。
-  if (decodedSegments.some((segment) => segment.includes('/'))) return [key];
-
-  const legacyKey = decodedSegments.join('/');
-
-  if (legacyKey === key) return [key];
-  try {
-    assertStorageObjectKey(legacyKey, 'legacyKey');
-    return [key, legacyKey];
-  } catch {
-    return [key];
-  }
-};
-
-const withStorageKeyFallback = async <T>(
-  key: string,
-  operation: (candidate: string) => Promise<T>
-): Promise<T> => {
-  const candidates = getStorageKeyCandidates(key);
-  try {
-    return await operation(candidates[0]);
-  } catch (error) {
-    if (candidates.length === 1 || !isFileNotFoundError(error)) throw error;
-    return operation(candidates[1]);
-  }
-};
+/** 预期的上传前置业务拒绝错误：按 info 记录并原样向上抛出，不归类为系统异常。 */
+const expectedS3UploadRejectionSet = new Set<string>([
+  S3ErrEnum.invalidUploadFileType,
+  S3ErrEnum.uploadFileTypeMismatch,
+  S3ErrEnum.emptyUploadFile,
+  S3ErrEnum.entityTooLarge
+]);
 
 /** Decode an encoded key basename for download links when the caller has no original filename. */
+const S3_STREAM_MULTIPART_PART_SIZE_BYTES = 5 * 1024 * 1024;
 const getDownloadFilenameFromKey = (key: string) => {
   const filename = path.basename(key);
   try {
@@ -169,11 +149,10 @@ export class S3BaseBucket {
     }
   }
 
-  async move({ from, to }: { from: string; to: string }): Promise<void> {
-    await this.copy({ from, to, options: { temporary: false } });
-    await this.removeObject(from);
-  }
-
+  /**
+   * 服务端同桶拷贝对象。
+   * 默认写入 24h 临时 TTL，需在数据库事务内通过 `removeS3TTL` 转正，防止事务回滚泄漏孤儿对象。
+   */
   async copy({
     from,
     to,
@@ -187,8 +166,8 @@ export class S3BaseBucket {
   }) {
     assertStorageObjectKey(to, 'targetKey');
     const targetKey = to;
-    if (options?.temporary) {
-      await MongoS3TTL.create({
+    if (options?.temporary ?? true) {
+      await injectRepo(S3TtlRepoToken).create({
         minioKey: targetKey,
         bucketName: this.bucketName,
         expiredTime: addHours(new Date(), 24)
@@ -214,20 +193,18 @@ export class S3BaseBucket {
       });
     }
 
-    deleteS3DownloadAliasByObjects({
-      bucketName: this.bucketName,
-      objectKeys: resolvedKey ? [resolvedKey] : getStorageKeyCandidates(objectKey)
-    }).catch((err) => {
-      logger.warn('S3 download alias cleanup failed after object delete', {
-        key: resolvedKey ?? objectKey,
+    s3DownloadAliasService
+      .deleteByObjects({
         bucketName: this.bucketName,
-        error: err
+        objectKeys: resolvedKey ? [resolvedKey] : getStorageKeyCandidates(objectKey)
+      })
+      .catch((err) => {
+        logger.warn('S3 download alias cleanup failed after object delete', {
+          key: resolvedKey ?? objectKey,
+          bucketName: this.bucketName,
+          error: err
+        });
       });
-    });
-  }
-
-  addDeleteJob(params: Omit<Parameters<typeof addS3DelJob>[0], 'bucketName'>) {
-    return addS3DelJob({ ...params, bucketName: this.bucketName });
   }
 
   /** 通过 session marker 和 Content-Length 判断对象是否属于当前 Multipart session。 */
@@ -269,45 +246,31 @@ export class S3BaseBucket {
     }
 
     if (ownedObject) {
-      await this.addDeleteJob({ key });
+      const record = await injectRepo(S3TtlRepoToken).expireNowUpsert({
+        minioKey: key,
+        bucketName: this.bucketName,
+        expiredTime: new Date()
+      });
+      await flushS3TtlRecords([record]);
     }
   }
 
   /** 将已完成的 Multipart TTL 转为普通对象 TTL；失败必须向上抛出以便后续重试。 */
   private async finalizeMultipartTtl({ key, uploadId }: { key: string; uploadId: string }) {
-    const result = await MongoS3TTL.updateOne(
-      {
-        minioKey: key,
-        bucketName: this.bucketName,
-        'multipart.uploadId': uploadId
-      },
-      {
-        $unset: {
-          multipart: 1
-        }
-      }
-    );
-
-    if (result.matchedCount === 1) return;
+    const status = await injectRepo(S3TtlRepoToken).finalizeMultipartUpload({
+      minioKey: key,
+      bucketName: this.bucketName,
+      uploadId
+    });
 
     // completion 可以重复调用；如果 TTL 已经被成功转换，直接视为幂等成功。
-    const pendingMultipartTtl = await MongoS3TTL.exists({
-      minioKey: key,
-      bucketName: this.bucketName,
-      'multipart.uploadId': uploadId
-    });
-    if (pendingMultipartTtl) {
+    if (status === 'finalized' || status === 'already_finalized') {
+      return;
+    }
+    if (status === 'pending_multipart') {
       throw new Error('Multipart TTL finalization did not remove the Multipart marker');
     }
-
-    const finalizedTtl = await MongoS3TTL.exists({
-      minioKey: key,
-      bucketName: this.bucketName,
-      multipart: { $exists: false }
-    });
-    if (!finalizedTtl) {
-      throw new Error('Multipart TTL record not found during finalization');
-    }
+    throw new Error('Multipart TTL record not found during finalization');
   }
 
   async isObjectExists(key: string) {
@@ -359,6 +322,9 @@ export class S3BaseBucket {
       } = CreatePostPresignedUrlOptionsSchema.parse(options);
       const parsedParams = CreatePostPresignedUrlParamsSchema.parse(params);
       const formatMaxFileSize = maxFileSize * 1024 * 1024;
+      if (parsedParams.size !== undefined && parsedParams.size > formatMaxFileSize) {
+        throw new Error(S3ErrEnum.entityTooLarge);
+      }
       const filename = parsedParams.filename;
       const resolvedFilename = parsedParams.declaredFilename || filename;
       const fileHint = {
@@ -386,7 +352,7 @@ export class S3BaseBucket {
       };
 
       if (expiredHours) {
-        await MongoS3TTL.create({
+        await injectRepo(S3TtlRepoToken).create({
           minioKey: parsedParams.rawKey,
           bucketName: this.bucketName,
           expiredTime: addHours(new Date(), expiredHours)
@@ -420,11 +386,7 @@ export class S3BaseBucket {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
 
-      if (
-        message === S3ErrEnum.invalidUploadFileType ||
-        message === S3ErrEnum.uploadFileTypeMismatch ||
-        message === S3ErrEnum.emptyUploadFile
-      ) {
+      if (expectedS3UploadRejectionSet.has(message)) {
         logger.info('Rejected S3 upload request', {
           key: params.rawKey,
           filename: params.filename,
@@ -476,7 +438,7 @@ export class S3BaseBucket {
       const formatMaxFileSize = maxFileSize * 1024 * 1024;
 
       if (parsedParams.size > formatMaxFileSize) {
-        throw new Error('EntityTooLarge');
+        throw new Error(S3ErrEnum.entityTooLarge);
       }
 
       if (Math.ceil(parsedParams.size / partSize) > MAX_MULTIPART_PART_COUNT) {
@@ -517,7 +479,7 @@ export class S3BaseBucket {
       });
 
       // 先保存 uploadId，再创建 session。若进程在 session 创建前退出，cron 仍能凭 TTL Abort 分片。
-      await MongoS3TTL.create({
+      await injectRepo(S3TtlRepoToken).create({
         minioKey: parsedParams.rawKey,
         bucketName: this.bucketName,
         expiredTime: addHours(new Date(), expiredHours),
@@ -584,25 +546,28 @@ export class S3BaseBucket {
         }
 
         if (multipartTtlCreated && providerAbortConfirmed) {
-          await MongoS3TTL.deleteOne({
-            minioKey: multipartUpload.key,
-            bucketName: this.bucketName,
-            'multipart.uploadId': multipartUpload.uploadId
-          }).catch((ttlError) => {
-            logger.error('Failed to remove Multipart TTL after initialization cleanup', {
-              key: multipartUpload?.key,
-              error: ttlError
+          await injectRepo(S3TtlRepoToken)
+            .deleteMultipartUpload({
+              minioKey: multipartUpload.key,
+              bucketName: this.bucketName,
+              uploadId: multipartUpload.uploadId
+            })
+            .catch((ttlError) => {
+              logger.error('Failed to remove Multipart TTL after initialization cleanup', {
+                key: multipartUpload?.key,
+                error: ttlError
+              });
             });
-          });
         }
       }
 
       const message = error instanceof Error ? error.message : String(error);
-      if (
-        message === S3ErrEnum.invalidUploadFileType ||
-        message === S3ErrEnum.uploadFileTypeMismatch ||
-        message === S3ErrEnum.emptyUploadFile
-      ) {
+      if (expectedS3UploadRejectionSet.has(message)) {
+        logger.info('Rejected S3 multipart upload request', {
+          key: params.rawKey,
+          filename: params.filename,
+          message
+        });
         return Promise.reject(error);
       }
 
@@ -702,10 +667,10 @@ export class S3BaseBucket {
         throw new Error('Multipart completion attempt is missing');
       }
 
-      const markedCompleted = await markS3MultipartUploadCompleted(
-        params.token,
+      const markedCompleted = await markS3MultipartUploadCompleted({
+        token: params.token,
         completionAttemptId
-      );
+      });
       if (!markedCompleted) {
         throw new Error('Multipart upload session state changed during complete');
       }
@@ -745,12 +710,10 @@ export class S3BaseBucket {
       }
 
       if (currentStatus === 'completing') {
-        const reclaimBefore = new Date(Date.now() - S3_MULTIPART_COMPLETING_LEASE_MS);
-        const completingAt = currentMultipart.completingAt;
-        const leaseExpired = !completingAt || completingAt <= reclaimBefore;
-        if (leaseExpired) {
-          completionAttemptId = await retryS3MultipartUploadCompleting(params.token, reclaimBefore);
-        }
+        completionAttemptId = await retryS3MultipartUploadCompleting(
+          params.token,
+          S3_MULTIPART_COMPLETING_LEASE_MS
+        );
       }
 
       if (!completionAttemptId) {
@@ -831,10 +794,10 @@ export class S3BaseBucket {
 
       // 先用 attempt CAS 结束当前 completion 权，再执行 provider Abort。
       // 如果 worker 已被 reclaim，CAS 失败时必须直接退出，禁止 stale worker Abort 共享 uploadId。
-      const markedAborted = await markS3MultipartUploadCompleteFailed(
-        params.token,
-        activeCompletionAttemptId
-      );
+      const markedAborted = await markS3MultipartUploadCompleteFailed({
+        token: params.token,
+        completionAttemptId: activeCompletionAttemptId
+      });
       if (!markedAborted) {
         logger.warn('Multipart completion lease lost before abort', {
           key: payload.objectKey,
@@ -876,10 +839,10 @@ export class S3BaseBucket {
             totalSize: multipart.totalSize
           });
         }
-        await MongoS3TTL.deleteOne({
+        await injectRepo(S3TtlRepoToken).deleteMultipartUpload({
           minioKey: payload.objectKey,
           bucketName: payload.bucketName,
-          'multipart.uploadId': multipart.uploadId
+          uploadId: multipart.uploadId
         });
       }
       throw error;
@@ -940,10 +903,10 @@ export class S3BaseBucket {
     } catch (error) {
       if (!isNoSuchMultipartUploadError(error)) throw error;
     }
-    await MongoS3TTL.deleteOne({
+    await injectRepo(S3TtlRepoToken).deleteMultipartUpload({
       minioKey: payload.objectKey,
       bucketName: payload.bucketName,
-      'multipart.uploadId': multipart.uploadId
+      uploadId: multipart.uploadId
     });
 
     return {
@@ -1011,7 +974,7 @@ export class S3BaseBucket {
   async createExternalUrl(params: createPreviewUrlParams) {
     const parsed = CreateGetPresignedUrlParamsSchema.parse(params);
 
-    const { key, expiredHours, responseContentType, filename } = parsed;
+    const { key, expiredHours, responseContentType, filename, fallbackExtension } = parsed;
     const expires = expiredHours ? expiredHours * 60 * 60 : 30 * 60; // expires 的单位是秒 默认 30 分钟
 
     return {
@@ -1020,9 +983,10 @@ export class S3BaseBucket {
       url: await createS3DownloadAccessUrl({
         objectKey: key,
         bucketName: this.bucketName,
-        expiredTime: addMinutes(new Date(), Math.ceil(expires / 60)),
+        ttlMs: Math.ceil(expires / 60) * 60 * 1000,
         filename: filename ?? getDownloadFilenameFromKey(key),
-        responseContentType
+        responseContentType,
+        ...(fallbackExtension ? { fallbackExtension } : {})
       })
     };
   }
@@ -1040,6 +1004,44 @@ export class S3BaseBucket {
     });
   }
 
+  protected async uploadObjectWithTTL(params: {
+    key: string;
+    body: string | Buffer | Readable;
+    filename: string;
+    contentType?: string;
+    contentLength?: number;
+    expiredTime?: Date | null;
+    signal?: AbortSignal;
+  }): Promise<void> {
+    assertStorageObjectKey(params.key);
+    throwIfAborted(params.signal);
+
+    if (params.expiredTime) {
+      await injectRepo(S3TtlRepoToken).create({
+        minioKey: params.key,
+        bucketName: this.bucketName,
+        expiredTime: params.expiredTime
+      });
+      throwIfAborted(params.signal);
+    }
+
+    await this.client.uploadObject({
+      key: params.key,
+      body: params.body,
+      contentType: params.contentType ?? 'application/octet-stream',
+      contentLength: params.contentLength,
+      contentDisposition: getS3UploadContentDisposition({
+        filename: params.filename,
+        type: 'attachment'
+      }),
+      metadata: {
+        originFilename: encodeS3Filename(params.filename),
+        uploadTime: new Date().toISOString()
+      },
+      ...(params.signal ? { abortSignal: params.signal } : {})
+    });
+  }
+
   async uploadFileByBody(params: UploadFileByBodyParams) {
     const {
       key,
@@ -1047,34 +1049,33 @@ export class S3BaseBucket {
       filename,
       contentType,
       contentLength,
-      expiredTime = addHours(new Date(), 1)
+      expiredTime: rawExpiredTime
     } = UploadFileByBodySchema.parse(params);
-    assertStorageObjectKey(key);
 
-    await MongoS3TTL.create({
-      minioKey: key,
-      bucketName: this.bucketName,
+    // undefined 默认写入 1h TTL；显式传 null 表示不过期（不写 s3_ttls），短链有效期回退系统默认天数。
+    const expiredTime = rawExpiredTime === undefined ? addHours(new Date(), 1) : rawExpiredTime;
+
+    await this.uploadObjectWithTTL({
+      key,
+      body,
+      filename,
+      contentType,
+      contentLength,
       expiredTime
     });
 
-    await this.client.uploadObject({
-      key,
-      body,
-      contentType: contentType ?? 'application/octet-stream',
-      contentLength,
-      contentDisposition: getS3UploadContentDisposition({ filename, type: 'attachment' }),
-      metadata: {
-        originFilename: encodeS3Filename(filename),
-        uploadTime: new Date().toISOString()
-      }
-    });
+    const fallbackExtension = resolveS3DownloadMimeFallbackExtension(contentType);
+    const expiredHours = expiredTime
+      ? Math.max(1, differenceInHours(expiredTime, new Date()))
+      : Math.max(1, Math.ceil(getStorageFileUrlExpiredDays() * 24));
 
     return {
       key,
       accessUrl: await this.createExternalUrl({
         key,
-        expiredHours: Math.max(1, differenceInHours(expiredTime, new Date())),
-        filename
+        expiredHours,
+        filename,
+        ...(fallbackExtension ? { fallbackExtension } : {})
       })
     };
   }
@@ -1108,15 +1109,242 @@ export class S3BaseBucket {
     };
   }
 
-  async getFileStream(key: string, options?: { abortSignal?: AbortSignal }) {
+  async getFileStream(
+    key: string,
+    options?: { abortSignal?: AbortSignal; range?: { start: number; end: number } }
+  ) {
     const downloadResponse = await withStorageKeyFallback(key, (candidate) =>
       this.client.downloadObject({
         key: candidate,
+        ...(options?.range ? { range: options.range } : {}),
         ...(options?.abortSignal ? { abortSignal: options.abortSignal } : {})
       })
     );
     if (!downloadResponse) return;
 
     return downloadResponse.body;
+  }
+
+  /**
+   * 未知总长流的自适应分片上传：
+   * - 总大小 `<= 5 MiB` 走单次 `uploadObject`；
+   * - `> 5 MiB` 自动走多厂商统一的 S3 Multipart Upload，按分片实时推流并在失败/中断时主动 abort；
+   * - 若提供 `expiredTime`，会先登记 S3 TTL 以便失败或未提交的孤立对象由清理任务自动回收。
+   */
+  protected async uploadStreamWithMultipart(params: {
+    key: string;
+    body: Readable;
+    contentType: string;
+    filename?: string;
+    expiredTime?: Date;
+    signal?: AbortSignal;
+  }): Promise<{ sizeBytes: number }> {
+    // 1. 在任何校验或异步数据库写入（如 injectRepo(S3TtlRepoToken).create）之前立即接管上游流错误与中断信号，避免前置窗口泄漏流或抛出 uncaughtException。
+    let bodyError: Error | undefined;
+    const onBodyError = (error: unknown) => {
+      if (!bodyError) {
+        bodyError = error instanceof Error ? error : new Error(String(error));
+      }
+    };
+    params.body.on('error', onBodyError);
+
+    const onAbort = () => {
+      if (!params.body.destroyed) {
+        params.body.destroy(getAbortError(params.signal!));
+      }
+    };
+    params.signal?.addEventListener('abort', onAbort, { once: true });
+
+    let uploadId: string | undefined;
+    // 分片上传追踪记录与对象 Write-Ahead TTL 严格拆分为两条独立记录：
+    // 即使在 completeMultipartUpload 之后、删除 multipartTtlId 之前进程中断，
+    // 独立的 Write-Ahead 对象 TTL 依然存在，确保已完成但未转正的对象可被 Cron 回收，不会因 NoSuchUpload 丢失最后一条清理记录。
+    let multipartTtlId: string | undefined;
+
+    const removeMultipartTtlRecord = async () => {
+      if (!multipartTtlId) return;
+      await injectRepo(S3TtlRepoToken)
+        .deleteById({ id: multipartTtlId })
+        .catch(() => undefined);
+    };
+
+    try {
+      assertStorageObjectKey(params.key);
+      throwIfAborted(params.signal);
+
+      const partSizeBytes = S3_STREAM_MULTIPART_PART_SIZE_BYTES;
+      if (params.expiredTime) {
+        await injectRepo(S3TtlRepoToken).create({
+          minioKey: params.key,
+          bucketName: this.bucketName,
+          expiredTime: params.expiredTime
+        });
+      }
+
+      throwIfAborted(params.signal);
+      if (bodyError) throw bodyError;
+
+      const contentDisposition = params.filename
+        ? getS3UploadContentDisposition({ filename: params.filename, type: 'attachment' })
+        : undefined;
+      const metadata = params.filename
+        ? {
+            uploadTime: new Date().toISOString(),
+            originFilename: encodeS3Filename(params.filename)
+          }
+        : undefined;
+
+      const pendingChunks: Buffer[] = [];
+      let pendingBytes = 0;
+      let totalBytes = 0;
+      let partNumber = 0;
+      const parts: Array<{ partNumber: number; etag: string }> = [];
+
+      const toChunkBuffer = (rawChunk: unknown): Buffer => {
+        if (Buffer.isBuffer(rawChunk)) return rawChunk;
+        if (rawChunk instanceof Uint8Array) {
+          return Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
+        }
+        if (typeof rawChunk === 'string') return Buffer.from(rawChunk, 'utf8');
+        throw new TypeError('Unsupported upload stream chunk type');
+      };
+
+      const combinePendingChunks = (): Buffer =>
+        pendingBytes === 0
+          ? Buffer.alloc(0)
+          : pendingChunks.length === 1
+            ? pendingChunks[0]
+            : Buffer.concat(pendingChunks, pendingBytes);
+
+      const pullPartBuffer = (targetSize: number): Buffer => {
+        const combined = combinePendingChunks();
+        const part = combined.subarray(0, targetSize);
+        const rest = combined.subarray(targetSize);
+        pendingChunks.length = 0;
+        // 复制剩余切片，避免在整块传完后继续引用上一个 5 MiB slab。
+        if (rest.length > 0) pendingChunks.push(Buffer.from(rest));
+        pendingBytes = rest.length;
+        return part;
+      };
+
+      // 2. 逐块推流：<= partSizeBytes 单次上传，超出后自动切换 S3 Multipart Upload。
+      for await (const rawChunk of params.body) {
+        throwIfAborted(params.signal);
+        if (bodyError) throw bodyError;
+        const buf = toChunkBuffer(rawChunk);
+        if (buf.length === 0) continue;
+
+        pendingChunks.push(buf);
+        pendingBytes += buf.length;
+        totalBytes += buf.length;
+
+        while (pendingBytes > partSizeBytes) {
+          throwIfAborted(params.signal);
+          if (!uploadId) {
+            const initiated = await this.client.createMultipartUpload({
+              key: params.key,
+              contentType: params.contentType,
+              ...(contentDisposition ? { contentDisposition } : {}),
+              ...(metadata ? { metadata } : {})
+            });
+            uploadId = initiated.uploadId;
+
+            try {
+              const tempTtlDoc = await injectRepo(S3TtlRepoToken).create({
+                minioKey: params.key,
+                bucketName: this.bucketName,
+                expiredTime: addHours(new Date(), S3_MULTIPART_SESSION_EXPIRE_HOURS),
+                multipart: { uploadId }
+              });
+              multipartTtlId = tempTtlDoc._id;
+            } catch (ttlError) {
+              logger.warn('Failed to persist temporary multipart TTL record', {
+                key: params.key,
+                uploadId,
+                error: ttlError
+              });
+            }
+          }
+
+          partNumber += 1;
+          const partBuffer = pullPartBuffer(partSizeBytes);
+          const uploaded = await this.client.uploadMultipartPart({
+            key: params.key,
+            uploadId,
+            partNumber,
+            body: partBuffer,
+            contentLength: partBuffer.length,
+            ...(params.signal ? { abortSignal: params.signal } : {})
+          });
+          parts.push({ partNumber, etag: uploaded.etag });
+        }
+      }
+
+      throwIfAborted(params.signal);
+      if (bodyError) throw bodyError;
+
+      if (!uploadId) {
+        const singleBuffer = combinePendingChunks();
+        await this.client.uploadObject({
+          key: params.key,
+          body: singleBuffer,
+          contentType: params.contentType,
+          contentLength: singleBuffer.length,
+          ...(contentDisposition ? { contentDisposition } : {}),
+          ...(metadata ? { metadata } : {}),
+          ...(params.signal ? { abortSignal: params.signal } : {})
+        });
+        return { sizeBytes: totalBytes };
+      }
+
+      if (pendingBytes > 0) {
+        partNumber += 1;
+        const tailBuffer = combinePendingChunks();
+        const uploadedTail = await this.client.uploadMultipartPart({
+          key: params.key,
+          uploadId,
+          partNumber,
+          body: tailBuffer,
+          contentLength: tailBuffer.length,
+          ...(params.signal ? { abortSignal: params.signal } : {})
+        });
+        parts.push({ partNumber, etag: uploadedTail.etag });
+      }
+
+      await this.client.completeMultipartUpload({
+        key: params.key,
+        uploadId,
+        parts
+      });
+      await removeMultipartTtlRecord();
+      return { sizeBytes: totalBytes };
+    } catch (error) {
+      if (uploadId) {
+        let abortedOnProvider = false;
+        try {
+          await this.client.abortMultipartUpload({ key: params.key, uploadId });
+          abortedOnProvider = true;
+        } catch (abortError) {
+          if (isNoSuchMultipartUploadError(abortError)) {
+            abortedOnProvider = true;
+          } else {
+            logger.warn('Failed to abort streaming multipart upload; keeping TTL marker for GC', {
+              key: params.key,
+              uploadId,
+              error: abortError
+            });
+          }
+        }
+        if (abortedOnProvider) {
+          await removeMultipartTtlRecord();
+        }
+      }
+      throw error;
+    } finally {
+      params.signal?.removeEventListener('abort', onAbort);
+      if (!params.body.destroyed) {
+        params.body.destroy();
+      }
+    }
   }
 }

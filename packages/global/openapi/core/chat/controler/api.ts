@@ -1,12 +1,11 @@
-import { ChatIdSchema } from '../../../../core/chat/schema';
+import { ChatGenerateStatusReadSchema, ChatIdSchema } from '../../../../core/chat/schema';
 import { OutLinkChatAuthSchema } from '../../../../support/permission/chat';
 import z from 'zod';
-import { AppTypeEnum } from '../../../../core/app/constants';
+import { AppTypeReadSchema } from '../../../../core/app/type';
 import { ChatGenerateStatusEnum } from '../../../../core/chat/constants';
 import { OpenAPIFlowNodeInputItemTypeSchema } from '../../workflow/node';
-import { OpenAPIAppChatConfigSchema } from '../../app/common/api';
+import { OpenAPIAppChatConfigReadSchema } from '../../app/common/api';
 import {
-  ChatGenerateStatusSchema,
   createChatTargetQuerySchema,
   createChatTargetResponseSchema,
   createOutLinkChatTargetInputSchema,
@@ -38,17 +37,17 @@ export const InitChatResponseSchema = createChatTargetResponseSchema({
   userAvatar: z.string().optional().describe('用户头像'),
   title: z.string().describe('对话标题'),
   variables: z.record(z.string(), z.any()).optional().describe('全局变量值'),
-  chatGenerateStatus: ChatGenerateStatusSchema.optional(),
+  chatGenerateStatus: ChatGenerateStatusReadSchema.optional(),
   hasBeenRead: z.boolean().optional().describe('是否已读'),
   app: z
     .object({
-      chatConfig: OpenAPIAppChatConfigSchema.optional().describe('聊天配置'),
+      chatConfig: OpenAPIAppChatConfigReadSchema.optional().describe('聊天配置'),
       chatModels: z.array(z.string()).optional().describe('聊天模型'),
       name: z.string().min(1).describe('应用名称'),
-      avatar: z.string().describe('应用头像'),
+      avatar: z.string().optional().describe('应用头像'),
       intro: z.string().describe('应用简介'),
       canUse: z.boolean().optional().describe('是否可用'),
-      type: z.enum(AppTypeEnum).describe('应用类型'),
+      type: AppTypeReadSchema.describe('应用类型'),
       pluginInputs: z.array(OpenAPIFlowNodeInputItemTypeSchema).describe('插件输入'),
       useAgentSandbox: z.boolean().optional().describe('是否使用虚拟机')
     })
@@ -90,7 +89,7 @@ export const StopV2ChatResponseSchema = z
       example: false,
       deprecated: true
     }),
-    chatGenerateStatus: ChatGenerateStatusSchema.optional().meta({
+    chatGenerateStatus: ChatGenerateStatusReadSchema.optional().meta({
       description: '兼容旧客户端的保守生成状态；不表示后台工作流仍会继续调度新节点',
       example: ChatGenerateStatusEnum.generating,
       deprecated: true

@@ -5,10 +5,9 @@ import type {
   IR2StorageOptions,
   IStorageOptions
 } from '@fastgpt-sdk/storage';
+import { isValidHttpUrl } from '@fastgpt/global/common/string/url';
 import { serviceEnv } from '../../../env';
 import { getSystemInstanceConfig } from '../../system/systemInstanceConfig/runtime';
-import { logInstanceConfigRead } from '../../system/migrationCoverageLog';
-import { StorageDownloadUrlModeSchema } from '../contracts/type';
 
 export const S3Buckets = {
   public: serviceEnv.STORAGE_PUBLIC_BUCKET,
@@ -22,34 +21,32 @@ export const getSystemMaxFileSize = () =>
 const DAY_IN_MS = 24 * 60 * 60 * 1000;
 
 /** 文件服务公开地址只读实例配置；空值由链接构造方回落到 site.publicUrl。 */
-export const getStorageFileDomain = () => {
-  const value = getSystemInstanceConfig().storage.fileDomain;
-  logInstanceConfigRead({
-    callsite: 'runtime.common.s3.constants.getStorageFileDomain',
-    fields: [{ path: 'storage.fileDomain', value }]
-  });
-  return value;
-};
+export const getStorageFileDomain = () => getSystemInstanceConfig().storage.fileDomain;
 
 /** 文件短链有效期只读实例配置；启动加载前由 Schema 提供默认值。 */
-export const getStorageFileUrlExpiredDays = () => {
-  const value = getSystemInstanceConfig().storage.fileUrlExpiredDays;
-  logInstanceConfigRead({
-    callsite: 'runtime.common.s3.constants.getStorageFileUrlExpiredDays',
-    fields: [{ path: 'storage.fileUrlExpiredDays', value }]
-  });
-  return value;
-};
+export const getStorageFileUrlExpiredDays = () =>
+  getSystemInstanceConfig().storage.fileUrlExpiredDays;
 
 /**
- * 按毫秒精度计算文件短链过期时间。
+ * 按毫秒精度计算文件短链相对有效期（供服务端数据库时钟签发短链使用，避免多实例宿主机时钟偏差）。
  * `fileUrlExpiredDays` 允许配置小数天数（如 0.5 天 = 12 小时），不能使用 `addDays`（内部 `setDate` 会截断小数导致 0ms 立即过期）。
  */
+export const getStorageFileUrlTtlMs = (): number =>
+  Math.round(getStorageFileUrlExpiredDays() * DAY_IN_MS);
+
+/** 按毫秒精度计算文件短链过期时间（用于 S3 TTL 等需要显式绝对截止时间的路径）。 */
 export const getStorageFileUrlExpiredTime = (now: Date = new Date()): Date =>
-  new Date(now.getTime() + Math.round(getStorageFileUrlExpiredDays() * DAY_IN_MS));
+  new Date(now.getTime() + getStorageFileUrlTtlMs());
 
 /** 重定向签发的临时存储地址固定最多有效 30 秒，且不能超过原短链剩余有效期。 */
 export const getStorageRedirectTtlSeconds = () => 30;
+
+/**
+ * 音视频流式播放的重定向临时地址有效期（1 小时，仍受原短链剩余有效期上限约束）。
+ * 浏览器 `<video>` / `<audio>` 在 302 后会缓存目标预签名地址用于后续 Range 拖动，
+ * 若沿用 30 秒短 TTL，播放或拖动超过 30 秒就会触发对象存储 403 过期报错。
+ */
+export const getStorageMediaRedirectTtlSeconds = () => 3600;
 
 export const S3_KEY_PATH_INVALID_CHARS = /[|\\/]/;
 
@@ -63,6 +60,11 @@ export { MAX_MULTIPART_PART_COUNT } from '@fastgpt/global/common/file/constants'
 export const S3_MULTIPART_SESSION_EXPIRE_HOURS = 3;
 /** provider complete 发生网络超时后，保留完成权的短租约，过期后允许同一 uploadId 重试。 */
 export const S3_MULTIPART_COMPLETING_LEASE_MS = 5 * 60 * 1000;
+/**
+ * 业务对象失去引用后的回收宽限期：删除标记随业务事务写入 s3_ttls，提交后由清理任务异步删除，
+ * 事务回滚则标记一并回滚，不会提前删除仍被引用的对象。
+ */
+export const S3_OBJECT_DELETE_DELAY_MS = 60 * 1000;
 
 type BucketStorageOptions = {
   publicBucket: string;
@@ -100,50 +102,23 @@ export const applyRuntimeStorageConfig = (config: RuntimeStorageConfig | undefin
   const changed = appliedRuntimeStorageKey !== undefined && appliedRuntimeStorageKey !== nextKey;
   // 仅记录用于判断是否变化；运行时读取一律走 global 快照，避免各路由 bundle 各持一份模块状态
   appliedRuntimeStorageKey = nextKey;
-  logInstanceConfigRead({
-    callsite: 'startup.common.s3.applyRuntimeStorageConfig',
-    source: 'instance-config',
-    fields: [
-      { path: 'storage.downloadMode', value: config?.downloadMode },
-      { path: 'storage.externalEndpoint', value: config?.externalEndpoint },
-      { path: 'storage.cdnEndpoint', value: config?.cdnEndpoint }
-    ]
-  });
   return changed;
 };
 
 /** 对外暴露的下载模式：仅取实例配置，未初始化时使用 Schema 默认值 short-proxy。 */
-export const getStorageDownloadUrlMode = () => {
-  // 请求期读 global 快照：注入只发生在启动链路的模块实例里，路由 bundle 读不到那份状态
-  const value = StorageDownloadUrlModeSchema.parse(getSystemInstanceConfig().storage.downloadMode);
-  logInstanceConfigRead({
-    callsite: 'runtime.common.s3.constants.getStorageDownloadUrlMode',
-    source: 'instance-config',
-    fields: [{ path: 'storage.downloadMode', value }]
-  });
-  return value;
-};
+export const getStorageDownloadUrlMode = () => getSystemInstanceConfig().storage.downloadMode;
 
 /** 对外公开的存储地址：仅取实例配置，未配置时返回空字符串（不再回落环境变量）。 */
-export const getStorageExternalEndpoint = () => {
-  const value = getSystemInstanceConfig().storage.externalEndpoint ?? '';
-  logInstanceConfigRead({
-    callsite: 'runtime.common.s3.constants.getStorageExternalEndpoint',
-    source: 'instance-config',
-    fields: [{ path: 'storage.externalEndpoint', value }]
-  });
-  return value;
-};
+export const getStorageExternalEndpoint = () =>
+  getSystemInstanceConfig().storage.externalEndpoint ?? '';
 
 /** short-redirect 临时地址使用的 CDN 地址：仅取实例配置，未配置时返回空字符串。 */
-export const getStorageS3CdnEndpoint = () => {
-  const value = getSystemInstanceConfig().storage.cdnEndpoint ?? '';
-  logInstanceConfigRead({
-    callsite: 'runtime.common.s3.constants.getStorageS3CdnEndpoint',
-    source: 'instance-config',
-    fields: [{ path: 'storage.cdnEndpoint', value }]
-  });
-  return value;
+export const getStorageS3CdnEndpoint = () => getSystemInstanceConfig().storage.cdnEndpoint ?? '';
+
+/** 仅向存储 SDK 投影可用地址；历史非法值仍留在配置快照中，避免构造客户端阻断启动。 */
+const getUsableStorageExternalEndpoint = () => {
+  const value = getStorageExternalEndpoint();
+  return typeof value === 'string' && isValidHttpUrl(value) ? value.trim() : undefined;
 };
 
 const needExplicitExternalEndpointForRedirect = storageVendor === 'minio';
@@ -153,7 +128,7 @@ const needExplicitExternalEndpointForRedirect = storageVendor === 'minio';
  * MinIO 自建部署必须显式提供客户端可访问的 external endpoint，其它托管厂商自带公网地址。
  */
 export const canUseStorageDownloadRedirect = () =>
-  !needExplicitExternalEndpointForRedirect || Boolean(getStorageExternalEndpoint());
+  !needExplicitExternalEndpointForRedirect || Boolean(getUsableStorageExternalEndpoint());
 
 /**
  * bucket 级别的存储选项。
@@ -163,7 +138,7 @@ export const canUseStorageDownloadRedirect = () =>
 const getBucketStorageOptions = (): BucketStorageOptions => ({
   publicBucket: S3Buckets.public,
   privateBucket: S3Buckets.private,
-  externalEndpoint: getStorageExternalEndpoint(),
+  externalEndpoint: getUsableStorageExternalEndpoint(),
   publicEndpoint: serviceEnv.STORAGE_R2_PUBLIC_ENDPOINT
 });
 

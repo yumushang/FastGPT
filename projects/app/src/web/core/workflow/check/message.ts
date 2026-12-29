@@ -1,25 +1,37 @@
-import { WorkflowCheckIssueCodeEnum } from '@fastgpt/global/core/workflow/diagnostic/constants';
+import {
+  WorkflowCheckIssueCodeEnum,
+  WorkflowDiagnosticCodeEnum
+} from '@fastgpt/global/core/workflow/diagnostic/constants';
+import { WorkflowIssueCode } from '@fastgpt/global/core/workflow/editor/issueCode';
+import { getWorkflowInputNameParams } from '@fastgpt/global/common/workflow/editor/utils';
 import type { WorkflowCheckIssue, FlowNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import type { TFunction } from 'next-i18next';
-import type { FlowNodeInputItemType } from '@fastgpt/global/core/workflow/type/io';
 import { type PluginStatusType, PluginStatusEnum } from '@fastgpt/global/core/plugin/type';
 import appErrList from '@fastgpt/global/common/error/code/app';
 import pluginErrList from '@fastgpt/global/common/error/code/plugin';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
-import type { ParseKeys } from '@fastgpt/web/i18n/i18next';
-import { resolvePluginDataErrorIssueCode } from './error';
+import { resolvePluginDataErrorIssueCode } from '@fastgpt/workflow-core/validation/resource';
 import type { WorkflowRuleIssue } from '@/web/core/workflow/type';
 
 type WorkflowCheckMessageParams = { inputName?: string; model?: string; nodeName?: string };
 
-const fieldLabelKeys = {
-  variable: i18nT('common:core.workflow.variable'),
-  value: i18nT('common:value'),
-  dataset_quote: i18nT('common:core.workflow.Dataset quote'),
-  question_guide: i18nT('common:core.app.Question Guide'),
-  tts: i18nT('common:core.app.tts.Speech model')
-} as const;
+export const translateDynamicKey = (
+  t: TFunction,
+  { key, options }: { key: string; options?: Record<string, unknown> }
+): string => (t as (key: string, options?: Record<string, unknown>) => string)(key, options);
+
+/** 字段名只翻译显式提供的模板键。 */
+export const getWorkflowInputName = (
+  params: { inputName?: string; inputNameKey?: string } | undefined,
+  t?: TFunction
+) => {
+  const key = params?.inputNameKey;
+  return (
+    params?.inputName ??
+    (key && (t ? translateDynamicKey(t, { key, options: { defaultValue: key } }) : key))
+  );
+};
 
 /** 每个翻译 key 保留静态字面量，避免清理脚本漏识别。 */
 const workflowCheckMessageKeys = {
@@ -76,6 +88,10 @@ const workflowCheckMessageKeys = {
   [WorkflowCheckIssueCodeEnum.modelUnavailableShort]: i18nT(
     'common:core.workflow.check.model_unavailable_short'
   ),
+  [WorkflowCheckIssueCodeEnum.modelUpcomingDeprecation]: i18nT('common:model.upcoming_deprecation'),
+  [WorkflowCheckIssueCodeEnum.multiEmbeddingRerankUnconfigured]: i18nT(
+    'dataset:search_default_rerank_not_configured'
+  ),
   [WorkflowCheckIssueCodeEnum.modelRequired]: i18nT(
     'common:core.workflow.check.model_required_short'
   ),
@@ -99,14 +115,15 @@ const workflowCheckMessageKeys = {
 type WorkflowCheckMessageCode = keyof typeof workflowCheckMessageKeys;
 
 /** 只声明问题代码与展示文案不一致的别名，其他代码直接使用对应文案。 */
-const WORKFLOW_CHECK_MESSAGE_ALIASES: Partial<
-  Record<WorkflowCheckIssue['code'], WorkflowCheckMessageCode>
-> = {
+const WORKFLOW_CHECK_MESSAGE_ALIASES: Partial<Record<string, WorkflowCheckMessageCode>> = {
   [WorkflowCheckIssueCodeEnum.isolatedNode]: WorkflowCheckIssueCodeEnum.noUpstream,
   [WorkflowCheckIssueCodeEnum.unreachableFromStart]: WorkflowCheckIssueCodeEnum.noUpstream,
+  [WorkflowDiagnosticCodeEnum.nodeNotReachable]: WorkflowCheckIssueCodeEnum.noUpstream,
   [WorkflowCheckIssueCodeEnum.toolWaitingConfig]: WorkflowCheckIssueCodeEnum.toolInactive,
   [WorkflowCheckIssueCodeEnum.toolOffline]: WorkflowCheckIssueCodeEnum.toolMissing,
   [WorkflowCheckIssueCodeEnum.loopRunMissingBreak]: WorkflowCheckIssueCodeEnum.ifElseIncomplete,
+  [WorkflowIssueCode.sandboxNotConfigured]: WorkflowCheckIssueCodeEnum.sandboxSystemUnavailable,
+  [WorkflowIssueCode.sandboxPlanNotSupported]: WorkflowCheckIssueCodeEnum.sandboxPlanUnavailable,
   [WorkflowCheckIssueCodeEnum.variableUpdateIncomplete]:
     WorkflowCheckIssueCodeEnum.codeInputIncomplete
 };
@@ -125,6 +142,7 @@ const WORKFLOW_CHECK_PENDING_HANDLE_CODES = new Set<WorkflowCheckIssue['code']>(
   WorkflowCheckIssueCodeEnum.toolNoPermission,
   WorkflowCheckIssueCodeEnum.toolOffline,
   WorkflowCheckIssueCodeEnum.modelUnavailable,
+  WorkflowCheckIssueCodeEnum.multiEmbeddingRerankUnconfigured,
   WorkflowCheckIssueCodeEnum.resourceMissing,
   WorkflowCheckIssueCodeEnum.resourceNoPermission
 ]);
@@ -146,7 +164,7 @@ export const getWorkflowCheckIssueMessage = ({
   issueCode: WorkflowCheckIssue['code'];
   t?: TFunction;
   params?: WorkflowCheckMessageParams;
-}) => {
+}): string => {
   const isWorkflowCheckMessageCode = (
     code: WorkflowCheckIssue['code']
   ): code is WorkflowCheckMessageCode => Object.hasOwn(workflowCheckMessageKeys, code);
@@ -206,6 +224,10 @@ export const getWorkflowCheckIssueMessage = ({
       return t('common:core.workflow.check.model_unavailable', params);
     case WorkflowCheckIssueCodeEnum.modelUnavailableShort:
       return t('common:core.workflow.check.model_unavailable_short', params);
+    case WorkflowCheckIssueCodeEnum.modelUpcomingDeprecation:
+      return t('common:model.upcoming_deprecation');
+    case WorkflowCheckIssueCodeEnum.multiEmbeddingRerankUnconfigured:
+      return t('dataset:search_default_rerank_not_configured');
     case WorkflowCheckIssueCodeEnum.modelRequired:
       return t('common:core.workflow.check.model_required_short', params);
     case WorkflowCheckIssueCodeEnum.agentDatasetAbnormal:
@@ -249,7 +271,7 @@ export const getToolErrorMessage = ({
 
   const errorKey = appErrList[error]?.message ?? pluginErrList[error]?.message;
   if (errorKey) {
-    return t(errorKey as ParseKeys);
+    return translateDynamicKey(t, { key: errorKey });
   }
 
   return (
@@ -268,30 +290,12 @@ export const formatWorkflowRuleIssue = ({
   node?: FlowNodeItemType;
   t?: TFunction;
 }): WorkflowCheckIssue => {
-  const translateLabel = (label: string) => (t ? t(label as ParseKeys) : label);
+  const translateLabel = (label: string) => (t ? translateDynamicKey(t, { key: label }) : label);
 
-  /** 优先取 label，空则取 debugLabel 或槽位默认标签，并走 i18n 翻译，避免展示 quoteQA 等内部 key。 */
-  const getInputLabel = (input: FlowNodeInputItemType, fallbackLabel?: string) => {
-    const nonEmptyLabel = typeof input.label === 'string' && input.label ? input.label : undefined;
-    const nonEmptyDebugLabel =
-      typeof input.debugLabel === 'string' && input.debugLabel ? input.debugLabel : undefined;
-    const rawLabel = nonEmptyLabel ?? nonEmptyDebugLabel ?? fallbackLabel ?? input.key;
-
-    return rawLabel ? translateLabel(rawLabel) : rawLabel;
-  };
-
-  const inputName = (() => {
-    if (issue.fieldLabel) {
-      return translateLabel(fieldLabelKeys[issue.fieldLabel]);
-    }
-    if (issue.input) {
-      return getInputLabel(issue.input, issue.fallbackLabel);
-    }
-    if (issue.fallbackLabel) {
-      return translateLabel(issue.fallbackLabel);
-    }
-    return undefined;
-  })();
+  const inputName =
+    getWorkflowInputName(issue.params, t) ??
+    getWorkflowInputName(getWorkflowInputNameParams({ node, input: issue.input }), t) ??
+    (issue.fallbackLabel ? translateLabel(issue.fallbackLabel) : issue.input?.key);
 
   return {
     nodeId: node?.nodeId ?? '__chat_config__',
@@ -300,6 +304,7 @@ export const formatWorkflowRuleIssue = ({
     level: issue.level ?? 'error',
     code: issue.code,
     inputKey: node ? issue.inputKey : inputName,
+    params: issue.params,
     message:
       issue.message ??
       getWorkflowCheckIssueMessage({

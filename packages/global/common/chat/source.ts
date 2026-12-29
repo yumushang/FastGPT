@@ -18,6 +18,12 @@ export const isSandboxSourceType = (
   | ChatSourceTypeEnum.skillEdit =>
   isAppSandboxSourceType(sourceType) || sourceType === ChatSourceTypeEnum.skillEdit;
 
+/** 使用开发调试存储上限的沙箱来源（Skill 编辑器与工作流编排助手）。 */
+export const isDevSandboxSourceType = (
+  sourceType: unknown
+): sourceType is ChatSourceTypeEnum.skillEdit | ChatSourceTypeEnum.workflowBuilder =>
+  sourceType === ChatSourceTypeEnum.skillEdit || sourceType === ChatSourceTypeEnum.workflowBuilder;
+
 /** 使用独立会话类型的应用辅助生成来源，API target 必须显式携带 sourceType。 */
 export const isAuxiliaryGenerationSourceType = (
   sourceType: unknown
@@ -30,3 +36,8 @@ export const requiresExplicitChatSourceType = (
   sourceType: unknown
 ): sourceType is Exclude<ChatSourceTypeEnum, ChatSourceTypeEnum.app> =>
   isAuxiliaryGenerationSourceType(sourceType) || sourceType === ChatSourceTypeEnum.skillEdit;
+
+/** 聊天对话框放开任意文件类型上传的来源；当前仅对需要写权限的 Skill 编辑调试对话生效。 */
+export const isUnrestrictedChatFileUploadSourceType = (
+  sourceType: unknown
+): sourceType is ChatSourceTypeEnum.skillEdit => sourceType === ChatSourceTypeEnum.skillEdit;

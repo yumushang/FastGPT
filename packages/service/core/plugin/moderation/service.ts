@@ -1,35 +1,35 @@
+import type { ZodType } from 'zod';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { SystemInstanceConfigRepoToken } from '@fastgpt/dal/db/repos/systemInstanceConfig/repo';
+import { SystemModerationPluginRepoToken } from '@fastgpt/dal/db/repos/systemModerationPlugin/repo';
+import {
+  normalizeModerationPluginSource,
+  type SystemModerationPluginDomainDTO
+} from '@fastgpt/dal/db/repos/systemModerationPlugin/repo.type';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import {
   disableSystemPlugin,
   restoreSystemPlugin,
   getRetainedModerationDetail
 } from '../../../thirdProvider/fastgptPlugin/lifecycle';
-import { mongoSessionRun } from '../../../common/mongo/sessionRun';
-import type { ClientSession } from '../../../common/mongo';
 import { decryptSecret, encryptSecret } from '../../../common/secret/aes256gcm';
-import {
-  findAllModerationConfigs,
-  findEnabledModerationConfig,
-  findModerationConfig,
-  softDeleteModerationConfig,
-  restoreModerationConfigs,
-  upsertModerationConfig,
-  disableOtherModerationConfigs,
-  disableAllModerationConfigs,
-  enableSingleModerationConfig
-} from './entity';
-import type { ModerationConfigRecord } from './entity';
 import type { AdminModerationPluginItemType } from '@fastgpt/global/core/plugin/moderation/type';
 import {
   DefaultSystemModerationPolicy,
-  SystemModerationPolicySchema,
-  type SystemModerationPolicyType
+  SystemModerationPolicyReadSchema,
+  SystemModerationPolicyUpdateSchema,
+  type SystemModerationPolicyReadType,
+  type SystemModerationPolicyUpdateType
 } from '@fastgpt/global/core/plugin/moderation/type';
-import { MongoSystemInstanceConfig } from '../../../common/system/systemInstanceConfig/schema';
 import { getSystemInstanceConfig } from '../../../common/system/systemInstanceConfig/runtime';
 import { systemInstanceConfig } from '../../../common/system/systemInstanceConfig/service';
+import { validateSystemInstanceConfigOverrides } from '../../../common/system/systemInstanceConfig/validation';
 import { getLogger, LogCategories } from '../../../common/logger';
 import type { LangEnum } from '@fastgpt/global/common/i18n/type';
 import { parseI18nString } from '@fastgpt/global/common/i18n/utils';
+import { toPlainRecord } from '@fastgpt/global/common/system/utils';
 import type { ModerationCheckInputType } from '@fastgpt/global/sdk/fastgpt-plugin';
 import {
   decryptModerationSecrets,
@@ -45,7 +45,29 @@ import {
   listModerationPlugins
 } from '../../../thirdProvider/fastgptPlugin/moderation';
 
+const getModerationRepo = () => injectRepo(SystemModerationPluginRepoToken);
+const getInstanceConfigRepo = () => injectRepo(SystemInstanceConfigRepoToken);
+
 const logger = getLogger(LogCategories.SYSTEM);
+
+/**
+ * 按 `${source}:${pluginId}` 归并 `listAll()` 返回的配置：
+ * 优先保留当前实际启用且未软删除的记录，否则沿用 `listAll()` 的最新排序首条，
+ * 确保列表展示、卸载预检与运行时/保存选主逻辑一致。
+ */
+const buildModerationConfigMap = (allConfigs: readonly SystemModerationPluginDomainDTO[]) => {
+  const configMap = new Map<string, SystemModerationPluginDomainDTO>();
+  for (const item of allConfigs) {
+    const key = `${item.source}:${item.pluginId}`;
+    const current = configMap.get(key);
+    const isItemActive = item.enabled && !item.deleted;
+    const isCurrentActive = Boolean(current && current.enabled && !current.deleted);
+    if (current === undefined || (isItemActive && !isCurrentActive)) {
+      configMap.set(key, item);
+    }
+  }
+  return configMap;
+};
 
 /** 事务提交后刷新策略快照，失败交由版本轮询重试，不能误报已提交的变更。 */
 const refreshModerationPolicySnapshot = async () => {
@@ -56,7 +78,7 @@ const refreshModerationPolicySnapshot = async () => {
 
 /** 与成功提交的策略变更对应的前态，不包含操作者或外部插件元数据。 */
 export type ModerationPolicyAuditSnapshot = {
-  prevPolicy: SystemModerationPolicyType;
+  prevPolicy: SystemModerationPolicyReadType;
   prevEnabledPluginId?: string;
 };
 
@@ -82,7 +104,7 @@ const buildAdminItem = ({
   lang
 }: {
   detail: Awaited<ReturnType<typeof getModerationPluginDetail>>;
-  config?: ModerationConfigRecord;
+  config?: Partial<SystemModerationPluginDomainDTO> & { pluginId: string };
   lang?: `${LangEnum}`;
 }): AdminModerationPluginItemType => {
   const secretKeys = getModerationSecretKeys(detail.secretSchema);
@@ -128,15 +150,11 @@ export const getAdminModerationPluginList = async ({
 } = {}): Promise<AdminModerationPluginItemType[]> => {
   const [plugins, allConfigs] = await Promise.all([
     listModerationPlugins({ lang, ...(includeDeleted ? { includeDisabled: true } : {}) }),
-    findAllModerationConfigs()
+    getModerationRepo().listAll()
   ]);
 
-  // Records arrive newest first. Legacy source-less records must not overwrite a newer save.
-  const configMap = new Map<string, ModerationConfigRecord>();
-  for (const item of allConfigs) {
-    const key = `${item.source ?? 'system'}:${item.pluginId}`;
-    if (!configMap.has(key)) configMap.set(key, item);
-  }
+  // Records arrive newest first; prioritize active enabled aliases so list, edit, and runtime stay consistent.
+  const configMap = buildModerationConfigMap(allConfigs);
   const getConfig = (plugin: { pluginId: string; source: string }) =>
     configMap.get(`${plugin.source}:${plugin.pluginId}`);
   const visiblePlugins = includeDeleted
@@ -209,54 +227,84 @@ export const getAdminModerationPluginList = async ({
 };
 
 /**
- * 权威策略记录竞争点：所有启用操作均争用同一条 moderationPolicy 记录，
- * domain 唯一索引保证所有操作竞争同一条记录；同一事务内递增 revision 产生写冲突，
- * 使并发事务重读前态后重试，避免并发双启用。
+ * 解析持久化策略中的单个动作字段：
+ * 写路径显式传入合法动作时覆盖；省略时优先保留数据库原始持久化值（含滚动升级中的未知动作），
+ * 仅数据库本身未配置该字段时回退到默认值。
+ */
+const resolvePersistedPolicyAction = <T extends string>({
+  incoming,
+  existingStrategy,
+  field,
+  fallback
+}: {
+  incoming: T | undefined;
+  existingStrategy: Record<string, unknown>;
+  field: 'suspectedRiskAction' | 'serviceExceptionAction';
+  fallback: T;
+}): unknown => {
+  if (incoming !== undefined) return incoming;
+  if (Object.hasOwn(existingStrategy, field) && existingStrategy[field] !== undefined) {
+    return existingStrategy[field];
+  }
+  return fallback;
+};
+
+/**
+ * 权威策略记录竞争点：完整策略保存时争用 moderationPolicy 记录，
+ * domain 唯一索引与同事务内递增 revision 保证与插件启用/卸载的局部 patch 互斥重试；
+ * 校验后写入策略字段并保留未编辑的持久化原始动作与未知扩展键。
  */
 const syncPolicyContentionRecord = async ({
-  session,
-  activePluginId,
+  tx,
+  rawOverrides,
   policy
 }: {
-  session?: ClientSession | null;
-  activePluginId?: string;
-  policy?: SystemModerationPolicyType;
-}) => {
-  const record = policy
-    ? undefined
-    : await MongoSystemInstanceConfig.findOne({ domain: 'moderationPolicy' })
-        .session(session ?? null)
-        .lean();
-
-  const rawValue = (() => {
-    if (policy) return policy;
-    if (record?.overrides && typeof record.overrides === 'object') {
-      return {
-        ...DefaultSystemModerationPolicy,
-        ...record.overrides,
-        ...(activePluginId ? { activePluginId } : {})
-      };
-    }
-    return {
-      ...DefaultSystemModerationPolicy,
-      ...(activePluginId ? { activePluginId } : {})
-    };
-  })();
+  tx?: DbSession;
+  rawOverrides: Record<string, unknown>;
+  policy: SystemModerationPolicyUpdateType;
+}): Promise<Record<string, unknown>> => {
+  const existingHooks = toPlainRecord(rawOverrides.hooks);
+  const existingStrategy = toPlainRecord(rawOverrides.strategy);
   // BSON 会将对象自有的 undefined 属性序列化为 null，进而导致读取时 z.string().optional() 校验失败；无生效插件时直接省略该键。
-  const { activePluginId: resolvedActivePluginId, ...restValue } = rawValue;
-  const resolvedValue = resolvedActivePluginId
-    ? { ...restValue, activePluginId: resolvedActivePluginId }
-    : restValue;
-
-  await MongoSystemInstanceConfig.findOneAndUpdate(
-    { domain: 'moderationPolicy' },
-    {
-      $set: { overrides: resolvedValue },
-      $inc: { revision: 1 },
-      $setOnInsert: { schemaVersion: 1, explicitDefaultPaths: [] }
+  const { activePluginId: _prevActivePluginId, ...restExisting } = rawOverrides;
+  const resolvedValue: Record<string, unknown> = {
+    ...restExisting,
+    enabled: policy.enabled,
+    hooks: { ...existingHooks, ...policy.hooks },
+    strategy: {
+      ...existingStrategy,
+      streamInterval: policy.strategy.streamInterval,
+      suspectedRiskAction: resolvePersistedPolicyAction({
+        incoming: policy.strategy.suspectedRiskAction,
+        existingStrategy,
+        field: 'suspectedRiskAction',
+        fallback: DefaultSystemModerationPolicy.strategy.suspectedRiskAction
+      }),
+      serviceExceptionAction: resolvePersistedPolicyAction({
+        incoming: policy.strategy.serviceExceptionAction,
+        existingStrategy,
+        field: 'serviceExceptionAction',
+        fallback: DefaultSystemModerationPolicy.strategy.serviceExceptionAction
+      })
     },
-    { upsert: true, new: true, setDefaultsOnInsert: false, session }
-  );
+    ...(policy.activePluginId ? { activePluginId: policy.activePluginId } : {})
+  };
+
+  validateSystemInstanceConfigOverrides({
+    domain: 'moderationPolicy',
+    overrides: resolvedValue
+  });
+
+  await getInstanceConfigRepo().upsertDomainOverrides({
+    data: {
+      domain: 'moderationPolicy',
+      mode: 'replace',
+      overrides: resolvedValue
+    },
+    tx
+  });
+
+  return resolvedValue;
 };
 
 /**
@@ -290,9 +338,10 @@ export const saveModerationConfig = async ({
 }> => {
   // 1. 读取插件详情：拿 secretSchema 判断哪些字段要加密，同时验证插件真实存在
   // 仅切换启停状态（未显式传 version 且未修改 secretsVal）时沿用已保存的运行版本，避免隐式升级插件版本
+  const moderationRepo = getModerationRepo();
   const preloadedConfig =
     version === undefined && secretsVal === undefined
-      ? await findModerationConfig({ pluginId, source })
+      ? await moderationRepo.findByPluginAndSource({ pluginId, source })
       : undefined;
   const detail = await getModerationPluginDetail({
     pluginId,
@@ -307,9 +356,9 @@ export const saveModerationConfig = async ({
 
   const secretKeys = getModerationSecretKeys(detail.secretSchema);
   const existing =
-    preloadedConfig && (preloadedConfig.source ?? 'system') === (detail.source ?? 'system')
+    preloadedConfig && preloadedConfig.source === normalizeModerationPluginSource(detail.source)
       ? preloadedConfig
-      : await findModerationConfig({ pluginId, source: detail.source });
+      : await moderationRepo.findByPluginAndSource({ pluginId, source: detail.source });
 
   // 2. 合并并加密配置值：掩码不回写，空值删除，真实值加密
   const merged = mergeModerationSecretsForUpdate({
@@ -351,40 +400,55 @@ export const saveModerationConfig = async ({
   };
 
   // 3. 写入。启用时在同一事务内停用其他插件，避免出现两个同时启用的窗口
-  const { saved, auditSnapshot, autoEnabled } = await mongoSessionRun(async (session) => {
-    // 前态必须与写入共享 session；写冲突重试时重新读取，不能复用事务外的旧快照。
-    const prevTarget = await findModerationConfig({ pluginId, source: detail.source }, session);
-    const prevActive = await findEnabledModerationConfig(session);
-    const policyState = await readModerationPolicyState(session);
-    // 未显式指定启停状态时，若系统尚无任何启用或生效中的审核插件，则默认自动启用首个配置完成的插件。
-    const shouldAutoEnable =
-      enabled === undefined && !prevActive && !policyState.policy.activePluginId;
-    const resolvedEnabled = enabled ?? (shouldAutoEnable ? true : undefined);
-    const auditSnapshot: ModerationConfigAuditSnapshot = {
-      prevTargetEnabled: Boolean(prevTarget?.enabled),
-      prevActivePluginId: prevActive?.pluginId
-    };
+  const { saved, auditSnapshot, autoEnabled } = await runInTransaction(
+    async (tx) => {
+      // 前态必须与写入共享事务；写冲突重试时重新读取，不能复用事务外的旧快照。
+      const prevTarget = await moderationRepo.findByPluginAndSource({
+        pluginId,
+        source: detail.source,
+        tx
+      });
+      const prevActive = await moderationRepo.findEnabled({ tx });
+      const policyState = await readModerationPolicyState(tx);
+      // 未显式指定启停状态时，若系统尚无任何启用或生效中的审核插件，则默认自动启用首个配置完成的插件。
+      const shouldAutoEnable =
+        enabled === undefined && !prevActive && !policyState.policy.activePluginId;
+      const resolvedEnabled = enabled ?? (shouldAutoEnable ? true : undefined);
+      const auditSnapshot: ModerationConfigAuditSnapshot = {
+        prevTargetEnabled: Boolean(prevTarget?.enabled),
+        prevActivePluginId: prevActive?.pluginId
+      };
 
-    if (resolvedEnabled === true) {
-      await syncPolicyContentionRecord({ session, activePluginId: pluginId });
-    }
+      if (resolvedEnabled === true) {
+        // 争用权威 moderationPolicy 记录并局部更新 activePluginId；同事务递增 revision 避免并发双启用，不触碰其他策略字段。
+        await getInstanceConfigRepo().upsertDomainOverrides({
+          data: {
+            domain: 'moderationPolicy',
+            mode: 'patch',
+            patchEntries: { activePluginId: pluginId }
+          },
+          tx
+        });
+      }
 
-    const record = await upsertModerationConfig({
-      pluginId,
-      source: detail.source,
-      data: {
-        ...data,
-        ...(resolvedEnabled !== undefined ? { enabled: resolvedEnabled } : {})
-      },
-      session
-    });
+      const record = await moderationRepo.upsertConfig({
+        data: {
+          pluginId,
+          source: detail.source,
+          ...data,
+          ...(resolvedEnabled !== undefined ? { enabled: resolvedEnabled } : {})
+        },
+        tx
+      });
 
-    if (resolvedEnabled === true) {
-      await disableOtherModerationConfigs({ exceptPluginId: pluginId, session });
-    }
+      if (resolvedEnabled === true) {
+        await moderationRepo.disableOthers({ exceptId: record._id, tx });
+      }
 
-    return { saved: record, auditSnapshot, autoEnabled: shouldAutoEnable };
-  });
+      return { saved: record, auditSnapshot, autoEnabled: shouldAutoEnable };
+    },
+    { repos: [SystemModerationPluginRepoToken, SystemInstanceConfigRepoToken] }
+  );
 
   if (enabled === true || autoEnabled) await refreshModerationPolicySnapshot();
 
@@ -410,19 +474,16 @@ export const deleteModerationPlugin = async ({
   if (source && source !== 'system')
     throw new Error('Only system moderation plugins can be uninstalled here');
 
+  const moderationRepo = getModerationRepo();
   // 1. 读取远端插件清单与本地配置，仍存在其他可用审核插件时拒绝直接卸载启用中的插件。
   const [existing, remotePlugins, allConfigs] = await Promise.all([
-    findModerationConfig({ pluginId, source }),
+    moderationRepo.findByPluginAndSource({ pluginId, source }),
     listModerationPlugins(),
-    findAllModerationConfigs()
+    moderationRepo.listAll()
   ]);
 
-  const configMap = new Map<string, ModerationConfigRecord>();
-  for (const item of allConfigs) {
-    const key = `${item.source ?? 'system'}:${item.pluginId}`;
-    if (!configMap.has(key)) configMap.set(key, item);
-  }
-  const targetKey = `${source ?? 'system'}:${pluginId}`;
+  const configMap = buildModerationConfigMap(allConfigs);
+  const targetKey = `${normalizeModerationPluginSource(source)}:${pluginId}`;
   const remainingInstalledPlugins = remotePlugins.filter((plugin) => {
     const key = `${plugin.source ?? 'system'}:${plugin.pluginId}`;
     if (key === targetKey) return false;
@@ -441,48 +502,52 @@ export const deleteModerationPlugin = async ({
   await disableSystemPlugin(pluginId);
 
   // 3. 在同一事务内读取实际停用前态、软删除本地配置，并在停用最后插件（或并发刚被启用的目标插件）时关闭全局策略。
-  const { auditSnapshot, policyChanged } = await mongoSessionRun(async (session) => {
-    const prevTarget = await findModerationConfig({ pluginId, source }, session);
-    const policyState =
-      isLastModerationPlugin || prevTarget?.enabled
-        ? await readModerationPolicyState(session)
-        : undefined;
-    const wasEnabled =
-      Boolean(prevTarget?.enabled) ||
-      Boolean(
-        policyState &&
-        (policyState.enabledPluginId === pluginId ||
-          (policyState.policy.enabled && policyState.policy.activePluginId === pluginId))
-      );
+  const { auditSnapshot, policyChanged } = await runInTransaction(
+    async (tx) => {
+      const prevTarget = await moderationRepo.findByPluginAndSource({ pluginId, source, tx });
+      const policyState =
+        isLastModerationPlugin || prevTarget?.enabled
+          ? await readModerationPolicyState(tx)
+          : undefined;
+      const wasEnabled =
+        Boolean(prevTarget?.enabled) ||
+        Boolean(
+          policyState &&
+          (policyState.enabledPluginId === pluginId ||
+            (policyState.policy.enabled && policyState.policy.activePluginId === pluginId))
+        );
 
-    await softDeleteModerationConfig({
-      pluginId,
-      source,
-      ...(session ? { session } : {})
-    });
-
-    const policyChanged = Boolean(
-      policyState &&
-      (isLastModerationPlugin ||
-        policyState.enabledPluginId === pluginId ||
-        policyState.policy.activePluginId === pluginId)
-    );
-    if (policyChanged && policyState) {
-      await syncPolicyContentionRecord({
-        session,
-        policy: {
-          ...policyState.policy,
-          enabled: false,
-          activePluginId: undefined
-        }
+      await moderationRepo.softDelete({
+        data: { pluginId, source },
+        tx
       });
-      if (isLastModerationPlugin) {
-        await disableAllModerationConfigs({ session });
-      }
-    }
 
-    return { auditSnapshot: { wasEnabled }, policyChanged };
-  });
+      const policyChanged = Boolean(
+        policyState &&
+        (isLastModerationPlugin ||
+          policyState.enabledPluginId === pluginId ||
+          policyState.policy.activePluginId === pluginId)
+      );
+      if (policyChanged) {
+        // 争用权威 moderationPolicy 记录并局部关闭总开关、清除生效插件；不触碰未修改的策略与历史字段。
+        await getInstanceConfigRepo().upsertDomainOverrides({
+          data: {
+            domain: 'moderationPolicy',
+            mode: 'patch',
+            patchEntries: { enabled: false },
+            unsetOverrideKeys: ['activePluginId']
+          },
+          tx
+        });
+        if (isLastModerationPlugin) {
+          await moderationRepo.disableAll({ tx });
+        }
+      }
+
+      return { auditSnapshot: { wasEnabled }, policyChanged };
+    },
+    { repos: [SystemModerationPluginRepoToken, SystemInstanceConfigRepoToken] }
+  );
 
   if (policyChanged) await refreshModerationPolicySnapshot();
 
@@ -493,20 +558,19 @@ export const deleteModerationPlugin = async ({
 export const restoreModerationPlugin = async ({
   pluginId,
   source = 'system',
-  session
+  tx
 }: {
   pluginId: string;
   source?: string;
-  session?: ClientSession;
+  tx?: DbSession;
 }) => {
   if (source !== 'system') throw new Error('Only system moderation plugins can be restored here');
   const detail = await getRetainedModerationDetail(pluginId, source);
   if (detail.type !== 'moderation') throw new Error('Not a moderation plugin');
   await restoreSystemPlugin(pluginId);
-  await restoreModerationConfigs({
-    pluginIds: [pluginId],
-    source,
-    ...(session ? { session } : {})
+  await getModerationRepo().restoreDeleted({
+    data: { pluginIds: [pluginId], source },
+    tx
   });
 };
 
@@ -522,7 +586,7 @@ export const getEnabledModerationRuntime = async ({
 }: {
   lang?: `${LangEnum}`;
 } = {}) => {
-  const config = await findEnabledModerationConfig();
+  const config = await getModerationRepo().findEnabled();
   if (!config) return undefined;
 
   const detail = await getModerationPluginDetail({
@@ -567,7 +631,7 @@ export const checkModerationForTest = async ({
   input: ModerationCheckInputType;
   lang?: `${LangEnum}`;
 }) => {
-  const existing = await findModerationConfig({ pluginId });
+  const existing = await getModerationRepo().findByPluginAndSource({ pluginId });
   const detail = await getModerationPluginDetail({ pluginId, version, lang });
   const secretKeys = getModerationSecretKeys(detail.secretSchema);
 
@@ -607,90 +671,159 @@ export const checkModerationForTest = async ({
   });
 };
 
+const parsePolicyField = <T>(schema: ZodType<T>, value: unknown, fallback: T): T => {
+  const parsed = schema.safeParse(value);
+  return parsed.success ? parsed.data : fallback;
+};
+
 /**
- * 在事务中读取全局策略及实际启用插件，作为更新的审计前态。
+ * 按字段归一化读取全局内容审核策略：
+ * - 单个非枚举字段失效时仅回退该字段，避免解析错误关闭原本开启的审核或丢弃有效 hooks；
+ * - 显式存在的未知动作保持为 `'unknown'`，避免伪装为具体选项并在保存其他字段时覆盖数据库原值。
+ */
+const parseModerationPolicyForRead = (raw: unknown): SystemModerationPolicyReadType => {
+  const rawConfig = toPlainRecord(raw);
+  const rawHooks = toPlainRecord(rawConfig.hooks);
+  const rawStrategy = toPlainRecord(rawConfig.strategy);
+
+  const policyShape = SystemModerationPolicyReadSchema.shape;
+  const hooksShape = policyShape.hooks.shape;
+  const strategyShape = policyShape.strategy.shape;
+
+  return {
+    enabled: parsePolicyField(
+      policyShape.enabled,
+      rawConfig.enabled,
+      DefaultSystemModerationPolicy.enabled
+    ),
+    activePluginId: parsePolicyField(
+      policyShape.activePluginId,
+      rawConfig.activePluginId,
+      DefaultSystemModerationPolicy.activePluginId
+    ),
+    hooks: {
+      userInput: parsePolicyField(
+        hooksShape.userInput,
+        rawHooks.userInput,
+        DefaultSystemModerationPolicy.hooks.userInput
+      ),
+      modelInput: parsePolicyField(
+        hooksShape.modelInput,
+        rawHooks.modelInput,
+        DefaultSystemModerationPolicy.hooks.modelInput
+      ),
+      finalOutput: parsePolicyField(
+        hooksShape.finalOutput,
+        rawHooks.finalOutput,
+        DefaultSystemModerationPolicy.hooks.finalOutput
+      )
+    },
+    strategy: {
+      streamInterval: parsePolicyField(
+        strategyShape.streamInterval,
+        rawStrategy.streamInterval,
+        DefaultSystemModerationPolicy.strategy.streamInterval
+      ),
+      suspectedRiskAction: parsePolicyField(
+        strategyShape.suspectedRiskAction,
+        rawStrategy.suspectedRiskAction,
+        UNKNOWN_ENUM_VALUE
+      ),
+      serviceExceptionAction: parsePolicyField(
+        strategyShape.serviceExceptionAction,
+        rawStrategy.serviceExceptionAction,
+        UNKNOWN_ENUM_VALUE
+      )
+    }
+  };
+};
+
+/**
+ * 在事务中读取全局策略、原始持久化 overrides 及实际启用插件，作为更新的审计前态与未编辑字段保留依据。
  *
- * 从实例配置读取，若不存在或校验失败则回退到默认值，
+ * 从实例配置读取，按字段容错归一化，未知动作保持为 `'unknown'`；
  * 优先使用数据库中实际启用的审查插件作为 activePluginId。
  */
-const readModerationPolicyState = async (session?: ClientSession) => {
-  // 同一 session 内顺序查询，确保前态与后续写入处于同一事务快照。
-  const configRecord = await MongoSystemInstanceConfig.findOne({ domain: 'moderationPolicy' })
-    .session(session ?? null)
-    .lean();
-  const enabledPlugin = await findEnabledModerationConfig(session);
-
-  const rawConfigValue =
-    configRecord?.overrides && typeof configRecord.overrides === 'object'
-      ? configRecord.overrides
-      : {};
-  const parsed = SystemModerationPolicySchema.safeParse({
-    ...DefaultSystemModerationPolicy,
-    ...rawConfigValue,
-    activePluginId:
-      typeof (rawConfigValue as Record<string, unknown>).activePluginId === 'string'
-        ? (rawConfigValue as Record<string, unknown>).activePluginId
-        : undefined
+const readModerationPolicyState = async (tx?: DbSession) => {
+  // 同一事务内顺序查询，确保前态与后续写入处于同一事务快照。
+  const configRecord = await getInstanceConfigRepo().findByDomain({
+    domain: 'moderationPolicy',
+    tx
   });
+  const enabledPlugin = await getModerationRepo().findEnabled({ tx });
 
-  const basePolicy = parsed.success ? parsed.data : DefaultSystemModerationPolicy;
+  const rawOverrides = toPlainRecord(configRecord?.overrides);
+  const basePolicy = parseModerationPolicyForRead(rawOverrides);
 
   // 优先以实际已启用的插件作为生效插件；若无启用插件则沿用保存的 activePluginId
   const activePluginId = enabledPlugin?.pluginId ?? basePolicy.activePluginId;
 
   return {
     policy: { ...basePolicy, activePluginId },
+    rawOverrides,
     enabledPluginId: enabledPlugin?.pluginId
   };
 };
 
-/** 获取全局内容审核策略，以实际启用的插件校正生效插件，缺失或无效配置回退到默认值。 */
-export const getModerationPolicy = async (): Promise<SystemModerationPolicyType> => {
-  const policy = getSystemInstanceConfig().moderationPolicy;
-  const enabledPlugin = await findEnabledModerationConfig();
+/** 获取全局内容审核策略，以实际启用的插件校正生效插件；按字段容错并保留未知动作哨兵值。 */
+export const getModerationPolicy = async (): Promise<SystemModerationPolicyReadType> => {
+  const policy = parseModerationPolicyForRead(getSystemInstanceConfig().moderationPolicy);
+  const enabledPlugin = await getModerationRepo().findEnabled();
   return { ...policy, activePluginId: enabledPlugin?.pluginId ?? policy.activePluginId };
 };
 
 /**
  * 更新全局内容审核策略配置。
  *
- * 保存策略（生效环节、处理策略等）到实例配置，
+ * 保存策略（生效环节、处理策略等）到实例配置，省略的动作字段在事务内保留持久化原值；
  * 并同步更新 system_moderation_plugins 的启用状态（保持全局互斥）。
- * 返回策略和提交事务实际覆盖的前态，审计写入由调用方在提交成功后执行。
+ * 返回归一化策略和提交事务实际覆盖的前态，审计写入由调用方在提交成功后执行。
  */
 export const updateModerationPolicy = async (
-  input: SystemModerationPolicyType
+  input: SystemModerationPolicyUpdateType
 ): Promise<{
-  policy: SystemModerationPolicyType;
+  policy: SystemModerationPolicyReadType;
   auditSnapshot: ModerationPolicyAuditSnapshot;
 }> => {
-  const validated = SystemModerationPolicySchema.parse(input);
+  const validated = SystemModerationPolicyUpdateSchema.parse(input);
 
   // Reject incomplete enabled policies before changing plugin state or persisting configuration.
   if (validated.enabled && !validated.activePluginId) {
     throw new Error('请选择一个审核插件后再保存');
   }
 
-  const result = await mongoSessionRun(async (session) => {
-    // 1. 在更新事务内读取前态，冲突重试时重新生成，避免并发切换或策略恢复漏记日志。
-    const { policy: prevPolicy, enabledPluginId } = await readModerationPolicyState(session);
-    const auditSnapshot: ModerationPolicyAuditSnapshot = {
-      prevPolicy,
-      prevEnabledPluginId:
-        enabledPluginId ?? (prevPolicy.enabled ? prevPolicy.activePluginId : undefined)
-    };
+  const moderationRepo = getModerationRepo();
+  const result = await runInTransaction(
+    async (tx) => {
+      // 1. 在更新事务内读取前态与原始 overrides，冲突重试时重新生成，避免并发切换或丢失未编辑的未知动作。
+      const {
+        policy: prevPolicy,
+        rawOverrides,
+        enabledPluginId
+      } = await readModerationPolicyState(tx);
+      const auditSnapshot: ModerationPolicyAuditSnapshot = {
+        prevPolicy,
+        prevEnabledPluginId:
+          enabledPluginId ?? (prevPolicy.enabled ? prevPolicy.activePluginId : undefined)
+      };
 
-    // 2. 争用权威记录并同步插件启用状态，保证前态与实际覆盖的状态一致。
-    await syncPolicyContentionRecord({ session, policy: validated });
+      // 2. 争用权威记录并同步插件启用状态，保证前态与实际覆盖的状态一致。
+      const persistedOverrides = await syncPolicyContentionRecord({
+        tx,
+        rawOverrides,
+        policy: validated
+      });
 
-    if (validated.enabled && validated.activePluginId) {
-      await enableSingleModerationConfig({ pluginId: validated.activePluginId, session });
-    } else if (!validated.enabled) {
-      await disableAllModerationConfigs({ session });
-    }
+      if (validated.enabled && validated.activePluginId) {
+        await moderationRepo.enableSingle({ data: { pluginId: validated.activePluginId }, tx });
+      } else if (!validated.enabled) {
+        await moderationRepo.disableAll({ tx });
+      }
 
-    return { policy: validated, auditSnapshot };
-  });
+      return { policy: parseModerationPolicyForRead(persistedOverrides), auditSnapshot };
+    },
+    { repos: [SystemModerationPluginRepoToken, SystemInstanceConfigRepoToken] }
+  );
 
   await refreshModerationPolicySnapshot();
   return result;

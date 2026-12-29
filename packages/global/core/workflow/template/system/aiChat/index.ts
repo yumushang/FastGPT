@@ -21,25 +21,52 @@ import {
 } from '../../input';
 import { i18nT } from '../../../../../common/i18n/utils';
 import { Output_Template_Error_Message } from '../../output';
+import { isEmptyModelValue } from '../../../../ai/model/reference';
+import { AiChatQuoteSettingsSchema, DEFAULT_AI_CHAT_QUOTE_ROLE } from './type';
 
+/** @deprecated 仅保留旧节点已有的配置。 */
 export const AiChatQuoteRole = {
   key: NodeInputKeyEnum.aiChatQuoteRole,
+  deprecated: true,
   renderTypeList: [FlowNodeInputTypeEnum.hidden],
   label: '',
   valueType: WorkflowIOValueTypeEnum.string,
-  value: 'system' // user or system
+  value: DEFAULT_AI_CHAT_QUOTE_ROLE // user or system
 };
+/** @deprecated 仅保留旧节点已有的配置。 */
 export const AiChatQuoteTemplate = {
   key: NodeInputKeyEnum.aiChatQuoteTemplate,
+  deprecated: true,
   renderTypeList: [FlowNodeInputTypeEnum.hidden],
   label: '',
   valueType: WorkflowIOValueTypeEnum.string
 };
+/** @deprecated 仅保留旧节点已有的配置。 */
 export const AiChatQuotePrompt = {
   key: NodeInputKeyEnum.aiChatQuotePrompt,
+  deprecated: true,
   renderTypeList: [FlowNodeInputTypeEnum.hidden],
   label: '',
   valueType: WorkflowIOValueTypeEnum.string
+};
+
+/** @deprecated 旧字段即使值为空，也须保留原有编辑与执行方式。 */
+export const legacyQuoteKeys = [
+  NodeInputKeyEnum.aiChatQuoteTemplate,
+  NodeInputKeyEnum.aiChatQuotePrompt,
+  NodeInputKeyEnum.aiChatQuoteRole
+] as const;
+
+/** @deprecated 旧节点兼容期间，界面和调度都以已存字段为准。 */
+export const hasLegacyQuoteInputs = (inputs: readonly { key: string }[]) =>
+  inputs.some(({ key }) => legacyQuoteKeys.some((legacyKey) => key === legacyKey));
+
+export const AiChatQuoteSettings = {
+  key: NodeInputKeyEnum.aiChatQuoteSettings,
+  renderTypeList: [FlowNodeInputTypeEnum.hidden],
+  label: '',
+  valueType: WorkflowIOValueTypeEnum.object,
+  defaultValue: AiChatQuoteSettingsSchema.parse({})
 };
 
 export const AiChatModule: FlowNodeTemplateType = {
@@ -84,6 +111,7 @@ export const AiChatModule: FlowNodeTemplateType = {
     AiChatQuoteRole,
     AiChatQuoteTemplate,
     AiChatQuotePrompt,
+    AiChatQuoteSettings,
     {
       key: NodeInputKeyEnum.aiChatVision,
       renderTypeList: [FlowNodeInputTypeEnum.hidden],
@@ -190,11 +218,14 @@ export const AiChatModule: FlowNodeTemplateType = {
         )?.value;
         if (reasoningEffort === 'none') return true;
 
-        const model =
-          inputs.find((item) => item.key === NodeInputKeyEnum.aiModelId)?.value ||
-          inputs.find((item) => item.key === NodeInputKeyEnum.aiModel)?.value;
-        const modelItem = llmModelMap[model];
-        return modelItem?.config.reasoning !== true;
+        const modelId = inputs.find((item) => item.key === NodeInputKeyEnum.aiModelId)?.value;
+        if (!isEmptyModelValue(modelId)) {
+          return typeof modelId !== 'string' || llmModelMap.byId[modelId]?.reasoning !== true;
+        }
+        const legacyName = inputs.find((item) => item.key === NodeInputKeyEnum.aiModel)?.value;
+        return (
+          typeof legacyName !== 'string' || llmModelMap.byLegacyName[legacyName]?.reasoning !== true
+        );
       }
     },
     Output_Template_Error_Message

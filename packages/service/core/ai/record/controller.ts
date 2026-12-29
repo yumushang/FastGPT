@@ -1,10 +1,30 @@
-import { MongoLLMRequestRecord } from './schema';
+import { addHours } from 'date-fns';
 import type { LLMRequestRecordSchemaType } from '@fastgpt/global/openapi/core/ai/api';
-import { getLogger, LogCategories } from '../../../common/logger';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
+import {
+  clampLlmTraceRetentionHours,
+  LLM_TRACE_RETENTION_DEFAULT_HOURS
+} from '@fastgpt/global/common/system/config/schemas/performance';
+import { getSystemInstanceConfig } from '../../../common/system/systemInstanceConfig/runtime';
+import { llmRequestRecordService } from './service';
 
 export const createLLMRequestId = () => {
   return getNanoid(12);
+};
+
+/**
+ * 按当前实例配置的保留时长计算 LLM 追踪记录过期时间。
+ * 修改保留时长后仅影响后续落库记录，不影响已入库文档；历史越界值就近收口到 [1, 1000]。
+ */
+export const getLLMRequestRecordExpiredTime = (
+  baseTime: Date | number = new Date(),
+  retentionHours = getSystemInstanceConfig().performance.tracking.retentionHours
+): Date => {
+  const safeHours =
+    typeof retentionHours === 'number' && Number.isFinite(retentionHours)
+      ? clampLlmTraceRetentionHours(retentionHours)
+      : LLM_TRACE_RETENTION_DEFAULT_HOURS;
+  return addHours(baseTime, safeHours);
 };
 
 const base64OmittedPlaceholder = '[base64 omitted]';
@@ -100,22 +120,19 @@ export const saveLLMRequestRecord = async (params: {
   body: any;
   response: any;
 }) => {
-  try {
-    await MongoLLMRequestRecord.create({
+  await llmRequestRecordService.saveRecord({
+    requestId: params.requestId,
+    prepareData: () => ({
       teamId: params.teamId,
       requestId: params.requestId,
       body: sanitizeLLMRequestRecordPayload(params.body, { omitErrorStack: true }),
       response: sanitizeLLMRequestRecordPayload(params.response, {
         omitErrorStack: true
-      })
-    });
-  } catch (error) {
-    // 记录错误但不影响主流程
-    getLogger(LogCategories.MODULE.AI).error('Failed to save LLM request record', {
-      requestId: params.requestId,
-      error
-    });
-  }
+      }),
+      // 不再写入 createdAt，避免旧版 createdAt_1 TTL 索引提前删除新记录；旧记录由旧索引自然过期，N+1 统一清理旧索引。
+      expiredTime: getLLMRequestRecordExpiredTime()
+    })
+  });
 };
 
 /**
@@ -127,9 +144,8 @@ export const saveLLMRequestRecord = async (params: {
 export const getLLMRequestRecord = async (
   requestId: string,
   teamId: string
-): Promise<LLMRequestRecordSchemaType | null> => {
-  return await MongoLLMRequestRecord.findOne({ requestId, teamId }).lean();
-};
+): Promise<LLMRequestRecordSchemaType | null> =>
+  llmRequestRecordService.getRecord({ requestId, teamId });
 
 /**
  * 批量查询追踪记录
@@ -140,9 +156,5 @@ export const getLLMRequestRecord = async (
 export const getLLMRequestRecords = async (
   requestIds: string[],
   teamId: string
-): Promise<LLMRequestRecordSchemaType[]> => {
-  return MongoLLMRequestRecord.find({
-    requestId: { $in: requestIds },
-    teamId
-  });
-};
+): Promise<LLMRequestRecordSchemaType[]> =>
+  llmRequestRecordService.getRecords({ requestIds, teamId });

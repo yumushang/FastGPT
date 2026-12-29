@@ -4,18 +4,19 @@ import {
   getRetainedToolDetail
 } from '../../../../thirdProvider/fastgptPlugin/lifecycle';
 import { PluginErrEnum } from '@fastgpt/global/common/error/code/plugin';
-import { UserError } from '@fastgpt/global/common/error/utils';
 import type { LangEnum } from '@fastgpt/global/common/i18n/type';
 import {
   jsonSchema2SecretInput,
   nodeInputs2JsonSchema,
   nodeOutputs2JsonSchema
 } from '@fastgpt/global/core/app/jsonschema';
+import { createUnpublishedWorkflowToolError } from '../workflowTool/utils';
 import { SystemToolCodec } from '@fastgpt/global/core/app/tool/systemTool/codec';
 import {
   isDebugToolSource,
   isTeamPluginSource,
-  splitCombineToolId
+  splitCombineToolId,
+  splitToolsetToolPluginId
 } from '@fastgpt/global/core/app/tool/utils';
 import { PluginStatusEnum, type PluginStatusType } from '@fastgpt/global/core/plugin/type';
 import { filterPluginTags } from '@fastgpt/global/core/plugin/utils';
@@ -29,8 +30,10 @@ import type {
   ToolDetailType as SDKToolDetailType
 } from '@fastgpt/global/sdk/fastgpt-plugin';
 import { pluginClient, withPluginClientLocale } from '../../../../thirdProvider/fastgptPlugin';
-import { MongoSystemTool } from '../../../plugin/tool/systemToolSchema';
-import { MongoApp } from '../../schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { AppVersionRepoToken } from '@fastgpt/dal/db/repos/appVersion/repo';
+import { SystemPluginToolRepoToken } from '@fastgpt/dal/db/repos/systemPluginTool/repo';
 import {
   getAppVersionById,
   getAppLatestVersion,
@@ -45,10 +48,8 @@ import type {
   SystemToolChildDetailType
 } from '@fastgpt/global/core/app/tool/systemTool/type/base';
 import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
-import { MongoAppVersion } from '../../version/schema';
 import type { SystemPluginToolCollectionType } from '@fastgpt/global/core/plugin/tool/type';
 import type { AppToolRuntimeType } from '@fastgpt/global/core/app/tool/type';
-import { Types } from '../../../../common/mongo';
 import type { StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 import {
   decryptSystemToolSecrets,
@@ -178,38 +179,34 @@ const getFirstSystemToolConfig = (
 
 const getSystemToolConfig = async (pluginId: string) => {
   const configIds = getSystemToolConfigIds(pluginId);
+  const systemPluginToolRepo = injectRepo(SystemPluginToolRepoToken);
   if (configIds[0] === pluginId) {
-    const exactConfig = await MongoSystemTool.findOne({ pluginId });
+    const exactConfig = await systemPluginToolRepo.findByPluginId({ pluginId });
     if (exactConfig) return exactConfig;
   }
 
   return getFirstSystemToolConfig(
     new Map(
-      (
-        await MongoSystemTool.find({
-          pluginId: {
-            $in: configIds
-          }
-        })
-      ).map((item) => [item.pluginId, item])
+      (await systemPluginToolRepo.findByPluginIds({ pluginIds: configIds })).map((item) => [
+        item.pluginId,
+        item
+      ])
     ),
     pluginId
   );
 };
 
 const parseSystemToolId = ({ pluginId, source }: { pluginId: string; source?: string }) => {
-  if (isIsolatedPluginSource(source)) {
+  const parsed = (() => {
     try {
       return splitCombineToolId(pluginId);
-    } catch {
-      return {
-        source: undefined,
-        pluginId
-      };
+    } catch (error) {
+      if (!isIsolatedPluginSource(source)) throw error;
+      return { source: undefined, pluginId };
     }
-  }
+  })();
 
-  return splitCombineToolId(pluginId);
+  return { source: parsed.source, ...splitToolsetToolPluginId(parsed.pluginId) };
 };
 
 const getVisiblePluginStatus = ({
@@ -270,7 +267,7 @@ export class SystemToolRepo {
 
   // TODO: 缓存
   private async getSystemToolRecord(pluginId: string): Promise<SystemPluginToolCollectionType> {
-    const rec = await MongoSystemTool.findOne({ pluginId });
+    const rec = await injectRepo(SystemPluginToolRepoToken).findByPluginId({ pluginId });
     if (!rec) {
       return Promise.reject(new Error(`System tool not found: ${pluginId}`));
     }
@@ -279,7 +276,7 @@ export class SystemToolRepo {
 
   // TODO: 缓存
   private async getAllSystemToolRecords(): Promise<SystemPluginToolCollectionType[]> {
-    return MongoSystemTool.find({});
+    return injectRepo(SystemPluginToolRepoToken).listAll();
   }
 
   /**
@@ -390,11 +387,14 @@ export class SystemToolRepo {
     includeDisabled?: boolean;
   }): Promise<SystemToolDetailType> => {
     const isIsolatedSource = isIsolatedPluginSource(toolSource);
-    const { pluginId: rawPluginId, source: idSource } = parseSystemToolId({
+    const {
+      parentId: parentPluginId,
+      toolName: childPluginId,
+      source: idSource
+    } = parseSystemToolId({
       pluginId,
       source: toolSource
     });
-    const [parentPluginId, childPluginId] = rawPluginId.split('/');
     const getChildToolDetail = !!childPluginId;
 
     const dbTool = isTeamPluginSource(toolSource) ? undefined : await getSystemToolConfig(pluginId);
@@ -402,7 +402,7 @@ export class SystemToolRepo {
     if (!isIsolatedSource && !childPluginId && dbTool?.customConfig?.associatedPluginId) {
       // 说明是 workflow 工具，需要拿这个 app
       const associatedPluginId = dbTool.customConfig.associatedPluginId;
-      const app = await MongoApp.findById(associatedPluginId).lean();
+      const app = await injectRepo(AppRepoToken).findById({ id: associatedPluginId });
       if (!app) return Promise.reject(PluginErrEnum.unExist);
       const appVersion = version
         ? await getAppVersionById({
@@ -411,14 +411,12 @@ export class SystemToolRepo {
             app
           })
         : await getAppLatestVersion(associatedPluginId, app);
-      if (!appVersion.versionId) return Promise.reject(new UserError('App version not found'));
+      if (!appVersion.versionId) throw createUnpublishedWorkflowToolError();
 
-      const isLatest = appVersion.versionId
-        ? await checkIsLatestVersion({
-            appId: associatedPluginId,
-            versionId: appVersion.versionId
-          })
-        : true;
+      const isLatest = await checkIsLatestVersion({
+        appId: associatedPluginId,
+        versionId: appVersion.versionId
+      });
 
       const { inputSchema, outputSchema } = workflowToolNodes2JsonSchema({
         nodes: appVersion.nodes
@@ -426,14 +424,14 @@ export class SystemToolRepo {
 
       return {
         id: pluginId,
-        name: dbTool.customConfig.name,
+        name: dbTool.customConfig.name ?? '',
         status: getVisiblePluginStatus({ status: dbTool.status, source: toolSource }),
         version: appVersion.versionId,
         versionLabel: appVersion.versionName,
         intro: dbTool.customConfig.intro ?? '',
         tags: dbTool.customConfig.tags ?? [],
         author: dbTool.customConfig.author ?? getSystemInstanceConfig().site.name ?? '',
-        avatar: dbTool.customConfig.avatar ?? app.avatar ?? '',
+        avatar: dbTool.customConfig.avatar ?? app.avatar ?? undefined,
         hasSystemSecret: false,
         systemSecretStatus: SystemToolCodec.getSystemSecretStatus({ hasSecret: false }),
         inputSchema,
@@ -475,16 +473,15 @@ export class SystemToolRepo {
     if (getChildToolDetail && !child) return Promise.reject(PluginErrEnum.unExist);
 
     const childrenPluginIds = getToolParent
-      ? tool.children?.flatMap((item) => getSystemToolConfigIds(`${pluginId}/${item.id}`))
+      ? (tool.children?.flatMap((item) => getSystemToolConfigIds(`${pluginId}/${item.id}`)) ?? [])
       : [];
 
-    const dbChildren = isTeamPluginSource(toolSource)
-      ? []
-      : await MongoSystemTool.find({
-          pluginId: {
-            $in: childrenPluginIds
-          }
-        });
+    const dbChildren =
+      isTeamPluginSource(toolSource) || childrenPluginIds.length === 0
+        ? []
+        : await injectRepo(SystemPluginToolRepoToken).findByPluginIds({
+            pluginIds: childrenPluginIds
+          });
 
     const dbChildrenMap = new Map(dbChildren.map((item) => [item.pluginId, item]));
     const children = tool.isToolset
@@ -600,8 +597,11 @@ export class SystemToolRepo {
     lang?: `${LangEnum}`;
   }): Promise<SystemToolDisplayInfoType> => {
     const isIsolatedSource = isIsolatedPluginSource(source);
-    const { pluginId: rawPluginId, source: idSource } = parseSystemToolId({ pluginId, source });
-    const [parentPluginId, childPluginId] = rawPluginId.split('/');
+    const {
+      parentId: parentPluginId,
+      toolName: childPluginId,
+      source: idSource
+    } = parseSystemToolId({ pluginId, source });
 
     const exactDbTool = isTeamPluginSource(source)
       ? undefined
@@ -609,12 +609,12 @@ export class SystemToolRepo {
     if (!isIsolatedSource && !childPluginId && exactDbTool?.customConfig?.associatedPluginId) {
       return {
         id: pluginId,
-        version: exactDbTool.customConfig.version,
+        version: exactDbTool.customConfig.version ?? '',
         status: getVisiblePluginStatus({ status: exactDbTool.status, source }),
         source: 'system',
         isToolSet: false,
-        avatar: exactDbTool.customConfig.avatar ?? '',
-        name: exactDbTool.customConfig.name,
+        avatar: exactDbTool.customConfig.avatar ?? undefined,
+        name: exactDbTool.customConfig.name ?? '',
         intro: exactDbTool.customConfig.intro ?? '',
         author: exactDbTool.customConfig.author ?? getSystemInstanceConfig().site.name ?? '',
         tags: exactDbTool.customConfig.tags ?? [],
@@ -640,7 +640,7 @@ export class SystemToolRepo {
     const tool = tools.find((item) => item.pluginId === parentPluginId);
     if (!tool) return Promise.reject(PluginErrEnum.unExist);
 
-    const requestedParentPluginId = pluginId.split('/')[0];
+    const { parentId: requestedParentPluginId } = splitToolsetToolPluginId(pluginId);
     const parentConfigIds = getSystemToolConfigIds(requestedParentPluginId);
     const childConfigIds =
       tool.children?.flatMap((child) =>
@@ -648,10 +648,8 @@ export class SystemToolRepo {
       ) ?? [];
     const dbTools = isTeamPluginSource(source)
       ? []
-      : await MongoSystemTool.find({
-          pluginId: {
-            $in: [...parentConfigIds, ...childConfigIds]
-          }
+      : await injectRepo(SystemPluginToolRepoToken).findByPluginIds({
+          pluginIds: [...parentConfigIds, ...childConfigIds]
         });
     const dbToolsMap = new Map(dbTools.map((item) => [item.pluginId, item]));
     const parentConfig = !childPluginId
@@ -730,11 +728,13 @@ export class SystemToolRepo {
     const missingChildIcon = parent.children?.some((child) => !child.icon) === true;
     if (!parent.isToolSet || !parent.children || !missingChildIcon) return parent;
 
-    const { pluginId: rawPluginId } = parseSystemToolId({ pluginId, source });
-    const [parentPluginId, childPluginId] = rawPluginId.split('/');
+    const {
+      parentId: parentPluginId,
+      toolName: childPluginId,
+      source: idSource
+    } = parseSystemToolId({ pluginId, source });
     if (!parentPluginId || childPluginId) return parent;
 
-    const { source: idSource } = parseSystemToolId({ pluginId, source });
     const pluginSource = getPluginClientSource({ idSource, runtimeSource: source });
     const childIconMap = await this.getToolsetChildIconMap({
       pluginId: parentPluginId,
@@ -766,27 +766,19 @@ export class SystemToolRepo {
     source?: string;
     lang?: `${LangEnum}`;
   }): Promise<SystemToolVersionType[]> => {
-    const { pluginId: rawPluginId, source: idSource } = parseSystemToolId({ pluginId, source });
+    const { parentId: parentToolId, source: idSource } = parseSystemToolId({ pluginId, source });
     const tool = isTeamPluginSource(source) ? undefined : await getSystemToolConfig(pluginId);
     if (tool?.customConfig?.associatedPluginId) {
       const { associatedPluginId } = tool.customConfig;
-      const appVersions = await MongoAppVersion.find(
-        {
-          appId: new Types.ObjectId(associatedPluginId),
-          $or: [{ isAutoSave: false }, { isAutoSave: undefined }]
-        },
-        {
-          versionName: 1
-        }
-      ).sort({ time: -1, _id: -1 });
+      const appVersions = await injectRepo(AppVersionRepoToken).listNonAutoSaveNamesByAppId({
+        appId: associatedPluginId
+      });
 
       return appVersions.map((item) => ({
-        version: String(item._id),
+        version: item._id,
         versionDescription: item.versionName
       }));
     }
-
-    const parentToolId = rawPluginId.split('/')[0];
 
     const versions = await withPluginClientLocale(lang, () =>
       pluginClient.listPluginVersions({
@@ -810,10 +802,9 @@ export class SystemToolRepo {
     version?: string;
     source?: string;
   }): Promise<SystemToolRuntimeType> => {
-    const { pluginId: rawPluginId, source: idSource } = parseSystemToolId({ pluginId, source });
+    const { parentId: parentPluginId, source: idSource } = parseSystemToolId({ pluginId, source });
     const pluginSource = getPluginClientSource({ idSource, runtimeSource: source });
     const isIsolatedSource = isIsolatedPluginSource(pluginSource);
-    const [parentPluginId] = rawPluginId.split('/');
 
     const dbTool = isTeamPluginSource(pluginSource)
       ? undefined
@@ -887,8 +878,9 @@ export class SystemToolRepo {
       versionId: version
     });
 
-    if (!appVersion) {
-      return Promise.reject('Invalid version');
+    // 迁移中的旧应用仍可运行原有工作流，仅拦截没有版本也没有旧图的关联。
+    if (!appVersion.versionId && appVersion.nodes.length === 0) {
+      throw createUnpublishedWorkflowToolError();
     }
 
     return {
@@ -896,7 +888,7 @@ export class SystemToolRepo {
       chatConfig: appVersion.chatConfig,
       edges: appVersion.edges,
       id: pluginId,
-      name: tool.customConfig.name,
+      name: tool.customConfig.name ?? '',
       nodes: appVersion.nodes,
       currentCost: tool.currentCost,
       systemKeyCost: tool.systemKeyCost,

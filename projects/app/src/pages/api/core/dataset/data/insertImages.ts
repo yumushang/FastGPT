@@ -1,36 +1,40 @@
 import { getSystemInstanceConfig } from '@fastgpt/service/common/system/systemInstanceConfig/runtime';
 import {
   assertAppDatasetIndexModelsAvailable,
-  getAssertedDatasetEmbeddingModel
+  getAssertedDatasetEmbeddingModel,
+  getDatasetModelReference
 } from '@fastgpt/service/core/dataset/model';
 import { getFileUploadLimits } from '@fastgpt/global/common/file/limit';
 import { NextAPI } from '@/service/middleware/entry';
 import { WritePermissionVal } from '@fastgpt/global/support/permission/constant';
-import { UsageSourceEnum } from '@fastgpt/global/support/wallet/usage/constants';
 import type { ApiRequestProps } from '@fastgpt/next/type';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
 import { getTeamModelHandle } from '@fastgpt/service/core/ai/model/catalog/service';
-import { getDatasetModelReference } from '@fastgpt/service/core/dataset/model';
 import { authDatasetCollection } from '@fastgpt/service/support/permission/dataset/auth';
 import { getAuthorizedModelIds } from '@fastgpt/service/support/permission/model/auth';
-import { createTrainingUsage } from '@fastgpt/service/support/wallet/usage/controller';
 import { addDays } from 'date-fns';
 
+import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { datasetImageCollectionFileType } from '@fastgpt/global/common/file/constants';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
-import { TrainingModeEnum } from '@fastgpt/global/core/dataset/constants';
+import { DatasetDataIndexStageEnum } from '@fastgpt/global/core/dataset/data/constants';
+import { isMediaCollectionType } from '@fastgpt/global/core/dataset/utils';
 import {
   InsertImagesBodySchema,
   InsertImagesResponseSchema,
   type InsertImagesResponse
 } from '@fastgpt/global/openapi/core/dataset/data/api';
 import { multer } from '@fastgpt/service/common/file/multer';
+import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { assertUploadRateLimit } from '@fastgpt/service/common/rateLimit/interface/upload';
 import { decodeMultipartFilename } from '@fastgpt/service/common/s3/filename';
 import { getFileS3Key, uploadImage2S3Bucket } from '@fastgpt/service/common/s3/utils';
 import { parseAllowedExtensions } from '@fastgpt/service/common/s3/utils/uploadConstraints';
 import { validateUploadFile } from '@fastgpt/service/common/s3/validation/upload';
-import { preCreateDatasetDataAndPushToTrainingQueue } from '@fastgpt/service/core/dataset/training/controller';
+import {
+  appendDatasetIndexTraining,
+  assertDatasetCollectionWritableDuringSync
+} from '@fastgpt/service/core/dataset/training/orchestration';
+import { enqueueDatasetTrainingBatch } from '@fastgpt/service/core/dataset/training/runtime';
 import { getDatasetImageIndexCapability } from '@fastgpt/service/core/dataset/utils';
 import { getTeamPlanStatus } from '@fastgpt/service/support/wallet/sub/utils';
 import fs from 'node:fs';
@@ -46,7 +50,10 @@ async function handler(req: ApiRequestProps): Promise<InsertImagesResponse> {
       allowedExtensions: parseAllowedExtensions(datasetImageCollectionFileType)
     });
     filepaths.push(...result.fileMetadata.map((item) => item.path));
-    const { collectionId } = InsertImagesBodySchema.parse(result.data);
+    const { collectionId } = parseApiInput({
+      req: { body: result.data },
+      bodySchema: InsertImagesBodySchema
+    }).body;
 
     const { collection, teamId, tmbId, isRoot } = await authDatasetCollection({
       collectionId,
@@ -54,6 +61,15 @@ async function handler(req: ApiRequestProps): Promise<InsertImagesResponse> {
       req,
       authToken: true,
       authApiKey: true
+    });
+    // 音视频集合分块严格来自多模态时间轴解析，不支持追加无时间轴图片分块。
+    if (isMediaCollectionType(collection.type)) {
+      return Promise.reject(CommonErrEnum.invalidParams);
+    }
+    const observedTrainingPause = await assertDatasetCollectionWritableDuringSync({
+      teamId,
+      datasetId: String(collection.datasetId),
+      collectionId
     });
     const dataset = collection.dataset;
     const modelHandle = await getTeamModelHandle({ teamId });
@@ -122,37 +138,25 @@ async function handler(req: ApiRequestProps): Promise<InsertImagesResponse> {
       })
     );
 
-    await mongoSessionRun(async (session) => {
-      const traingBillId = await (async () => {
-        const { usageId } = await createTrainingUsage({
-          teamId,
-          tmbId,
-          appName: collection.name,
-          billSource: UsageSourceEnum.training,
-          vectorModelId: vectorModelData.modelId!,
-          agentModelId: agentModelData.modelId,
-          vllmModelId: availableVlmModel?.modelId,
-          session
-        });
-        return usageId;
-      })();
-
-      await preCreateDatasetDataAndPushToTrainingQueue({
-        teamId,
-        tmbId,
-        datasetId: dataset._id,
-        collectionId,
-        agentModel: agentModelData,
-        vectorModel: vectorModelData,
-        vlmModel: vlmModelData,
-        mode: supportVlm ? TrainingModeEnum.imageParse : TrainingModeEnum.index,
-        billId: traingBillId,
-        data: imageIds.map((item) => ({
-          imageId: item
-        })),
-        session
-      });
+    const { insertLen } = await appendDatasetIndexTraining({
+      teamId,
+      tmbId,
+      datasetId: String(dataset._id),
+      collectionId,
+      teamPoints: { totalPoints: planStatus.totalPoints, usedPoints: planStatus.usedPoints },
+      ...(observedTrainingPause ? { observedTrainingPause } : {}),
+      indexStatus: supportVlm
+        ? DatasetDataIndexStageEnum.imageParse
+        : DatasetDataIndexStageEnum.index,
+      vectorModelId: vectorModelData.modelId!,
+      agentModelId: agentModelData.modelId,
+      vlmModelId: availableVlmModel?.modelId,
+      vlmModel: vlmModelData,
+      data: imageIds.map((imageId) => ({ imageId }))
     });
+    if (insertLen > 0) {
+      await enqueueDatasetTrainingBatch({ teamId, collectionIds: [collectionId] });
+    }
 
     return InsertImagesResponseSchema.parse(undefined);
   } catch (error) {

@@ -1,5 +1,3 @@
-import { FlowNodeInputTypeEnum } from '../node/constant';
-
 export enum SseResponseEventEnum {
   error = 'error',
   workflowDuration = 'workflowDuration', // workflow duration
@@ -20,16 +18,20 @@ export enum SseResponseEventEnum {
 
   // Agent
   plan = 'plan', // plan response
-  planStatus = 'planStatus', // plan lifecycle status
+  /** @deprecated 旧版流式计划状态事件，当前不再发送；请直接监听 plan 事件。 */
+  planStatus = 'planStatus', // legacy plan lifecycle status
+  subAgentEvent = 'subAgentEvent', // nested sub-agent streaming envelope
 
   // Sandbox lifecycle
   sandboxStatus = 'sandboxStatus', // sandbox lifecycle phase notification
   skillCall = 'skillCall', // skill invocation announce (when SKILL.md is loaded)
 
   // Workflow Builder
-  workflowBuilderVersion = 'workflowBuilderVersion'
-}
+  workflowBuilderVersion = 'workflowBuilderVersion',
 
+  // Epoch recovery stream reset control event (internal SSE protocol for ChatBox clients)
+  streamReset = 'streamReset'
+}
 export const StreamResumePhaseEvent = 'resumePhase';
 export const StreamResumeCompletedEvent = 'resumeCompleted';
 export const StreamResumeUnavailableEvent = 'resumeUnavailable';
@@ -62,10 +64,3 @@ export enum DispatchNodeResponseKeyEnum {
   /** @deprecated */
   nodeDispatchUsages = 'nodeDispatchUsages' // the node bill.
 }
-
-export const needReplaceReferenceInputTypeList = [
-  FlowNodeInputTypeEnum.reference,
-  FlowNodeInputTypeEnum.settingDatasetQuotePrompt,
-  FlowNodeInputTypeEnum.addInputParam,
-  FlowNodeInputTypeEnum.custom
-] as string[];

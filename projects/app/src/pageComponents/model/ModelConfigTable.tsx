@@ -4,7 +4,6 @@ import {
   Grid,
   HStack,
   Table,
-  Tbody,
   Td,
   Th,
   Thead,
@@ -32,7 +31,6 @@ import {
 } from '@/web/core/ai/model/api';
 import type { ModelConfigListItem } from '@fastgpt/global/openapi/core/ai/model/api';
 import type { ChannelType } from '@fastgpt/global/core/ai/model/scope';
-import type { AIModelDataType } from '@fastgpt/global/core/ai/model/schema';
 import ModelScopeCell from '@/components/core/ai/ModelScopeCell';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import MyIconButton from '@fastgpt/web/components/common/Icon/button';
@@ -53,7 +51,8 @@ import { useLockFn, useSet } from 'ahooks';
 import ModelChannelCount from './ModelChannelCount';
 import ModelChannelModal from './ModelChannelModal';
 import ModelEditModal from './ModelEditModal';
-import { useStaticVirtualList } from '@fastgpt/web/hooks/useVirtualList';
+import { useVirtualListView } from '@fastgpt/web/hooks/useVirtualView';
+import VirtualTableBody from '@fastgpt/web/components/common/VirtualList/VirtualTableBody';
 import { useTableMultipleSelect } from '@fastgpt/web/hooks/useTableMultipleSelect';
 import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
 import { FixedTableLayout } from '@fastgpt/web/components/common/FixedTable';
@@ -77,7 +76,7 @@ const sortModelRowHeight = 48;
 const modelTableColumnWidth = {
   selection: '48px',
   channels: '160px',
-  billing: '240px',
+  billing: '320px',
   scope: '160px',
   active: '128px',
   actions: '160px'
@@ -234,7 +233,7 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
     topPlaceholderHeight,
     bottomPlaceholderHeight,
     scrollToTop: scrollModelListToTop
-  } = useStaticVirtualList({
+  } = useVirtualListView({
     data: modelList,
     itemHeight: modelRowHeight,
     overscan: 10
@@ -317,7 +316,7 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
 
   const { runAsync: deleteModelRequest } = useRequest(deleteModel, {
     onSuccess: () => {
-      refreshModels();
+      void refreshModels().catch(() => {});
     },
     successToast: t('common:delete_success')
   });
@@ -332,21 +331,18 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
       clearSelection();
       toast({
         status: 'success',
-        title: t(
-          data.isActive
-            ? 'config_model:model.batch_status_enabled'
-            : 'config_model:model.batch_status_disabled',
-          { count: data.modelIds.length }
-        )
+        title: data.isActive
+          ? t('config_model:model.batch_status_enabled', { count: data.modelIds.length })
+          : t('config_model:model.batch_status_disabled', { count: data.modelIds.length })
       });
-      refreshModels();
+      void refreshModels().catch(() => {});
     }
   );
   const { runAsync: deleteModelsRequest, loading: deletingModels } = useRequest(deleteModels, {
     manual: true,
     onSuccess: () => {
       clearSelection();
-      refreshModels();
+      void refreshModels().catch(() => {});
     },
     successToast: t('common:delete_success')
   });
@@ -383,16 +379,31 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
   const isInitialLoading = loadingModels && modelConfigData === undefined;
 
   const [showModelId, setShowModelId] = useState(true);
-  const [isSortMode, setIsSortMode] = useState(false);
-  const [sortModels, setSortModels] = useState<ModelConfigListItem[]>([]);
+  // 排序草稿只记录用户拖拽后的 modelId 顺序，列表实体始终由最新 modelItems 派生，避免并发删除后残留已删 ID。
+  const [draftOrderIds, setDraftOrderIds] = useState<string[] | null>(null);
+  // 单次拖拽期间冻结行快照，避免后台目录刷新缩短列表导致 renderClone 与拖拽索引越界；结束后按 ID 与最新目录合并。
+  const [dragSortSnapshot, setDragSortSnapshot] = useState<ModelConfigListItem[] | null>(null);
+  const isSortMode = draftOrderIds !== null;
   const [isSortBusy, setIsSortBusy] = useState(false);
+  const sortModels = useMemo(() => {
+    if (!draftOrderIds) return [];
+    const modelMap = new Map(modelItems.map((item) => [item.modelId, item]));
+    const ordered = draftOrderIds.flatMap((id) => {
+      const item = modelMap.get(id);
+      return item ? [item] : [];
+    });
+    const orderedIds = new Set(ordered.map((item) => item.modelId));
+    const added = modelItems.filter((item) => !orderedIds.has(item.modelId));
+    return [...added, ...ordered];
+  }, [draftOrderIds, modelItems]);
+  const displaySortModels = isSortMode && dragSortSnapshot ? dragSortSnapshot : sortModels;
   const {
     containerRef: sortModelListContainerRef,
     virtualDataList: virtualSortModels,
     topPlaceholderHeight: sortTopPlaceholderHeight,
     bottomPlaceholderHeight: sortBottomPlaceholderHeight
-  } = useStaticVirtualList({
-    data: sortModels,
+  } = useVirtualListView({
+    data: displaySortModels,
     itemHeight: sortModelRowHeight,
     overscan: 10
   });
@@ -403,12 +414,10 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
     }
     return sortModelTableBodyRef.current;
   }, []);
-  const [initialSortModelIds, setInitialSortModelIds] = useState<string[]>([]);
   const isSortDirty = useMemo(
     () =>
-      sortModels.length !== initialSortModelIds.length ||
-      sortModels.some((model, index) => model.modelId !== initialSortModelIds[index]),
-    [initialSortModelIds, sortModels]
+      isSortMode && sortModels.some((model, index) => model.modelId !== modelItems[index]?.modelId),
+    [isSortMode, modelItems, sortModels]
   );
   const { runAsync: saveModelOrder } = useRequest(putUpdateModelOrder, { manual: true });
 
@@ -419,19 +428,16 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
   const enterSortMode = useCallback(() => {
     if (isSortBusy) return;
     setSelectedItems([]);
-    setSortModels([...modelItems]);
-    setInitialSortModelIds(modelItems.map((model) => model.modelId));
-    setIsSortMode(true);
+    setDraftOrderIds(modelItems.map((model) => model.modelId));
   }, [isSortBusy, modelItems, setSelectedItems]);
 
   const cancelSortMode = useCallback(() => {
     if (isSortBusy) return;
-    setSortModels([]);
-    setInitialSortModelIds([]);
-    setIsSortMode(false);
+    setDragSortSnapshot(null);
+    setDraftOrderIds(null);
   }, [isSortBusy]);
 
-  /** 保存完整草稿顺序；保存或刷新失败时保留草稿以便重试。 */
+  /** 保存完整草稿顺序；若因并发增删导致目录变更，自动刷新使派生草稿与最新目录对齐以便重试。 */
   const handleSaveModelOrder = useLockFn(async () => {
     const modelIds = sortModels.map((model) => model.modelId);
     if (!isSortDirty) {
@@ -442,11 +448,15 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
     // 保存和刷新共同占用草稿，避免请求完成时清除等待期间的新操作。
     setIsSortBusy(true);
     try {
-      await saveModelOrder({ channelType, modelIds });
+      try {
+        await saveModelOrder({ channelType, modelIds });
+      } catch (error) {
+        await refreshModels().catch(() => {});
+        throw error;
+      }
       await refreshModels();
-      setSortModels([]);
-      setInitialSortModelIds([]);
-      setIsSortMode(false);
+      setDragSortSnapshot(null);
+      setDraftOrderIds(null);
     } finally {
       setIsSortBusy(false);
     }
@@ -506,7 +516,7 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
                   minW={0}
                   px={[2, 4]}
                   variant={'whiteBase'}
-                  isDisabled={isSortBusy || channelMutationLoading || modelItems.length === 0}
+                  isDisabled={isSortBusy || modelItems.length === 0}
                   onClick={enterSortMode}
                 >
                   {t('config_model:model.custom_sort')}
@@ -554,7 +564,6 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
                   providers={modelProviders}
                   channelType={channelType}
                   onSuccess={refreshModels}
-                  isDisabled={channelMutationLoading}
                   w={'100%'}
                   minW={0}
                   px={[2, 4]}
@@ -605,18 +614,24 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
                       <col />
                     </colgroup>
                     <DndDrag<ModelConfigListItem>
-                      dataList={sortModels}
+                      dataList={displaySortModels}
+                      onBeforeCapture={() => {
+                        setDragSortSnapshot(sortModels);
+                      }}
+                      onDragEnd={() => {
+                        setDragSortSnapshot(null);
+                      }}
                       onDragEndCb={(models) => {
-                        if (!isSortBusy) setSortModels(models);
+                        if (!isSortBusy) setDraftOrderIds(models.map((model) => model.modelId));
                       }}
                       mode="virtual"
                       getContainerForClone={getSortModelCloneContainer}
                       renderClone={(provided, snapshot, rubric) => (
                         <SortModelRow
-                          item={sortModels[rubric.source.index]}
+                          item={displaySortModels[rubric.source.index]}
                           provided={provided}
                           snapshot={snapshot}
-                          canDrag={!isSortBusy && sortModels.length > 1}
+                          canDrag={!isSortBusy && displaySortModels.length > 1}
                         />
                       )}
                     >
@@ -627,30 +642,26 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
                         };
 
                         return (
-                          <Tbody {...provided.droppableProps} ref={setDroppableRef}>
-                            {sortTopPlaceholderHeight > 0 && (
-                              <Tr h={`${sortTopPlaceholderHeight}px`} aria-hidden>
-                                <Td
-                                  colSpan={1}
-                                  h={`${sortTopPlaceholderHeight}px`}
-                                  p={0}
-                                  border={0}
-                                />
-                              </Tr>
-                            )}
+                          <VirtualTableBody
+                            {...provided.droppableProps}
+                            ref={setDroppableRef}
+                            colSpan={1}
+                            topPlaceholderHeight={sortTopPlaceholderHeight}
+                            bottomPlaceholderHeight={sortBottomPlaceholderHeight}
+                          >
                             {virtualSortModels.map(({ data: item, index }) => (
                               <React.Fragment key={item.modelId}>
                                 <Draggable
                                   draggableId={item.modelId}
                                   index={index}
-                                  isDragDisabled={isSortBusy || sortModels.length < 2}
+                                  isDragDisabled={isSortBusy || displaySortModels.length < 2}
                                 >
                                   {(provided, snapshot) => (
                                     <SortModelRow
                                       item={item}
                                       provided={provided}
                                       snapshot={snapshot}
-                                      canDrag={!isSortBusy && sortModels.length > 1}
+                                      canDrag={!isSortBusy && displaySortModels.length > 1}
                                     />
                                   )}
                                 </Draggable>
@@ -670,17 +681,7 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
                                 )}
                               </React.Fragment>
                             ))}
-                            {sortBottomPlaceholderHeight > 0 && (
-                              <Tr h={`${sortBottomPlaceholderHeight}px`} aria-hidden>
-                                <Td
-                                  colSpan={1}
-                                  h={`${sortBottomPlaceholderHeight}px`}
-                                  p={0}
-                                  border={0}
-                                />
-                              </Tr>
-                            )}
-                          </Tbody>
+                          </VirtualTableBody>
                         );
                       }}
                     </DndDrag>
@@ -788,7 +789,11 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
                         <col style={{ width: modelTableColumnWidth.active }} />
                         <col style={{ width: modelTableColumnWidth.actions }} />
                       </colgroup>
-                      <Tbody>
+                      <VirtualTableBody
+                        colSpan={tableColumnCount}
+                        topPlaceholderHeight={topPlaceholderHeight}
+                        bottomPlaceholderHeight={bottomPlaceholderHeight}
+                      >
                         {!isInitialLoading && modelList.length === 0 && (
                           <Tr>
                             <Td colSpan={tableColumnCount}>
@@ -799,16 +804,6 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
                                 }
                               />
                             </Td>
-                          </Tr>
-                        )}
-                        {topPlaceholderHeight > 0 && (
-                          <Tr h={`${topPlaceholderHeight}px`} aria-hidden>
-                            <Td
-                              colSpan={tableColumnCount}
-                              h={`${topPlaceholderHeight}px`}
-                              p={0}
-                              border={0}
-                            />
                           </Tr>
                         )}
                         {virtualModelList.map(({ data: item }) => (
@@ -947,17 +942,7 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
                             </Td>
                           </Tr>
                         ))}
-                        {bottomPlaceholderHeight > 0 && (
-                          <Tr h={`${bottomPlaceholderHeight}px`} aria-hidden>
-                            <Td
-                              colSpan={tableColumnCount}
-                              h={`${bottomPlaceholderHeight}px`}
-                              p={0}
-                              border={0}
-                            />
-                          </Tr>
-                        )}
-                      </Tbody>
+                      </VirtualTableBody>
                     </Table>
                   )}
                   footer={
@@ -1038,7 +1023,7 @@ const ModelTable = ({ Tab, channelType }: { Tab: React.ReactNode; channelType: C
       )}
       {isOpenDefaultModel && (
         <DefaultModelModal
-          models={modelItems as unknown as AIModelDataType[]}
+          models={modelItems}
           defaultModelIds={
             modelConfigData && 'defaultModelIds' in modelConfigData
               ? modelConfigData.defaultModelIds

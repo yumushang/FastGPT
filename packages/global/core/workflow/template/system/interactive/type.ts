@@ -1,132 +1,33 @@
 import { WorkflowBuilderPreviewInteractiveSchema } from '../../../builder/type';
-import { NodeOutputItemSchema } from '../../../runtime/type';
+import { WorkflowTimeGranularityValues } from '../../../constants';
 import { FlowNodeInputTypeEnum } from '../../../../../core/workflow/node/constant';
-import { WorkflowIOValueTypeEnum } from '../../../../../core/workflow/constants';
 import { AppFileSelectConfigTypeSchema } from '../../../../app/type/config.schema';
-import { RuntimeEdgeItemTypeSchema } from '../../../type/edge';
-import { ReferenceArrayValueTypeSchema } from '../../../type/io';
+import {
+  FlowNodeInputTypeWriteSchema,
+  ReferenceArrayValueTypeSchema,
+  WorkflowIOValueTypeWriteSchema
+} from '../../../type/io';
 import z from 'zod';
-import { JsonValueOpenApiMeta, OpenObjectOpenApiMeta } from '../../../../../common/zod/openapi';
+import {
+  optionalFallbackEnum,
+  requiredFallbackEnum,
+  strictEnum
+} from '../../../../../common/zod/enum';
+import { JsonValueOpenApiMeta } from '../../../../../common/zod/openapi';
 import { AgentAskInteractiveSchema } from '../../../../ai/agent/type';
 
-export const InteractiveBasicTypeSchema = z.object({
-  entryNodeIds: z.array(z.string()),
-  interactiveId: z.string().optional(),
-  nodeResponseId: z.string().optional(),
-  memoryEdges: z.array(RuntimeEdgeItemTypeSchema),
-  nodeOutputs: z.array(NodeOutputItemSchema),
-  skipNodeQueue: z
-    .array(z.object({ id: z.string(), skippedNodeIdList: z.array(z.string()) }))
-    .optional(), // 需要记录目前在 queue 里的节点
-  usageId: z.string().optional()
+/** 交互卡片展示状态写契约：用于写路径状态迁移与严格协议校验（禁止未知状态落盘）。 */
+export const InteractiveCardStatusWriteSchema = strictEnum(['pending', 'submitted', 'expired'], {
+  reason: 'Interactive card status write transition and strict protocol boundary'
 });
-export type InteractiveBasicType = z.infer<typeof InteractiveBasicTypeSchema>;
+/** 交互卡片展示状态读契约：必填且兼容跨版本未知状态，未知非空字符串安全降级为只读 expired。 */
+export const InteractiveCardStatusReadSchema = requiredFallbackEnum(
+  ['pending', 'submitted', 'expired'],
+  'expired'
+);
+export type InteractiveCardStatus = z.infer<typeof InteractiveCardStatusWriteSchema>;
 
-/** 节点局部交互尚未补齐调度字段，复用完整交互的基础类型并将这些字段设为可选。 */
-export type InteractiveNodeType = Partial<
-  Pick<
-    InteractiveBasicType,
-    'entryNodeIds' | 'interactiveId' | 'nodeResponseId' | 'memoryEdges' | 'nodeOutputs'
-  >
->;
-
-export const ChildrenInteractiveSchema = z.object({
-  type: z.literal('childrenInteractive'),
-  params: z.object({
-    // 递归结构（WorkflowInteractiveResponseType），运行时保持宽松。
-    childrenResponse: z.any().meta({
-      ...OpenObjectOpenApiMeta,
-      description: '子工作流交互响应'
-    })
-  })
-});
-export type ChildrenInteractive = InteractiveNodeType & {
-  type: 'childrenInteractive';
-  params: {
-    childrenResponse: WorkflowInteractiveResponseType;
-  };
-};
-
-export const ToolCallChildrenInteractiveSchema = z.object({
-  type: z.literal('toolChildrenInteractive'),
-  params: z.preprocess(
-    (value) => {
-      // 旧包装只在读取边界提取 ID；快照和 toolParams 不进入新结构。
-      if (
-        typeof value === 'object' &&
-        value !== null &&
-        !('toolCallId' in value) &&
-        'toolParams' in value &&
-        typeof value.toolParams === 'object' &&
-        value.toolParams !== null &&
-        'toolCallId' in value.toolParams
-      ) {
-        return { ...value, toolCallId: value.toolParams.toolCallId };
-      }
-      return value;
-    },
-    z.object({
-      toolCallId: z.string().min(1).meta({
-        description: '父模型的原始工具调用 ID，子流程续跑结果回填到此调用'
-      }),
-      childrenResponse: z.any().meta({
-        ...OpenObjectOpenApiMeta,
-        description: '子工作流交互响应'
-      })
-    })
-  )
-});
-export type ToolCallChildrenInteractive = InteractiveNodeType &
-  z.infer<typeof ToolCallChildrenInteractiveSchema>;
-
-// Loop bode
-export const LoopInteractiveSchema = z.object({
-  type: z.literal('loopInteractive'),
-  params: z.object({
-    loopResult: z.array(z.any()).meta({ items: JsonValueOpenApiMeta, description: '各轮响应' }),
-    childrenResponse: z.any().meta({
-      ...OpenObjectOpenApiMeta,
-      description: '子工作流交互响应'
-    }),
-    currentIndex: z.number()
-  })
-});
-export type LoopInteractive = InteractiveNodeType & {
-  type: 'loopInteractive';
-  params: {
-    loopResult: any[];
-    childrenResponse: WorkflowInteractiveResponseType;
-    currentIndex: number;
-  };
-};
-
-export const LoopRunInteractiveSchema = z.object({
-  type: z.literal('loopRunInteractive'),
-  params: z.object({
-    loopHistory: z.array(z.any()).meta({ items: OpenObjectOpenApiMeta, description: '各轮快照' }),
-    childrenResponse: z.any().meta({
-      ...OpenObjectOpenApiMeta,
-      description: '子工作流交互响应'
-    }),
-    iteration: z.number(),
-    pendingIterationSummary: z
-      .any()
-      .optional()
-      .meta({
-        ...OpenObjectOpenApiMeta,
-        description: '待执行轮次的摘要'
-      })
-  })
-});
-export type LoopRunInteractive = InteractiveNodeType & {
-  type: 'loopRunInteractive';
-  params: {
-    loopHistory: any[];
-    childrenResponse: WorkflowInteractiveResponseType;
-    iteration: number;
-    pendingIterationSummary?: Record<string, any>;
-  };
-};
+export type InteractiveContinuationMode = 'submit' | 'query';
 
 // User selector
 export const UserSelectOptionItemSchema = z.object({
@@ -145,13 +46,17 @@ export const UserSelectInteractiveSchema = z.object({
 });
 export type UserSelectInteractive = z.infer<typeof UserSelectInteractiveSchema>;
 
-// User input
-export const UserInputFormItemSchema = AppFileSelectConfigTypeSchema.extend({
-  type: z.enum(FlowNodeInputTypeEnum),
+// User input（客户端运行时表单项，仅保留渲染与提交所需字段，不含画布编辑器配置字段）
+export const UserInputFormItemSchema = AppFileSelectConfigTypeSchema.omit({
+  customPdfParse: true
+}).extend({
+  type: FlowNodeInputTypeWriteSchema,
   key: z.string(),
   label: z.string(),
-  value: z.any().meta({ ...JsonValueOpenApiMeta, description: '当前填写值' }),
-  valueType: z.enum(WorkflowIOValueTypeEnum),
+  value: z
+    .any()
+    .optional()
+    .meta({ ...JsonValueOpenApiMeta, description: '当前填写值' }),
   description: z.string().optional(),
   defaultValue: z
     .any()
@@ -160,7 +65,7 @@ export const UserInputFormItemSchema = AppFileSelectConfigTypeSchema.extend({
   required: z.boolean(),
 
   // timePointSelect & timeRangeSelect
-  timeGranularity: z.enum(['day', 'hour', 'minute', 'second']).optional(),
+  timeGranularity: optionalFallbackEnum(WorkflowTimeGranularityValues),
   timeRangeStart: z.string().optional(),
   timeRangeEnd: z.string().optional(),
 
@@ -169,56 +74,121 @@ export const UserInputFormItemSchema = AppFileSelectConfigTypeSchema.extend({
   max: z.number().optional(), // numberInput
   min: z.number().optional(), // numberInput
   list: z.array(z.object({ label: z.string(), value: z.string() })).optional(), // select
-  listInputType: z
-    .enum([FlowNodeInputTypeEnum.input, FlowNodeInputTypeEnum.reference])
+
+  canLocalUpload: z.boolean().optional(),
+  canUrlUpload: z.boolean().optional()
+});
+export type UserInputFormItemType = z.infer<typeof UserInputFormItemSchema>;
+
+/** 画布表单输入节点编辑器配置项（在运行时展示项基础上扩展输出端口类型与动态选项引用配置）。 */
+export const FormInputConfigItemSchema = UserInputFormItemSchema.extend({
+  valueType: WorkflowIOValueTypeWriteSchema,
+  listInputType: strictEnum([FlowNodeInputTypeEnum.input, FlowNodeInputTypeEnum.reference], {
+    reason: 'Workflow editor form option source mode'
+  })
     .optional()
     .meta({
       description: '选项配置方式（input 手动输入 / reference 变量引用）'
     }),
   listReference: ReferenceArrayValueTypeSchema.optional().meta({
     description: '动态选项引用变量列表'
-  }),
-
-  canLocalUpload: z.boolean().optional(),
-  canUrlUpload: z.boolean().optional()
+  })
 });
-export type UserInputFormItemType = z.infer<typeof UserInputFormItemSchema>;
+export type FormInputConfigItemType = z.infer<typeof FormInputConfigItemSchema>;
+
 export const UserInputInteractiveSchema = z.object({
   type: z.literal('userInput'),
   params: z.object({
     // 与用户选择保持一致，兼容持久化快照中的空说明。
     description: z.preprocess((value) => value ?? '', z.string()),
-    inputForm: z.array(UserInputFormItemSchema),
-    submitted: z.boolean().optional()
+    inputForm: z.array(UserInputFormItemSchema)
   })
 });
 export type UserInputInteractive = z.infer<typeof UserInputInteractiveSchema>;
+
+/** 面向客户端的表单交互载荷：额外声明已弃用的只读兼容字段 params.submitted（由出站读边界按 status !== 'pending' 派生，数据库不双写）。 */
+const ClientUserInputInteractiveSchema = z.object({
+  type: z.literal('userInput'),
+  params: UserInputInteractiveSchema.shape.params.extend({
+    submitted: z.boolean().optional().meta({
+      deprecated: true,
+      description:
+        '已弃用的只读兼容字段：当卡片 status !== "pending" 时在出站边界自动派生为 true，数据库不双写；请迁移使用顶层 status'
+    })
+  })
+});
 
 // 欠费暂停交互
 export const PaymentPauseInteractiveSchema = z.object({
   type: z.literal('paymentPause'),
   params: z.object({
-    description: z.string().optional(),
-    continue: z.boolean().optional()
+    // 与用户选择/表单保持一致，兼容存量持久化快照中的 null 说明，同时保持缺省可选语义。
+    description: z
+      .preprocess((value) => (value === null ? '' : value), z.string().optional())
+      .optional()
   })
 });
 export type PaymentPauseInteractive = z.infer<typeof PaymentPauseInteractiveSchema>;
 
-export const InteractiveNodeResponseTypeSchema = z.discriminatedUnion('type', [
+/** 叶子交互纯展示联合体（服务端 PendingInterruptEntry.prompt 复用）。 */
+export const InteractivePromptPayloadSchema = z.discriminatedUnion('type', [
   UserSelectInteractiveSchema,
   UserInputInteractiveSchema,
-  ChildrenInteractiveSchema,
-  ToolCallChildrenInteractiveSchema,
-  LoopInteractiveSchema,
-  LoopRunInteractiveSchema,
   PaymentPauseInteractiveSchema,
   AgentAskInteractiveSchema,
   WorkflowBuilderPreviewInteractiveSchema
 ]);
-export type InteractiveNodeResponseType = z.infer<typeof InteractiveNodeResponseTypeSchema>;
+export type InteractivePromptPayload = z.infer<typeof InteractivePromptPayloadSchema>;
 
-export const WorkflowInteractiveResponseTypeSchema = z.intersection(
-  InteractiveBasicTypeSchema,
-  InteractiveNodeResponseTypeSchema
-);
-export type WorkflowInteractiveResponseType = z.infer<typeof WorkflowInteractiveResponseTypeSchema>;
+/** 扁平附加到顶层 type / params 旁的轻量控制与展示元信息（零引擎运行态字段）。 */
+const ClientInteractiveCardMetaShape = {
+  interruptId: z.string().min(1).meta({ description: '服务端签发的不透明交互 ID' }),
+  status: InteractiveCardStatusReadSchema.meta({ description: '卡片展示状态' }),
+  nodeName: z.string().optional().meta({ description: '产生该交互的来源节点名称' })
+};
+
+/** 写入 SSE event=interactive、历史 API 与公开 OpenAPI 的扁平客户端展示卡片结构。 */
+export const ClientInteractiveCardSchema = z.discriminatedUnion('type', [
+  UserSelectInteractiveSchema.extend(ClientInteractiveCardMetaShape),
+  ClientUserInputInteractiveSchema.extend(ClientInteractiveCardMetaShape),
+  PaymentPauseInteractiveSchema.extend(ClientInteractiveCardMetaShape),
+  AgentAskInteractiveSchema.extend(ClientInteractiveCardMetaShape),
+  WorkflowBuilderPreviewInteractiveSchema.extend(ClientInteractiveCardMetaShape)
+]);
+export type ClientInteractiveCard = z.infer<typeof ClientInteractiveCardSchema>;
+
+const PersistedInteractiveCardMetaShape = {
+  ...ClientInteractiveCardMetaShape,
+  parentToolCallId: z.string().optional().meta({
+    description:
+      '服务端内部存储字段：该交互来自父 Agent/ToolCall 子工具时记录父调用 ID，供 chats2GPTMessages 区分直调与子工具交互，出站自动剥离'
+  }),
+  parentModelResponseId: z.string().optional().meta({
+    description:
+      '服务端内部存储字段：直调交互（agentAsk / workflowBuilderPreview）所属父模型响应 ID，用于并行同 toolCallId 分支归属消歧，出站自动剥离'
+  })
+};
+
+/** 服务端 ChatItem 内部持久化读边界与模型上下文恢复使用的交互卡片结构（出站统一剥离为 ClientInteractiveCard）。 */
+export const PersistedInteractiveCardSchema = z.discriminatedUnion('type', [
+  UserSelectInteractiveSchema.extend(PersistedInteractiveCardMetaShape),
+  UserInputInteractiveSchema.extend(PersistedInteractiveCardMetaShape),
+  PaymentPauseInteractiveSchema.extend(PersistedInteractiveCardMetaShape),
+  AgentAskInteractiveSchema.extend(PersistedInteractiveCardMetaShape),
+  WorkflowBuilderPreviewInteractiveSchema.extend(PersistedInteractiveCardMetaShape)
+]);
+export type PersistedInteractiveCard = z.infer<typeof PersistedInteractiveCardSchema>;
+
+const PersistedInteractiveCardWriteMetaShape = {
+  ...PersistedInteractiveCardMetaShape,
+  status: InteractiveCardStatusWriteSchema.meta({ description: '卡片展示状态' })
+};
+
+/** 服务端 ChatItem 写边界交互卡片契约（严格校验 status，禁止未知状态静默落盘）。 */
+export const PersistedInteractiveCardWriteSchema = z.discriminatedUnion('type', [
+  UserSelectInteractiveSchema.extend(PersistedInteractiveCardWriteMetaShape),
+  UserInputInteractiveSchema.extend(PersistedInteractiveCardWriteMetaShape),
+  PaymentPauseInteractiveSchema.extend(PersistedInteractiveCardWriteMetaShape),
+  AgentAskInteractiveSchema.extend(PersistedInteractiveCardWriteMetaShape),
+  WorkflowBuilderPreviewInteractiveSchema.extend(PersistedInteractiveCardWriteMetaShape)
+]);

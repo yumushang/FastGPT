@@ -1,35 +1,12 @@
-import { S3Sources } from '../contracts/type';
 import { isS3ObjectKey } from '../utils';
 import { S3Buckets } from '../config/constants';
 import { S3_DOWNLOAD_URL_BATCH_MAX_SIZE } from '@fastgpt-sdk/storage/access-link';
 import { createS3DownloadAccessUrls } from '../accessLink';
-import {
-  htmlImgTokenPrefixPattern,
-  htmlImgTokenValuePattern,
-  htmlImgTokenSuffixPattern
-} from '@fastgpt/global/common/string/markdown';
+import { getS3TextReferences } from './textReferences';
 
 const previewUrlS3Sources = ['dataset', 'chat', 'temp'] as const;
 const isPreviewUrlS3ObjectKey = (objectKey: string) =>
   previewUrlS3Sources.some((source) => isS3ObjectKey(objectKey, source));
-
-const s3SourcePattern = Object.values(S3Sources)
-  .map((prefix) => `${prefix}\\/`)
-  .join('|');
-
-/**
- * 匹配文本中的 Markdown 图片语法或带有 src 属性的完整 HTML `<img>` 标签。
- * HTML img 结构片段（prefix/value/suffix）来自 @fastgpt/global 共享定义，
- * 拼接后捕获组编号保持不变：6=前缀、7/8/9=src 值、10=后缀。
- * 正则在模块加载时编译一次；`matchAll` 会使用独立迭代器，`replace` 也不会把调用状态泄漏给下一次调用。
- */
-const s3TextKeyRegex = new RegExp(
-  String.raw`(!?)\[([^\]]*)\]\(\s*(?!https?:\/\/)(?:<((?:${s3SourcePattern})[^)]+)>|((?:${s3SourcePattern})[^\s)]+))(\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)|` +
-    htmlImgTokenPrefixPattern +
-    htmlImgTokenValuePattern +
-    htmlImgTokenSuffixPattern,
-  'gi'
-);
 
 /**
  * 从多段文本（Markdown 图片语法与 HTML `<img>` 标签）中提取允许签发预览链接的 S3 对象键，
@@ -41,12 +18,9 @@ export const getS3ObjectKeysFromTexts = (texts: Array<string | undefined>) => {
   for (const text of texts) {
     if (!text || typeof text !== 'string') continue;
 
-    for (const match of text.matchAll(s3TextKeyRegex)) {
-      const markdownObjectKey = match[3] ?? match[4];
-      const htmlObjectKey = match[7] ?? match[8] ?? match[9];
-      const matchedObjectKey = markdownObjectKey ?? htmlObjectKey?.trim();
-      if (matchedObjectKey && isPreviewUrlS3ObjectKey(matchedObjectKey)) {
-        objectKeys.add(matchedObjectKey);
+    for (const { objectKey } of getS3TextReferences(text)) {
+      if (isPreviewUrlS3ObjectKey(objectKey)) {
+        objectKeys.add(objectKey);
       }
     }
   }
@@ -54,18 +28,24 @@ export const getS3ObjectKeysFromTexts = (texts: Array<string | undefined>) => {
   return Array.from(objectKeys);
 };
 
+export type S3PreviewUrlExpiry = Date | { ttlMs: number; expiredTime?: Date };
+
+export type CreateS3KeysPreviewUrlMapParams = {
+  objectKeys: string[];
+} & ({ ttlMs: number; expiredTime?: Date } | { expiredTime: Date; ttlMs?: number });
+
 /**
  * 为一批 S3 对象键创建预览 URL 映射。
  *
  * 输入会先去重，并按 SDK 的批量上限分片，避免调用方因结果规模变化退化成逐条 Mongo 查询。
+ * 相对租期调用方应优先传 `ttlMs`，由存储访问链路按数据库服务端时钟计算分桶与 `purgeAt`；
+ * 仅在存在真实绝对截止时刻时传 `expiredTime`。
  */
 export const createS3KeysPreviewUrlMap = async ({
   objectKeys,
-  expiredTime
-}: {
-  objectKeys: string[];
-  expiredTime: Date;
-}) => {
+  expiredTime,
+  ttlMs
+}: CreateS3KeysPreviewUrlMapParams) => {
   const uniqueObjectKeys = Array.from(new Set(objectKeys));
   const previewUrlMap = new Map<string, string>();
 
@@ -75,7 +55,8 @@ export const createS3KeysPreviewUrlMap = async ({
       batchKeys.map((objectKey) => ({
         objectKey,
         bucketName: S3Buckets.private,
-        expiredTime
+        ...(ttlMs !== undefined ? { ttlMs } : {}),
+        ...(expiredTime !== undefined ? { expiredTime } : {})
       }))
     );
 
@@ -87,7 +68,7 @@ export const createS3KeysPreviewUrlMap = async ({
   return previewUrlMap;
 };
 
-/** 使用已签发的 URL 映射替换 Markdown 图片语法与 HTML <img> 标签中的 S3 对象键，不产生额外存储 IO。 */
+/** 使用已签发的 URL 映射替换 Markdown 图片/链接与 HTML <img> 标签中的 S3 对象键，不产生额外存储 IO。 */
 export const replaceS3KeysWithPreviewUrlMap = (
   documentQuoteText: string,
   previewUrlMap: ReadonlyMap<string, string>
@@ -96,36 +77,21 @@ export const replaceS3KeysWithPreviewUrlMap = (
     return documentQuoteText as string;
   }
 
-  return documentQuoteText.replace(
-    s3TextKeyRegex,
-    (
-      full,
-      bang,
-      alt,
-      wrappedObjectKey,
-      unwrappedObjectKey,
-      markdownTitle,
-      htmlPrefix,
-      doubleQuoted,
-      singleQuoted,
-      unquoted,
-      htmlSuffix
-    ) => {
-      if (htmlPrefix !== undefined) {
-        const objectKey = (doubleQuoted ?? singleQuoted ?? unquoted)?.trim();
-        const previewUrl = objectKey ? previewUrlMap.get(objectKey) : undefined;
-        if (!previewUrl) return full;
+  const refs = getS3TextReferences(documentQuoteText);
+  if (refs.length === 0) return documentQuoteText;
 
-        if (doubleQuoted !== undefined) return `${htmlPrefix}"${previewUrl}"${htmlSuffix}`;
-        if (singleQuoted !== undefined) return `${htmlPrefix}'${previewUrl}'${htmlSuffix}`;
-        return `${htmlPrefix}"${previewUrl}"${htmlSuffix}`;
-      }
+  let result = '';
+  let lastIndex = 0;
 
-      const objectKey = wrappedObjectKey ?? unwrappedObjectKey;
-      const previewUrl = objectKey ? previewUrlMap.get(objectKey) : undefined;
-      return previewUrl ? `${bang}[${alt}](${previewUrl}${markdownTitle ?? ''})` : full;
-    }
-  );
+  for (const ref of refs) {
+    const previewUrl = previewUrlMap.get(ref.objectKey);
+    result +=
+      documentQuoteText.slice(lastIndex, ref.index) +
+      (previewUrl ? ref.replace(previewUrl) : ref.fullMatch);
+    lastIndex = ref.index + ref.fullMatch.length;
+  }
+
+  return result + documentQuoteText.slice(lastIndex);
 };
 
 export type ReplaceS3KeysOptions = {
@@ -141,19 +107,31 @@ export type ReplaceS3KeysOptions = {
  * 默认支持通用预览场景；知识库 data 必须通过 `options.filter` 收敛为当前 dataset 的
  * `dataset/*` key。没有可预览 key 时返回输入副本，避免再次扫描文本和创建短链映射。
  */
-export const replaceS3KeysToPreviewUrls = async (
-  documentQuoteTexts: string[],
-  expiredTime: Date,
-  options?: ReplaceS3KeysOptions
-) => {
+export const replaceS3KeysToPreviewUrls = async ({
+  documentQuoteTexts,
+  expiry,
+  options
+}: {
+  documentQuoteTexts: string[];
+  expiry: S3PreviewUrlExpiry;
+  options?: ReplaceS3KeysOptions;
+}) => {
   const allObjectKeys = getS3ObjectKeysFromTexts(documentQuoteTexts);
   const objectKeys = options?.filter ? allObjectKeys.filter(options.filter) : allObjectKeys;
   if (objectKeys.length === 0) return documentQuoteTexts.slice();
 
-  const previewUrlMap = await createS3KeysPreviewUrlMap({
-    objectKeys,
-    expiredTime
-  });
+  const previewUrlMap = await createS3KeysPreviewUrlMap(
+    expiry instanceof Date
+      ? {
+          objectKeys,
+          expiredTime: expiry
+        }
+      : {
+          objectKeys,
+          ttlMs: expiry.ttlMs,
+          ...(expiry.expiredTime !== undefined ? { expiredTime: expiry.expiredTime } : {})
+        }
+  );
 
   return documentQuoteTexts.map((text) => replaceS3KeysWithPreviewUrlMap(text, previewUrlMap));
 };
@@ -161,15 +139,23 @@ export const replaceS3KeysToPreviewUrls = async (
 /**
  * 替换数据集引用文本中的 S3 对象键为短访问 URL。
  *
- * @param documentQuoteText 数据集引用文本
- * @param expiredTime 过期时间
+ * @param params.documentQuoteText 数据集引用文本
+ * @param params.expiry 相对有效期 `{ ttlMs }`（推荐，按数据库服务端时钟计算）或显式绝对过期时间 `Date`
  * @returns 替换后的文本
  */
-export async function replaceS3KeyToPreviewUrl(
-  documentQuoteText: string,
-  expiredTime: Date,
-  options?: ReplaceS3KeysOptions
-) {
-  const [content] = await replaceS3KeysToPreviewUrls([documentQuoteText], expiredTime, options);
+export async function replaceS3KeyToPreviewUrl({
+  documentQuoteText,
+  expiry,
+  options
+}: {
+  documentQuoteText: string;
+  expiry: S3PreviewUrlExpiry;
+  options?: ReplaceS3KeysOptions;
+}) {
+  const [content] = await replaceS3KeysToPreviewUrls({
+    documentQuoteTexts: [documentQuoteText],
+    expiry,
+    options
+  });
   return content!;
 }

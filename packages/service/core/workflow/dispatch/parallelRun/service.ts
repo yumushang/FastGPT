@@ -4,12 +4,15 @@ import { ParallelRunStatusEnum } from '@fastgpt/global/core/workflow/constants';
 import { collectResponseFeedbacks, injectNestedStartInputs } from '../utils';
 import { getWorkflowRuntimeSummary } from '../utils/summary';
 import { getErrText } from '@fastgpt/global/common/error/utils';
+import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
 import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
 import type { RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
-import type { ChatHistoryItemResType } from '@fastgpt/global/core/chat/type';
-import type { AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
+import type {
+  ChatHistoryItemResType,
+  AIChatItemValueItemType
+} from '@fastgpt/global/core/chat/type';
 import type { DispatchFlowResponse } from '../type';
 
 // ─── 1. clampParallelConcurrency ─────────────────────────────────────────────
@@ -135,12 +138,19 @@ export const parseTaskResponse = (params: {
 }): ParallelTaskResult => {
   const { index, response } = params;
 
-  // Interactive node: not supported inside parallel runs — mark as failed with a clear reason
-  if (response.workflowInteractiveResponse) {
+  // 区分欠费暂停（明确报积分不足）与业务交互节点（并行任务不支持交互）。
+  if (response.workflowSuspendResult || response.workflowInteractiveResponse) {
+    const isPaymentPause =
+      response.workflowInteractiveResponse?.type === 'paymentPause' ||
+      response.workflowSuspendResult?.pendingInterrupts.some(
+        (entry) => entry.prompt.type === 'paymentPause'
+      );
     return {
       success: false,
       index,
-      error: i18nT('workflow:parallel_task_interactive_not_supported'),
+      error: isPaymentPause
+        ? TeamErrEnum.aiPointsNotEnough
+        : i18nT('workflow:parallel_task_interactive_not_supported'),
       response,
       totalPoints: 0
     };
@@ -233,7 +243,7 @@ const buildParallelTaskWrapper = ({
     runningTime: result.runningTime,
     loopInputValue: input,
     loopOutputValue: result.success ? result.data : undefined,
-    error: result.success ? undefined : result.error,
+    ...(result.success ? {} : { errorText: result.error }),
     childResponseCount: runtimeSummary?.childResponseCount
   };
 };
@@ -261,6 +271,9 @@ export const aggregateParallelResults = (
 ): AggregatedParallelResults => {
   // Sort by input index so all output arrays are in input order
   const sorted = [...taskResults].sort((a, b) => a.index - b.index);
+  const successfulTaskIndexes = new Set(
+    sorted.filter((result) => result.success).map(({ index }) => index)
+  );
 
   const filteredArray: any[] = [];
   const fullResultsArray: ParallelFullResultItem[] = [];
@@ -273,13 +286,15 @@ export const aggregateParallelResults = (
       if (a.index !== b.index) return a.index - b.index;
       return (a.taskResponseId || '').localeCompare(b.taskResponseId || '');
     })
-    .map((result) =>
-      buildParallelTaskWrapper({
+    .map((result) => ({
+      ...buildParallelTaskWrapper({
         result,
         input: opts.taskInputs[result.index],
         parentNodeId: opts.parentNodeId
-      })
-    );
+      }),
+      // 重试已恢复的失败只保留详情，不能把最终成功的工作流标记成失败。
+      ...(!result.success && successfulTaskIndexes.has(result.index) ? { errorCaptured: true } : {})
+    }));
   const assistantResponses: AIChatItemValueItemType[] = [];
   const customFeedbacks: string[] = [];
 

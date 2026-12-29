@@ -1,50 +1,59 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ApiRequestProps } from '@fastgpt/next/type';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DatasetDataRepository } from '@fastgpt/dal/db/repos/datasetData/repo.type';
+import { resetDalRepoOverrides } from '@fastgpt/service/test/utils/dalRepoMock';
+import {
+  GetDatasetDataListResponseSchema,
+  type GetDatasetDataListBody,
+  type GetDatasetDataListResponse
+} from '@fastgpt/global/openapi/core/dataset/data/api';
+import { Call } from '@test/utils/request';
 
 const {
   mockAuthDatasetCollection,
-  mockMongoDatasetDataFind,
-  mockMongoDatasetDataCount,
+  mockListPage,
   mockReplaceS3KeysToPreviewUrls,
   mockCreateS3DownloadAccessUrl,
-  mockGetFileMetadata
+  mockGetFileMetadata,
+  mockMongoDatasetImageFind,
+  mockMongoDatasetImageLean,
+  mockHasLegacyMongoSource,
+  datasetDataRepoOverrides
 } = vi.hoisted(() => ({
   mockAuthDatasetCollection: vi.fn(),
-  mockMongoDatasetDataFind: vi.fn(),
-  mockMongoDatasetDataCount: vi.fn(),
+  mockListPage: vi.fn(),
   mockReplaceS3KeysToPreviewUrls: vi.fn(),
   mockCreateS3DownloadAccessUrl: vi.fn(),
-  mockGetFileMetadata: vi.fn()
-}));
-
-vi.mock('@/service/middleware/entry', () => ({
-  NextAPI: (handler: unknown) => handler
+  mockGetFileMetadata: vi.fn(),
+  mockMongoDatasetImageLean: vi.fn<() => Promise<Array<{ _id: string; length: number }>>>(),
+  mockMongoDatasetImageFind:
+    vi.fn<() => { lean: () => Promise<Array<{ _id: string; length: number }>> }>(),
+  mockHasLegacyMongoSource: vi.fn<() => boolean>(),
+  datasetDataRepoOverrides: {} as Partial<DatasetDataRepository>
 }));
 
 vi.mock('@fastgpt/service/support/permission/dataset/auth', () => ({
   authDatasetCollection: mockAuthDatasetCollection
 }));
 
-vi.mock('@fastgpt/service/core/dataset/data/schema', () => ({
-  MongoDatasetData: {
-    find: vi.fn(() => ({
-      sort: vi.fn(() => ({
-        skip: vi.fn(() => ({
-          limit: vi.fn(() => ({
-            lean: mockMongoDatasetDataFind
-          }))
-        }))
-      }))
-    })),
-    countDocuments: mockMongoDatasetDataCount
-  }
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  return createDalRepoContainerMock({
+    actual,
+    tokenName: 'DatasetDataRepository',
+    overrides: datasetDataRepoOverrides
+  });
+});
+
+vi.mock('@fastgpt/service/common/db/dialect', () => ({
+  hasLegacyMongoSource: mockHasLegacyMongoSource
 }));
 
-vi.mock('@fastgpt/service/common/file/image/schema', () => ({
+vi.mock('@fastgpt/service/core/dataset/image/schema', () => ({
   MongoDatasetImageSchema: {
-    find: vi.fn(() => ({
-      lean: vi.fn().mockResolvedValue([])
-    }))
+    find: mockMongoDatasetImageFind
   }
 }));
 
@@ -77,43 +86,64 @@ describe('GET /api/core/dataset/data/v2/list S3 key preview authorization', () =
         datasetId
       }
     });
-    mockMongoDatasetDataCount.mockResolvedValue(1);
-    mockReplaceS3KeysToPreviewUrls.mockImplementation((texts: string[]) => texts);
+    mockListPage.mockReset().mockResolvedValue({ total: 1, list: [] });
+    datasetDataRepoOverrides.listPage = mockListPage;
+    mockReplaceS3KeysToPreviewUrls.mockImplementation(
+      ({ documentQuoteTexts }: { documentQuoteTexts: string[] }) => documentQuoteTexts
+    );
     mockCreateS3DownloadAccessUrl.mockResolvedValue('https://example.com/signed-url');
     mockGetFileMetadata.mockResolvedValue({ contentLength: 1024 });
+    mockHasLegacyMongoSource.mockReturnValue(true);
+    mockMongoDatasetImageLean.mockResolvedValue([]);
+    mockMongoDatasetImageFind.mockReturnValue({
+      lean: mockMongoDatasetImageLean
+    });
+  });
+
+  afterEach(() => {
+    resetDalRepoOverrides(datasetDataRepoOverrides);
   });
 
   it('filters out foreign dataset keys from markdown preview and imageId access link creation', async () => {
-    mockMongoDatasetDataFind.mockResolvedValue([
-      {
-        _id: '68ad85a7463006c963799a07',
-        datasetId,
-        collectionId,
-        q: 'question',
-        a: 'answer',
-        chunkIndex: 0,
-        imageId: 'dataset/foreign-dataset/image.png'
-      }
-    ]);
+    mockListPage.mockResolvedValue({
+      total: 1,
+      list: [
+        {
+          _id: '68ad85a7463006c963799a07',
+          datasetId,
+          collectionId,
+          q: 'question',
+          a: 'answer',
+          chunkIndex: 0,
+          imageId: 'dataset/foreign-dataset/image.png'
+        }
+      ]
+    });
 
-    const result = (await handler({
+    const res = await Call<
+      Pick<GetDatasetDataListBody, 'collectionId' | 'pageSize'>,
+      Record<string, never>,
+      GetDatasetDataListResponse
+    >(handler, {
       body: {
         collectionId,
         pageSize: 10
       },
       query: {}
-    } as unknown as ApiRequestProps)) as { list: Array<{ imagePreviewUrl?: string }> };
+    });
+    expect(res.code).toBe(200);
+    const result = GetDatasetDataListResponseSchema.parse(res.data);
 
     // 1. replaceS3KeysToPreviewUrls 应接收针对本 datasetId 的 filter
-    expect(mockReplaceS3KeysToPreviewUrls).toHaveBeenCalledWith(
-      ['question', 'answer'],
-      expect.any(Date),
-      expect.objectContaining({
+    expect(mockReplaceS3KeysToPreviewUrls).toHaveBeenCalledWith({
+      documentQuoteTexts: ['question', 'answer'],
+      expiry: { ttlMs: 60 * 60 * 1000 },
+      options: expect.objectContaining({
         filter: expect.any(Function)
       })
-    );
+    });
 
-    const filter = mockReplaceS3KeysToPreviewUrls.mock.calls[0]?.[2]?.filter;
+    const filter = mockReplaceS3KeysToPreviewUrls.mock.calls[0]?.[0]?.options?.filter;
     expect(filter(`dataset/${datasetId}/valid.png`)).toBe(true);
     expect(filter('dataset/foreign-dataset/secret.png')).toBe(false);
     expect(filter('chat/app/user/chat/image.png')).toBe(false);
@@ -127,24 +157,33 @@ describe('GET /api/core/dataset/data/v2/list S3 key preview authorization', () =
 
   it('signs own dataset imageId access link', async () => {
     const ownImageId = `dataset/${datasetId}/valid.png`;
-    mockMongoDatasetDataFind.mockResolvedValue([
-      {
-        _id: '68ad85a7463006c963799a08',
-        datasetId,
-        collectionId,
-        q: 'question',
-        chunkIndex: 0,
-        imageId: ownImageId
-      }
-    ]);
+    mockListPage.mockResolvedValue({
+      total: 1,
+      list: [
+        {
+          _id: '68ad85a7463006c963799a08',
+          datasetId,
+          collectionId,
+          q: 'question',
+          chunkIndex: 0,
+          imageId: ownImageId
+        }
+      ]
+    });
 
-    const result = (await handler({
+    const res = await Call<
+      Pick<GetDatasetDataListBody, 'collectionId' | 'pageSize'>,
+      Record<string, never>,
+      GetDatasetDataListResponse
+    >(handler, {
       body: {
         collectionId,
         pageSize: 10
       },
       query: {}
-    } as unknown as ApiRequestProps)) as { list: Array<{ imagePreviewUrl?: string }> };
+    });
+    expect(res.code).toBe(200);
+    const result = GetDatasetDataListResponseSchema.parse(res.data);
 
     expect(mockGetFileMetadata).toHaveBeenCalledWith(ownImageId);
     expect(mockCreateS3DownloadAccessUrl).toHaveBeenCalledWith(
@@ -153,5 +192,89 @@ describe('GET /api/core/dataset/data/v2/list S3 key preview authorization', () =
       })
     );
     expect(result.list[0].imagePreviewUrl).toBe('https://example.com/signed-url');
+  });
+
+  it('queries legacy GridFS dataset_image metadata in Mongo dialect', async () => {
+    const legacyImageId = '68ad85a7463006c963799a11';
+    mockMongoDatasetImageLean.mockResolvedValue([{ _id: legacyImageId, length: 2048 }]);
+    mockListPage.mockResolvedValue({
+      total: 1,
+      list: [
+        {
+          _id: '68ad85a7463006c963799a12',
+          datasetId,
+          collectionId,
+          q: 'legacy image',
+          a: '',
+          chunkIndex: 0,
+          imageId: legacyImageId
+        }
+      ]
+    });
+
+    const res = await Call<
+      Pick<GetDatasetDataListBody, 'collectionId' | 'pageSize'>,
+      Record<string, never>,
+      GetDatasetDataListResponse
+    >(handler, {
+      body: {
+        collectionId,
+        pageSize: 10
+      },
+      query: {}
+    });
+    expect(res.code).toBe(200);
+    const result = GetDatasetDataListResponseSchema.parse(res.data);
+
+    expect(mockMongoDatasetImageFind).toHaveBeenCalledTimes(1);
+    expect(result.list[0].imageSize).toBe(2048);
+  });
+
+  it('skips GridFS dataset_image queries and degrades to empty image sizes when no legacy Mongo source exists', async () => {
+    mockHasLegacyMongoSource.mockReturnValue(false);
+    const legacyImageId = '68ad85a7463006c963799a13';
+    const ownS3ImageId = `dataset/${datasetId}/own-image.png`;
+    mockListPage.mockResolvedValue({
+      total: 2,
+      list: [
+        {
+          _id: '68ad85a7463006c963799a14',
+          datasetId,
+          collectionId,
+          q: 'legacy image',
+          a: '',
+          chunkIndex: 0,
+          imageId: legacyImageId
+        },
+        {
+          _id: '68ad85a7463006c963799a15',
+          datasetId,
+          collectionId,
+          q: 's3 image',
+          a: '',
+          chunkIndex: 1,
+          imageId: ownS3ImageId
+        }
+      ]
+    });
+
+    const res = await Call<
+      Pick<GetDatasetDataListBody, 'collectionId' | 'pageSize'>,
+      Record<string, never>,
+      GetDatasetDataListResponse
+    >(handler, {
+      body: {
+        collectionId,
+        pageSize: 10
+      },
+      query: {}
+    });
+    expect(res.code).toBe(200);
+    const result = GetDatasetDataListResponseSchema.parse(res.data);
+
+    expect(mockMongoDatasetImageFind).not.toHaveBeenCalled();
+    expect(result.list[0].imageSize).toBeUndefined();
+    expect(result.list[1].imageSize).toBe(1024);
+    expect(result.list[1].imagePreviewUrl).toBe('https://example.com/signed-url');
   });
 });

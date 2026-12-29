@@ -5,13 +5,14 @@ import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constant
 import { NextAPI } from '@/service/middleware/entry';
 import { type ApiRequestProps } from '@fastgpt/next/type';
 import { getS3DatasetSource } from '@fastgpt/service/common/s3/sources/dataset';
-import { removeS3TTL } from '@fastgpt/service/common/s3/utils';
 import {
   CreateTextCollectionBodySchema,
   type CreateCollectionWithResultResponseType
 } from '@fastgpt/global/openapi/core/dataset/collection/createApi';
 import { checkDatasetIndexLimit } from '@fastgpt/service/support/permission/teamLimit';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
+import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
+import { buildCollectionCreateAuditLog } from '@fastgpt/service/core/dataset/audit/collection';
 
 async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResultResponseType> {
   const { name, text, ...body } = parseApiInput({
@@ -48,6 +49,8 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
     contentType: 'text/plain; charset=UTF-8'
   });
 
+  const collectionType = DatasetCollectionTypeEnum.file;
+  // createCollectionAndInsertData 事务内已原子移除 fileId 的 S3 TTL，避免在事务外重复删除。
   const res = await createCollectionAndInsertData({
     dataset,
     modelAuthContext,
@@ -55,12 +58,26 @@ async function handler(req: ApiRequestProps): Promise<CreateCollectionWithResult
       ...body,
       teamId,
       tmbId,
-      type: DatasetCollectionTypeEnum.file,
+      type: collectionType,
       fileId: key,
       name: filename
     }
   });
-  await removeS3TTL({ key, bucketName: 'private' });
+
+  void addAuditLog(
+    await buildCollectionCreateAuditLog({
+      teamId,
+      tmbId,
+      dataset,
+      collection: {
+        _id: res.collectionId,
+        name: filename,
+        type: collectionType,
+        parentId: body.parentId
+      }
+    })
+  );
+
   return res;
 }
 

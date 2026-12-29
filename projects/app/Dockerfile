@@ -28,6 +28,7 @@ WORKDIR /app
 
 ARG proxy
 ARG base_url
+ARG SKIP_TYPE_CHECK=false
 
 # copy common node_modules and one project node_modules
 COPY package.json pnpm-workspace.yaml .npmrc tsconfig.json eslint.config.mjs ./
@@ -41,8 +42,9 @@ RUN [ -z "$proxy" ] || sed -i 's/deb.debian.org/mirrors.ustc.edu.cn/g' /etc/apt/
 
 RUN npm install -g pnpm@10.33.2
 
-ENV NODE_OPTIONS="--max-old-space-size=4096"
+ENV NODE_OPTIONS="--max-old-space-size=6144"
 ENV NEXT_PUBLIC_BASE_URL=$base_url
+ENV SKIP_TYPE_CHECK=$SKIP_TYPE_CHECK
 # Build SDK workspace packages first so subpath exports like
 # @fastgpt-sdk/otel/logger have generated dist type files.
 RUN pnpm build:sdks
@@ -91,8 +93,6 @@ COPY --from=maindeps /app/node_modules/@zilliz/milvus2-sdk-node ./node_modules/@
 
 # copy package.json to version file
 COPY --from=builder /app/projects/app/package.json ./package.json
-# 用于 STT 测试
-COPY --chown=nextjs:nodejs ./projects/app/data/test.mp3 /app/data/test.mp3
 # 用于 IP 推测
 COPY --chown=nextjs:nodejs ./projects/app/data/GeoLite2-City.mmdb /app/data/GeoLite2-City.mmdb
 
@@ -110,4 +110,6 @@ EXPOSE 3000
 
 USER nextjs
 
-ENTRYPOINT ["node","--max-old-space-size=4096","./projects/app/server.js"]
+# 不在启动参数写死 --max-old-space-size，避免 V8 进程级参数覆盖 WorkerPool 单线程 resourceLimits；
+# Node 24 会按容器 cgroup 内存自动估算主线程堆上限，各 Worker 池按自身 resourceLimits 独立收敛。
+ENTRYPOINT ["node","./projects/app/server.js"]

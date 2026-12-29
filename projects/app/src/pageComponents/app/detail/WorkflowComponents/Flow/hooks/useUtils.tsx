@@ -1,49 +1,31 @@
-import { useContextSelector } from 'use-context-selector';
-import { WorkflowBufferDataContext } from '../../context/workflowInitContext';
 import { useCallback } from 'react';
-import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import { useWorkflowSnapshotGetter } from '../nodes/render/useWorkflowDocument';
 
 export const useWorkflowUtils = () => {
-  const getNodeList = useContextSelector(WorkflowBufferDataContext, (v) => v.getNodeList);
+  // 名称只在新建或复制时分配，因此用非订阅 getter 读当前文档。
+  // 订阅语义快照会让每个节点菜单（NodeCard 的 MenuRender）与添加节点侧边栏在任意字段提交时全量重渲染。
+  const getWorkflow = useWorkflowSnapshotGetter();
 
-  const computedNewNodeName = useCallback(
-    ({
-      templateName,
-      flowNodeType,
-      pluginId
-    }: {
-      templateName: string;
-      flowNodeType: FlowNodeTypeEnum;
-      pluginId?: string;
-    }) => {
-      const nodeLength = getNodeList().filter((node) => {
-        if (node.flowNodeType === flowNodeType) {
-          if (
-            [
-              FlowNodeTypeEnum.pluginModule,
-              FlowNodeTypeEnum.appModule,
-              FlowNodeTypeEnum.toolSet,
-              FlowNodeTypeEnum.tool
-            ].includes(flowNodeType)
-          ) {
-            return node.pluginId === pluginId;
-          } else {
-            return true;
-          }
-        }
-      }).length;
-      return nodeLength > 0
-        ? `${templateName.replace(/#\d+$/, '')}#${nodeLength + 1}`
-        : templateName;
-    },
-    [getNodeList]
-  );
+  /** 按当前节点名称分配名称，并在本次添加操作内保留已分配的名称。 */
+  const createNodeNameAllocator = useCallback(() => {
+    const usedNames = new Set(getWorkflow()?.nodes.map((node) => node.name));
+
+    return (requestedName: string) => {
+      const baseName = requestedName.replace(/#\d+$/, '');
+      let suffix = 2;
+      let name = requestedName;
+
+      while (usedNames.has(name)) {
+        name = `${baseName}#${suffix}`;
+        suffix += 1;
+      }
+
+      usedNames.add(name);
+      return name;
+    };
+  }, [getWorkflow]);
 
   return {
-    computedNewNodeName
+    createNodeNameAllocator
   };
 };
-
-export default function Dom() {
-  return <></>;
-}

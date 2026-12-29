@@ -1,5 +1,5 @@
 import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo } from 'react';
 import { Box, Table, Thead, Tr, Th, Td, Tbody, Flex, Button, IconButton } from '@chakra-ui/react';
 import { ImportDataSourceEnum } from '@fastgpt/global/core/dataset/constants';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
@@ -29,8 +29,7 @@ const Upload = () => {
   const { collectionId = '' } = router.query as {
     collectionId: string;
   };
-  const datasetDetail = useContextSelector(DatasetPageContext, (v) => v.datasetDetail);
-  const retrainNewCollectionId = useRef('');
+  const { datasetDetail } = useContextSelector(DatasetPageContext, (v) => v);
 
   const { importSource, parentId, sources, setSources, processParamsForm } = useContextSelector(
     DatasetImportContext,
@@ -76,17 +75,26 @@ const Upload = () => {
           }))
         );
 
-        const apiFiles = filterWaitingSources
-          .filter((item) => item.apiFile)
-          .map((item) => item.apiFile!);
+        const isSyncAll = filterWaitingSources.some((item) => item.isSyncAll);
+        const apiFiles = isSyncAll
+          ? []
+          : filterWaitingSources.filter((item) => item.apiFile).map((item) => item.apiFile!);
+        const ancestorPaths = isSyncAll
+          ? {}
+          : filterWaitingSources.reduce<Record<string, string[]>>((acc, item) => {
+              if (item.apiFile && item.ancestorIds?.length) {
+                acc[item.apiFile.id] = item.ancestorIds;
+              }
+              return acc;
+            }, {});
 
         const { failedCount } = await postCreateDatasetApiDatasetCollection({
           ...data,
-          parentId,
           datasetId: datasetDetail._id,
-
           customPdfParse,
-          apiFiles
+          ...(isSyncAll ? { syncAll: true } : {}),
+          apiFiles,
+          ...(Object.keys(ancestorPaths).length > 0 ? { ancestorPaths } : {})
         });
 
         // 服务端对「部分节点没进去」仍返回 200（已建成的目录/文件不回滚，重试幂等），
@@ -129,11 +137,10 @@ const Upload = () => {
               ...commonParams
             };
             delete reTrainingParams.datasetId;
-            const res = await postReTrainingDatasetFileCollection({
+            await postReTrainingDatasetFileCollection({
               ...reTrainingParams,
               collectionId
             });
-            retrainNewCollectionId.current = res.collectionId;
           } else if (importSource === ImportDataSourceEnum.fileLocal && item.dbFileId) {
             await postCreateDatasetFileCollection({
               ...commonParams,
@@ -262,7 +269,7 @@ const Upload = () => {
                     {item.errorMsg ? (
                       <Flex alignItems="center">
                         <MyTag colorSchema={'red'}>{t('common:Error')}</MyTag>
-                        <QuestionTip ml={2} color="red.500" label={t(item.errorMsg as any)} />
+                        <QuestionTip ml={2} color="red.500" label={t(item.errorMsg)} />
                       </Flex>
                     ) : (
                       <>

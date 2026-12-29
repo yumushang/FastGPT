@@ -1,66 +1,80 @@
-import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
-import { workflowSseEvent } from '@fastgpt/global/core/workflow/runtime/sse';
-import { buildSandboxClientQueryFromChatSource } from '../../../ai/sandbox/interface/runtime';
-import { ensureAppSandboxRuntimeReady } from '../../../ai/sandbox/application/runtime/upgrade';
+import type { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
+import {
+  workflowSseEvent,
+  type WorkflowResponseType
+} from '@fastgpt/global/core/workflow/runtime/sse';
 import { getRunningSandboxId } from '../../../ai/sandbox/utils/id';
-import type { WorkflowResponseType } from '@fastgpt/global/core/workflow/runtime/sse';
-import { markChatSandboxEnabled } from '../../../chat/sandbox/service';
+import { getWorkflowContext } from '../context';
 
-/**
- * 编排 Workflow AI 节点的虚拟机准备流程，并推送准备、升级和就绪状态。
- *
- * 进入即报告准备状态，App source 先收敛 provider/image 配置，再由节点准备运行环境。
- * prepareRuntime 必须覆盖节点需要的文件、Skill 和 entrypoint 初始化；成功后先持久化根会话标记再报告就绪，
- * 任何阶段失败都向上传递错误，不误报就绪。其他 source 的生命周期仍由节点负责。
- */
-export async function ensureWorkflowSandboxReadyForUse<T>({
-  workflowStreamResponse,
-  sourceType,
-  sourceId,
-  userId,
-  chatId,
-  teamId,
-  prepareRuntime
+export type WorkflowSandboxPhase = 'lazyInit' | 'upgrading' | 'ready';
+
+const noop = () => {};
+
+/** 构造带连续重复状态合并与升级恢复语义的 Workflow Sandbox 状态推送器，供主链与 Pro Builder 共用。 */
+export function createWorkflowSandboxPhaseReporter({
+  sandboxId,
+  workflowStreamResponse
 }: {
+  sandboxId: string;
   workflowStreamResponse?: WorkflowResponseType;
-  sourceType: ChatSourceTypeEnum;
-  sourceId: string;
-  userId: string;
-  chatId: string;
-  teamId: string;
-  prepareRuntime: () => Promise<T>;
-}): Promise<T> {
-  const sandboxId = getRunningSandboxId({ sourceType, sourceId, userId });
-  let reportedPhase: 'lazyInit' | 'upgrading' | 'ready' | undefined;
+}) {
+  let reportedPhase: WorkflowSandboxPhase | undefined;
 
-  /** 合并连续重复状态，升级完成后允许恢复准备状态。 */
-  const reportSandboxPhase = (phase: 'lazyInit' | 'upgrading' | 'ready') => {
+  const report = (phase: WorkflowSandboxPhase) => {
     if (reportedPhase === phase) return;
     reportedPhase = phase;
     workflowStreamResponse?.(workflowSseEvent.sandboxStatus({ sandboxId, phase }));
   };
 
-  // 配置收敛可能等待激活或升级，不能等它完成后才展示准备状态。
-  reportSandboxPhase('lazyInit');
-  if (sourceType === ChatSourceTypeEnum.app) {
-    const query = buildSandboxClientQueryFromChatSource({
-      sourceType,
-      sourceId,
-      userId,
-      chatId
-    });
-    await ensureAppSandboxRuntimeReady({
-      query,
-      onUpgrade: () => reportSandboxPhase('upgrading')
-    });
-    reportSandboxPhase('lazyInit');
+  return {
+    report,
+    onUpgrade: () => report('upgrading'),
+    onUpgradeComplete: () => {
+      if (reportedPhase === 'upgrading') {
+        report('lazyInit');
+      }
+    }
+  };
+}
+
+/**
+ * 编排 Workflow AI 节点的虚拟机准备流程，并按会话归属推送准备、升级与就绪状态。
+ *
+ * - 物理层始终通过 `prepareRuntime` 复用根会话共享容器；
+ * - 子应用/插件（`isChildApp === true`）跳过根级 `sandboxStatus` SSE，
+ *   确保根应用自身沙盒配置是唯一的 UI 事实源；
+ * - 根应用自身节点与 `skillEdit` 正常推送准备、升级与就绪状态，任何阶段失败均不误报就绪。
+ */
+export async function ensureWorkflowSandboxReadyForUse<T>({
+  sourceType,
+  sourceId,
+  userId,
+  isChildApp = false,
+  prepareRuntime
+}: {
+  sourceType: ChatSourceTypeEnum;
+  sourceId: string;
+  userId: string;
+  isChildApp?: boolean;
+  prepareRuntime: (options: { onUpgrade: () => void; onUpgradeComplete: () => void }) => Promise<T>;
+}): Promise<T> {
+  const { workflowStreamResponse } = getWorkflowContext();
+  if (isChildApp) {
+    return prepareRuntime({ onUpgrade: noop, onUpgradeComplete: noop });
   }
 
-  const runtime = await prepareRuntime();
-  // ready 事件会触发独立的文件/ticket 请求，必须先让鉴权读取到根会话的成功标记。
-  if (sourceType === ChatSourceTypeEnum.app) {
-    await markChatSandboxEnabled({ sourceType, sourceId, chatId, teamId });
-  }
-  reportSandboxPhase('ready');
+  const sandboxId = getRunningSandboxId({ sourceType, sourceId, userId });
+  const reporter = createWorkflowSandboxPhaseReporter({
+    sandboxId,
+    workflowStreamResponse
+  });
+
+  reporter.report('lazyInit');
+  const runtime = await prepareRuntime({
+    onUpgrade: reporter.onUpgrade,
+    onUpgradeComplete: reporter.onUpgradeComplete
+  });
+
+  reporter.report('ready');
   return runtime;
 }

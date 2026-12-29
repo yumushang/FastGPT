@@ -1,6 +1,10 @@
 import { getSystemInstanceConfig } from '@fastgpt/service/common/system/systemInstanceConfig/runtime';
+import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
 import { getChatPublishSourceType } from '@fastgpt/global/common/chat/publishSource';
-import { APP_SANDBOX_ENABLED_CHAT_METADATA_KEY } from '@fastgpt/global/core/ai/sandbox/constants';
+import {
+  APP_SANDBOX_ENABLED_CHAT_METADATA_KEY,
+  SandboxUnavailableReasonEnum
+} from '@fastgpt/global/core/ai/sandbox/constants';
 import { ChatSourceEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { isAppSandboxEnabledInNodes } from '@fastgpt/global/common/app/workflow';
 import {
@@ -8,8 +12,9 @@ import {
   resolveAppSandboxAvailability,
   type AppSandboxAvailability
 } from '@fastgpt/service/core/ai/sandbox/application/availability';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
 import { createAgentSandboxPermissionDeniedError } from '@fastgpt/service/core/ai/sandbox/error';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
 import {
   getAppLatestVersion,
   getAppDraftWorkflow
@@ -23,7 +28,7 @@ import {
 /**
  * 解析已鉴权 Sandbox Session 的产品可用性。
  *
- * App Chat 优先使用服务端累计的 Sandbox 成功标记；尚未启用时，Chat Test 使用本轮调试开关，
+ * App Chat 以根应用自身的沙盒配置为唯一事实源：Chat Test 优先读取本轮落库的调试开关，
  * 旧测试会话回退到草稿节点，其他 App Chat 使用已发布版本。
  * Skill Edit 和辅助调试属于强依赖场景，不返回静默降级原因。
  */
@@ -35,15 +40,11 @@ export async function resolveSandboxSessionAvailability(
     return { available: true };
   }
 
-  if (getSystemInstanceConfig().subservice.agentSandbox.provider === 'none') {
-    return resolveAppSandboxAvailability({ appEnabled: true, teamId: session.teamId });
-  }
-
-  if (session.chat?.summary?.hasAgentSandbox === true) {
-    return resolveAppSandboxAvailability({
-      appEnabled: true,
-      teamId: session.teamId
-    });
+  if (!getSystemInstanceConfig().subservice.agentSandbox.enabled) {
+    return {
+      available: false,
+      reason: SandboxUnavailableReasonEnum.systemDisabled
+    };
   }
 
   const isChatTest = getChatPublishSourceType(session.chat ?? {}) === ChatSourceEnum.test;
@@ -55,29 +56,13 @@ export async function resolveSandboxSessionAvailability(
     });
   }
 
-  const app = await MongoApp.findById(session.sourceId).lean();
-  const appEnabled = isChatTest
-    ? isAppSandboxEnabledInNodes(
-        (await getAppDraftWorkflow(session.sourceId, app ?? undefined)).nodes
-      )
-    : isAppSandboxEnabledInNodes(
-        (await getAppLatestVersion(session.sourceId, app ?? undefined)).nodes
-      );
+  const app = await injectRepo(AppRepoToken).findById({ id: session.sourceId });
+  const workflow = isChatTest
+    ? await getAppDraftWorkflow(session.sourceId, app ?? undefined)
+    : await getAppLatestVersion(session.sourceId, app ?? undefined);
+  const appEnabled = isAppSandboxEnabledInNodes(workflow.nodes);
 
   return resolveAppSandboxAvailability({ appEnabled, teamId: session.teamId });
-}
-
-/** 统一记录并拒绝已经完成身份鉴权、但产品态不允许继续访问的 Sandbox Session。 */
-async function assertSandboxRuntimeSessionAvailable({
-  session
-}: {
-  session: SandboxSessionAuthResult;
-}): Promise<void> {
-  const availability = await resolveSandboxSessionAvailability(session);
-
-  if (!availability.available) {
-    throw createAgentSandboxPermissionDeniedError();
-  }
 }
 
 /**
@@ -85,11 +70,23 @@ async function assertSandboxRuntimeSessionAvailable({
  *
  * 普通 App 的三种产品态关闭统一在创建或连接 Sandbox 前拒绝；Skill Edit 保留强阻断语义。
  */
+export type SandboxRuntimeSessionAuthResult = SandboxSessionAuthResult & { uid: string };
+
 export async function authSandboxRuntimeSession(
   authParams: AuthSandboxSessionParams
-): Promise<SandboxSessionAuthResult> {
+): Promise<SandboxRuntimeSessionAuthResult> {
   const session = await authSandboxSession(authParams);
-  await assertSandboxRuntimeSessionAvailable({ session });
+  const availability = await resolveSandboxSessionAvailability(session);
+  if (!availability.available) {
+    throw createAgentSandboxPermissionDeniedError();
+  }
+  // 仅在进入沙盒实例访问边界时要求可信 UID，避免在系统/应用关闭态掩盖不可用原因。
+  if (!session.uid) {
+    throw ChatErrEnum.unAuthChat;
+  }
 
-  return session;
+  return {
+    ...session,
+    uid: session.uid
+  };
 }

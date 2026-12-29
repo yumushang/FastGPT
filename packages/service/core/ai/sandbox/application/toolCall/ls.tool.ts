@@ -4,22 +4,24 @@
 import { DEFAULT_LS_LIMIT, SANDBOX_TOOL_MAX_BYTES, SANDBOX_TOOL_MAX_LINES } from '../../constants';
 import z from 'zod';
 import { defineTool } from './type';
-import { truncateSandboxToolOutput } from './utils';
+import { throwIfSandboxToolAborted, truncateSandboxToolOutput } from './utils';
 
-export const SandboxLsToolSchema = z.object({
+const SandboxLsToolSchema = z.object({
   path: z.string().optional(),
   limit: z.number().int().positive().max(5000).optional()
 });
 
 export const sandboxLsTool = defineTool({
   zodSchema: SandboxLsToolSchema,
-  execute: async ({ sandboxInstance, params }) => {
-    await sandboxInstance.ensureAvailable();
+  execute: async ({ sandboxInstance, params, signal }) => {
+    throwIfSandboxToolAborted(signal);
     const limit = params.limit ?? DEFAULT_LS_LIMIT;
+    // 允许列出内置 Skill 等只读运行目录。
     const providerPath = sandboxInstance.resolveRuntimePath(params.path, {
-      allowAbsolutePath: true
+      allowAbsolutePath: true,
+      allowOutsideWorkspace: true
     });
-    const entries = await sandboxInstance.provider.listDirectory(providerPath);
+    const entries = await sandboxInstance.opensandbox.listDirectory(providerPath);
     const results = entries
       .map((entry) => `${entry.name}${entry.isDirectory ? '/' : ''}`)
       .sort((a, b) => a.localeCompare(b));

@@ -1,6 +1,7 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { SystemInstanceConfigRepoToken } from '@fastgpt/dal/db/repos/systemInstanceConfig/repo';
 import { imageBaseUrl } from '@fastgpt/global/common/file/image/constants';
 import { resolveDomainEffectiveConfig } from '@fastgpt/global/common/system/config/schema';
-import { MongoSystemInstanceConfig } from '../system/systemInstanceConfig/schema';
 import { decryptDomainSecrets } from '../system/systemInstanceConfig/secrets';
 import { getLogger, LogCategories } from '../logger';
 import { S3Buckets } from './config/constants';
@@ -43,9 +44,9 @@ export const getSiteAvatarRefs = (fields: SiteAvatarFields): Set<string> => {
  */
 export const getCurrentSiteAvatarKeys = async (): Promise<Set<string> | undefined> => {
   try {
-    const docs = await MongoSystemInstanceConfig.find({
-      domain: { $in: ['site', 'auth'] }
-    }).lean();
+    const docs = await injectRepo(SystemInstanceConfigRepoToken).findOverridesByDomains({
+      domains: ['site', 'auth']
+    });
     const siteDoc = docs.find((item) => item.domain === 'site');
     const authDoc = docs.find((item) => item.domain === 'auth');
 
@@ -61,9 +62,9 @@ export const getCurrentSiteAvatarKeys = async (): Promise<Set<string> | undefine
     });
     const avatars = [
       site.favicon,
-      ...site.navbarItems.map((item) => item.avatar),
-      auth.sso.icon
-    ].filter(Boolean) as string[];
+      ...(Array.isArray(site.navbarItems) ? site.navbarItems.map((item) => item?.avatar) : []),
+      auth.sso?.icon
+    ].filter((avatar): avatar is string => typeof avatar === 'string' && avatar.length > 0);
 
     return new Set(
       avatars

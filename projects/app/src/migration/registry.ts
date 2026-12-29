@@ -1,18 +1,21 @@
-import { systemConfigMigrationId } from '@fastgpt/global/migration/constants';
-import { migrateSystemConfigs } from './tasks/4180/20261116_migrate_system_configs';
 import type {
   SystemMigrationFailedRecord,
   SystemMigrationFailureInput,
   SystemMigrationProgressInput,
   SystemMigrationResultData
 } from '@fastgpt/global/migration/schema';
-import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import type { ZodType } from 'zod';
-import { initializeDatasetVectorIndexes } from './tasks/4180/20261022_initialize_dataset_vector_indexes';
-import { backfillChatPublishSource } from './tasks/4180/20261104_backfill_chat_publish_source';
-import { backfillOpenApiKeyType } from './tasks/4180/20261104_backfill_openapi_key_type';
-import { backfillSTTPricingType } from './tasks/4180/20261112_backfill_stt_pricing_type';
-
+import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import {
+  CHAT_INTERACTIVE_CHECKPOINTS_MIGRATION_ID,
+  migrateChatInteractiveCheckpoints
+} from './tasks/4190/20261210_migrate_chat_interactive_checkpoints';
+import { DATASET_STORAGE_MIGRATION_ID } from './tasks/4190/20261213_reconcile_dataset_storage/constants';
+import { reconcileDatasetStorage } from './tasks/4190/20261213_reconcile_dataset_storage';
+import { cleanupInvalidModelsAndInitIssues } from './tasks/4190/20261208_cleanup_invalid_models_and_init_issues';
+import { cleanupLegacyModelIndexes } from './tasks/4190/20261209_cleanup_mongo_indexes';
+import { backfillUserExternalAccounts } from './tasks/4190/20261203_backfill_user_external_accounts';
 export type SystemMigrationLogger = {
   info: (message: string, metadata?: Record<string, unknown>) => void;
   warn: (message: string, metadata?: Record<string, unknown>) => void;
@@ -39,13 +42,13 @@ export type SystemMigrationContext = {
   /** lease 丢失或 runner 停止时触发，长任务应主动响应。 */
   signal: AbortSignal;
   /** 使用调用方提供的 Zod schema 校验持久化 checkpoint。 */
-  getCheckpoint: <T>(schema: ZodType<T>) => Promise<T | undefined>;
+  getCheckpoint: <T>(schema: ZodType<T>, options?: { refresh?: boolean }) => Promise<T | undefined>;
   /** 读取上次失败留下的坏数据，重试时优先处理。 */
   getFailedRecords: () => Promise<SystemMigrationFailedRecord[]>;
   /** 按批替换完整错误快照；必须在推进对应 checkpoint 前调用。 */
   reportFailedRecords: (failedRecords: SystemMigrationFailedRecord[]) => Promise<void>;
-  /** 仅在一个幂等批次完整提交后保存恢复位置。 */
-  saveCheckpoint: (checkpoint: Record<string, unknown>) => Promise<void>;
+  /** 在幂等批次提交后保存恢复位置，或传入同库事务与本次业务变更一起提交。 */
+  saveCheckpoint: (checkpoint: Record<string, unknown>, tx?: DbSession) => Promise<void>;
   /** 覆盖式保存面向管理员的最新进度，不记录历史。 */
   reportProgress: (progress: SystemMigrationProgressInput) => Promise<void>;
   /** 在下一批业务写入前确认本次 runId 仍拥有 lease。 */
@@ -89,6 +92,8 @@ export type SystemMigration = {
   resumable?: boolean;
   /** 必须先成功的前置任务 ID；只能引用注册表中更早的任务，避免乱序执行和循环依赖。 */
   dependsOn?: readonly string[];
+  /** 是否依赖旧版 Mongo 数据源；纯 OceanBase 无旧 Mongo 时直接跳过并收敛为 succeeded。 */
+  requiresLegacyMongo?: boolean;
   /** 正常返回可选最终结果；Runner 会在提交 succeeded 时原子持久化。 */
   run: (context: SystemMigrationContext) => Promise<SystemMigrationResultData | void>;
 };
@@ -99,138 +104,152 @@ export type SystemMigration = {
  */
 export const systemMigrations = [
   {
-    id: '20261022_initialize_dataset_vector_indexes',
-    version: '4.18.0',
-    nameKey: i18nT('system_migration:migrations.20261022_initialize_dataset_vector_indexes.name'),
+    id: CHAT_INTERACTIVE_CHECKPOINTS_MIGRATION_ID,
+    version: '4.19.0',
+    requiresLegacyMongo: true,
+    // 管理员确认旧版本（< 4.19）节点退出后按需手动执行，单遍分批瘦身历史 chatitems 交互卡片与旧断点记忆。
+    manual: true,
+    nameKey: i18nT(
+      'system_migration:migrations.20261210_migrate_chat_interactive_checkpoints.name'
+    ),
     descriptionKey: i18nT(
-      'system_migration:migrations.20261022_initialize_dataset_vector_indexes.description'
+      'system_migration:migrations.20261210_migrate_chat_interactive_checkpoints.description'
     ),
     resultKey: i18nT(
-      'system_migration:migrations.20261022_initialize_dataset_vector_indexes.result'
+      'system_migration:migrations.20261210_migrate_chat_interactive_checkpoints.result'
     ),
     progressSteps: [
       {
-        key: 'legacyIndex',
+        key: 'scan',
         labelKey: i18nT(
-          'system_migration:migrations.20261022_initialize_dataset_vector_indexes.legacyIndex'
+          'system_migration:migrations.20261210_migrate_chat_interactive_checkpoints.scan'
+        )
+      }
+    ],
+    run: migrateChatInteractiveCheckpoints
+  },
+  {
+    id: DATASET_STORAGE_MIGRATION_ID,
+    version: '4.19.0',
+    requiresLegacyMongo: true,
+    manual: true,
+    nameKey: i18nT('system_migration:migrations.20261213_reconcile_dataset_storage.name'),
+    descriptionKey: i18nT(
+      'system_migration:migrations.20261213_reconcile_dataset_storage.description'
+    ),
+    resultKey: i18nT('system_migration:migrations.20261213_reconcile_dataset_storage.result'),
+    progressSteps: [
+      {
+        key: 'chunks',
+        labelKey: i18nT('system_migration:migrations.20261213_reconcile_dataset_storage.chunks')
+      },
+      {
+        key: 'vectors',
+        labelKey: i18nT('system_migration:migrations.20261213_reconcile_dataset_storage.vectors')
+      },
+      {
+        key: 'files',
+        labelKey: i18nT('system_migration:migrations.20261213_reconcile_dataset_storage.files')
+      }
+    ],
+    run: reconcileDatasetStorage
+  },
+  {
+    id: '20261208_cleanup_invalid_models_and_init_issues',
+    version: '4.19.0',
+    requiresLegacyMongo: true,
+    blockStartup: false,
+    independent: true,
+    nameKey: i18nT(
+      'system_migration:migrations.20261208_cleanup_invalid_models_and_init_issues.name'
+    ),
+    descriptionKey: i18nT(
+      'system_migration:migrations.20261208_cleanup_invalid_models_and_init_issues.description'
+    ),
+    resultKey: i18nT(
+      'system_migration:migrations.20261208_cleanup_invalid_models_and_init_issues.result'
+    ),
+    progressSteps: [
+      {
+        key: 'preflight',
+        labelKey: i18nT(
+          'system_migration:migrations.20261208_cleanup_invalid_models_and_init_issues.preflight'
+        )
+      },
+      {
+        key: 'appVersions',
+        labelKey: i18nT(
+          'system_migration:migrations.20261208_cleanup_invalid_models_and_init_issues.appVersions'
         )
       },
       {
         key: 'datasets',
         labelKey: i18nT(
-          'system_migration:migrations.20261022_initialize_dataset_vector_indexes.datasets'
+          'system_migration:migrations.20261208_cleanup_invalid_models_and_init_issues.datasets'
         )
-      }
-    ],
-    blockStartup: false,
-    run: initializeDatasetVectorIndexes
-  },
-  {
-    id: '20261104_backfill_chat_publish_source',
-    version: '4.18.0',
-    // 仅追加历史来源且无迁移前置，独立调度避免等待普通后台长任务。
-    independent: true,
-    nameKey: i18nT('system_migration:migrations.20261104_backfill_chat_publish_source.name'),
-    descriptionKey: i18nT(
-      'system_migration:migrations.20261104_backfill_chat_publish_source.description'
-    ),
-    resultKey: i18nT('system_migration:migrations.20261104_backfill_chat_publish_source.result'),
-    progressSteps: [
-      {
-        key: 'chats',
-        labelKey: i18nT('system_migration:migrations.20261104_backfill_chat_publish_source.chats')
       },
       {
-        key: 'chatLogs',
+        key: 'appIssues',
         labelKey: i18nT(
-          'system_migration:migrations.20261104_backfill_chat_publish_source.chatLogs'
+          'system_migration:migrations.20261208_cleanup_invalid_models_and_init_issues.appIssues'
         )
       },
       {
         key: 'validation',
         labelKey: i18nT(
-          'system_migration:migrations.20261104_backfill_chat_publish_source.validation'
+          'system_migration:migrations.20261208_cleanup_invalid_models_and_init_issues.validation'
         )
       }
     ],
-    run: backfillChatPublishSource
+    run: cleanupInvalidModelsAndInitIssues
   },
   {
-    id: '20261104_backfill_openapi_key_type',
-    version: '4.18.0',
-    independent: true,
-    nameKey: i18nT('system_migration:migrations.20261104_backfill_openapi_key_type.name'),
-    descriptionKey: i18nT(
-      'system_migration:migrations.20261104_backfill_openapi_key_type.description'
-    ),
-    resultKey: i18nT('system_migration:migrations.20261104_backfill_openapi_key_type.result'),
+    id: '20261209_cleanup_mongo_indexes',
+    version: '4.19.0',
+    requiresLegacyMongo: true,
+    // 模型软删除保留原名，必须在业务开始写入前完成旧唯一索引切换。
+    blockStartup: true,
+    nameKey: i18nT('system_migration:migrations.20261209_cleanup_mongo_indexes.name'),
+    descriptionKey: i18nT('system_migration:migrations.20261209_cleanup_mongo_indexes.description'),
+    resultKey: i18nT('system_migration:migrations.20261209_cleanup_mongo_indexes.result'),
     progressSteps: [
-      {
-        key: 'keys',
-        labelKey: i18nT('system_migration:migrations.20261104_backfill_openapi_key_type.keys')
-      },
-      {
-        key: 'validation',
-        labelKey: i18nT('system_migration:migrations.20261104_backfill_openapi_key_type.validation')
-      }
-    ],
-    run: backfillOpenApiKeyType
-  },
-  {
-    id: '20261112_backfill_stt_pricing_type',
-    version: '4.18.0',
-    // 价格类型在后台回填，升级期间不为 STT 计费准确性阻塞业务启动。
-    blockStartup: false,
-    nameKey: i18nT('system_migration:migrations.20261112_backfill_stt_pricing_type.name'),
-    descriptionKey: i18nT(
-      'system_migration:migrations.20261112_backfill_stt_pricing_type.description'
-    ),
-    resultKey: i18nT('system_migration:migrations.20261112_backfill_stt_pricing_type.result'),
-    progressSteps: [
-      {
-        key: 'models',
-        labelKey: i18nT('system_migration:migrations.20261112_backfill_stt_pricing_type.models')
-      },
-      {
-        key: 'validation',
-        labelKey: i18nT('system_migration:migrations.20261112_backfill_stt_pricing_type.validation')
-      }
-    ],
-    run: backfillSTTPricingType
-  },
-  {
-    id: systemConfigMigrationId,
-    version: '4.18.0',
-    nameKey: i18nT('system_migration:migrations.20261116_migrate_system_configs.name'),
-    descriptionKey: i18nT(
-      'system_migration:migrations.20261116_migrate_system_configs.description'
-    ),
-    resultKey: i18nT('system_migration:migrations.20261116_migrate_system_configs.result'),
-    progressSteps: [
-      {
-        key: 'inspect',
-        labelKey: i18nT('system_migration:migrations.20261116_migrate_system_configs.inspect')
-      },
-      {
-        key: 'migrate',
-        labelKey: i18nT('system_migration:migrations.20261116_migrate_system_configs.migrate')
-      },
       {
         key: 'cleanup',
-        labelKey: i18nT('system_migration:migrations.20261116_migrate_system_configs.cleanup')
+        labelKey: i18nT('system_migration:migrations.20261209_cleanup_mongo_indexes.cleanup')
       },
       {
-        key: 'backfill',
-        labelKey: i18nT('system_migration:migrations.20261116_migrate_system_configs.backfill')
-      },
-      {
-        key: 'validate',
-        labelKey: i18nT('system_migration:migrations.20261116_migrate_system_configs.validate')
+        key: 'validation',
+        labelKey: i18nT('system_migration:migrations.20261209_cleanup_mongo_indexes.validation')
       }
     ],
-    // 系统配置先迁移成功，后续模型加载与业务启动才能读取完整的生效配置。
-    blockStartup: true,
-    run: migrateSystemConfigs
+    run: cleanupLegacyModelIndexes
+  },
+  {
+    id: '20261203_backfill_user_external_accounts',
+    version: '4.19.0',
+    // 启动后在后台独立分批回填外部认证绑定表；运行期已支持双轨读与 Lazy Backfill，不阻塞业务启动且无迁移前置。
+    independent: true,
+    requiresLegacyMongo: true,
+    nameKey: i18nT('system_migration:migrations.20261203_backfill_user_external_accounts.name'),
+    descriptionKey: i18nT(
+      'system_migration:migrations.20261203_backfill_user_external_accounts.description'
+    ),
+    resultKey: i18nT('system_migration:migrations.20261203_backfill_user_external_accounts.result'),
+    progressSteps: [
+      {
+        key: 'users',
+        labelKey: i18nT(
+          'system_migration:migrations.20261203_backfill_user_external_accounts.users'
+        )
+      },
+      {
+        key: 'validation',
+        labelKey: i18nT(
+          'system_migration:migrations.20261203_backfill_user_external_accounts.validation'
+        )
+      }
+    ],
+    run: backfillUserExternalAccounts
   }
 ] as const satisfies readonly SystemMigration[];
 

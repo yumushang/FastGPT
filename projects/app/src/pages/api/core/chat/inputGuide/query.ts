@@ -1,11 +1,11 @@
 import type { NextApiResponse } from 'next';
-import { MongoChatInputGuide } from '@fastgpt/service/core/chat/inputGuide/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { chatInputGuideService } from '@fastgpt/service/core/chat/inputGuide/service';
 import { NextAPI } from '@/service/middleware/entry';
 import { type ApiRequestProps } from '@fastgpt/next/type';
 import { authChatTargetCrud } from '@fastgpt/service/core/chat/auth';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
-import { replaceRegChars } from '@fastgpt/global/common/string/tools';
 import {
   QueryChatInputGuideBodySchema,
   QueryChatInputGuideResponseSchema,
@@ -37,24 +37,20 @@ async function handler(
     sourceId,
     outLinkAuthData
   });
-  const app = await MongoApp.findOne({ _id: resolvedSourceId, teamId });
-  if (!app) {
+  const exists = await injectRepo(AppRepoToken).existsByIdAndTeam({
+    id: resolvedSourceId,
+    teamId
+  });
+  if (!exists) {
     return Promise.reject(AppErrEnum.unAuthApp);
   }
 
-  const params = {
+  const result = await chatInputGuideService.queryTexts({
     appId: resolvedSourceId,
-    ...(searchKey && { text: { $regex: new RegExp(`${replaceRegChars(searchKey)}`, 'i') } })
-  };
+    searchKey
+  });
 
-  const result = await MongoChatInputGuide.find(params).sort({ _id: -1 }).limit(6);
-
-  return QueryChatInputGuideResponseSchema.parse(
-    result
-      .map((item) => item.text)
-      .filter(Boolean)
-      .filter((item) => item !== searchKey)
-  );
+  return QueryChatInputGuideResponseSchema.parse(result);
 }
 
 export default NextAPI(handler);

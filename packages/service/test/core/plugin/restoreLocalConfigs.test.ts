@@ -1,68 +1,195 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as DalContainerModule from '@fastgpt/dal/db/container';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { SystemModerationPluginRepoToken } from '@fastgpt/dal/db/repos/systemModerationPlugin/repo';
+import type { SystemModerationPluginRepository } from '@fastgpt/dal/db/repos/systemModerationPlugin/repo.type';
+import { SystemPluginToolRepoToken } from '@fastgpt/dal/db/repos/systemPluginTool/repo';
+import type { SystemPluginToolRepository } from '@fastgpt/dal/db/repos/systemPluginTool/repo.type';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import { PluginStatusEnum } from '@fastgpt/global/core/plugin/type';
+import { resetDalRepoOverrides } from '../../utils/dalRepoMock';
+
+const { moderationOverrides, systemToolOverrides } = vi.hoisted(
+  (): {
+    moderationOverrides: Partial<Pick<SystemModerationPluginRepository, 'restoreDeleted'>>;
+    systemToolOverrides: Partial<
+      Pick<SystemPluginToolRepository, 'restoreOfflineByPluginPrefixes'>
+    >;
+  } => ({
+    moderationOverrides: {},
+    systemToolOverrides: {}
+  })
+);
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('../../utils/dalRepoMock'),
+    importOriginal<typeof DalContainerModule>()
+  ]);
+  const withModeration = createDalRepoContainerMock({
+    actual,
+    tokenName: 'SystemModerationPluginRepository',
+    overrides: moderationOverrides
+  });
+  return createDalRepoContainerMock({
+    actual: withModeration,
+    tokenName: 'SystemPluginToolRepository',
+    overrides: systemToolOverrides
+  });
+});
+
 import { restoreLocalPluginConfigs } from '../../../core/plugin/restoreLocalConfigs';
-import { MongoSystemTool } from '../../../core/plugin/tool/systemToolSchema';
-import { MongoSystemModerationPlugin } from '../../../core/plugin/moderation/schema';
 
 describe('restoreLocalPluginConfigs', () => {
+  afterEach(() => {
+    resetDalRepoOverrides(moderationOverrides);
+    resetDalRepoOverrides(systemToolOverrides);
+  });
+
   it('restores only confirmed parent and child configs while retaining secrets', async () => {
-    await MongoSystemTool.create([
-      {
+    const systemToolRepo = injectRepo(SystemPluginToolRepoToken);
+    await systemToolRepo.create({
+      data: {
         pluginId: 'systemTool-restore.example',
-        status: 'Offline',
+        status: PluginStatusEnum.Offline,
         secretsVal: { key: 'encrypted-fixture' }
+      }
+    });
+    await systemToolRepo.create({
+      data: {
+        pluginId: 'systemTool-restore.example/child',
+        status: PluginStatusEnum.Offline
+      }
+    });
+    await systemToolRepo.create({
+      data: {
+        pluginId: 'systemTool-restoreXexample',
+        status: PluginStatusEnum.Offline
+      }
+    });
+    const moderationRepo = injectRepo(SystemModerationPluginRepoToken);
+    await moderationRepo.upsertConfig({
+      data: {
+        pluginId: 'restore.example',
+        source: 'system',
+        enabled: false,
+        secretsVal: { key: 'encrypted-fixture' }
+      }
+    });
+    await moderationRepo.softDelete({
+      data: {
+        pluginId: 'restore.example',
+        source: 'system'
+      }
+    });
+
+    await restoreLocalPluginConfigs({ pluginIds: ['restore.example'] });
+
+    const parentTool = await systemToolRepo.findByPluginId({
+      pluginId: 'systemTool-restore.example'
+    });
+    expect(parentTool?.status).toBe(PluginStatusEnum.Normal);
+    expect(parentTool?.secretsVal).toEqual({ key: 'encrypted-fixture' });
+    expect(
+      (await systemToolRepo.findByPluginId({ pluginId: 'systemTool-restore.example/child' }))
+        ?.status
+    ).toBe(PluginStatusEnum.Normal);
+    expect(
+      (await systemToolRepo.findByPluginId({ pluginId: 'systemTool-restoreXexample' }))?.status
+    ).toBe(PluginStatusEnum.Offline);
+    expect(
+      await moderationRepo.findByPluginAndSource({
+        pluginId: 'restore.example',
+        source: 'system'
+      })
+    ).toMatchObject({
+      deleted: false,
+      enabled: false,
+      secretsVal: { key: 'encrypted-fixture' }
+    });
+  });
+
+  it('forwards optional tx sequentially across moderation and system tool updates', async () => {
+    let capturedModerationTx: DbSession | undefined;
+    let capturedToolTx: DbSession | undefined;
+
+    const moderationSpy = vi.fn<SystemModerationPluginRepository['restoreDeleted']>(
+      async (params) => {
+        capturedModerationTx = params.tx;
+        return 1;
+      }
+    );
+    const toolSpy = vi.fn<SystemPluginToolRepository['restoreOfflineByPluginPrefixes']>(
+      async (params) => {
+        capturedToolTx = params.tx;
+        return 1;
+      }
+    );
+    moderationOverrides.restoreDeleted = moderationSpy;
+    systemToolOverrides.restoreOfflineByPluginPrefixes = toolSpy;
+
+    let outerTx: DbSession | undefined;
+    await runInTransaction(
+      async (tx) => {
+        outerTx = tx;
+        await restoreLocalPluginConfigs({
+          pluginIds: ['restore.example'],
+          tx
+        });
       },
-      { pluginId: 'systemTool-restore.example/child', status: 'Offline' },
-      { pluginId: 'systemTool-restoreXexample', status: 'Offline' }
-    ]);
-    await MongoSystemModerationPlugin.create({
-      pluginId: 'restore.example',
-      source: 'system',
+      { repos: [SystemModerationPluginRepoToken, SystemPluginToolRepoToken] }
+    );
+
+    expect(moderationSpy).toHaveBeenCalledTimes(1);
+    expect(toolSpy).toHaveBeenCalledTimes(1);
+    expect(moderationSpy.mock.invocationCallOrder[0]).toBeLessThan(
+      toolSpy.mock.invocationCallOrder[0]
+    );
+    expect(capturedModerationTx).toBe(outerTx);
+    expect(capturedToolTx).toBe(outerTx);
+    expect(toolSpy).toHaveBeenCalledWith({
+      pluginPrefixes: ['systemTool-restore.example'],
+      tx: outerTx
+    });
+  });
+
+  it('rolls back moderation restoration when system tool restoration fails in shared transaction', async () => {
+    const moderationRepo = injectRepo(SystemModerationPluginRepoToken);
+    await moderationRepo.upsertConfig({
+      data: {
+        pluginId: 'restore.rollback',
+        source: 'system',
+        enabled: false,
+        secretsVal: { key: 'encrypted-fixture' }
+      }
+    });
+    await moderationRepo.softDelete({
+      data: {
+        pluginId: 'restore.rollback',
+        source: 'system'
+      }
+    });
+
+    systemToolOverrides.restoreOfflineByPluginPrefixes = vi.fn<
+      SystemPluginToolRepository['restoreOfflineByPluginPrefixes']
+    >(async () => {
+      throw new Error('simulated system tool restore failure');
+    });
+
+    await expect(restoreLocalPluginConfigs({ pluginIds: ['restore.rollback'] })).rejects.toThrow(
+      'simulated system tool restore failure'
+    );
+
+    expect(
+      await moderationRepo.findByPluginAndSource({
+        pluginId: 'restore.rollback',
+        source: 'system'
+      })
+    ).toMatchObject({
       deleted: true,
       enabled: false,
       secretsVal: { key: 'encrypted-fixture' }
     });
-    await restoreLocalPluginConfigs({ pluginIds: ['restore.example'] });
-    expect(
-      (await MongoSystemTool.findOne({ pluginId: 'systemTool-restore.example' }))?.status
-    ).toBe('Normal');
-    expect(
-      (await MongoSystemTool.findOne({ pluginId: 'systemTool-restore.example/child' }))?.status
-    ).toBe('Normal');
-    expect(
-      (await MongoSystemTool.findOne({ pluginId: 'systemTool-restoreXexample' }))?.status
-    ).toBe('Offline');
-    expect(
-      await MongoSystemModerationPlugin.findOne({ pluginId: 'restore.example' }).lean()
-    ).toMatchObject({ deleted: false, enabled: false, secretsVal: { key: 'encrypted-fixture' } });
-  });
-
-  it('forwards optional session sequentially across moderation and system tool updates', async () => {
-    const callOrder: string[] = [];
-    const modUpdateSpy = vi
-      .spyOn(MongoSystemModerationPlugin, 'updateMany')
-      .mockImplementation((async () => {
-        callOrder.push('moderation');
-        return { modifiedCount: 1 };
-      }) as any);
-    const toolUpdateSpy = vi.spyOn(MongoSystemTool, 'updateMany').mockImplementation((async () => {
-      callOrder.push('tool');
-      return { modifiedCount: 1 };
-    }) as any);
-    const fakeSession = { id: 'mock-session' } as any;
-
-    await restoreLocalPluginConfigs({
-      pluginIds: ['restore.example'],
-      session: fakeSession
-    });
-
-    expect(callOrder).toEqual(['moderation', 'tool']);
-    expect(modUpdateSpy).toHaveBeenCalledWith(expect.any(Object), expect.any(Object), {
-      session: fakeSession
-    });
-    expect(toolUpdateSpy).toHaveBeenCalledWith(expect.any(Object), expect.any(Object), {
-      session: fakeSession
-    });
-    modUpdateSpy.mockRestore();
-    toolUpdateSpy.mockRestore();
   });
 });

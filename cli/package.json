@@ -1,6 +1,6 @@
 {
   "name": "@fastgpt/cli",
-  "version": "0.1.0-beta.5",
+  "version": "0.2.0-beta.1",
   "description": "Official CLI for FastGPT",
   "type": "module",
   "main": "./dist/run.mjs",
@@ -13,7 +13,8 @@
     },
     "./run": {
       "import": "./dist/run.mjs"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist"
@@ -45,11 +46,15 @@
   "devDependencies": {
     "@clack/prompts": "catalog:",
     "@fastgpt/global": "workspace:*",
+    "@fastgpt/workflow-core": "workspace:*",
     "@types/node": "catalog:",
+    "@types/proper-lockfile": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "commander": "catalog:",
+    "crypto-js": "4.2.0",
     "ky": "catalog:",
     "picocolors": "catalog:",
+    "proper-lockfile": "catalog:",
     "tsdown": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",

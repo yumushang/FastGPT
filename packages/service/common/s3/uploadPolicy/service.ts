@@ -2,7 +2,6 @@ import { fileTypeFromBuffer } from 'file-type';
 import { S3ErrEnum } from '@fastgpt/global/common/error/code/s3';
 import { isOfficeLockFilename } from '@fastgpt/global/common/file/utils';
 import { getSystemInstanceConfig } from '../../system/systemInstanceConfig/runtime';
-import { logInstanceConfigRead } from '../../system/migrationCoverageLog';
 import type { UploadConstraintsInput } from '../contracts/type';
 import { DEFAULT_CONTENT_TYPE, normalizeMimeType, resolveMimeType } from '../utils/mime';
 import { isLikelyTextBuffer } from '../../file/read/text';
@@ -25,7 +24,8 @@ import {
   resolveExtensionForMime,
   resolveExtensionRule
 } from './utils';
-import type { ResolvedUploadFile, UploadFileEvidence, UploadFileHint, UploadPolicy } from './type';
+import type { UploadFileHint } from '@fastgpt/global/common/file/s3/type';
+import type { ResolvedUploadFile, UploadFileEvidence, UploadPolicy } from './type';
 
 const preferredTextFallbackExtensions = ['.txt', '.md', '.csv', '.json', '.html'];
 
@@ -147,9 +147,38 @@ export const createUploadPolicy = ({
   const declaredExtension = resolveDeclaredExtension(normalizedHint);
   const explicitExtension = filenameExtension || declaredExtension;
   const allowedExtensions = normalizeAllowedExtensions(uploadConstraints?.allowedExtensions);
+  const allowAnyFileType = uploadConstraints?.allowAnyFileType === true;
 
   if (isOfficeLockFilename(filename) || isOfficeLockFilename(normalizedHint.declaredFilename)) {
     throw new Error(S3ErrEnum.invalidUploadFileType);
+  }
+
+  if (allowAnyFileType) {
+    // 放开任意文件类型时，无后缀文件不依赖浏览器 MIME/魔数推断后缀，统一走原始文件名与 octet-stream；
+    // 白名单外的显式后缀生成单条精简 opaque 规则，避免膨胀 session 策略与误触发 64KB Office 检查窗口。
+    if (!explicitExtension) {
+      return {
+        defaultContentType: DEFAULT_CONTENT_TYPE,
+        allowMissingExtension: true,
+        allowAnyFileType: true
+      };
+    }
+
+    if (!allowedExtensions.includes(explicitExtension)) {
+      return {
+        defaultContentType: DEFAULT_CONTENT_TYPE,
+        allowedExtensions: [explicitExtension],
+        extensionRules: [
+          {
+            extension: explicitExtension,
+            source: 'custom',
+            verification: 'opaque'
+          }
+        ],
+        fallbackExtension: explicitExtension,
+        ...(!filenameExtension ? { allowMissingExtension: true } : {})
+      };
+    }
   }
 
   if (
@@ -318,16 +347,6 @@ export const resolveUploadFile = ({
   // skipFileTypeCheck 权威来源为实例配置；调用方显式传值优先。
   const configuredSkipFileTypeCheck = getSystemInstanceConfig().security.skipFileTypeCheck;
   const effectiveSkipFileTypeCheck = skipFileTypeCheck ?? configuredSkipFileTypeCheck;
-  logInstanceConfigRead({
-    callsite: 'runtime.common.s3.uploadPolicy.resolveUploadFile',
-    source: skipFileTypeCheck !== undefined ? 'caller-override' : 'instance-config',
-    fields: [
-      {
-        path: 'security.skipFileTypeCheck',
-        value: effectiveSkipFileTypeCheck
-      }
-    ]
-  });
 
   const normalizedHint = normalizeUploadHint(hint);
   const filename = normalizedHint.declaredFilename || normalizedHint.filename;
@@ -338,6 +357,18 @@ export const resolveUploadFile = ({
 
   if (isOfficeLockFilename(filename) || isOfficeLockFilename(normalizedHint.declaredFilename)) {
     throw new Error(S3ErrEnum.invalidUploadFileType);
+  }
+
+  // allowAnyFileType 下的无后缀文件（含 .env / Dockerfile 等）不按浏览器 MIME hint 或魔数/BOM
+  // 改名或拒绝，保证 single PUT 与 multipart 的最终元数据完全一致。
+  if (policy.allowAnyFileType && !explicitExtension) {
+    return {
+      filename,
+      contentType: DEFAULT_CONTENT_TYPE,
+      extension: '',
+      detectionSource: 'fallback',
+      correctedFilename: false
+    };
   }
 
   if (

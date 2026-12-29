@@ -1,0 +1,106 @@
+import { IncomingMessage, ServerResponse } from 'node:http';
+import { Socket } from 'node:net';
+import type { NextApiRequest, NextApiResponse } from '@fastgpt/next/type';
+import { onTestFinished, vi } from 'vitest';
+
+/**
+ * 构造真实 Node HTTP 载体上的类型化 NextApiRequest / NextApiResponse 测试夹具。
+ * 统一封装 Next 响应方法与 Socket 生命周期释放，供主仓与 Pro 各 API 路由单测复用，避免局部对象强转与重复样板。
+ */
+export const createNextHttpContext = ({
+  method = 'POST',
+  url = '/',
+  body,
+  query = {},
+  headers = {}
+}: {
+  method?: string;
+  url?: string;
+  body?: unknown;
+  query?: NextApiRequest['query'];
+  headers?: NextApiRequest['headers'];
+} = {}): { req: NextApiRequest; res: NextApiResponse } => {
+  const socket = new Socket();
+  const req: NextApiRequest = Object.assign(new IncomingMessage(socket), {
+    method,
+    url,
+    headers,
+    cookies: {},
+    env: {},
+    body,
+    query
+  });
+
+  function redirect(targetUrl: string): NextApiResponse;
+  function redirect(status: number, targetUrl: string): NextApiResponse;
+  function redirect(): NextApiResponse {
+    return res;
+  }
+
+  const res: NextApiResponse = Object.assign(new ServerResponse(req), {
+    send: vi.fn(() => undefined),
+    json: vi.fn(() => undefined),
+    status(statusCode: number) {
+      res.statusCode = statusCode;
+      return res;
+    },
+    redirect,
+    setDraftMode: () => res,
+    setPreviewData: () => res,
+    clearPreviewData: () => res,
+    revalidate: async () => undefined
+  });
+
+  onTestFinished(() => {
+    res.destroy();
+    socket.destroy();
+  });
+
+  return { req, res };
+};
+
+class MemoryResponseSocket extends Socket {
+  readonly chunks: Buffer[] = [];
+
+  override _write(
+    chunk: Buffer | string,
+    _encoding: BufferEncoding,
+    callback: (error?: Error | null) => void
+  ) {
+    this.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    callback();
+  }
+
+  override _writev(
+    chunks: Array<{ chunk: Buffer | string; encoding: BufferEncoding }>,
+    callback: (error?: Error | null) => void
+  ) {
+    for (const { chunk } of chunks) {
+      this.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    callback();
+  }
+
+  override _destroy(_error: Error | null, callback: (error: Error | null) => void) {
+    callback(null);
+  }
+}
+
+/**
+ * 构造绑定内存 Socket 的流式 HTTP 测试上下文，供需要 `pipeline(stream, res)` 完成并读回响应字节的路由单测复用。
+ */
+export const createStreamingNextHttpContext = (
+  options: Parameters<typeof createNextHttpContext>[0] = {}
+) => {
+  const ctx = createNextHttpContext(options);
+  const sink = new MemoryResponseSocket();
+  ctx.res.assignSocket(sink);
+  onTestFinished(() => {
+    sink.destroy();
+  });
+
+  return {
+    ...ctx,
+    getRawResponseText: () => Buffer.concat(sink.chunks).toString('utf8')
+  };
+};

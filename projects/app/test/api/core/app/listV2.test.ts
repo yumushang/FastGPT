@@ -9,10 +9,13 @@ import {
   PerResourceTypeEnum,
   ReadPermissionVal
 } from '@fastgpt/global/support/permission/constant';
-import { Types } from '@fastgpt/service/common/mongo';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { ApiRequestInputParseError } from '@fastgpt/service/common/zod/requestParseError';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
+import { insertAppDocs } from '@test/utils/appFixture';
+import {
+  deleteOneResourcePermissionDoc,
+  insertResourcePermissionDocs
+} from '@test/utils/resourcePermissionFixture';
 import { getFakeUsers, getUser } from '@test/datas/users';
 import { Call } from '@test/utils/request';
 import { describe, expect, it } from 'vitest';
@@ -22,8 +25,8 @@ describe('POST /api/core/app/listV2 - appIds', () => {
     '跨目录返回全部指定资源，并排除已删除资源（pinnedFirst=%s）',
     async (pinnedFirst) => {
       const user = await getUser(`app-ids-${getNanoid(6)}`);
-      const parentId = new Types.ObjectId();
-      const apps = await MongoApp.create(
+      const parentId = createEntityId();
+      const apps = await insertAppDocs(
         Array.from({ length: 51 }, (_, index) => ({
           name: `Selected ${index}`,
           type: [AppTypeEnum.folder, AppTypeEnum.workflowTool, AppTypeEnum.workflow][index % 3],
@@ -34,7 +37,7 @@ describe('POST /api/core/app/listV2 - appIds', () => {
           pinnedAt: index === 0 ? new Date() : undefined
         }))
       );
-      const [deleted] = await MongoApp.create([
+      const [deleted] = await insertAppDocs([
         {
           name: 'Deleted',
           teamId: user.teamId,
@@ -47,8 +50,8 @@ describe('POST /api/core/app/listV2 - appIds', () => {
       const response = await Call<unknown, Record<string, never>, ListAppV2ResponseType>(handler, {
         auth: user,
         body: {
-          appIds: [...ids, ids[0], String(deleted._id), String(new Types.ObjectId())],
-          parentId: String(new Types.ObjectId()),
+          appIds: [...ids, ids[0], String(deleted._id), createEntityId()],
+          parentId: createEntityId(),
           pageNum: 3,
           pageSize: 1,
           offset: 1000,
@@ -75,17 +78,17 @@ describe('POST /api/core/app/listV2 - appIds', () => {
     const { owner, members } = await getFakeUsers(1);
     const member = members[0];
     const outsider = await getUser(`app-ids-other-team-${getNanoid(6)}`);
-    const [readable, notRequested, forbidden, foreign] = await MongoApp.create(
+    const [readable, notRequested, forbidden, foreign] = await insertAppDocs(
       ['Readable', 'Not requested', 'Forbidden', 'Other team'].map((name, index) => ({
         name,
         teamId: index === 3 ? outsider.teamId : owner.teamId,
         tmbId: index === 3 ? outsider.tmbId : owner.tmbId
       }))
     );
-    await MongoResourcePermission.create(
+    await insertResourcePermissionDocs(
       [readable, notRequested, foreign].map((app) => ({
         resourceType: PerResourceTypeEnum.app,
-        teamId: app.teamId,
+        teamId: String(app.teamId),
         resourceId: app._id,
         tmbId: member.tmbId,
         permission: ReadPermissionVal
@@ -102,7 +105,7 @@ describe('POST /api/core/app/listV2 - appIds', () => {
     expect(response.data.list.map((app) => String(app._id))).toEqual([String(readable._id)]);
     expect(response.data.list[0].permission).toMatchObject({ hasReadPer: true, isOwner: false });
 
-    await MongoResourcePermission.deleteOne({
+    await deleteOneResourcePermissionDoc({
       resourceType: PerResourceTypeEnum.app,
       resourceId: readable._id,
       tmbId: member.tmbId
@@ -117,7 +120,7 @@ describe('POST /api/core/app/listV2 - appIds', () => {
 
   it('保留类型、搜索、创建者和排除 ID 筛选', async () => {
     const { owner, members } = await getFakeUsers(1);
-    const apps = await MongoApp.create(
+    const apps = await insertAppDocs(
       [
         { name: 'Match target' },
         { name: 'Match excluded' },
@@ -151,12 +154,12 @@ describe('POST /api/core/app/listV2 - appIds', () => {
 
   it('不传 appIds 时保留目录范围和普通分页', async () => {
     const user = await getUser(`app-ids-empty-${getNanoid(6)}`);
-    const apps = await MongoApp.create(
+    const apps = await insertAppDocs(
       [0, 1, 2].map((index) => ({
         name: `App ${index}`,
         teamId: user.teamId,
         tmbId: user.tmbId,
-        parentId: index === 2 ? new Types.ObjectId() : null,
+        parentId: index === 2 ? createEntityId() : null,
         updateTime: new Date(2026, 0, index + 1)
       }))
     );

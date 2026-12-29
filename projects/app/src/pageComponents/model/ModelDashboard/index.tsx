@@ -17,14 +17,18 @@ import AreaChartComponent from '@fastgpt/web/components/common/charts/AreaChartC
 import FillRowTabs from '@fastgpt/web/components/common/Tabs/FillRowTabs';
 import { useSystemStore } from '@/web/common/system/useSystemStore';
 import { useModelConfig } from '@/web/core/ai/model/useModelConfig';
-import { calculateModelPrice } from '@fastgpt/global/core/ai/model/pricing';
 import DataTableComponent from './DataTableComponent';
 import { type ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import type { ModelPricingType } from '@fastgpt/global/core/ai/model/schema';
-import { accountContentScrollStyles } from '@/pageComponents/account/styles';
+import {
+  accountContentLoadingWrapperStyles,
+  accountContentScrollStyles,
+  accountLoadingIndicatorStyles
+} from '@/pageComponents/account/styles';
 import ModelTabHeader from '@/components/core/ai/ModelTabHeader';
 import type { ChannelType } from '@fastgpt/global/core/ai/model/scope';
 import { formatNumber } from '@fastgpt/global/common/math/tools';
+import { calcAvgTps, calcDashboardSummaryPoints } from './utils';
 
 type ModelDashboardData = {
   x: string;
@@ -35,11 +39,16 @@ type ModelDashboardData = {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
   totalCost: number;
   avgResponseTime: number;
   avgTtfb: number;
+  avgTps: number;
   maxRpm: number;
   maxTpm: number;
+  cacheHitCount: number;
+  cacheHitRate: number;
 };
 
 const ChartsBoxStyles: BoxProps = {
@@ -135,25 +144,30 @@ const ModelDashboard = ({
     });
     return [{ label: t('common:All'), value: '' }, ...res];
   }, [availableModels, getModelProvider, i18n.language, t]);
-  // Model price map
+  // Model metadata & price map
   const modelPriceMap = useMemo(() => {
     const map = new Map<
       string,
       {
+        name?: string;
+        avatar?: string;
         pricing?: ModelPricingType;
         scope?: ModelScopeEnum;
         type?: ModelTypeEnum;
       }
     >();
     availableModels.forEach((model) => {
+      const provider = getModelProvider(model.provider, i18n.language);
       map.set(model.model, {
+        name: model.name,
+        avatar: model.avatar || provider.avatar,
         pricing: model.pricing,
         scope: model.scope,
         type: model.type
       });
     });
     return map;
-  }, [availableModels]);
+  }, [availableModels, getModelProvider, i18n.language]);
 
   const computeTimespan = (hoursDiff: number) => {
     const options: { label: string; value: 'minute' | 'hour' | 'day' }[] = [];
@@ -307,6 +321,11 @@ const ModelDashboard = ({
       const inputTokens = summary.reduce((acc, model) => acc + (model.input_tokens || 0), 0);
       const outputTokens = summary.reduce((acc, model) => acc + (model?.output_tokens || 0), 0);
       const totalTokens = summary.reduce((acc, model) => acc + (model.total_tokens || 0), 0);
+      const cacheReadTokens = summary.reduce((acc, model) => acc + (model.cached_tokens ?? 0), 0);
+      const cacheCreationTokens = summary.reduce(
+        (acc, model) => acc + (model.cache_creation_tokens ?? 0),
+        0
+      );
 
       const successCalls = totalCalls - errorCalls;
       const avgResponseTime = successCalls
@@ -329,31 +348,22 @@ const ModelDashboard = ({
 
       const totalCost = summary.reduce((acc, model) => {
         const modelPricing = modelPriceMap.get(model.model);
-
-        if (modelPricing) {
-          const inputTokens = model.input_tokens || 0;
-          const outputTokens = model.output_tokens || 0;
-          const { totalPoints } = calculateModelPrice({
-            config: modelPricing,
-            inputTokens,
-            outputTokens
-          });
-
-          return acc + totalPoints;
-        }
-
-        return acc;
+        return acc + calcDashboardSummaryPoints({ modelPricing, summary: model });
       }, 0);
 
-      // Cache hit
-      const llmRequestCount = summary.reduce((acc, item) => {
-        // Check is llm
+      // 仅对 LLM 模型聚合吐字速度（TPS）与缓存命中分母，避免非 LLM 模型耗时拉偏指标。
+      let llmRequestCount = 0;
+      let llmOutputTokens = 0;
+      let llmTotalTimeMs = 0;
+      summary.forEach((item) => {
         if (isLLMModel(item.model)) {
-          return acc + (item.request_count || 0);
+          llmRequestCount += item.request_count ?? 0;
+          llmOutputTokens += item.output_tokens ?? 0;
+          llmTotalTimeMs += item.total_time_milliseconds ?? 0;
         }
-        return acc;
-      }, 0);
+      });
 
+      const avgTps = calcAvgTps(llmOutputTokens, llmTotalTimeMs);
       const cacheHitCount = summary.reduce((acc, item) => acc + (item.cache_hit_count || 0), 0);
 
       return {
@@ -365,10 +375,13 @@ const ModelDashboard = ({
         inputTokens,
         outputTokens,
         totalTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
         // 保留费用精度供累计图使用，只在显示时舍入。
         totalCost,
         avgResponseTime: Math.round(avgResponseTime * 100) / 100,
         avgTtfb: Math.round(avgTtfb * 100) / 100,
+        avgTps,
         maxRpm,
         maxTpm,
         cacheHitCount,
@@ -382,7 +395,7 @@ const ModelDashboard = ({
   >('totalTokens');
 
   return (
-    <MyBox display={'flex'} flex={'1 0 0'} h={0} minH={0} flexDirection={'column'} gap={4}>
+    <Flex flex={['1 0 auto', '1 0 0']} h={['auto', 0]} minH={0} flexDirection={'column'} gap={4}>
       <ModelTabHeader Tab={Tab} />
 
       <Flex
@@ -405,6 +418,7 @@ const ModelDashboard = ({
             flexShrink={0}
             defaultDate={filterProps.dateRange}
             dateRange={filterProps.dateRange}
+            historyLimitDays={channelType === 'team' ? 89 : undefined}
             onSuccess={handleDateRangeChange}
           />
           <SingleSelectFilter
@@ -452,212 +466,55 @@ const ModelDashboard = ({
         />
       </Flex>
 
-      <MyBox {...accountContentScrollStyles} flex={'1 0 0'} h={0} px={6} isLoading={isLoading}>
-        {viewMode === 'chart' ? (
-          dashboardData.length > 0 && (
-            <>
-              <Box {...ChartsBoxStyles}>
-                <AreaChartComponent
-                  data={chartData}
-                  title={t('config_model:model_request_times')}
-                  enableCumulative={true}
-                  lines={[
-                    {
-                      dataKey: 'totalCalls',
-                      name: t('config_model:model_request_times'),
-                      color: theme.colors.primary['600']
-                    }
-                  ]}
-                  tooltipItems={[
-                    {
-                      label: t('config_model:model_request_times'),
-                      dataKey: 'totalCalls',
-                      color: theme.colors.primary['600']
-                    }
-                  ]}
-                />
-              </Box>
-
-              <Grid mt={5} gridTemplateColumns={['1fr', '1fr 1fr']} gap={5}>
+      <MyBox
+        {...accountContentLoadingWrapperStyles}
+        isLoading={isLoading}
+        loadingIndicatorProps={accountLoadingIndicatorStyles}
+      >
+        <Box {...accountContentScrollStyles} px={6}>
+          {viewMode === 'chart' ? (
+            dashboardData.length > 0 && (
+              <>
                 <Box {...ChartsBoxStyles}>
                   <AreaChartComponent
                     data={chartData}
-                    title={t('config_model:model_error_request_times')}
-                    enableCumulative={false}
-                    lines={[
-                      {
-                        dataKey: 'errorCalls',
-                        name: t('config_model:model_error_request_times'),
-                        color: '#f98e1a'
-                      }
-                    ]}
-                    tooltipItems={[
-                      {
-                        label: t('config_model:model_error_request_times'),
-                        dataKey: 'errorCalls',
-                        color: '#f98e1a'
-                      }
-                    ]}
-                  />
-                </Box>
-                <Box {...ChartsBoxStyles}>
-                  <AreaChartComponent
-                    data={chartData}
-                    title={t('config_model:model_error_rate')}
-                    enableCumulative={false}
-                    lines={[
-                      {
-                        dataKey: 'errorRate',
-                        name: t('config_model:model_error_rate'),
-                        color: '#e84738'
-                      }
-                    ]}
-                    tooltipItems={[
-                      {
-                        label: t('config_model:model_error_rate'),
-                        dataKey: 'errorRate',
-                        color: '#e84738'
-                      }
-                    ]}
-                  />
-                </Box>
-              </Grid>
-
-              <Box mt={5} {...ChartsBoxStyles}>
-                <AreaChartComponent
-                  data={chartData}
-                  title={t('config_model:dashboard_token_usage')}
-                  enableCumulative={true}
-                  lines={[
-                    {
-                      dataKey: tokensUsageType,
-                      name: t('config_model:dashboard_token_usage'),
-                      color: theme.colors.primary['600']
-                    }
-                  ]}
-                  tooltipItems={[
-                    {
-                      label: t('config_model:dashboard_token_usage'),
-                      dataKey: tokensUsageType,
-                      color: theme.colors.primary['600']
-                    }
-                  ]}
-                  HeaderLeftChildren={
-                    <FillRowTabs<'inputTokens' | 'outputTokens' | 'totalTokens'>
-                      list={[
-                        {
-                          label: t('config_model:all'),
-                          value: 'totalTokens'
-                        },
-                        {
-                          label: t('config_model:input'),
-                          value: 'inputTokens'
-                        },
-                        {
-                          label: t('config_model:output'),
-                          value: 'outputTokens'
-                        }
-                      ]}
-                      py={0.5}
-                      px={2}
-                      value={tokensUsageType}
-                      onChange={(val) => setTokensUsageType(val)}
-                    />
-                  }
-                />
-              </Box>
-
-              {feConfigs?.isPlus && (
-                <Box mt={5} {...ChartsBoxStyles}>
-                  <AreaChartComponent
-                    data={chartData}
-                    title={t('config_model:aipoint_usage')}
+                    title={t('config_model:model_request_times')}
                     enableCumulative={true}
                     lines={[
                       {
-                        dataKey: 'totalCost',
-                        name: t('config_model:aipoint_usage'),
-                        color: '#8774EE'
+                        dataKey: 'totalCalls',
+                        name: t('config_model:model_request_times'),
+                        color: theme.colors.primary['600']
                       }
                     ]}
                     tooltipItems={[
                       {
-                        label: t('config_model:aipoint_usage'),
-                        dataKey: 'totalCost',
-                        color: '#8774EE',
-                        formatter: (value: number) => formatNumber(value, 100).toLocaleString()
+                        label: t('config_model:model_request_times'),
+                        dataKey: 'totalCalls',
+                        color: theme.colors.primary['600']
                       }
                     ]}
                   />
                 </Box>
-              )}
 
-              <Grid mt={5} gridTemplateColumns={['1fr', '1fr 1fr']} gap={5}>
-                <Box {...ChartsBoxStyles}>
-                  <AreaChartComponent
-                    data={chartData}
-                    title={t('config_model:avg_response_time')}
-                    enableCumulative={false}
-                    lines={[
-                      {
-                        dataKey: 'avgResponseTime',
-                        name: t('config_model:avg_response_time'),
-                        color: '#36B37E'
-                      }
-                    ]}
-                    tooltipItems={[
-                      {
-                        label: t('config_model:avg_response_time'),
-                        dataKey: 'avgResponseTime',
-                        color: '#36B37E',
-                        formatter: (value: number) => `${value.toFixed(2)}s`
-                      }
-                    ]}
-                  />
-                </Box>
-                <Box {...ChartsBoxStyles}>
-                  <AreaChartComponent
-                    data={chartData}
-                    title={t('config_model:avg_ttfb')}
-                    enableCumulative={false}
-                    lines={[
-                      {
-                        dataKey: 'avgTtfb',
-                        name: t('config_model:avg_ttfb'),
-                        color: '#FF5630'
-                      }
-                    ]}
-                    tooltipItems={[
-                      {
-                        label: t('config_model:avg_ttfb'),
-                        dataKey: 'avgTtfb',
-                        color: '#FF5630',
-                        formatter: (value: number) => `${value.toFixed(2)}s`
-                      }
-                    ]}
-                  />
-                </Box>
-              </Grid>
-
-              {filterProps?.model && (
                 <Grid mt={5} gridTemplateColumns={['1fr', '1fr 1fr']} gap={5}>
                   <Box {...ChartsBoxStyles}>
                     <AreaChartComponent
                       data={chartData}
-                      title={t('config_model:max_rpm')}
+                      title={t('config_model:model_error_request_times')}
                       enableCumulative={false}
                       lines={[
                         {
-                          dataKey: 'maxRpm',
-                          name: t('config_model:max_rpm'),
-                          color: '#6554C0'
+                          dataKey: 'errorCalls',
+                          name: t('config_model:model_error_request_times'),
+                          color: '#f98e1a'
                         }
                       ]}
                       tooltipItems={[
                         {
-                          label: t('config_model:max_rpm'),
-                          dataKey: 'maxRpm',
-                          color: '#6554C0'
+                          label: t('config_model:model_error_request_times'),
+                          dataKey: 'errorCalls',
+                          color: '#f98e1a'
                         }
                       ]}
                     />
@@ -665,70 +522,271 @@ const ModelDashboard = ({
                   <Box {...ChartsBoxStyles}>
                     <AreaChartComponent
                       data={chartData}
-                      title={t('config_model:max_tpm')}
+                      title={t('config_model:model_error_rate')}
                       enableCumulative={false}
                       lines={[
                         {
-                          dataKey: 'maxTpm',
-                          name: t('config_model:max_tpm'),
-                          color: '#FF8B00'
+                          dataKey: 'errorRate',
+                          name: t('config_model:model_error_rate'),
+                          color: '#e84738'
                         }
                       ]}
                       tooltipItems={[
                         {
-                          label: t('config_model:max_tpm'),
-                          dataKey: 'maxTpm',
-                          color: '#FF8B00'
+                          label: t('config_model:model_error_rate'),
+                          dataKey: 'errorRate',
+                          color: '#e84738'
                         }
                       ]}
                     />
                   </Box>
                 </Grid>
-              )}
 
-              {/* Cache hit */}
-              {(!filterProps?.model || isLLMModel(filterProps.model)) && (
                 <Box mt={5} {...ChartsBoxStyles}>
                   <AreaChartComponent
                     data={chartData}
-                    title={t('config_model:cache_hit_analysis')}
+                    title={t('config_model:dashboard_token_usage')}
                     enableCumulative={true}
                     lines={[
                       {
-                        dataKey: 'cacheHitRate',
-                        name: t('config_model:cache_hit_rate'),
-                        color: '#8774EE'
+                        dataKey: tokensUsageType,
+                        name: t('config_model:dashboard_token_usage'),
+                        color: theme.colors.primary['600']
                       }
                     ]}
                     tooltipItems={[
                       {
-                        label: t('config_model:cache_hit_rate'),
-                        dataKey: 'cacheHitRate',
-                        color: '#8774EE'
+                        label: t('config_model:dashboard_token_usage'),
+                        dataKey: tokensUsageType,
+                        color: theme.colors.primary['600']
                       },
                       {
-                        label: t('config_model:cache_hit_count'),
-                        dataKey: 'cacheHitCount',
-                        color: theme.colors.green['600']
+                        label: t('account_usage:cache_read_token_length'),
+                        dataKey: 'cacheReadTokens',
+                        color: theme.colors.myGray['500'],
+                        accumulate: true
+                      },
+                      {
+                        label: t('account_usage:cache_creation_token_length'),
+                        dataKey: 'cacheCreationTokens',
+                        color: theme.colors.myGray['500'],
+                        accumulate: true
                       }
                     ]}
+                    HeaderLeftChildren={
+                      <FillRowTabs<'inputTokens' | 'outputTokens' | 'totalTokens'>
+                        list={[
+                          {
+                            label: t('config_model:all'),
+                            value: 'totalTokens'
+                          },
+                          {
+                            label: t('config_model:input'),
+                            value: 'inputTokens'
+                          },
+                          {
+                            label: t('config_model:output'),
+                            value: 'outputTokens'
+                          }
+                        ]}
+                        py={0.5}
+                        px={2}
+                        value={tokensUsageType}
+                        onChange={(val) => setTokensUsageType(val)}
+                      />
+                    }
                   />
                 </Box>
-              )}
-            </>
-          )
-        ) : (
-          <DataTableComponent
-            data={dashboardData}
-            filterProps={filterProps}
-            channelList={channelList}
-            modelPriceMap={modelPriceMap}
-            onViewDetail={handleViewDetail}
-            isLLMModel={isLLMModel}
-          />
-        )}
+
+                {feConfigs?.isPlus && (
+                  <Box mt={5} {...ChartsBoxStyles}>
+                    <AreaChartComponent
+                      data={chartData}
+                      title={t('config_model:aipoint_usage')}
+                      enableCumulative={true}
+                      lines={[
+                        {
+                          dataKey: 'totalCost',
+                          name: t('config_model:aipoint_usage'),
+                          color: '#8774EE'
+                        }
+                      ]}
+                      tooltipItems={[
+                        {
+                          label: t('config_model:aipoint_usage'),
+                          dataKey: 'totalCost',
+                          color: '#8774EE',
+                          formatter: (value: number) => formatNumber(value, 100).toLocaleString()
+                        }
+                      ]}
+                    />
+                  </Box>
+                )}
+
+                <Grid mt={5} gridTemplateColumns={['1fr', '1fr 1fr']} gap={5}>
+                  <Box {...ChartsBoxStyles}>
+                    <AreaChartComponent
+                      data={chartData}
+                      title={t('config_model:avg_response_time')}
+                      enableCumulative={false}
+                      lines={[
+                        {
+                          dataKey: 'avgResponseTime',
+                          name: t('config_model:avg_response_time'),
+                          color: '#36B37E'
+                        }
+                      ]}
+                      tooltipItems={[
+                        {
+                          label: t('config_model:avg_response_time'),
+                          dataKey: 'avgResponseTime',
+                          color: '#36B37E',
+                          formatter: (value: number) => `${value.toFixed(2)}s`
+                        }
+                      ]}
+                    />
+                  </Box>
+                  <Box {...ChartsBoxStyles}>
+                    <AreaChartComponent
+                      data={chartData}
+                      title={t('config_model:avg_ttfb')}
+                      enableCumulative={false}
+                      lines={[
+                        {
+                          dataKey: 'avgTtfb',
+                          name: t('config_model:avg_ttfb'),
+                          color: '#FF5630'
+                        }
+                      ]}
+                      tooltipItems={[
+                        {
+                          label: t('config_model:avg_ttfb'),
+                          dataKey: 'avgTtfb',
+                          color: '#FF5630',
+                          formatter: (value: number) => `${value.toFixed(2)}s`
+                        }
+                      ]}
+                    />
+                  </Box>
+                </Grid>
+
+                {/* LLM throughput & cache analysis */}
+                {(!filterProps?.model || isLLMModel(filterProps.model)) && (
+                  <Grid mt={5} gridTemplateColumns={['1fr', '1fr 1fr']} gap={5}>
+                    <Box {...ChartsBoxStyles}>
+                      <AreaChartComponent
+                        data={chartData}
+                        title={t('config_model:avg_tps')}
+                        enableCumulative={false}
+                        lines={[
+                          {
+                            dataKey: 'avgTps',
+                            name: t('config_model:avg_tps'),
+                            color: '#00B8D9'
+                          }
+                        ]}
+                        tooltipItems={[
+                          {
+                            label: t('config_model:avg_tps'),
+                            dataKey: 'avgTps',
+                            color: '#00B8D9',
+                            formatter: (value: number) => `${value.toFixed(2)} tokens/s`
+                          }
+                        ]}
+                      />
+                    </Box>
+                    <Box {...ChartsBoxStyles}>
+                      <AreaChartComponent
+                        data={chartData}
+                        title={t('config_model:cache_hit_rate')}
+                        enableCumulative={false}
+                        lines={[
+                          {
+                            dataKey: 'cacheHitRate',
+                            name: t('config_model:cache_hit_rate'),
+                            color: '#8774EE'
+                          }
+                        ]}
+                        tooltipItems={[
+                          {
+                            label: t('config_model:cache_hit_rate'),
+                            dataKey: 'cacheHitRate',
+                            color: '#8774EE'
+                          },
+                          {
+                            label: t('config_model:cache_hit_count'),
+                            dataKey: 'cacheHitCount',
+                            color: theme.colors.green['600']
+                          }
+                        ]}
+                      />
+                    </Box>
+                  </Grid>
+                )}
+
+                {filterProps?.model && (
+                  <Grid mt={5} gridTemplateColumns={['1fr', '1fr 1fr']} gap={5}>
+                    <Box {...ChartsBoxStyles}>
+                      <AreaChartComponent
+                        data={chartData}
+                        title={t('config_model:max_rpm')}
+                        titleTip={t('config_model:max_rpm_tip')}
+                        enableCumulative={false}
+                        lines={[
+                          {
+                            dataKey: 'maxRpm',
+                            name: t('config_model:max_rpm'),
+                            color: '#6554C0'
+                          }
+                        ]}
+                        tooltipItems={[
+                          {
+                            label: t('config_model:max_rpm'),
+                            dataKey: 'maxRpm',
+                            color: '#6554C0'
+                          }
+                        ]}
+                      />
+                    </Box>
+                    <Box {...ChartsBoxStyles}>
+                      <AreaChartComponent
+                        data={chartData}
+                        title={t('config_model:max_tpm')}
+                        titleTip={t('config_model:max_tpm_tip')}
+                        enableCumulative={false}
+                        lines={[
+                          {
+                            dataKey: 'maxTpm',
+                            name: t('config_model:max_tpm'),
+                            color: '#FF8B00'
+                          }
+                        ]}
+                        tooltipItems={[
+                          {
+                            label: t('config_model:max_tpm'),
+                            dataKey: 'maxTpm',
+                            color: '#FF8B00'
+                          }
+                        ]}
+                      />
+                    </Box>
+                  </Grid>
+                )}
+              </>
+            )
+          ) : (
+            <DataTableComponent
+              data={dashboardData}
+              filterProps={filterProps}
+              channelList={channelList}
+              modelPriceMap={modelPriceMap}
+              onViewDetail={handleViewDetail}
+              isLLMModel={isLLMModel}
+            />
+          )}
+        </Box>
       </MyBox>
-    </MyBox>
+    </Flex>
   );
 };
 

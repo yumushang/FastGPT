@@ -1,3 +1,4 @@
+import { collectStorageObjectKeyViolations } from '@fastgpt-sdk/storage';
 import { S3PrivateBucket } from '../../buckets/private';
 import { S3Sources } from '../../contracts/type';
 import {
@@ -9,15 +10,19 @@ import {
   type UploadFileParams
 } from './type';
 import { differenceInHours } from 'date-fns';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import { S3TtlPrefixKeySchema } from '@fastgpt/dal/db/repos/s3Ttl/repo.type';
 import { S3Buckets } from '../../config/constants';
+import { scheduleS3Deletion } from '../../utils';
 import path from 'path';
 import { createOpaqueS3FileKey, getS3ParsedPrefix, isOpaqueS3FileKey } from '../../opaqueKey';
-import type { ChatS3SourceType } from './type';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { createUploadConstraints } from '../../utils/uploadConstraints';
 import { encodeS3ObjectKeySegment } from '../../keySanitizer';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { getLogger, LogCategories } from '../../../logger';
+import { s3AccessLinkService } from '../../accessLink/accessLinkService';
+import { resolveS3DownloadMimeFallbackExtension } from '../../accessLink/utils';
 
 const logger = getLogger(LogCategories.INFRA.S3);
 const getChatFileScope = ({
@@ -26,7 +31,7 @@ const getChatFileScope = ({
   chatId,
   uId
 }: {
-  sourceType: ChatS3SourceType;
+  sourceType: ChatSourceTypeEnum;
   sourceId: string;
   chatId?: string;
   uId?: string;
@@ -45,7 +50,7 @@ const getChatFileS3Key = ({
   uId,
   filename
 }: {
-  sourceType: ChatS3SourceType;
+  sourceType: ChatSourceTypeEnum;
   sourceId: string;
   chatId: string;
   uId: string;
@@ -111,11 +116,18 @@ export class S3ChatSource extends S3PrivateBucket {
     filename?: string;
   }) {
     const { key, expiredHours = 1, external = false, filename } = params; // 默认一个小时
+    const needsFilenameMetadata = isOpaqueS3FileKey(key) && !filename;
+    // 复用 SDK 安全后缀规则判断是否已能从 filename 或 objectKey 推导后缀；
+    // 推导为空（例如无后缀展示名 cover / png、纯数字后缀或无后缀历史 key）时读取 S3 元数据以补充真实后缀。
+    const needsMimeExtensionFallback = !s3AccessLinkService.resolveDownloadExtension({
+      filename,
+      objectKey: key
+    });
     const fileMetadata =
-      external && isOpaqueS3FileKey(key) && !filename
+      external && (needsFilenameMetadata || needsMimeExtensionFallback)
         ? await this.getFileMetadata(key).catch((error) => {
             if (error !== CommonErrEnum.fileNotFound) {
-              logger.warn('Failed to resolve opaque chat filename from S3 metadata', {
+              logger.warn('Failed to resolve chat file metadata from S3', {
                 key,
                 error
               });
@@ -125,11 +137,26 @@ export class S3ChatSource extends S3PrivateBucket {
         : undefined;
 
     if (external) {
-      return await this.createExternalUrl({
+      const resolvedFilename = filename || fileMetadata?.filename;
+      const fallbackExtension =
+        resolveS3DownloadMimeFallbackExtension(fileMetadata?.contentType) ||
+        (fileMetadata?.filename
+          ? s3AccessLinkService.resolveDownloadExtension({
+              filename: fileMetadata.filename,
+              objectKey: key
+            })
+          : '');
+
+      const externalUrl = await this.createExternalUrl({
         key,
         expiredHours,
-        filename: filename || fileMetadata?.filename
+        filename: resolvedFilename,
+        ...(fallbackExtension ? { fallbackExtension } : {})
       });
+      return {
+        ...externalUrl,
+        ...(resolvedFilename ? { filename: resolvedFilename } : {})
+      };
     }
     return await this.createPreviewUrl({ key, expiredHours });
   }
@@ -148,7 +175,8 @@ export class S3ChatSource extends S3PrivateBucket {
       expiredTime,
       maxFileSize,
       allowedExtensions,
-      extensionRules
+      extensionRules,
+      allowAnyFileType
     } = ChatFileUploadSchema.parse(params);
     const { fileKey } = getChatFileS3Key({ sourceType, sourceId, chatId, uId, filename });
     const uploadPolicy = createUploadConstraints({
@@ -159,7 +187,8 @@ export class S3ChatSource extends S3PrivateBucket {
       ...(size !== undefined ? { size } : {}),
       uploadConstraints: {
         allowedExtensions,
-        extensionRules
+        extensionRules,
+        ...(allowAnyFileType ? { allowAnyFileType } : {})
       }
     });
     return await this.createUploadAccessUrl(
@@ -179,34 +208,97 @@ export class S3ChatSource extends S3PrivateBucket {
     );
   }
 
-  async deleteChatFilesByPrefix(params: DelChatFileByPrefixParams) {
+  /**
+   * 构造指定 Chat 作用域待清理的全部 S3 前缀（规范末尾 `/` 并去重，同时兼容历史未编码与旧 app 路径）。
+   * - 提前过滤超出 SDK 限制（如 >800 UTF-8 字节、含控制字符）的非法前缀，避免写入 s3_ttls 后在 Worker 中永久失败循环；
+   * - 若任意标识段含 `/` 或 `%`（如 `room/`、`project%20a`），未编码原始前缀可能映射到另一会话目录（如 `room`、`project a`），
+   *   此时仅登记规范编码路径，排除存在归属歧义的原始路径候选。
+   */
+  private getChatDeletePrefixes(params: DelChatFileByPrefixParams): string[] {
     const { sourceType, sourceId, chatId, uId } = DelChatFileByPrefixSchema.parse(params);
+    const toSafePrefix = (raw: string) => {
+      const normalized = raw.endsWith('/') ? raw : `${raw}/`;
+      return S3TtlPrefixKeySchema.safeParse(normalized).success &&
+        !collectStorageObjectKeyViolations(normalized).length
+        ? normalized
+        : undefined;
+    };
 
-    const rawPrefix = [S3Sources.chat, sourceType, sourceId, uId, chatId].filter(Boolean).join('/');
-    const prefix = getChatFilePrefix({ sourceType, sourceId, chatId, uId });
-    const publicBucket = global.s3BucketMap[S3Buckets.public];
+    const rawSegments = [sourceId, uId, chatId].filter((segment): segment is string =>
+      Boolean(segment)
+    );
+    // 含路径分隔符或百分号转义的原始段可能折叠到另一会话的规范目录，仅保留编码前缀。
+    const canIncludeRawPrefix = rawSegments.every(
+      (segment) => !segment.includes('/') && !segment.includes('%')
+    );
 
-    const prefixes = [...new Set([prefix, rawPrefix])];
-    await Promise.all(prefixes.map((item) => this.addDeleteJob({ prefix: item })));
-    await Promise.all(prefixes.map((item) => publicBucket.addDeleteJob({ prefix: item })));
-
-    if (sourceType === ChatSourceTypeEnum.app) {
-      const rawLegacyPrefix = [S3Sources.chat, sourceId, uId, chatId].filter(Boolean).join('/');
-      const legacyPrefix = [S3Sources.chat, sourceId, uId, chatId]
-        .filter((segment): segment is string => Boolean(segment))
-        .map(encodeS3ObjectKeySegment)
-        .join('/');
-      const legacyPrefixes = [...new Set([legacyPrefix, rawLegacyPrefix])];
-      await Promise.all(legacyPrefixes.map((item) => this.addDeleteJob({ prefix: item })));
-      await Promise.all(legacyPrefixes.map((item) => publicBucket.addDeleteJob({ prefix: item })));
+    const encodedPrefix = getChatFilePrefix({ sourceType, sourceId, chatId, uId });
+    const candidates = [encodedPrefix];
+    if (canIncludeRawPrefix) {
+      candidates.push([S3Sources.chat, sourceType, ...rawSegments].join('/'));
     }
 
-    return prefix;
+    if (sourceType === ChatSourceTypeEnum.app) {
+      const legacyPrefix = [S3Sources.chat, ...rawSegments].map(encodeS3ObjectKeySegment).join('/');
+      candidates.push(legacyPrefix);
+      if (canIncludeRawPrefix) {
+        candidates.push([S3Sources.chat, ...rawSegments].join('/'));
+      }
+    }
+
+    return [
+      ...new Set(
+        candidates
+          .map(toSafePrefix)
+          .filter((item): item is string => typeof item === 'string' && item.length > 0)
+      )
+    ];
   }
 
-  deleteChatFileByKey(key: string) {
-    this.addDeleteJob({ key });
-    return key;
+  /**
+   * 在当前事务内批量登记多条 Chat 作用域前缀的立即删除 Outbox（private + public 双桶），
+   * 合并写入与 `afterCommit` 冲刷，避免大批次删除在事务内串行写库。
+   *
+   * 明确边界：单/批量会话统一按前缀批量删除，不考虑固定/可复用 `chatId` 删除后立即以同 ID 重建并上传新附件时、
+   * 旧删除任务因队列丢失补投或确认失败重放而误删同目录下新文件的场景；不为此引入事务前列举快照或时间截断逻辑。
+   */
+  async scheduleChatFilesDeletionByPrefixes({
+    items,
+    tx
+  }: {
+    items: readonly DelChatFileByPrefixParams[];
+    tx?: DbSession;
+  }): Promise<void> {
+    const prefixes = [...new Set(items.flatMap((item) => this.getChatDeletePrefixes(item)))];
+    if (prefixes.length === 0) return;
+
+    // 同一 MongoDB 事务会话下禁止并发写操作，按序批量写入 private / public 两个桶的 Outbox。
+    await scheduleS3Deletion({
+      bucketName: 'private',
+      prefixes,
+      delayMs: 0,
+      tx
+    });
+    await scheduleS3Deletion({
+      bucketName: 'public',
+      prefixes,
+      delayMs: 0,
+      tx
+    });
+  }
+
+  /**
+   * 在当前事务内登记单个 Chat 作用域前缀的立即删除 Outbox（private + public 双桶），
+   * 事务提交后通过 `afterCommit` 精准冲刷，不直接投递队列。
+   */
+  async scheduleChatFilesDeletionByPrefix(
+    params: DelChatFileByPrefixParams & { tx?: DbSession }
+  ): Promise<void> {
+    const { tx, ...prefixParams } = params;
+    await this.scheduleChatFilesDeletionByPrefixes({
+      items: [prefixParams],
+      tx
+    });
   }
 
   async uploadChatFile(params: UploadFileParams) {
@@ -230,7 +322,7 @@ export class S3ChatSource extends S3PrivateBucket {
   }
 
   getToolFilePrefix(params: {
-    sourceType: ChatS3SourceType;
+    sourceType: ChatSourceTypeEnum;
     sourceId: string;
     chatId: string;
     uId: string;
@@ -248,16 +340,29 @@ export function getS3ChatSource() {
   return global.chatBucket;
 }
 
-export const createChatFilePreviewUrlGetter = (options?: { expiredHours?: number }) => {
-  const s3ChatSource = getS3ChatSource();
+export type S3ChatFilePreviewUrlGetter = ((key: string, filename?: string) => Promise<string>) & {
+  getResolvedFilename?: (key: string) => string | undefined;
+};
 
-  return async (key: string, filename?: string) => {
-    const { url } = await s3ChatSource.createGetChatFileURL({
+export const createChatFilePreviewUrlGetter = (options?: {
+  expiredHours?: number;
+}): S3ChatFilePreviewUrlGetter => {
+  const s3ChatSource = getS3ChatSource();
+  const resolvedFilenames = new Map<string, string>();
+
+  const getter: S3ChatFilePreviewUrlGetter = async (key: string, filename?: string) => {
+    const res = await s3ChatSource.createGetChatFileURL({
       key,
       external: true,
       ...(filename ? { filename } : {}),
       ...options
     });
-    return url;
+    if ('filename' in res && typeof res.filename === 'string' && res.filename) {
+      resolvedFilenames.set(key, res.filename);
+    }
+    return res.url;
   };
+  getter.getResolvedFilename = (key: string) => resolvedFilenames.get(key);
+
+  return getter;
 };

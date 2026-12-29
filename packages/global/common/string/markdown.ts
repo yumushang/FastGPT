@@ -1,40 +1,351 @@
 import { batchRun } from '../system/utils';
-import { simpleText } from './tools';
+import { normalizeSimpleText } from './tools';
 
-/** 清理 Markdown 冗余格式，仅移除指定特殊字符前的转义，保留普通文本中的反斜杠。 */
-export const simpleMarkdownText = (rawText: string) => {
-  rawText = simpleText(rawText);
+// 单片控制为 48 KiB 字符（UTF-16 约 96 KiB < V8 128 KiB 大对象阈值），让正则中间串在新生代即可回收。
+const SIMPLE_MARKDOWN_CHUNK_SIZE = 48 * 1024;
+const SIMPLE_MARKDOWN_NEWLINE_SCAN_LIMIT = 16 * 1024;
+const SIMPLE_MARKDOWN_MAX_LINK_SPAN = 256 * 1024;
 
-  // Remove a line feed from a hyperlink or picture
-  rawText = rawText.replace(/\[([^\]]+)\]\((.+?)\)/g, (match, linkText, url) => {
-    const cleanedLinkText = linkText.replace(/\n/g, ' ').trim();
+const SIMPLE_MARKDOWN_LINK_REG = /\[([^\]]+)\]\((.+?)\)/g;
+// 连字符放在字符组末尾，避免形成包含数字和大写字母的 +-_ 范围。
+const SIMPLE_MARKDOWN_ESCAPE_REG = /\\([#`!*()+_\[\]{}\\.-])/g;
+const SIMPLE_MARKDOWN_HEADING_SPACE_REG = /(\n) +(?=#|```|~~~)/g;
+const SIMPLE_MARKDOWN_LINE_TERMINATOR_REG = /[\n\r\u2028\u2029]/;
 
-    if (!url) {
-      return '';
+/** JS `\s` 覆盖的空白字符（均位于 BMP）。 */
+const isSimpleTextWhitespaceCode = (code: number) =>
+  code === 32 ||
+  (code >= 9 && code <= 13) ||
+  code === 0xa0 ||
+  code === 0x1680 ||
+  (code >= 0x2000 && code <= 0x200a) ||
+  code === 0x2028 ||
+  code === 0x2029 ||
+  code === 0x202f ||
+  code === 0x205f ||
+  code === 0x3000 ||
+  code === 0xfeff;
+
+const isInlineWhitespaceCode = (code: number) =>
+  code !== 10 && code !== 13 && isSimpleTextWhitespaceCode(code);
+
+/** 判断单行文本中 `index` 是否处于安全切点（允许切在非空白与完整行内空白串之间，由下一块哨兵保留压缩语义）。 */
+const isSafeIntraLineCut = (text: string, index: number) => {
+  const prev = text.charCodeAt(index - 1);
+  if (prev <= 32 || prev === 92 || isSimpleTextWhitespaceCode(prev)) return false;
+  const curr = text.charCodeAt(index);
+  if (isInlineWhitespaceCode(curr)) return true;
+  if (
+    prev === 91 || // [
+    prev === 93 || // ]
+    prev === 96 || // `
+    prev === 126 // ~
+  ) {
+    return false;
+  }
+  return (
+    curr > 32 &&
+    curr !== 93 && // ]
+    curr !== 96 && // `
+    curr !== 126 && // ~
+    !(prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) &&
+    !isSimpleTextWhitespaceCode(curr)
+  );
+};
+
+/** 执行链接清理后的转义符移除、\\n 折叠与标题/代码块行首去空格。 */
+const cleanMarkdownPostRules = (slice: string) => {
+  let text = slice;
+  if (text.includes('\\')) {
+    text = text.replace(SIMPLE_MARKDOWN_ESCAPE_REG, '$1');
+    if (text.includes('\\\\n')) text = text.replace(/\\\\n/g, '\\n');
+  }
+  if (text.includes('\n ')) {
+    text = text.replace(SIMPLE_MARKDOWN_HEADING_SPACE_REG, '$1');
+  }
+  return text;
+};
+
+const cleanMarkdownSlice = (slice: string) => {
+  let text = normalizeSimpleText(slice);
+  if (text.includes('](')) {
+    text = text.replace(SIMPLE_MARKDOWN_LINK_REG, (_match, linkText: string, url: string) => {
+      const cleanedLinkText = linkText.replace(/\n/g, ' ').trim();
+      if (!url) return '';
+      return `[${cleanedLinkText}](${url})`;
+    });
+  }
+  return cleanMarkdownPostRules(text);
+};
+
+/** 判断 `closeIndex` 处的 `]` 能否形成合法的 `](url)`；成立返回闭合 `)` 后一位，未找到 `)` 返回 -(终止位 + 2)，其余失败返回 -1。 */
+const findLinkEnd = ({
+  text,
+  closeIndex,
+  end
+}: {
+  text: string;
+  closeIndex: number;
+  end: number;
+}) => {
+  const urlStart = closeIndex + 2;
+  if (urlStart >= end || text.charCodeAt(closeIndex + 1) !== 40) return -1;
+  let hasLineSep = false;
+  for (let i = urlStart; i < end; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 10 || code === 13) return -(i + 2);
+    if (code === 0x2028 || code === 0x2029) hasLineSep = true;
+    if (code === 41 && i > urlStart) {
+      if (!hasLineSep) return i + 1;
+      // 含 `\u2028`/`\u2029` 时连同首尾 `(`/`)` 一起归一化，确保行内空白折叠与整串行为完全一致。
+      const normalizedParen = normalizeSimpleText(text.slice(closeIndex + 1, i + 1));
+      return normalizedParen.length >= 3 &&
+        !SIMPLE_MARKDOWN_LINE_TERMINATOR_REG.test(normalizedParen)
+        ? i + 1
+        : -1;
     }
+  }
+  return -(end + 2);
+};
 
-    return `[${cleanedLinkText}](${url})`;
-  });
+/** 在 `[pos, end)` 内寻找下一个不破坏跨块规则的原始切点（优先落在换行串正前方，其次落在单行安全边界）。 */
+const findNextRawChunkEnd = ({ text, pos, end }: { text: string; pos: number; end: number }) => {
+  const target = Math.min(end, pos + SIMPLE_MARKDOWN_CHUNK_SIZE);
+  if (target >= end) return end;
 
-  // replace special #\.* ……
-  // 连字符放在字符组末尾，避免形成包含数字和大写字母的 +-_ 范围。
-  const reg1 = /\\([#`!*()+_\[\]{}\\.-])/g;
-  if (reg1.test(rawText)) {
-    rawText = rawText.replace(reg1, '$1');
+  let searchStart = target;
+  while (searchStart > pos) {
+    const code = text.charCodeAt(searchStart - 1);
+    if (code !== 10 && code !== 13) break;
+    searchStart--;
+  }
+  if (
+    searchStart > pos &&
+    (text.charCodeAt(searchStart) === 10 || text.charCodeAt(searchStart) === 13)
+  ) {
+    return searchStart;
   }
 
-  // replace \\n
-  rawText = rawText.replace(/\\\\n/g, '\\n');
+  let scan = target;
+  while (scan < end && (text.charCodeAt(scan) === 10 || text.charCodeAt(scan) === 13)) scan++;
+  const scanLimit = Math.min(end, scan + SIMPLE_MARKDOWN_NEWLINE_SCAN_LIMIT);
+  for (let i = scan; i < scanLimit; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 10 || code === 13) return i;
+  }
 
-  // Remove headings and code blocks front spaces
-  ['####', '###', '##', '#', '```', '~~~'].forEach((item) => {
-    const reg = new RegExp(`\\n\\s*${item}`, 'g');
-    if (reg.test(rawText)) {
-      rawText = rawText.replace(new RegExp(`(\\n)( *)(${item})`, 'g'), '$1$3');
+  // 超长单行优先在有界窗口内找安全切点（含非空白后紧跟行内空白串边缘），找不到时再向后兜底。
+  const intraLimit = Math.min(end, target + SIMPLE_MARKDOWN_NEWLINE_SCAN_LIMIT);
+  for (let i = target; i < intraLimit; i++) {
+    if (isSafeIntraLineCut(text, i)) return i;
+  }
+  for (let i = intraLimit; i < end; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 10 || code === 13) {
+      const prev = text.charCodeAt(i - 1);
+      if (prev !== 10 && prev !== 13) return i;
+      continue;
     }
-  });
+    if (isSafeIntraLineCut(text, i)) return i;
+  }
+  return end;
+};
 
-  return rawText.trim();
+/** 裁剪分片数组首尾空白，返回有效切片区间 `[left, right]`（空时 `left > right`）。 */
+const trimChunkBounds = (chunks: string[]) => {
+  let left = 0;
+  let right = chunks.length - 1;
+  while (left <= right) {
+    const trimmed = chunks[left].trimStart();
+    if (trimmed) {
+      chunks[left] = trimmed;
+      break;
+    }
+    left++;
+  }
+  while (right >= left) {
+    const trimmed = chunks[right].trimEnd();
+    if (trimmed) {
+      chunks[right] = trimmed;
+      break;
+    }
+    right--;
+  }
+  return { left, right };
+};
+
+/** 分片清理超长合法链接 `[...](url)`，防止极端跨数兆链接一次性分配大串。 */
+const appendGiantLinkChunks = ({
+  text,
+  pos,
+  openIndex,
+  closeIndex,
+  linkEnd,
+  precededByNonWs,
+  out
+}: {
+  text: string;
+  pos: number;
+  openIndex: number;
+  closeIndex: number;
+  linkEnd: number;
+  precededByNonWs: boolean;
+  out: string[];
+}) => {
+  // `openIndex - pos` 不超过单个常规块大小；把 `[` 并入前缀可同时保留空白压缩与 `\[` 转义语义。
+  const prefixRaw = text.slice(pos, openIndex + 1);
+  out.push(
+    precededByNonWs ? cleanMarkdownSlice(`x${prefixRaw}`).slice(1) : cleanMarkdownSlice(prefixRaw)
+  );
+
+  const linkPieces: string[] = [];
+  let cursor = openIndex + 1;
+  let linkPrecededByNonWs = false;
+  while (cursor < closeIndex) {
+    const next = findNextRawChunkEnd({ text, pos: cursor, end: closeIndex });
+    const rawPiece = text.slice(cursor, next);
+    const normalized = (
+      linkPrecededByNonWs
+        ? normalizeSimpleText(`x${rawPiece}`).slice(1)
+        : normalizeSimpleText(rawPiece)
+    ).replace(/\n/g, ' ');
+    if (normalized) linkPieces.push(normalized);
+    linkPrecededByNonWs = next < closeIndex && isInlineWhitespaceCode(text.charCodeAt(next));
+    cursor = next;
+  }
+
+  const { left, right } = trimChunkBounds(linkPieces);
+  let trailingSlashes = '';
+  if (left <= right) {
+    // 链接文本 trim 后尾部若暴露反斜杠，需与 `](url)` 合并执行反转义。
+    const last = linkPieces[right];
+    let slashStart = last.length;
+    while (slashStart > 0 && last.charCodeAt(slashStart - 1) === 92) slashStart--;
+    if (slashStart < last.length) {
+      trailingSlashes = last.slice(slashStart);
+      linkPieces[right] = last.slice(0, slashStart);
+    }
+    for (let i = left; i <= right; i++) {
+      if (linkPieces[i]) out.push(cleanMarkdownPostRules(linkPieces[i]));
+    }
+  }
+
+  const normalizedParen = normalizeSimpleText(text.slice(closeIndex + 1, linkEnd));
+  out.push(cleanMarkdownPostRules(`${trailingSlashes}]${normalizedParen}`));
+};
+
+/** 清理 Markdown 冗余格式，仅移除指定特殊字符前的转义，保留普通文本中的反斜杠。 */
+export const simpleMarkdownText = (rawText = '') => {
+  const length = rawText.length;
+  let start = 0;
+  while (start < length && isSimpleTextWhitespaceCode(rawText.charCodeAt(start))) start++;
+  let end = length;
+  while (end > start && isSimpleTextWhitespaceCode(rawText.charCodeAt(end - 1))) end--;
+  if (start >= end) return '';
+
+  if (end - start <= SIMPLE_MARKDOWN_CHUNK_SIZE) {
+    const slice = start === 0 && end === length ? rawText : rawText.slice(start, end);
+    return cleanMarkdownSlice(slice).trim();
+  }
+
+  const chunks: string[] = [];
+  let changed = false;
+  let pos = start;
+  let precededByNonWs = false;
+  // 按从左到右非重叠语义单调推进 `[` 游标并剪枝无 `]`/同行无 `)` 区间，确保全文扫描严格 O(N)。
+  let nextOpenIndex = rawText.indexOf('[', start);
+  let noMoreCloseBracket = false;
+  let noParenStart = -1;
+  let noParenEnd = -1;
+
+  const probeLinkEnd = (closeIndex: number) => {
+    const urlStart = closeIndex + 2;
+    if (urlStart >= noParenStart && urlStart < noParenEnd) return -1;
+    const found = findLinkEnd({ text: rawText, closeIndex, end });
+    if (found <= -2) {
+      noParenStart = urlStart;
+      noParenEnd = -found - 2;
+      return -1;
+    }
+    return found;
+  };
+
+  while (pos < end) {
+    let cut = findNextRawChunkEnd({ text: rawText, pos, end });
+
+    if (cut < end && !noMoreCloseBracket && nextOpenIndex !== -1 && nextOpenIndex < cut) {
+      let spanOpen = -1;
+      let spanClose = -1;
+      let spanEnd = -1;
+      let cursor = nextOpenIndex;
+
+      while (cursor !== -1 && cursor < cut) {
+        const closeIdx = rawText.indexOf(']', cursor + 1);
+        if (closeIdx === -1 || closeIdx >= end) {
+          noMoreCloseBracket = true;
+          cursor = -1;
+          break;
+        }
+        if (closeIdx === cursor + 1) {
+          cursor = rawText.indexOf('[', closeIdx + 1);
+          continue;
+        }
+        const urlEnd = probeLinkEnd(closeIdx);
+        if (urlEnd !== -1) {
+          if (urlEnd <= cut) {
+            // 已完整闭合的链接会消费其 URL 区间，跳过 URL 内的 `[`/`]` 避免与后文误配。
+            cursor = rawText.indexOf('[', urlEnd);
+            continue;
+          }
+          spanOpen = cursor;
+          spanClose = closeIdx;
+          spanEnd = urlEnd;
+          break;
+        }
+        // `[cursor, closeIdx)` 内所有 `[` 均命中同一非法 `closeIdx`，直接越过 `closeIdx` 继续探测。
+        cursor = rawText.indexOf('[', closeIdx + 1);
+      }
+
+      if (spanEnd !== -1) {
+        if (spanEnd - pos <= SIMPLE_MARKDOWN_MAX_LINK_SPAN) {
+          cut = spanEnd;
+        } else {
+          appendGiantLinkChunks({
+            text: rawText,
+            pos,
+            openIndex: spanOpen,
+            closeIndex: spanClose,
+            linkEnd: spanEnd,
+            precededByNonWs,
+            out: chunks
+          });
+          changed = true;
+          pos = spanEnd;
+          precededByNonWs = pos < end && isInlineWhitespaceCode(rawText.charCodeAt(pos));
+          nextOpenIndex = rawText.indexOf('[', pos);
+          continue;
+        }
+      } else {
+        nextOpenIndex = cursor;
+      }
+    }
+
+    const slice = rawText.slice(pos, cut);
+    const cleaned = precededByNonWs
+      ? cleanMarkdownSlice(`x${slice}`).slice(1)
+      : cleanMarkdownSlice(slice);
+    if (cleaned !== slice) changed = true;
+    chunks.push(cleaned);
+    precededByNonWs = cut < end && isInlineWhitespaceCode(rawText.charCodeAt(cut));
+    pos = cut;
+    if (nextOpenIndex !== -1 && nextOpenIndex < pos) nextOpenIndex = rawText.indexOf('[', pos);
+  }
+
+  if (!changed) {
+    return start === 0 && end === length ? rawText : rawText.slice(start, end);
+  }
+  const { left, right } = trimChunkBounds(chunks);
+  return left > right ? '' : chunks.slice(left, right + 1).join('');
 };
 
 /**
@@ -168,7 +479,21 @@ export type MarkdownImageParseOptions = {
   controler?: MarkdownImageUploadController;
 };
 
-const mdBase64ImageSrcRegex = /^data:image\/([^;]+);base64,([A-Za-z0-9+/=]+)$/;
+const base64DataUrlPrefix = 'data:image/';
+const base64DataUrlMarker = ';base64,';
+const base64BodyRegex = /^[A-Za-z0-9+/=]+$/;
+
+/** 识别图片 data URL 并提取声明类型和编码；采用前缀定位避免大图正则捕获开销。 */
+export const parseBase64ImageDataUrl = (url: string) => {
+  if (!url.startsWith(base64DataUrlPrefix)) return undefined;
+  const markerIndex = url.indexOf(base64DataUrlMarker, base64DataUrlPrefix.length);
+  if (markerIndex <= base64DataUrlPrefix.length) return undefined;
+  const subtype = url.slice(base64DataUrlPrefix.length, markerIndex);
+  if (subtype.includes(';')) return undefined;
+  const base64 = url.slice(markerIndex + base64DataUrlMarker.length);
+  if (!base64 || !base64BodyRegex.test(base64)) return undefined;
+  return { mime: `image/${subtype}`, base64 };
+};
 const mdHttpImageSrcRegex = /^https?:\/\/.+/;
 const markdownImageUploadConcurrency = 5;
 
@@ -190,45 +515,186 @@ const isAsciiPunctuation = (char: string) => {
  * 还原 Markdown 图片目的地址中的反斜杠转义。
  * CommonMark 允许所有 ASCII 标点被转义，包含尖括号目的地址中的 `\\<` 与 `\\>`。
  */
-export const unescapeMarkdownImageUrl = (url: string) =>
-  url.replace(/\\([\s\S])/g, (match, char: string) => (isAsciiPunctuation(char) ? char : match));
+export const unescapeMarkdownImageUrl = (url: string) => {
+  if (!url.includes('\\')) return url;
+  return url.replace(/\\([\s\S])/g, (match, char: string) =>
+    isAsciiPunctuation(char) ? char : match
+  );
+};
 
 /**
- * HTML <img> 标签正则片段（各含 1 个捕获组，value 含 3 个）：
- * - prefix：按属性 token 消费 src 之前的所有内容，避免命中引号属性值内的 `src=` 文本
- * - value：src 值（双引号 / 单引号 / 无引号）
- * - suffix：src 之后的剩余标签内容
- *
- * 供本包 matchDocumentImages 与 service 侧 S3 key 预览正则共享，
- * 拼接时保持 prefix→value→suffix 顺序即可维持各自既有捕获组编号。
+ * 保留历史 HTML <img> 标签正则片段导出以维持兼容；内部扫描已改为线性无回溯实现。
  */
 export const htmlImgTokenPrefixPattern = String.raw`(<img\b(?:(?:[^"'<>]|"[^"]*"|'[^']*'))*?\s+src\s*=\s*)`;
 export const htmlImgTokenValuePattern = '(?:"([^"]*)"|\'([^\']*)\'|([^\\s"\'=<>`]+))';
 export const htmlImgTokenSuffixPattern = String.raw`((?:(?:[^"'<>]|"[^"]*"|'[^']*'))*>)`;
 
-const htmlImgTokenRegex = new RegExp(
-  `${htmlImgTokenPrefixPattern}${htmlImgTokenValuePattern}${htmlImgTokenSuffixPattern}`,
-  'gi'
-);
+const isHtmlWhitespace = (code: number) =>
+  code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
 
-const htmlImgAttrTokenRegex =
-  /(?:^|\s)([^\s"'=<>`]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+const isUnquotedAttrBreak = (code: number) =>
+  isHtmlWhitespace(code) ||
+  code === 34 || // "
+  code === 39 || // '
+  code === 61 || // =
+  code === 60 || // <
+  code === 62 || // >
+  code === 96; // `
 
 /**
- * 在 HTML 标签文本上按属性 token 逐个消费取值，避免值内部出现 `alt=`、`src=`
- * 等字样时被子串误命中（属性串味）。
+ * 线性解析单个闭合 `<img ...>` 标签内的属性，仅提取首个 `src` 与 `alt`，
+ * 避免引号属性值内的 `src=` / `alt=` 串味，且总耗时严格 O(L)。
  */
-const getHtmlImgAttrToken = (tag: string, name: string): string | undefined => {
-  htmlImgAttrTokenRegex.lastIndex = 0;
+const parseHtmlImgTag = (tag: string, index: number): DocumentImageItem | undefined => {
+  let cursor = 4; // 跳过 `<img`
+  const limit = tag.length - 1; // 排除末尾 `>`
+  let srcInfo:
+    | { url: string; rawValStart: number; rawValEnd: number; quote: '"' | "'" }
+    | undefined;
+  let altText: string | undefined;
 
-  let match: RegExpExecArray | null;
-  while ((match = htmlImgAttrTokenRegex.exec(tag)) !== null) {
-    if (match[1].toLowerCase() === name) {
-      return (match?.[2] ?? match?.[3] ?? match?.[4])?.trim();
+  while (cursor < limit) {
+    while (cursor < limit && isHtmlWhitespace(tag.charCodeAt(cursor))) {
+      cursor++;
+    }
+    if (cursor >= limit) break;
+    if (tag.charCodeAt(cursor) === 47) {
+      // 自闭合 `/`
+      cursor++;
+      continue;
+    }
+
+    const nameStart = cursor;
+    // 直接核对属性名前一位是否为 HTML 空白，避免无值布尔属性消费尾部空白后误丢紧邻属性。
+    const precededByWhitespace = nameStart > 4 && isHtmlWhitespace(tag.charCodeAt(nameStart - 1));
+    while (cursor < limit && !isUnquotedAttrBreak(tag.charCodeAt(cursor))) {
+      cursor++;
+    }
+    if (cursor === nameStart) {
+      cursor++;
+      continue;
+    }
+    const attrName = tag.slice(nameStart, cursor).toLowerCase();
+
+    while (cursor < limit && isHtmlWhitespace(tag.charCodeAt(cursor))) {
+      cursor++;
+    }
+    if (cursor >= limit || tag.charCodeAt(cursor) !== 61) {
+      // 无值布尔属性
+      continue;
+    }
+    cursor++; // 跳过 `=`
+    while (cursor < limit && isHtmlWhitespace(tag.charCodeAt(cursor))) {
+      cursor++;
+    }
+    if (cursor >= limit) break;
+
+    const rawValStart = cursor;
+    const quoteCode = tag.charCodeAt(cursor);
+    let rawVal = '';
+    let rawValEnd = cursor;
+    let quote: '"' | "'" = '"';
+
+    if (quoteCode === 34 || quoteCode === 39) {
+      quote = quoteCode === 34 ? '"' : "'";
+      const closeIndex = tag.indexOf(quote, cursor + 1);
+      if (closeIndex === -1 || closeIndex >= limit) return undefined;
+      rawVal = tag.slice(cursor + 1, closeIndex);
+      rawValEnd = closeIndex + 1;
+      cursor = rawValEnd;
+    } else {
+      while (cursor < limit && !isUnquotedAttrBreak(tag.charCodeAt(cursor))) {
+        cursor++;
+      }
+      rawVal = tag.slice(rawValStart, cursor);
+      rawValEnd = cursor;
+    }
+
+    if (precededByWhitespace && attrName === 'src' && !srcInfo) {
+      const url = rawVal.trim();
+      if (!url) return undefined;
+      srcInfo = { url, rawValStart, rawValEnd, quote };
+    } else if (precededByWhitespace && attrName === 'alt' && altText === undefined) {
+      altText = rawVal.trim();
     }
   }
 
-  return undefined;
+  if (!srcInfo) return undefined;
+  const prefix = tag.slice(0, srcInfo.rawValStart);
+  const suffix = tag.slice(srcInfo.rawValEnd);
+  const quote = srcInfo.quote;
+
+  return {
+    format: 'html',
+    altText: altText ?? '',
+    url: srcInfo.url,
+    fullMatch: tag,
+    index,
+    replace: (nextUrl: string) => (nextUrl ? `${prefix}${quote}${nextUrl}${quote}${suffix}` : '')
+  };
+};
+
+/**
+ * 线性无回溯扫描 HTML `<img>` 标签：先按引号配对找标签边界，再在闭合标签内提取属性。
+ * 对无闭合 `>` 的退化输入（如 `<img src=x src=x ...`）保持 O(N)，杜绝 ReDoS。
+ */
+const scanHtmlImages = (text: string): DocumentImageItem[] => {
+  const results: DocumentImageItem[] = [];
+  const openRegex = /<img\b/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = openRegex.exec(text)) !== null) {
+    const tagStart = match.index;
+    let pos = tagStart + 4;
+    let quoteCode = 0;
+    let quoteStart = -1;
+    let tagEnd = -1;
+    let abortAt = -1;
+
+    while (pos < text.length) {
+      const code = text.charCodeAt(pos);
+      if (quoteCode !== 0) {
+        if (code === quoteCode) {
+          quoteCode = 0;
+          quoteStart = -1;
+        }
+        pos++;
+        continue;
+      }
+      if (code === 34 || code === 39) {
+        quoteCode = code;
+        quoteStart = pos;
+        pos++;
+        continue;
+      }
+      if (code === 60) {
+        abortAt = pos;
+        break;
+      }
+      if (code === 62) {
+        tagEnd = pos + 1;
+        break;
+      }
+      pos++;
+    }
+
+    if (abortAt !== -1) {
+      openRegex.lastIndex = abortAt;
+      continue;
+    }
+    if (tagEnd === -1) {
+      // 未闭合引号最多在文末出现一次，仅从其后继续；无未闭合引号说明后续无 `<` 和 `>`，直接结束。
+      if (quoteCode === 0) break;
+      openRegex.lastIndex = quoteStart + 1;
+      continue;
+    }
+
+    const item = parseHtmlImgTag(text.slice(tagStart, tagEnd), tagStart);
+    if (item) results.push(item);
+    openRegex.lastIndex = tagEnd;
+  }
+
+  return results;
 };
 
 export type DocumentImageItem = {
@@ -270,25 +736,8 @@ export const matchDocumentImages = (text = ''): DocumentImageItem[] => {
     });
   }
 
-  htmlImgTokenRegex.lastIndex = 0;
-
-  let match: RegExpExecArray | null;
-  while ((match = htmlImgTokenRegex.exec(text)) !== null) {
-    const [, prefix, doubleQuoted, singleQuoted, unquoted, suffix] = match;
-    const url = (doubleQuoted ?? singleQuoted ?? unquoted)?.trim() || '';
-    if (!url) continue;
-
-    const altText = getHtmlImgAttrToken(match[0], 'alt') ?? '';
-    const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : '"';
-
-    rawMatches.push({
-      format: 'html',
-      altText,
-      url,
-      fullMatch: match[0],
-      index: match.index,
-      replace: (nextUrl: string) => (nextUrl ? `${prefix}${quote}${nextUrl}${quote}${suffix}` : '')
-    });
+  for (const item of scanHtmlImages(text)) {
+    rawMatches.push(item);
   }
 
   rawMatches.sort((left, right) => left.index - right.index);
@@ -586,17 +1035,17 @@ export const parseMarkdownBase64Images = async (
 
   for (const item of matchDocumentImages(text)) {
     const url = item.format === 'markdown' ? unescapeMarkdownImageUrl(item.url) : item.url;
-    const base64Match = parseBase64 ? url.match(mdBase64ImageSrcRegex) : null;
+    const base64Image = parseBase64 ? parseBase64ImageDataUrl(url) : undefined;
 
-    if (base64Match) {
-      const [, mime, base64] = base64Match;
+    if (base64Image) {
+      const { mime, base64 } = base64Image;
 
       images.push({
         type: 'base64',
         altText: item.altText,
         url,
         dataUrl: url,
-        mime: `image/${mime}`,
+        mime,
         base64,
         fullMatch: item.fullMatch,
         index: item.index,
@@ -627,9 +1076,9 @@ export const parseMarkdownBase64Images = async (
   };
 
   const uploadResults = controller
-    ? await batchRun(
-        images,
-        async (image, index) => {
+    ? await batchRun({
+        arr: images,
+        fn: async (image, index) => {
           try {
             // 上传回调返回的是对象存储 key，markdown 中先保留 key，后续业务层再决定是否签名成 URL。
             const { key } = await controller(image);
@@ -638,8 +1087,8 @@ export const parseMarkdownBase64Images = async (
             return image.type === 'http' ? preserveMarkdownImage(image, index) : '';
           }
         },
-        markdownImageUploadConcurrency
-      )
+        batchSize: markdownImageUploadConcurrency
+      })
     : images.map((image, index) =>
         image.type === 'http' ? preserveMarkdownImage(image, index) : ''
       );
@@ -660,3 +1109,36 @@ export const parseMarkdownBase64Images = async (
     cleanedText
   );
 };
+
+const MARKDOWN_INLINE_ENTITY_MAP: Record<string, string> = {
+  '&': '&#38;',
+  '<': '&#60;',
+  '>': '&#62;',
+  '\\': '&#92;',
+  '*': '&#42;',
+  _: '&#95;',
+  '~': '&#126;',
+  '`': '&#96;',
+  '[': '&#91;',
+  ']': '&#93;',
+  '(': '&#40;',
+  ')': '&#41;',
+  '!': '&#33;',
+  $: '&#36;',
+  '|': '&#124;',
+  ':': '<!-- -->&#58;',
+  '@': '<!-- -->&#64;'
+};
+
+/**
+ * 将动态单行文本转义为 Markdown 纯文本片段（基于十进制 HTML 字符引用）：
+ * - 压缩换行与首尾空白，避免破坏单行模板结构或引入块级语法；
+ * - 使用数值实体而非反斜杠转义，避免触发 FastGPT `mdTextFormat` / `remark-math` 的 `\[...\]`、`\(...\)` 公式解析；
+ * - 在 `:`、`@`、`www.` 处插入会被 `rehype-sanitize` 剥离的 HTML 注释打断相邻文本节点，阻断 `remark-gfm` AST 阶段对解码后字符的裸链接识别。
+ */
+export const escapeMarkdownInlineText = (text: string): string =>
+  text
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .replace(/[&<>\\*_~`[\]()!$|:@]/g, (char) => MARKDOWN_INLINE_ENTITY_MAP[char])
+    .replace(/(^|[^A-Za-z0-9_])(www)\./gi, '$1$2<!-- -->&#46;');

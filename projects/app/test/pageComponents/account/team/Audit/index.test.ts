@@ -17,7 +17,11 @@ vi.mock('@fastgpt/web/hooks/useSystem', () => ({ useSystem: () => ({ isPc: false
 vi.mock('@fastgpt/web/hooks/useToast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('next-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('@fastgpt/web/hooks/useSafeTranslation', () => ({
-  useSafeTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } })
+  useSafeTranslation: () => ({
+    t: (key: string, params?: Record<string, unknown>) =>
+      params ? `${key}:${JSON.stringify(params)}` : key,
+    i18n: { language: 'en' }
+  })
 }));
 vi.mock('@/web/support/user/team/operantionLog/api', () => ({ getOperationLogs: mocks.getLogs }));
 vi.mock('@/web/common/system/utils', () => ({ downloadFetch: mocks.download }));
@@ -43,12 +47,51 @@ vi.mock('@fastgpt/web/components/common/TagFilter', async () => ({
 }));
 vi.mock('@fastgpt/web/components/common/MyMenu', () => ({ default: () => null }));
 vi.mock('@fastgpt/web/components/common/Icon', () => ({ default: () => null }));
-vi.mock('@fastgpt/web/components/common/UserBox', () => ({ default: () => null }));
+vi.mock('@fastgpt/web/components/common/Avatar', () => ({
+  default: ({ src }: { src?: string }) => React.createElement('span', { 'data-avatar': src ?? '' })
+}));
+vi.mock('@fastgpt/web/components/common/Tag', () => ({
+  default: ({ children, colorSchema }: React.PropsWithChildren<{ colorSchema?: string }>) =>
+    React.createElement('span', { 'data-tag-schema': colorSchema ?? '' }, children)
+}));
 vi.mock('@fastgpt/web/components/common/EmptyTip', () => ({
   default: ({ text }: { text: React.ReactNode }) => text
 }));
 vi.mock('@fastgpt/web/components/common/MyTooltip', () => ({
   default: ({ children }: React.PropsWithChildren) => children
+}));
+vi.mock('@fastgpt/web/components/common/MyPopover/PopoverConfirm', () => ({
+  default: ({
+    Trigger,
+    content,
+    onConfirm
+  }: {
+    Trigger: React.ReactElement<{ onClick?: () => void }>;
+    content: string;
+    onConfirm: () => Promise<unknown> | unknown;
+  }) => {
+    const [open, setOpen] = React.useState(false);
+    return React.createElement(
+      React.Fragment,
+      null,
+      React.cloneElement(Trigger, { onClick: () => setOpen(true) }),
+      open
+        ? React.createElement(
+            'div',
+            { 'data-testid': 'export-confirm-popover' },
+            React.createElement('span', { 'data-testid': 'export-confirm-content' }, content),
+            React.createElement(
+              'button',
+              {
+                'data-testid': 'export-confirm-submit',
+                onClick: () => void Promise.resolve(onConfirm()).then(() => setOpen(false))
+              },
+              'common:Confirm'
+            )
+          )
+        : null
+    );
+  }
 }));
 vi.mock('@fastgpt/web/components/common/MyBox', () => ({
   default: ({ children }: React.PropsWithChildren) => React.createElement('div', null, children)
@@ -85,6 +128,8 @@ vi.mock('@chakra-ui/react', () => {
   return {
     Box: container('div'),
     Flex: container('div'),
+    HStack: container('div'),
+    Link: container('a'),
     Table: container('table'),
     Tbody: container('tbody'),
     Td: container('td'),
@@ -107,6 +152,8 @@ const exportButton = () =>
   Array.from(host.querySelectorAll('button')).find(
     (button) => button.textContent === 'common:Export'
   )!;
+const exportConfirmButton = () =>
+  host.querySelector<HTMLButtonElement>('[data-testid="export-confirm-submit"]')!;
 
 describe('audit filters and export interactions', () => {
   beforeEach(() => {
@@ -119,7 +166,19 @@ describe('audit filters and export interactions', () => {
     vi.stubGlobal('document', dom.window.document);
     vi.stubGlobal('HTMLElement', dom.window.HTMLElement);
     mocks.total = 326;
-    mocks.getLogs.mockReset().mockImplementation(async () => ({ total: mocks.total, list: [] }));
+    mocks.getLogs.mockReset().mockImplementation(async () => ({
+      total: mocks.total,
+      list: mocks.total
+        ? [
+            {
+              _id: '1',
+              event: 'LOGIN',
+              timestamp: '2026-01-01T00:00:00.000Z',
+              sourceMember: { name: 'Owner', status: 'active' }
+            }
+          ]
+        : []
+    }));
     mocks.download.mockReset().mockResolvedValue(undefined);
     window.localStorage.setItem('fastgpt:pagination:page-size:account-team-audit', '50');
     host = document.createElement('div');
@@ -136,9 +195,12 @@ describe('audit filters and export interactions', () => {
   });
 
   it('resets to page one on confirmed filters, retains page size and exports every match without pagination', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 0, 3, 12, 30, 45));
     await render();
     expect(mocks.getLogs).toHaveBeenLastCalledWith(
-      expect.objectContaining({ pageNum: 3, pageSize: 50 })
+      expect.objectContaining({ offset: 100, pageSize: 50 }),
+      expect.any(AbortController)
     );
     expect(mocks.member.activeOnly).toBe(false);
     expect(mocks.date.historyLimitDays).toBe(null);
@@ -151,9 +213,18 @@ describe('audit filters and export interactions', () => {
     await act(async () => mocks.member.onChange({ mode: 'selected', values: ['member-a'] }));
     await act(async () => mocks.event.onChange({ mode: 'selected', values: ['LOGIN'] }));
     expect(mocks.getLogs).toHaveBeenLastCalledWith(
-      expect.objectContaining({ pageNum: 1, pageSize: 50, tmbIds: ['member-a'], events: ['LOGIN'] })
+      expect.objectContaining({ offset: 0, pageSize: 50, tmbIds: ['member-a'], events: ['LOGIN'] }),
+      expect.any(AbortController)
     );
     await act(async () => exportButton().click());
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="export-confirm-content"]')?.textContent).toBe(
+      'account_team:audit_export_confirm_tip:{"total":326}'
+    );
+    await act(async () => exportConfirmButton().click());
+    expect(mocks.download.mock.calls[0][0].filename).toBe(
+      'account_team:audit_export_filename_2020-01-01_2020-01-02_2026-01-03_12-30-45.xlsx'
+    );
     const downloadBody = mocks.download.mock.calls[0][0].body;
     expect(downloadBody).toMatchObject({
       dateStart: expect.stringContaining('2020-01-01'),
@@ -168,7 +239,7 @@ describe('audit filters and export interactions', () => {
     expect(downloadBody).not.toHaveProperty('timezone');
   });
 
-  it('resets to seven calendar days across year boundaries while retaining member and event filters', async () => {
+  it('resets date range, member filter, and event filter to defaults', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date(2026, 0, 3, 12, 30));
     mocks.total = 0;
@@ -180,12 +251,15 @@ describe('audit filters and export interactions', () => {
     );
     expect(exportButton().disabled).toBe(true);
     const reset = Array.from(host.querySelectorAll('button')).find(
-      (button) => button.textContent === 'account_team:audit_reset_time'
+      (button) => button.textContent === 'account_team:audit_reset_filters'
     )!;
     await act(async () => reset.click());
     expect(mocks.getLogs).toHaveBeenLastCalledWith(
-      expect.objectContaining({ tmbIds: ['old-member'], events: ['LOGIN'] })
+      expect.objectContaining({ tmbIds: undefined, events: undefined }),
+      expect.any(AbortController)
     );
+    expect(mocks.member.value).toEqual({ mode: 'all', values: [] });
+    expect(mocks.event.value).toEqual({ mode: 'all', values: [] });
     expect(mocks.date.dateRange).toEqual({
       from: new Date(2025, 11, 28, 0, 0, 0, 0),
       to: new Date(2026, 0, 3, 23, 59, 59, 999)
@@ -201,14 +275,63 @@ describe('audit filters and export interactions', () => {
         })
     );
     await render();
+    await act(async () => exportButton().click());
     await act(async () => {
-      exportButton().click();
-      exportButton().click();
+      exportConfirmButton().click();
+      exportConfirmButton().click();
     });
     expect(mocks.download).toHaveBeenCalledTimes(1);
     await act(async () => finish());
     await act(async () => exportButton().click());
+    await act(async () => exportConfirmButton().click());
     expect(mocks.download).toHaveBeenCalledTimes(2);
     await act(async () => finish());
+  });
+
+  it('renders real UserBox with status badges for active, pendingLeave, forbidden, and leave transfer targets', async () => {
+    const cases = [
+      { event: 'CONFIRM_LEAVE_TEAM', name: 'Target Active', status: 'active', badge: null },
+      {
+        event: 'CONFIRM_LEAVE_TEAM',
+        name: 'Target Pending',
+        status: 'pendingLeave',
+        badge: 'common:user_leaved'
+      },
+      {
+        event: 'KICK_OUT_TEAM',
+        name: 'Target Forbidden',
+        status: 'forbidden',
+        badge: 'account_team:forbidden'
+      },
+      { event: 'LEAVE_TEAM', name: 'Target Leave', status: 'leave', badge: 'common:user_leaved' }
+    ] as const;
+    mocks.getLogs.mockResolvedValue({
+      total: cases.length,
+      list: cases.map((c, idx) => ({
+        _id: `68ad85a7463006c963799b1${idx}`,
+        event: c.event,
+        timestamp: `2026-11-29T12:0${idx}:00.000Z`,
+        sourceMember: { name: 'Owner Wang', avatar: '/a.png', status: 'active' },
+        transferTargetMember: { name: c.name, avatar: `/${c.status}.png`, status: c.status },
+        metadata: { memberName: `Leaving ${idx}`, transferTargetName: c.name }
+      }))
+    });
+    await render();
+
+    const detailCells = Array.from(host.querySelectorAll('tbody tr')).map(
+      (tr) => tr.querySelectorAll('td')[4]
+    );
+    expect(detailCells).toHaveLength(cases.length);
+    cases.forEach((c, idx) => {
+      expect(detailCells[idx]?.textContent).toContain(c.name);
+      const tag = detailCells[idx]?.querySelector('[data-tag-schema]');
+      if (c.badge === null) {
+        expect(detailCells[idx]?.querySelector(`[data-avatar="/${c.status}.png"]`)).not.toBeNull();
+        expect(tag).toBeNull();
+      } else {
+        expect(tag?.getAttribute('data-tag-schema')).toBe('gray');
+        expect(tag?.textContent).toBe(c.badge);
+      }
+    });
   });
 });

@@ -1,7 +1,17 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AIModelRepoToken } from '@fastgpt/dal/db/repos/aiModel/repo';
+import type {
+  AIModelScopeFilter,
+  AIModelSummaryDTO
+} from '@fastgpt/dal/db/repos/aiModel/repo.type';
+import { AIModelCatalogRepoToken } from '@fastgpt/dal/db/repos/aiModelCatalog/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import { ModelErrEnum } from '@fastgpt/global/common/error/code/model';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { UserError } from '@fastgpt/global/common/error/utils';
 import { ModelScopeEnum } from '@fastgpt/global/core/ai/constants';
 import { normalizeModelPricingForSave } from '@fastgpt/global/core/ai/model/pricing';
+import { normalizeModelReasoningEffortForSave } from '@fastgpt/global/core/ai/model/utils';
 import { NEW_MODEL_SORT_ORDER, sortModelOrderItems } from '@fastgpt/global/core/ai/model/order';
 import type {
   CreateModelBody,
@@ -9,20 +19,27 @@ import type {
   UpdateModelBody,
   UpdateModelOrderBody
 } from '@fastgpt/global/openapi/core/ai/model/api';
-import { getLogger, LogCategories } from '../../../common/logger';
-import { mongoSessionRun } from '../../../common/mongo/sessionRun';
-import { invalidateTeamModelCatalog } from './catalog/cache';
-import { incrementModelCatalogRevision, type ModelCatalogScope } from './catalog/entity';
-import { updatedReloadSystemModel } from './catalog/service';
-import { runModelTransaction } from './catalog/transaction';
+import { getSystemInstanceConfig } from '../../../common/system/systemInstanceConfig/runtime';
+import { AdminAuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
 import {
-  removeModelsFromChannels,
+  diffModelUpdateAudit,
+  writeScopedModelAudit,
+  writeSystemModelAudit,
+  type ModelAuditActor
+} from './audit';
+import { invalidateTeamModelCatalog } from './catalog/cache';
+import type { ModelCatalogScope } from './catalog/entity';
+import { updatedReloadSystemModel } from './catalog/service';
+import { incrementModelCatalogRevision, runModelTransaction } from './catalog/transaction';
+import { getLogger, LogCategories } from '../../../common/logger';
+import {
+  appendModelsToChannels,
   syncModelNameInChannels,
-  updateModelChannelBindings
+  removeModelsFromChannels
 } from './channel/binding';
 import { deleteModelRecords } from './cleanup';
 import { importSystemModels as importSystemModelRecords } from './import';
-import { MongoAIModel } from './schema';
+import { collectModelStatusChange, runModelTransactionWithIssueScan } from './issueScan';
 import { refreshModelTemplates } from './template';
 import {
   assertTeamModelRequestUrlSafe,
@@ -44,16 +61,19 @@ type ModelMutationOwner =
  * 解析写入作用域：context 用于目录修订号，filter 同时作为所有读写查询条件。
  * 团队 filter 带上 tmbId，事务内的查询即可原子保证“只操作自己的模型”，避免鉴权与写入之间的竞态。
  */
-const getMutationScope = (owner: ModelMutationOwner) => {
+const getMutationScope = (
+  owner: ModelMutationOwner
+): { context: ModelCatalogScope; filter: AIModelScopeFilter } => {
   if (owner.channelType !== 'team') {
     return {
-      context: { scope: ModelScopeEnum.system } satisfies ModelCatalogScope,
+      context: { scope: ModelScopeEnum.system },
       filter: { scope: ModelScopeEnum.system }
     };
   }
-  const { teamId, tmbId } = owner;
+  const teamId = normalizeEntityId(String(owner.teamId));
+  const tmbId = normalizeEntityId(String(owner.tmbId));
   return {
-    context: { scope: ModelScopeEnum.team, teamId } satisfies ModelCatalogScope,
+    context: { scope: ModelScopeEnum.team, teamId },
     filter: { scope: ModelScopeEnum.team, teamId, tmbId }
   };
 };
@@ -61,8 +81,22 @@ const getMutationScope = (owner: ModelMutationOwner) => {
 /** 渠道按 system / 成员分组路由；system 渠道不按成员分组，tmbId 不参与路由。 */
 const getChannelScope = (owner: ModelMutationOwner) =>
   owner.channelType === 'team'
-    ? { channelType: 'team' as const, tmbId: owner.tmbId }
+    ? { channelType: 'team' as const, tmbId: normalizeEntityId(String(owner.tmbId)) }
     : { channelType: 'system' as const, tmbId: '' };
+
+/** 团队模型创建配额校验：仅限制团队作用域的成员模型总量，系统模型不受此限额约束。 */
+const assertTeamModelQuota = ({
+  existingCount,
+  addCount
+}: {
+  existingCount: number;
+  addCount: number;
+}) => {
+  const maxModelsPerMember = getSystemInstanceConfig().resource.teamModel.maxModelsPerMember;
+  if (existingCount + addCount > maxModelsPerMember) {
+    throw new UserError(ModelErrEnum.teamModelLimitExceeded);
+  }
+};
 
 /** 提交后刷新本地目录；跨实例一致性由事务中的目录修订号负责，不再删除所有成员的权限缓存。 */
 const refreshMutationCatalog = async (context: ModelCatalogScope) => {
@@ -70,137 +104,226 @@ const refreshMutationCatalog = async (context: ModelCatalogScope) => {
   else await updatedReloadSystemModel();
 };
 
-/** 原子校验归属、类型和重名并更新配置；提交后同步渠道名称，失败补偿本次数据库名称变更。 */
+/** 原子校验归属、类型和重名并更新配置；改名仅在事务提交后尝试同步一次。 */
 export const updateModel = async ({
   modelId,
   modelData,
+  audit,
   ...owner
-}: Omit<UpdateModelBody, 'channelType'> & ModelMutationOwner) => {
+}: Omit<UpdateModelBody, 'channelType'> & ModelMutationOwner & { audit?: ModelAuditActor }) => {
   const { context, filter } = getMutationScope(owner);
   if (context.scope === ModelScopeEnum.team) {
     await assertTeamModelRequestUrlSafe(modelData);
   }
-  const change = await runModelTransaction(context, async (session) => {
-    const existing = await MongoAIModel.findOne({ _id: modelId, ...filter })
-      .session(session)
-      .lean();
-    if (!existing) throw new UserError(ModelErrEnum.unExist);
-    if (existing.type !== modelData.type) throw new UserError('Model type cannot be changed');
-    const newModel = modelData.model?.trim() ?? existing.model;
-    if (
-      newModel !== existing.model &&
-      (await MongoAIModel.exists({
-        ...filter,
-        model: newModel,
-        _id: { $ne: modelId }
-      }).session(session))
-    )
-      throw new UserError(ModelErrEnum.alreadyExists);
-    const normalizedModelData = normalizeModelPricingForSave({ ...modelData, model: newModel });
-    await MongoAIModel.updateOne(
-      { _id: modelId, ...filter },
-      getModelConfigUpdate(
+  const { change, existingSnapshot, persistedSnapshot, auditModel } =
+    await runModelTransactionWithIssueScan(context, async (tx, revision) => {
+      const aiModelRepo = injectRepo(AIModelRepoToken);
+      const existing = await aiModelRepo.findByIdInScope({ modelId, scope: filter, tx });
+      if (!existing) throw new UserError(ModelErrEnum.unExist);
+      const canonicalModelId = existing._id;
+      if (existing.type !== modelData.type) throw new UserError('Model type cannot be changed');
+      const newModel = modelData.model?.trim() ?? existing.model;
+      if (
+        newModel !== existing.model &&
+        (await aiModelRepo.existsByModelNameInScope({
+          scope: filter,
+          model: newModel,
+          excludeModelId: canonicalModelId,
+          tx
+        }))
+      )
+        throw new UserError(ModelErrEnum.alreadyExists);
+      const normalizedModelData = normalizeModelReasoningEffortForSave(
+        normalizeModelPricingForSave({ ...modelData, model: newModel })
+      );
+      const persistedModelData =
         context.scope === ModelScopeEnum.team
           ? sanitizeTeamModelData(normalizedModelData)
-          : normalizedModelData
-      ),
-      { session }
-    );
-    return { modelId, oldModel: existing.model, newModel };
-  });
+          : normalizedModelData;
+      const patch = getModelConfigUpdate(persistedModelData);
+      const updated = await aiModelRepo.updateConfigInScope({
+        modelId: canonicalModelId,
+        scope: filter,
+        patch,
+        tx
+      });
+      if (updated.matchedCount !== 1) throw new UserError(ModelErrEnum.unExist);
+      return {
+        change: { modelId: canonicalModelId, oldModel: existing.model, newModel },
+        issueChanges: collectModelStatusChange({
+          modelId: canonicalModelId,
+          modelScope: context.scope,
+          revision,
+          before: existing,
+          after: {
+            isActive: patch.set.isActive ?? existing.isActive,
+            isUpcomingDeprecation: patch.set.isUpcomingDeprecation ?? existing.isUpcomingDeprecation
+          }
+        }),
+        existingSnapshot: existing,
+        persistedSnapshot: persistedModelData,
+        auditModel: {
+          modelId: canonicalModelId,
+          name: persistedModelData.name,
+          model: newModel,
+          provider: persistedModelData.provider
+        }
+      };
+    });
   await refreshMutationCatalog(context);
-  await synchronizeModelRenames({ changes: [change], owner });
+  if (change.oldModel !== change.newModel) {
+    await syncCommittedRename(change, owner);
+  }
+  if (audit) {
+    const effectiveAuditDiff = diffModelUpdateAudit({
+      existing: existingSnapshot,
+      next: persistedSnapshot
+    });
+    if (effectiveAuditDiff) {
+      await writeScopedModelAudit({
+        action: 'updateModel',
+        channelType: owner.channelType ?? 'system',
+        audit,
+        model: auditModel,
+        params: effectiveAuditDiff
+      });
+    }
+  }
   return change;
-};
-
-/** 渠道改名失败时只补偿该次名称变化；条件更新避免覆盖之后已经成功提交的另一轮改名。 */
-export const restoreModelName = async ({
-  modelId,
-  oldModel,
-  newModel,
-  ...owner
-}: { modelId: string; oldModel: string; newModel: string } & ModelMutationOwner) => {
-  const { context, filter } = getMutationScope(owner);
-  await runModelTransaction(context, (session) =>
-    MongoAIModel.updateOne(
-      { _id: modelId, model: newModel, ...filter },
-      { $set: { model: oldModel } },
-      { session }
-    )
-  );
-  await refreshMutationCatalog(context);
 };
 
 /** 批量启停必须完整命中所属桶，否则整个事务回滚，不产生部分生效或错误修订号。 */
 export const updateModelStatus = async ({
   modelIds,
   isActive,
+  audit,
   ...owner
-}: { modelIds: string[]; isActive: boolean } & ModelMutationOwner) => {
-  const { context, filter } = getMutationScope(owner);
-  await runModelTransaction(context, async (session) => {
-    const result = await MongoAIModel.updateMany(
-      { _id: { $in: modelIds }, ...filter },
-      { $set: { isActive } },
-      { session }
-    );
-    if (result.matchedCount !== new Set(modelIds).size) throw new UserError(ModelErrEnum.unExist);
-  });
+}: { modelIds: string[]; isActive: boolean; audit?: ModelAuditActor } & (
+  | ModelMutationOwner
+  | { teamId: string; allTeamMembers: true }
+)) => {
+  // 只有已完成团队 owner/root 鉴权的引用替换入口使用团队级写入。
+  const { context, filter } =
+    'allTeamMembers' in owner
+      ? (() => {
+          const teamId = normalizeEntityId(String(owner.teamId));
+          return {
+            context: { scope: ModelScopeEnum.team, teamId } satisfies ModelCatalogScope,
+            filter: { scope: ModelScopeEnum.team, teamId } satisfies AIModelScopeFilter
+          };
+        })()
+      : getMutationScope(owner);
+  const { changedModels } = await runModelTransactionWithIssueScan(
+    context,
+    async (tx, revision) => {
+      const aiModelRepo = injectRepo(AIModelRepoToken);
+      const normalizedModelIds = [...new Set(modelIds.map(normalizeEntityId))];
+      const existing = await aiModelRepo.listStatusSummariesByIdsInScope({
+        modelIds: normalizedModelIds,
+        scope: filter,
+        tx
+      });
+      const result = await aiModelRepo.updateActiveStatusByIdsInScope({
+        modelIds: normalizedModelIds,
+        scope: filter,
+        isActive,
+        tx
+      });
+      if (result.matchedCount !== normalizedModelIds.length) {
+        throw new UserError(ModelErrEnum.unExist);
+      }
+      return {
+        changedModels: existing.filter((item) => Boolean(item.isActive) !== isActive),
+        issueChanges: existing.flatMap((record) =>
+          collectModelStatusChange({
+            modelId: record._id,
+            modelScope: context.scope,
+            revision,
+            before: record,
+            after: { isActive, isUpcomingDeprecation: record.isUpcomingDeprecation }
+          })
+        )
+      };
+    }
+  );
   await refreshMutationCatalog(context);
+  if (audit && changedModels.length > 0) {
+    await writeScopedModelAudit({
+      action: 'updateModelStatus',
+      channelType: 'allTeamMembers' in owner ? 'team' : (owner.channelType ?? 'system'),
+      audit,
+      models: changedModels.map((item) => ({
+        modelId: item._id,
+        name: item.name,
+        model: item.model,
+        provider: item.provider
+      })),
+      params: {
+        isActive: isActive ? 'true' : 'false',
+        ...(changedModels.length > 1 ? { count: String(changedModels.length) } : {})
+      }
+    });
+  }
 };
 
 /** 在一个目录事务中按客户端提交的完整顺序写入连续的 1-based rank。 */
 export const updateModelOrder = async ({
   modelIds,
+  audit,
   ...owner
-}: Omit<UpdateModelOrderBody, 'channelType'> & ModelMutationOwner) => {
+}: Omit<UpdateModelOrderBody, 'channelType'> &
+  ModelMutationOwner & { audit?: ModelAuditActor }) => {
   const { context, filter } = getMutationScope(owner);
-  const changed = await mongoSessionRun(
-    async (session) => {
+  const changed = await runInTransaction(
+    async (tx) => {
+      const aiModelRepo = injectRepo(AIModelRepoToken);
       // 读取完整作用域列表；旧数据缺失或重复 rank 时，先按历史稳定顺序构造当前列表。
-      const modelDocuments = await MongoAIModel.find(filter)
-        .select({ _id: 1, sortOrder: 1 })
-        .sort({ _id: -1 })
-        .session(session)
-        .lean();
+      const modelDocuments = await aiModelRepo.listSortOrdersInScope({ scope: filter, tx });
       const currentIds = sortModelOrderItems(
-        modelDocuments.map(({ _id, sortOrder }) => ({ modelId: String(_id), sortOrder }))
-      ).map(({ modelId }) => modelId);
+        modelDocuments.map(({ _id, sortOrder }) => ({ modelId: _id, sortOrder }))
+      ).map(({ modelId }) => normalizeEntityId(modelId));
       const currentIdSet = new Set(currentIds);
+      const normalizedModelIds = modelIds.map(normalizeEntityId);
       if (
-        modelIds.length !== currentIds.length ||
-        new Set(modelIds).size !== modelIds.length ||
-        modelIds.some((modelId) => !currentIdSet.has(modelId))
+        normalizedModelIds.length !== currentIds.length ||
+        new Set(normalizedModelIds).size !== normalizedModelIds.length ||
+        normalizedModelIds.some((modelId) => !currentIdSet.has(modelId))
       ) {
         throw new UserError(ModelErrEnum.unExist);
       }
 
       const modelById = new Map(
-        modelDocuments.map(({ _id, sortOrder }) => [String(_id), { sortOrder }])
+        modelDocuments.map(({ _id, sortOrder }) => [normalizeEntityId(_id), { sortOrder }])
       );
-      const updates = modelIds.flatMap((modelId, index) => {
+      const updates = normalizedModelIds.flatMap((modelId, index) => {
         const sortOrder = index + 1;
         if (modelById.get(modelId)?.sortOrder === sortOrder) return [];
-        return [
-          {
-            updateOne: {
-              filter: { _id: modelId, ...filter },
-              update: { $set: { sortOrder } }
-            }
-          }
-        ];
+        return [{ modelId, sortOrder }];
       });
       if (updates.length === 0) return false;
 
       // 先写目录 revision 作为同作用域并发栅栏，再与完整 rank 更新一起提交。
-      await incrementModelCatalogRevision(context, session);
-      await MongoAIModel.bulkWrite(updates, { session });
+      await incrementModelCatalogRevision({ scope: context, tx });
+      await aiModelRepo.bulkUpdateSortOrdersInScope({ scope: filter, items: updates, tx });
       return true;
     },
-    { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } }
+    {
+      repos: [AIModelCatalogRepoToken, AIModelRepoToken],
+      readConsistency: 'snapshot',
+      writeDurability: 'majority'
+    }
   );
 
-  if (changed) await refreshMutationCatalog(context);
+  if (changed) {
+    await refreshMutationCatalog(context);
+    if (audit) {
+      await writeScopedModelAudit({
+        action: 'updateModelOrder',
+        channelType: owner.channelType ?? 'system',
+        audit
+      });
+    }
+  }
 };
 
 /**
@@ -210,8 +333,10 @@ export const updateModelOrder = async ({
 export const createModel = async ({
   modelData,
   channelIds,
+  audit,
   ...owner
-}: Pick<CreateModelBody, 'modelData' | 'channelIds'> & ModelMutationOwner) => {
+}: Pick<CreateModelBody, 'modelData' | 'channelIds'> &
+  ModelMutationOwner & { audit?: ModelAuditActor }) => {
   const { context, filter } = getMutationScope(owner);
   if (context.scope === ModelScopeEnum.team) {
     await assertTeamModelRequestUrlSafe(modelData);
@@ -222,35 +347,67 @@ export const createModel = async ({
     scope: _scope,
     sortOrder: _sortOrder,
     ...data
-  } = normalizeModelPricingForSave(modelData);
-  const [model] = await runModelTransaction(context, async (session) => {
-    if (await MongoAIModel.exists({ ...filter, model: data.model }).session(session)) {
+  } = normalizeModelReasoningEffortForSave(normalizeModelPricingForSave(modelData));
+  const model = await runModelTransaction(context, async (tx) => {
+    const aiModelRepo = injectRepo(AIModelRepoToken);
+    if (await aiModelRepo.existsByModelNameInScope({ scope: filter, model: data.model, tx })) {
       throw new UserError(ModelErrEnum.alreadyExists);
     }
+    if (context.scope === ModelScopeEnum.team) {
+      const existingCount = (await aiModelRepo.listSortOrdersInScope({ scope: filter, tx })).length;
+      assertTeamModelQuota({ existingCount, addCount: 1 });
+    }
 
-    return MongoAIModel.create(
-      [
-        {
-          ...(context.scope === ModelScopeEnum.team ? sanitizeTeamModelData(data) : data),
-          ...filter,
-          sortOrder: NEW_MODEL_SORT_ORDER,
-          isActive: data.isActive ?? false
-        }
-      ],
-      { session }
-    );
+    return aiModelRepo.create({
+      data: {
+        ...(context.scope === ModelScopeEnum.team ? sanitizeTeamModelData(data) : data),
+        ...filter,
+        sortOrder: NEW_MODEL_SORT_ORDER,
+        isActive: data.isActive ?? false
+      },
+      tx
+    });
   });
   await refreshMutationCatalog(context);
-  await bindCreatedModelsToChannels({ models: [modelData.model], channelIds, owner });
-  return { modelId: String(model._id) };
+  const modelId = model._id;
+  const boundChannelCount = await bindCreatedModels({
+    models: [model],
+    channelIds,
+    owner
+  });
+  if (audit) {
+    await writeScopedModelAudit({
+      action: 'createModel',
+      channelType: owner.channelType ?? 'system',
+      audit,
+      models: [
+        {
+          modelId,
+          name: data.name,
+          model: data.model,
+          provider: data.provider
+        }
+      ],
+      params: {
+        model: data.model,
+        modelType: data.type,
+        provider: data.provider,
+        source: 'manual',
+        ...(boundChannelCount > 0 ? { channelCount: String(boundChannelCount) } : {})
+      }
+    });
+  }
+  return { modelId };
 };
 
 /** 从最新模板创建缺失的停用实例并置顶；重复提交不会覆盖已安装模型或无意义地增加目录版本。 */
 export const createModelsFromTemplates = async ({
   templates,
   channelIds,
+  audit,
   ...owner
-}: Omit<CreateModelsFromTemplatesBody, 'channelType'> & ModelMutationOwner) => {
+}: Omit<CreateModelsFromTemplatesBody, 'channelType'> &
+  ModelMutationOwner & { audit?: ModelAuditActor }) => {
   const { context, filter } = getMutationScope(owner);
   const latestTemplates = await refreshModelTemplates();
   const templateMap = new Map(
@@ -263,30 +420,57 @@ export const createModelsFromTemplates = async ({
         const template = templateMap.get(key);
         if (!template) throw new UserError(`Model template no longer exists: ${key}`);
         // 模板只提供模型配置，不继承模板携带的 rank。
-        const { sortOrder: _sortOrder, ...modelData } = normalizeModelPricingForSave(template);
+        const { sortOrder: _sortOrder, ...modelData } = normalizeModelReasoningEffortForSave(
+          normalizeModelPricingForSave(template)
+        );
         return [template.model, modelData] as const;
       })
     ).values()
   );
-  const existing = await MongoAIModel.find({
-    ...filter,
-    model: { $in: selected.map(({ model }) => model) }
-  })
-    .select({ model: 1 })
-    .lean();
-  const names = new Set(existing.map(({ model }) => model));
-  const missing = selected.filter(({ model }) => !names.has(model));
-  // 已安装模型只追加渠道，不写入模板配置，因此仅校验实际待新建的端点。
-  if (context.scope === ModelScopeEnum.team) {
-    await Promise.all(missing.map((template) => assertTeamModelRequestUrlSafe(template)));
+  const aiModelRepo = injectRepo(AIModelRepoToken);
+  const precheckExisting = await aiModelRepo.listSummariesByModelNamesInScope({
+    scope: filter,
+    models: selected.map(({ model }) => model)
+  });
+  const precheckExistingSet = new Set(precheckExisting.map((item) => item.model));
+  const candidateMissing = selected.filter(({ model }) => !precheckExistingSet.has(model));
+  // 已安装模型只追加渠道，不写入模板配置，因此仅校验并仅允许事务内创建 candidateMissing 中的端点（URL 校验含 DNS 探测，留在事务外执行）。
+  if (context.scope === ModelScopeEnum.team && candidateMissing.length > 0) {
+    await Promise.all(candidateMissing.map((template) => assertTeamModelRequestUrlSafe(template)));
   }
 
-  const models =
-    missing.length === 0
-      ? []
-      : await runModelTransaction(context, (session) =>
-          MongoAIModel.insertMany(
-            missing.map((template) => ({
+  const { models, existingByModel, insertedTemplates } =
+    candidateMissing.length === 0
+      ? {
+          models: [],
+          existingByModel: new Map(precheckExisting.map((item) => [item.model, item])),
+          insertedTemplates: [] as typeof selected
+        }
+      : await runModelTransaction(context, async (tx) => {
+          // 事务内重新读取已安装项与总量，防止并发模板安装绕过成员模型上限；仅插入已校验的 candidateMissing，不修改外部变量保持可重放。
+          const txExisting = await aiModelRepo.listSummariesByModelNamesInScope({
+            scope: filter,
+            models: selected.map(({ model }) => model),
+            tx
+          });
+          const txExistingMap = new Map(txExisting.map((item) => [item.model, item]));
+          const txMissing = candidateMissing.filter(({ model }) => !txExistingMap.has(model));
+          if (txMissing.length === 0) {
+            return {
+              models: [],
+              existingByModel: txExistingMap,
+              insertedTemplates: [] as typeof selected
+            };
+          }
+
+          if (context.scope === ModelScopeEnum.team) {
+            const existingCount = (await aiModelRepo.listSortOrdersInScope({ scope: filter, tx }))
+              .length;
+            assertTeamModelQuota({ existingCount, addCount: txMissing.length });
+          }
+
+          const createdModels = await aiModelRepo.createMany({
+            items: txMissing.map((template) => ({
               ...(context.scope === ModelScopeEnum.team
                 ? sanitizeTeamModelData(template)
                 : template),
@@ -294,130 +478,285 @@ export const createModelsFromTemplates = async ({
               sortOrder: NEW_MODEL_SORT_ORDER,
               isActive: false
             })),
-            { session }
-          )
-        );
+            tx
+          });
+          return {
+            models: createdModels,
+            existingByModel: txExistingMap,
+            insertedTemplates: txMissing
+          };
+        });
   if (models.length > 0) await refreshMutationCatalog(context);
-  await bindCreatedModelsToChannels({
-    models: templates.map(({ model }) => model),
+  const boundChannelCount = await bindCreatedModels({
+    models: [...existingByModel.values(), ...models],
+    existing: existingByModel,
     channelIds,
-    owner
+    owner,
+    audit
   });
+  if (audit && models.length > 0) {
+    await writeScopedModelAudit({
+      action: 'createModel',
+      channelType: owner.channelType ?? 'system',
+      audit,
+      models: models.map((item) => ({
+        modelId: item._id,
+        name: item.name,
+        model: item.model,
+        provider: item.provider
+      })),
+      params: {
+        ...(models.length === 1
+          ? {
+              model: models[0].model,
+              modelType: insertedTemplates[0].type,
+              provider: models[0].provider
+            }
+          : { count: String(models.length) }),
+        source: 'template',
+        ...(boundChannelCount > 0 ? { channelCount: String(boundChannelCount) } : {})
+      }
+    });
+  }
   return {
-    models: models.map((model) => ({
-      modelId: String(model._id),
-      type: model.type,
+    models: models.map((model, index) => ({
+      modelId: model._id,
+      type: insertedTemplates[index].type,
       model: model.model
     }))
   };
 };
 
-/** 同一事务删除实体、ACL 与探测记录；提交后清理渠道引用，渠道失败仅记录诊断。 */
+/** 同一事务软删除模型并清理 ACL 与探测记录；提交后清理渠道引用。 */
 export const deleteModels = async ({
   modelIds,
+  audit,
   ...owner
-}: { modelIds: string[] } & ModelMutationOwner): Promise<string[]> => {
+}: { modelIds: string[]; audit?: ModelAuditActor } & ModelMutationOwner): Promise<string[]> => {
   const { context, filter } = getMutationScope(owner);
-  const models = await runModelTransaction(context, async (session) => {
-    const records = await MongoAIModel.find({ _id: { $in: modelIds }, ...filter })
-      .session(session)
-      .lean();
-    if (records.length !== new Set(modelIds).size) throw new UserError(ModelErrEnum.unExist);
-    await deleteModelRecords(modelIds, session);
-    return records;
+  const { models } = await runModelTransactionWithIssueScan(context, async (tx, revision) => {
+    const normalizedModelIds = [...new Set(modelIds.map(normalizeEntityId))];
+    const records = await injectRepo(AIModelRepoToken).listStatusSummariesByIdsInScope({
+      modelIds: normalizedModelIds,
+      scope: filter,
+      tx
+    });
+    if (records.length !== normalizedModelIds.length) throw new UserError(ModelErrEnum.unExist);
+    await deleteModelRecords(
+      records.map((record) => record._id),
+      tx
+    );
+    return {
+      models: records,
+      issueChanges: records.flatMap((record) =>
+        collectModelStatusChange({
+          modelId: record._id,
+          modelScope: context.scope,
+          revision,
+          before: record,
+          after: null
+        })
+      )
+    };
   });
   await refreshMutationCatalog(context);
   const names = models.map(({ model }) => model);
-  await cleanDeletedModelChannels({ models: names, owner });
+  await cleanDeletedModelChannels(names, owner);
+  if (audit && models.length > 0) {
+    await writeScopedModelAudit({
+      action: 'deleteModel',
+      channelType: owner.channelType ?? 'system',
+      audit,
+      models: models.map((item) => ({
+        modelId: item._id,
+        name: item.name,
+        model: item.model,
+        provider: item.provider
+      })),
+      params: {
+        modelIds: models.map((item) => item._id)
+      }
+    });
+  }
   return names;
 };
 
-/** 创建已提交后尽力关联渠道；逐模型保留失败诊断，某项失败不阻断后续关联。 */
-const bindCreatedModelsToChannels = async ({
+/** 取得渠道锁后按作用域核对本次绑定的 ID 和名称，跳过已改名、删除或同名重建的模型。 */
+export const listCurrentBindingIds = async ({
   models,
+  ...owner
+}: ModelMutationOwner & { models: readonly { modelId: string; model: string }[] }) => {
+  const { filter } = getMutationScope(owner);
+  const live = await injectRepo(AIModelRepoToken).listSummariesByModelNamesInScope({
+    scope: filter,
+    models: models.map(({ model }) => model)
+  });
+  const idsByName = new Map(live.map(({ model, _id }) => [model, normalizeEntityId(_id)]));
+  return new Set(
+    models
+      .filter(({ model, modelId }) => idsByName.get(model) === normalizeEntityId(modelId))
+      .map(({ modelId }) => modelId)
+  );
+};
+
+/** Mongo 已提交。只尝试本次选择的渠道，失败不回滚模型，也不登记重试。 */
+const bindCreatedModels = async ({
+  models,
+  existing,
   channelIds,
-  owner
+  owner,
+  audit
 }: {
-  models: string[];
+  models: { _id: string; model: string }[];
+  existing?: ReadonlyMap<string, AIModelSummaryDTO>;
   channelIds?: number[];
   owner: ModelMutationOwner;
-}) => {
-  if (!channelIds?.length) return;
-  const channelScope = getChannelScope(owner);
-  for (const model of new Set(models)) {
-    await updateModelChannelBindings({ model, addChannelIds: channelIds, ...channelScope }).catch(
-      (error) => {
-        logger.error('Append model to channels after creation failed', {
-          channelIds,
-          model,
-          ...channelScope,
-          error
-        });
-      }
-    );
-  }
-};
+  audit?: ModelAuditActor;
+}): Promise<number> => {
+  if (!channelIds?.length) return 0;
+  const scope = getChannelScope(owner);
+  const uniqueModels = Array.from(new Map(models.map((item) => [item.model, item])).values());
+  if (uniqueModels.length === 0) return 0;
 
-/** 普通编辑和 JSON 导入共用改名副作用；渠道内部回滚后补偿 Mongo 名称，失败保留明确诊断。 */
-const synchronizeModelRenames = async ({
-  changes,
-  owner
-}: {
-  changes: { modelId: string; oldModel: string; newModel: string }[];
-  owner: ModelMutationOwner;
-}) => {
-  const failures: unknown[] = [];
-  for (const change of changes) {
-    if (change.oldModel === change.newModel) continue;
-    try {
-      await syncModelNameInChannels({ ...change, ...getChannelScope(owner) });
-    } catch (error) {
-      await restoreModelName({ ...change, ...owner }).catch((rollbackError) => {
-        logger.error('Rollback model name after channel failure failed', {
-          ...change,
-          rollbackError
-        });
-      });
-      failures.push(error);
+  const modelEntryByName = new Map(uniqueModels.map((item) => [item.model, item]));
+  const batchResult = await appendModelsToChannels({
+    ...scope,
+    models: uniqueModels.map((item) => item.model),
+    channelIds,
+    selectBindableModels: async (candidateNames) => {
+      const candidates = candidateNames
+        .map((name) => modelEntryByName.get(name))
+        .filter((item): item is { _id: string; model: string } => Boolean(item))
+        .map(({ _id, model }) => ({ modelId: _id, model }));
+      if (candidates.length === 0) return new Set<string>();
+      const validIds = await listCurrentBindingIds({ ...owner, models: candidates });
+      return new Set(
+        candidates.filter(({ modelId }) => validIds.has(modelId)).map(({ model }) => model)
+      );
     }
-  }
-  // 导入中的各个改名独立提交，某一项失败也要继续同步后续项，避免留下未处理的 Mongo 名称。
-  if (failures.length === 1) throw failures[0];
-  if (failures.length > 1)
-    throw new AggregateError(failures, 'Multiple model channel renames failed');
-};
-
-/** 删除已经提交，渠道清理失败只记录诊断，不能将成功删除误报为数据库失败。 */
-const cleanDeletedModelChannels = async ({
-  models,
-  owner
-}: {
-  models: string[];
-  owner: ModelMutationOwner;
-}) => {
-  if (models.length === 0) return;
-  const channelScope = getChannelScope(owner);
-  await removeModelsFromChannels({ models, ...channelScope }).catch((error) => {
-    logger.error('Clean up channel mappings after model deletion failed', {
-      ...channelScope,
-      models,
+  }).catch((error) => {
+    logger.error('Failed to bind models to channels after creation', {
+      ...scope,
+      models: uniqueModels.map((item) => item.model),
+      channelIds,
       error
     });
+    return { addedModelsByChannel: [], failures: [] };
+  });
+
+  for (const failure of batchResult.failures) {
+    logger.error('Failed to bind models to channel after creation', {
+      ...scope,
+      channelId: failure.channelId,
+      models: uniqueModels.map((item) => item.model),
+      error: failure.error
+    });
+  }
+
+  const boundChannelIds = new Set<number>();
+  const addedChannelNamesByModel = new Map<string, string[]>();
+
+  for (const item of batchResult.addedModelsByChannel) {
+    for (const modelName of item.addedModels) {
+      if (existing?.has(modelName)) {
+        const list = addedChannelNamesByModel.get(modelName) ?? [];
+        list.push(item.channelName);
+        addedChannelNamesByModel.set(modelName, list);
+      } else {
+        boundChannelIds.add(item.channelId);
+      }
+    }
+  }
+
+  if (audit && existing) {
+    for (const [modelName, installed] of existing.entries()) {
+      const addedChannels = addedChannelNamesByModel.get(modelName);
+      if (!addedChannels?.length) continue;
+      await writeScopedModelAudit({
+        action: 'updateModel',
+        channelType: owner.channelType ?? 'system',
+        audit,
+        model: {
+          modelId: installed._id,
+          name: installed.name,
+          model: modelName,
+          provider: installed.provider
+        },
+        params: { addedChannels }
+      });
+    }
+  }
+  return boundChannelIds.size;
+};
+
+/** 普通编辑和 JSON 导入共用一次性改名同步，任何渠道错误都不改变已提交的名称。 */
+const syncCommittedRename = async (
+  change: { modelId: string; oldModel: string; newModel: string },
+  owner: ModelMutationOwner
+) => {
+  const { filter } = getMutationScope(owner);
+  const { oldModel, newModel, modelId } = change;
+  await syncModelNameInChannels({
+    ...getChannelScope(owner),
+    oldModel,
+    newModel,
+    // 等待渠道锁期间可能再次改名或旧名已被复用。只迁移仍属于这次改名的引用。
+    canWrite: async () => {
+      const live = await injectRepo(AIModelRepoToken).listSummariesByModelNamesInScope({
+        scope: filter,
+        models: [oldModel, newModel]
+      });
+      return live.length === 1 && live[0]._id === modelId && live[0].model === newModel;
+    }
+  }).catch((error) => {
+    logger.error('Failed to rename model in channels', { ...change, error });
   });
 };
 
-/** JSON 替换与普通 CRUD 共用渠道改名和删除清理，避免导入后留下过期渠道引用。 */
-export const importSystemModels = async (props: Parameters<typeof importSystemModelRecords>[0]) => {
+/** 清理已删模型的引用。渠道写锁内排除已被同一作用域其他模型复用的名称。 */
+const cleanDeletedModelChannels = async (models: string[], owner: ModelMutationOwner) => {
+  if (!models.length) return;
+  const { filter } = getMutationScope(owner);
+  const scope = getChannelScope(owner);
+  await removeModelsFromChannels({
+    ...scope,
+    models,
+    selectUnclaimed: async (names) => {
+      const live = await injectRepo(AIModelRepoToken).listSummariesByModelNamesInScope({
+        scope: filter,
+        models: names
+      });
+      const remaining = new Set(names);
+      for (const item of live) remaining.delete(item.model);
+      return remaining;
+    }
+  }).catch((error) => {
+    logger.error('Failed to remove deleted models from channels', { ...scope, models, error });
+  });
+};
+
+/** JSON 替换只同步本次提交的改名和删除，单个模型失败不阻断后续操作。 */
+export const importSystemModels = async ({
+  audit,
+  ...props
+}: Parameters<typeof importSystemModelRecords>[0] & { audit?: ModelAuditActor }) => {
   const changes = await importSystemModelRecords(props);
-  try {
-    await synchronizeModelRenames({
-      changes: changes.renamedModels,
-      owner: { channelType: 'system' }
-    });
-  } finally {
-    await cleanDeletedModelChannels({
-      models: changes.removedModels,
-      owner: { channelType: 'system' }
+  const owner = { channelType: 'system' } as const;
+  for (const change of changes.renamedModels) {
+    await syncCommittedRename(change, owner);
+  }
+  await cleanDeletedModelChannels(changes.removedModels, owner);
+  if (audit) {
+    await writeSystemModelAudit({
+      audit,
+      event: AdminAuditEventEnum.ADMIN_IMPORT_MODELS_JSON,
+      params: {
+        totalCount: changes.totalCount,
+        createdCount: changes.createdCount,
+        updatedCount: changes.updatedCount,
+        removedCount: changes.removedModels.length,
+        ...(changes.renamedModels.length > 0 ? { renamedCount: changes.renamedModels.length } : {})
+      }
     });
   }
 };

@@ -1,4 +1,5 @@
 import { i18nT } from '../../../common/i18n/utils';
+import { ChatSourceMap } from '../../chat/constants';
 
 export enum AppLogKeysEnum {
   SOURCE = 'source',
@@ -88,6 +89,10 @@ export const offsetOptions = [
   { label: 'T+14', value: '14' }
 ];
 
+const emptySourceCounts = Object.fromEntries(
+  Object.keys(ChatSourceMap).map((source) => [source, 0])
+);
+
 export const fakeChartData = {
   user: [
     {
@@ -105,13 +110,9 @@ export const fakeChartData = {
         online: 1,
         share: 1,
         api: 2,
-        cronJob: 0,
         team: 1,
-        feishu: 0,
         official_account: 1,
-        wecom: 1,
-        mcp: 0,
-        dingtalk: 0
+        wecom: 1
       }
     },
     {
@@ -129,13 +130,9 @@ export const fakeChartData = {
         online: 2,
         share: 2,
         api: 3,
-        cronJob: 0,
         team: 2,
-        feishu: 0,
         official_account: 1,
-        wecom: 1,
-        mcp: 0,
-        dingtalk: 0
+        wecom: 1
       }
     },
     {
@@ -155,11 +152,8 @@ export const fakeChartData = {
         api: 4,
         cronJob: 1,
         team: 2,
-        feishu: 0,
         official_account: 1,
-        wecom: 1,
-        mcp: 0,
-        dingtalk: 0
+        wecom: 1
       }
     },
     {
@@ -180,10 +174,7 @@ export const fakeChartData = {
         cronJob: 1,
         team: 2,
         feishu: 1,
-        official_account: 1,
-        wecom: 0,
-        mcp: 0,
-        dingtalk: 0
+        official_account: 1
       }
     },
     {
@@ -204,10 +195,7 @@ export const fakeChartData = {
         cronJob: 1,
         team: 2,
         feishu: 1,
-        official_account: 1,
-        wecom: 0,
-        mcp: 0,
-        dingtalk: 0
+        official_account: 1
       }
     },
     {
@@ -228,10 +216,7 @@ export const fakeChartData = {
         cronJob: 1,
         team: 2,
         feishu: 1,
-        official_account: 1,
-        wecom: 0,
-        mcp: 0,
-        dingtalk: 0
+        official_account: 1
       }
     },
     {
@@ -252,13 +237,13 @@ export const fakeChartData = {
         cronJob: 1,
         team: 2,
         feishu: 1,
-        official_account: 1,
-        wecom: 0,
-        mcp: 0,
-        dingtalk: 0
+        official_account: 1
       }
     }
-  ],
+  ].map((row) => ({
+    ...row,
+    sourceCountMap: Object.assign({}, emptySourceCounts, row.sourceCountMap)
+  })),
   chat: [
     {
       x: '07-30',

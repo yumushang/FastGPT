@@ -1,9 +1,12 @@
 import type { OpenAPIPath } from '../../../type';
 import { DevApiTagsMap } from '../../../tag';
 import {
+  CreateTeamBodySchema,
+  CreateTeamResponseSchema,
   GetTeamPlanStatusQuerySchema,
   GetTeamPlanStatusApiResponseSchema,
   GetTeamPlansResponseSchema,
+  GetTeamPlansQuerySchema,
   GetTeamListQuerySchema,
   GetTeamListResponseSchema,
   SearchMembersOrgsGroupsQuerySchema,
@@ -99,6 +102,30 @@ export const TeamPath: OpenAPIPath = {
       }
     }
   },
+  '/proApi/support/user/team/create': {
+    post: {
+      summary: '创建团队',
+      description: '为当前登录用户创建新团队，服务端按规则复用或回落成员名并返回新建团队摘要',
+      tags: [DevApiTagsMap.teamManage],
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: CreateTeamBodySchema
+          }
+        }
+      },
+      responses: {
+        200: {
+          description: '创建团队成功',
+          content: {
+            'application/json': {
+              schema: CreateTeamResponseSchema
+            }
+          }
+        }
+      }
+    }
+  },
   '/proApi/support/user/team/switch': {
     put: {
       summary: '切换当前团队',
@@ -169,7 +196,8 @@ export const TeamPath: OpenAPIPath = {
   '/support/user/team/update': {
     put: {
       summary: '更新团队信息',
-      description: '更新团队名称、头像、域名、第三方账号（OpenAI）及外部工作流变量',
+      description:
+        '团队管理员或所有者更新积分提醒、名称、头像、第三方账号（OpenAI）及外部工作流变量',
       tags: [DevApiTagsMap.teamManage],
       requestBody: {
         content: {
@@ -210,6 +238,7 @@ export const TeamPath: OpenAPIPath = {
     get: {
       summary: '获取团队套餐列表',
       description: '获取当前团队的全部订阅套餐记录，按过期时间升序返回',
+      requestParams: { query: GetTeamPlansQuerySchema },
       tags: [DevApiTagsMap.teamSubscription],
       responses: {
         200: {

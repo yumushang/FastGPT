@@ -1,7 +1,6 @@
 export enum TimerIdEnum {
   checkExpiredFiles = 'checkExpiredFiles',
   checkInvalidDatasetData = 'checkInvalidDatasetData',
-  checkInvalidVector = 'checkInvalidVector',
   clearExpiredSubPlan = 'clearExpiredSubPlan',
   updateStandardPlan = 'updateStandardPlan',
   scheduleTriggerApp = 'scheduleTriggerApp',
@@ -9,14 +8,13 @@ export enum TimerIdEnum {
 
   clearExpiredRawTextBuffer = 'clearExpiredRawTextBuffer',
   clearExpiredDatasetImage = 'clearExpiredDatasetImage',
-  clearExpiredMinioFiles = 'clearExpiredMinioFiles',
   recordTeamQPM = 'recordTeamQPM',
   auditLogCleanup = 'auditLogCleanup',
   chatHistoryCleanup = 'chatHistoryCleanup',
-  datasetSyncSchedulerReconcile = 'datasetSyncSchedulerReconcile',
   stopInactiveSandboxes = 'stopInactiveSandboxes',
   archiveInactiveSandboxes = 'archiveInactiveSandboxes',
   recoverStaleSandboxOperations = 'recoverStaleSandboxOperations',
+  reconcileOrphanSandboxResources = 'reconcileOrphanSandboxResources',
   enterpriseAuthTaskCleanup = 'enterpriseAuthTaskCleanup',
   accountCancellationReminder = 'accountCancellationReminder',
   accountCancellationFinalize = 'accountCancellationFinalize',

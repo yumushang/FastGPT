@@ -1,15 +1,15 @@
-import {
-  DYNAMIC_OPTION_EXCLUDED_VALUE_TYPES,
-  workflowReferenceValueIsSelectable
-} from '@fastgpt/global/common/workflow/reference';
+import { DYNAMIC_OPTION_EXCLUDED_VALUE_TYPES } from '@fastgpt/global/common/workflow/reference';
 import { Flex, Stack } from '@chakra-ui/react';
 import { WorkflowIOValueTypeEnum } from '@fastgpt/global/core/workflow/constants';
 import { FlowNodeInputTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import MyModal from '@fastgpt/web/components/common/MyModal';
 import React, { useCallback, useMemo } from 'react';
 import { useTranslation } from 'next-i18next';
-import { type UserInputFormItemType } from '@fastgpt/global/core/workflow/template/system/interactive/type';
-import { isReferenceOptionFormItem } from '@fastgpt/global/core/workflow/template/system/interactive/constants';
+import { type FormInputConfigItemType } from '@fastgpt/global/core/workflow/template/system/interactive/type';
+import {
+  isReferenceOptionFormItem,
+  resolveUserInputFormItemValueType
+} from '@fastgpt/global/core/workflow/template/system/interactive/constants';
 import { useForm } from 'react-hook-form';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import InputTypeConfig from '../NodePluginIO/InputTypeConfig';
@@ -20,12 +20,9 @@ import {
   useSubmitErrorHandler
 } from '@/components/core/app/utils/formValidation';
 import FormLabel from '@fastgpt/web/components/common/MyBox/FormLabel';
-import { useContextSelector } from 'use-context-selector';
-import { AppContext } from '@/pageComponents/app/detail/context';
-import { WorkflowBufferDataContext } from '../../../context/workflowInitContext';
-import { getNodeAllSource } from '@/web/core/workflow/utils';
+import { useWorkflowRuntime } from '@/web/core/workflow/editor/session/workflowSession';
 
-export const defaultFormInput: UserInputFormItemType = {
+export const defaultFormInput: FormInputConfigItemType = {
   type: FlowNodeInputTypeEnum.input,
   key: '',
   label: '',
@@ -49,9 +46,9 @@ const InputFormEditModal = ({
   keys
 }: {
   nodeId: string;
-  defaultValue: UserInputFormItemType;
+  defaultValue: FormInputConfigItemType;
   onClose: () => void;
-  onSubmit: (data: UserInputFormItemType) => void;
+  onSubmit: (data: FormInputConfigItemType) => void;
   keys: string[];
 }) => {
   const isEdit = !!defaultValue.key;
@@ -59,11 +56,7 @@ const InputFormEditModal = ({
   const { toast } = useToast();
   const validateFieldName = useValidateFieldName();
   const onSubmitError = useSubmitErrorHandler();
-  const appDetail = useContextSelector(AppContext, (v) => v.appDetail);
-  const { edges, getNodeById, childrenNodeIdListMap } = useContextSelector(
-    WorkflowBufferDataContext,
-    (v) => v
-  );
+  const runtime = useWorkflowRuntime();
 
   const form = useForm({
     defaultValues: {
@@ -83,7 +76,7 @@ const InputFormEditModal = ({
   );
 
   const onSubmitSuccess = useCallback(
-    (data: UserInputFormItemType, action: 'confirm' | 'continue') => {
+    (data: FormInputConfigItemType, action: 'confirm' | 'continue') => {
       const isChangeKey = defaultValue.key !== data.key;
       const isValid = validateFieldName(data.label, {
         existingKeys: isEdit && !isChangeKey ? keys.filter((k) => k !== defaultValue.key) : keys,
@@ -95,22 +88,16 @@ const InputFormEditModal = ({
       }
 
       if (isReferenceOptionFormItem(data)) {
-        const sourceNodes = data.listReference?.length
-          ? getNodeAllSource({
-              nodeId,
-              getNodeById,
-              edges,
-              chatConfig: appDetail.chatConfig,
-              t: t as any,
-              childrenNodeIdListMap
-            })
-          : [];
+        const selectableReferenceKeys = new Set(
+          (runtime?.getReferenceOptions({ nodeId }) ?? [])
+            .filter(
+              ({ sourceType }) =>
+                !sourceType || !DYNAMIC_OPTION_EXCLUDED_VALUE_TYPES.includes(sourceType)
+            )
+            .map(({ reference }) => JSON.stringify(reference))
+        );
         const selectableReferences = (data.listReference ?? []).filter((item) =>
-          workflowReferenceValueIsSelectable({
-            value: item,
-            sourceNodes,
-            excludeValueTypes: DYNAMIC_OPTION_EXCLUDED_VALUE_TYPES
-          })
+          selectableReferenceKeys.has(JSON.stringify(item))
         );
 
         if (selectableReferences.length === 0) {
@@ -125,7 +112,10 @@ const InputFormEditModal = ({
       }
 
       data.key = data.label;
-      data.valueType = defaultValueType as WorkflowIOValueTypeEnum;
+      data.valueType = resolveUserInputFormItemValueType({
+        type: inputType,
+        valueType: defaultValueType
+      });
 
       onSubmit(data);
 
@@ -142,13 +132,11 @@ const InputFormEditModal = ({
     [
       defaultValue.key,
       keys,
+      inputType,
       defaultValueType,
       isEdit,
       nodeId,
-      getNodeById,
-      edges,
-      appDetail.chatConfig,
-      childrenNodeIdListMap,
+      runtime,
       toast,
       t,
       onSubmit,
@@ -169,7 +157,14 @@ const InputFormEditModal = ({
       isCentered
     >
       <Flex h={'560px'}>
-        <Stack p={8}>
+        <Stack
+          p={8}
+          flexShrink={0}
+          minW={'min(460px, 50%)'}
+          maxW={'50%'}
+          minH={0}
+          overflowY={'auto'}
+        >
           <FormLabel color={'myGray.600'} fontWeight={'medium'}>
             {t('common:core.module.Input Type')}
           </FormLabel>

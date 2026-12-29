@@ -1,5 +1,5 @@
 import { ChatIdSchema } from '../../../../core/chat/schema';
-import { ChatAuthProxySchema } from '../../../../support/permission/chat';
+import { ChatAuthProxySchema, OutLinkChatAuthSchema } from '../../../../support/permission/chat';
 import { withChatApiIdentity } from '../identity';
 import { ChatPublishSourceSchema } from '../../../../core/chat/publishSource/type';
 import { OpenObjectOpenApiMeta } from '../../../../common/zod/openapi';
@@ -10,7 +10,6 @@ import { ChatCompletionMessageParamSchema } from '../../../../core/ai/llm/type';
 import { getNanoid } from '../../../../common/string/tools';
 import { AppSchemaTypeSchema } from '../../../../core/app/type';
 import { AuthUserTypeEnum } from '../../../../support/permission/constant';
-import { OutLinkChatAuthSchema } from '../../../../support/permission/chat';
 import {
   CanonicalSelectedToolsValueSchema,
   CanonicalWorkflowDataSchema
@@ -22,6 +21,8 @@ import {
 } from '../../workflow/node';
 import { AppChatConfigInputSchema } from '../../app/common/api';
 import { optionalNullToUndefined } from '../../../../common/zod';
+import { strictEnum } from '../../../../common/zod/enum';
+import { WorkflowInterruptAnswerItemSchema } from '../../../../core/workflow/checkpoint/type';
 
 /** 带默认值的字段仅归一空值，保留原 Schema 的必填输出类型和默认值。 */
 const nullishToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
@@ -61,7 +62,7 @@ const WebCompletionsSchema = z.object({
   customUid: optionalNullToUndefined(z.string().max(1024)).meta({
     example: 'customer-42',
     description:
-      'API Key 调用时由接入方后端提供的使用者 ID，FastGPT 4.18.0 及以上支持，最长 1024 字符；不改变鉴权成员，与 authProxy 互斥。新会话空字符串沿用默认使用者；已有会话必须与首次使用者一致，已绑定 customUid 后漏传、传空或更换均拒绝；分享链接使用 outLinkAuthData.outLinkUid，不使用此字段'
+      '仅应用 Key 可传入的业务用户 ID，个人密钥不能传入，FastGPT 4.18.0 及以上支持，最长 1024 字符；不改变鉴权成员，与 authProxy 互斥。新会话空字符串沿用默认使用者；已有会话必须与首次使用者一致，已绑定 customUid 后漏传、传空或更换均拒绝；分享链接使用 outLinkAuthData.outLinkUid，不使用此字段'
   }),
   metadata: optionalNullToUndefined(z.record(z.string(), z.any())).meta({
     description: '元数据'
@@ -82,7 +83,7 @@ const CompletionsBodySchema = WebCompletionsSchema.extend({
   ...ChatCompletionCreateParamsSchema.shape,
   authProxy: optionalNullToUndefined(ChatAuthProxySchema).meta({
     description:
-      'API Key 代理调用身份，与 customUid 互斥，外链会话不支持。按团队成员 ID 或用户名指定；二者同时传入时优先使用 tmbId，解析时过滤 username；tmbId 无效时不回退到用户名'
+      '仅开启代理权限的个人密钥可用，与 customUid 互斥，外链会话不支持。按团队成员 ID 或用户名指定；二者同时传入时优先使用 tmbId，解析时过滤 username；tmbId 无效时不回退到用户名'
   }),
   variables: nullishToUndefined(z.record(z.string(), z.any()).default({})).meta({
     description: '全局变量或插件输入'
@@ -103,6 +104,14 @@ const CompletionsBodySchema = WebCompletionsSchema.extend({
   }),
   showSkillReferences: nullishToUndefined(z.boolean().default(false)).meta({
     description: '是否显示技能引用'
+  }),
+  interruptId: optionalNullToUndefined(z.string().min(1)).meta({
+    description: '交互断点续跑时传入的服务端中断 ID；显式传入但已过期或不匹配将被明确拒绝'
+  }),
+  interruptAnswers: optionalNullToUndefined(
+    z.array(WorkflowInterruptAnswerItemSchema).min(1).max(50)
+  ).meta({
+    description: '多分支并行交互续跑时按 interruptId 绑定的结构化答卷列表'
   })
 });
 
@@ -172,7 +181,7 @@ const ChatCompletionResponseMessageSchema = z.object({
   content: z.any().meta({
     anyOf: [{ type: 'string' }, { type: 'array', items: OpenObjectOpenApiMeta }],
     description:
-      '消息内容。普通对话为字符串；detail=true 或工作流命中交互节点时，可能为按字段名区分的对象数组（如 text / interactive / tool / file / reasoning）。v1 会额外补充 type 字段，取值为 text / interactive / tool / file / reasoning；v2 不补充 type。当元素包含 interactive 字段时，只返回交互展示配置，不返回 entryNodeIds / memoryEdges / nodeOutputs 等内部运行态字段'
+      '消息内容。普通对话为字符串；detail=true 或工作流命中交互节点时，可能为按字段名区分的对象数组（如 text / interactive / tool / file / reasoning）。v1 会额外补充 type 字段，取值为 text / interactive / tool / file / reasoning；v2 不补充 type。当元素包含 interactive 字段时，返回扁平客户端交互卡片（{ type, params, interruptId, status, nodeName? }），不包含任何服务端检查点或内部关联字段'
   }),
   reasoning_content: z.string().optional().meta({ description: '思考过程内容（仅推理模型有）' })
 });
@@ -238,7 +247,9 @@ export const AuthResponseSchema = z.object({
   showSkillReferences: z.boolean().default(false).optional().meta({
     description: '是否显示技能引用'
   }),
-  authType: z.enum(AuthUserTypeEnum).meta({ description: '认证类型' }),
+  authType: strictEnum(AuthUserTypeEnum, {
+    reason: '对话鉴权上下文认证类型属安全边界，严禁静默降级'
+  }).meta({ description: '认证类型' }),
   apikey: z.string().optional().meta({ description: 'API密钥' }),
   canReadModerationRecords: z.boolean().optional().meta({
     description: '是否具有应用写权限，可查看节点审核详情；未提供时不开放'
@@ -247,6 +258,12 @@ export const AuthResponseSchema = z.object({
     description: '是否返回所有数据'
   }),
   outLinkUserId: z.string().optional().meta({ description: '外部链接用户ID' }),
+  hasVerifiedMember: z.boolean().optional().meta({
+    description: '是否已校验团队成员身份（应用 Key 与匿名分享访客为 false，仅允许使用发布快照）'
+  }),
+  isAnonymousVisitor: z.boolean().optional().meta({
+    description: '是否为免登录外链匿名访客（此时 tmbId 仅用于归属与计费，不代表已校验成员身份）'
+  }),
   sourceName: z.string().optional().meta({ description: '来源名称' })
 });
 export type AuthResponseType = z.infer<typeof AuthResponseSchema>;
@@ -288,6 +305,14 @@ export const ChatTestPropsSchema = z.object({
   chatId: ChatIdSchema.meta({
     example: 'chat-id',
     description: '会话 ID'
+  }),
+  interruptId: optionalNullToUndefined(z.string().min(1)).meta({
+    description: '交互断点续跑时传入的服务端中断 ID；显式传入但已过期或不匹配将被明确拒绝'
+  }),
+  interruptAnswers: optionalNullToUndefined(
+    z.array(WorkflowInterruptAnswerItemSchema).min(1).max(50)
+  ).meta({
+    description: '草稿测试多分支并行交互续跑时按 interruptId 绑定的结构化答卷列表'
   })
 });
 export type ChatTestPropsType = z.infer<typeof ChatTestPropsSchema>;

@@ -1,3 +1,5 @@
+import { maxUsagePointsRules, publishFormStyles } from '@/web/core/app/constants';
+import LimitNumberInput from '@/components/support/outLink/LimitNumberInput';
 import { ApiKeyTypeEnum } from '@fastgpt/global/support/openapi/constants';
 import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
 import React, { useMemo, useState } from 'react';
@@ -55,6 +57,7 @@ import TagManageModal from './TagManageModal';
 import { useDebounce } from 'ahooks';
 import EmptyTip from '@fastgpt/web/components/common/EmptyTip';
 import UserBox from '@fastgpt/web/components/common/UserBox';
+import MyTag from '@fastgpt/web/components/common/Tag';
 
 type EditProps = EditApiKeyProps & { _id?: string; defaultAppId?: string };
 const defaultEditData: EditProps = {
@@ -89,13 +92,13 @@ type ApiKeyTableProps = {
 };
 
 const apiKeyTableFields = [
+  'sourceMember',
   'name',
   'apiKey',
-  'sourceMember',
   'usagePoints',
+  'createTime',
   'expiredTime',
   'lastUsedTime',
-  'createTime',
   'actions'
 ] as const;
 type ApiKeyTableField = (typeof apiKeyTableFields)[number];
@@ -314,7 +317,7 @@ const ApiKeyTable = ({
     }
   });
   const { runAsync: copyApiKey } = useRequest(copyOpenApiKey, {
-    errorToast: 'Error'
+    errorToast: 'common:Error'
   });
   const { runAsync: onUpdateApiKeyTags, loading: isUpdatingApiKeyTags } = useRequest(
     ({ apiKeyId, tagIds }: { apiKeyId: string; tagIds: string[] }) =>
@@ -378,60 +381,84 @@ const ApiKeyTable = ({
   );
 
   const tableHeaders: Record<ApiKeyTableField, { label: React.ReactNode; width?: string }> = {
+    sourceMember: { label: t('apikey:owner_member'), width: '140px' },
     name: { label: t('common:Name'), width: '240px' },
     apiKey: { label: 'API KEY', width: '130px' },
-    sourceMember: { label: t('apikey:owner_member'), width: '140px' },
     usagePoints: { label: t('common:support.outlink.Usage points'), width: '150px' },
+    createTime: { label: t('apikey:create_time'), width: '160px' },
     expiredTime: { label: t('common:expired_time'), width: '120px' },
     lastUsedTime: { label: t('apikey:last_used_time'), width: '160px' },
-    createTime: { label: t('apikey:create_time'), width: '160px' },
     actions: { label: t('common:Action'), width: '92px' }
   };
   const tableColumns = apiKeyTableFields
     .filter((field) => {
       if (field === 'usagePoints' || field === 'expiredTime') return hasUsagePlan;
       if (field === 'sourceMember') return isAppKey;
-      return field !== 'createTime' || !isPublishMode || isAppKey;
+      return true;
     })
     .map((field) => ({ field, ...tableHeaders[field] }));
 
   const renderTableCell = (field: ApiKeyTableField, item: (typeof apiKeys)[number]) => {
     switch (field) {
-      case 'name':
+      case 'name': {
+        const readOnlyTags: ApiKeyDisplayTag[] = item.disabled
+          ? [
+              ...(item.appName
+                ? [{ _id: `appName-${item._id}`, name: item.appName, isAppName: true }]
+                : []),
+              ...(item.tags ?? [])
+            ]
+          : [];
         return (
           <Td key={field} maxW={'240px'}>
             <Flex flexDirection={'column'} minW={0}>
-              <MyTooltip label={item.name} showOnlyWhenOverflow>
-                <Box
-                  maxW={'220px'}
-                  overflow={'hidden'}
-                  textOverflow={'ellipsis'}
-                  whiteSpace={'nowrap'}
-                >
-                  {item.name}
-                </Box>
-              </MyTooltip>
-              {!isAppKey && (
-                <ApiKeyTagEditor
-                  key={`${item._id}-${(item.tagIds || []).join(',')}`}
-                  apiKeyId={item._id}
-                  appName={item.appName}
-                  tagIds={item.tagIds || []}
-                  allTags={openApiTags}
-                  onSave={async (apiKeyId, tagIds) => {
-                    await onUpdateApiKeyTags({
-                      apiKeyId,
-                      tagIds
-                    });
-                  }}
-                  onManage={() => setShowTagManage(true)}
-                  onCreateTag={onCreateTagFromSelect}
-                  isLoading={isGettingTags || isUpdatingApiKeyTags}
-                />
-              )}
+              <Flex alignItems={'center'} gap={1.5} minW={0}>
+                <MyTooltip label={item.name} showOnlyWhenOverflow>
+                  <Box
+                    maxW={'220px'}
+                    overflow={'hidden'}
+                    textOverflow={'ellipsis'}
+                    whiteSpace={'nowrap'}
+                    color={item.disabled ? 'myGray.500' : undefined}
+                  >
+                    {item.name}
+                  </Box>
+                </MyTooltip>
+                {item.disabled && (
+                  <MyTag flexShrink={0} colorSchema="gray">
+                    {t('apikey:disabled')}
+                  </MyTag>
+                )}
+              </Flex>
+              {!isAppKey &&
+                (item.disabled ? (
+                  readOnlyTags.length > 0 && (
+                    <Box mt={1}>
+                      <TagDisplayList tags={readOnlyTags} />
+                    </Box>
+                  )
+                ) : (
+                  <ApiKeyTagEditor
+                    key={`${item._id}-${(item.tagIds || []).join(',')}`}
+                    apiKeyId={item._id}
+                    appName={item.appName}
+                    tagIds={item.tagIds || []}
+                    allTags={openApiTags}
+                    onSave={async (apiKeyId, tagIds) => {
+                      await onUpdateApiKeyTags({
+                        apiKeyId,
+                        tagIds
+                      });
+                    }}
+                    onManage={() => setShowTagManage(true)}
+                    onCreateTag={onCreateTagFromSelect}
+                    isLoading={isGettingTags || isUpdatingApiKeyTags}
+                  />
+                ))}
             </Flex>
           </Td>
         );
+      }
       case 'sourceMember':
         return (
           <Td key={field}>
@@ -507,24 +534,26 @@ const ApiKeyTable = ({
         return (
           <Td key={field} w={'92px'}>
             <Flex alignItems={'center'} gap={2}>
-              <MyTooltip label={t('common:Edit')}>
-                <IconButton
-                  icon={<MyIcon name={'edit'} w={4} />}
-                  variant={'whitePrimary'}
-                  size={'sm'}
-                  aria-label={t('common:Edit')}
-                  onClick={() =>
-                    setEditData({
-                      _id: item._id,
-                      name: item.name,
-                      limit: item.limit,
-                      authProxy: item.authProxy,
-                      defaultAppId: item.defaultAppId,
-                      tags: item.tagIds || []
-                    })
-                  }
-                />
-              </MyTooltip>
+              {!item.disabled && (
+                <MyTooltip label={t('common:Edit')}>
+                  <IconButton
+                    icon={<MyIcon name={'edit'} w={4} />}
+                    variant={'whitePrimary'}
+                    size={'sm'}
+                    aria-label={t('common:Edit')}
+                    onClick={() =>
+                      setEditData({
+                        _id: item._id,
+                        name: item.name,
+                        limit: item.limit,
+                        authProxy: item.authProxy,
+                        defaultAppId: item.defaultAppId,
+                        tags: item.tagIds || []
+                      })
+                    }
+                  />
+                </MyTooltip>
+              )}
               <MyTooltip label={t('common:Delete')}>
                 <IconButton
                   icon={<MyIcon name={'delete'} w={4} />}
@@ -803,6 +832,7 @@ function EditKeyModal({
     control,
     register,
     setValue,
+    formState: { errors },
     handleSubmit: submitShareChat
   } = useForm<EditProps>({
     defaultValues: defaultData
@@ -845,6 +875,7 @@ function EditKeyModal({
       title={isEdit ? t('apikey:edit_api_key') : t('apikey:create_api_key')}
       size="sm"
       onClose={onClose}
+      sx={publishFormStyles}
       footer={
         <>
           <Button variant={'whiteBase'} onClick={onClose}>
@@ -873,6 +904,7 @@ function EditKeyModal({
             {t('common:Name')}
           </FormLabel>
           <Input
+            isInvalid={!!errors.name}
             placeholder={t('apikey:key_alias') || 'key_alias'}
             maxLength={50}
             {...register('name', {
@@ -915,13 +947,10 @@ function EditKeyModal({
                   label={t('common:support.outlink.Max usage points tip')}
                 ></QuestionTip>
               </FormLabel>
-              <Input
-                {...register('limit.maxUsagePoints', {
-                  min: -1,
-                  max: 10000000,
-                  valueAsNumber: true,
-                  required: true
-                })}
+              <LimitNumberInput
+                control={control}
+                name="limit.maxUsagePoints"
+                rules={maxUsagePointsRules}
               />
             </Flex>
             <Flex alignItems={'center'} gap={4}>

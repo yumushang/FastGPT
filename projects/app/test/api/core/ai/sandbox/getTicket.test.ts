@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
+import { SandboxErrEnum } from '@fastgpt/global/common/error/code/sandbox';
+import { UserError } from '@fastgpt/global/common/error/utils';
 import { ReadPermissionVal, WritePermissionVal } from '@fastgpt/global/support/permission/constant';
 import jwt from 'jsonwebtoken';
 import type { SandboxGetTicketResponse } from '@fastgpt/global/openapi/core/ai/sandbox/api';
 import { ApiRequestInputParseError } from '@fastgpt/service/common/zod/requestParseError';
+import * as sandboxEventsModule from '@fastgpt/service/core/ai/sandbox/observability/events';
 
 const mocks = vi.hoisted(() => ({
   authSandboxRuntimeSession: vi.fn(),
@@ -39,6 +42,7 @@ describe('sandbox getTicket API', () => {
       previewUrl: 'https://proxy.example.com'
     };
     getTestInstanceConfig().subservice.agentSandbox.common.storageSizeGi = 1;
+    getTestInstanceConfig().subservice.agentSandbox.common.devStorageSizeGi = 3;
     mocks.authSandboxRuntimeSession.mockResolvedValue({
       uid: 'user-1',
       teamId: 'team-1',
@@ -54,7 +58,21 @@ describe('sandbox getTicket API', () => {
     });
     mocks.createDirectories.mockResolvedValue(undefined);
     mocks.getSandboxClient.mockResolvedValue({
-      provider: { createDirectories: mocks.createDirectories },
+      opensandbox: {
+        sandboxId: 'user-sandbox-1',
+        workspaceClaimName: 'claim-1',
+        createDirectories: mocks.createDirectories
+      },
+      getEventContext: () => ({
+        sandboxId: 'user-sandbox-1',
+        instanceId: 'remote-1',
+        claimName: 'claim-1',
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: appId,
+        teamId: 'team-1',
+        userId: 'user-1'
+      }),
+      runWithRecovery: vi.fn(async (fn: () => Promise<unknown>) => fn()),
       getRuntimePaths: () => ({
         workspaceRoot: '/workspace',
         runtimeSkillsRoot: '/workspace/projects',
@@ -112,7 +130,7 @@ describe('sandbox getTicket API', () => {
 
       expect(result).toEqual({
         wsUrl: expect.any(String),
-        maxFileBytes: 362 * 1024 ** 2,
+        maxFileBytes: (sourceType === ChatSourceTypeEnum.skillEdit ? 3 : 1) * 1024 ** 3,
         workspaceRoot: '/workspace',
         sessionWorkDirectory: '/workspace/sessions/chat-1'
       });
@@ -183,5 +201,32 @@ describe('sandbox getTicket API', () => {
     await expect(invoke({ appId, chatId: 'chat-1', channel: 'fs' })).rejects.toThrow(
       'mkdir failed'
     );
+  });
+
+  it('maps ENOSPC from session directory creation to agentSandboxDiskQuotaExceeded with full attribution context', async () => {
+    const recordSpy = vi
+      .spyOn(sandboxEventsModule, 'recordSandboxDiskQuotaEvent')
+      .mockImplementation(() => undefined);
+    mocks.createDirectories.mockRejectedValueOnce(
+      new Error('error accessing file: mkdir /workspace/sessions/chat-1: no space left on device')
+    );
+
+    try {
+      await expect(invoke({ appId, chatId: 'chat-1', channel: 'fs' })).rejects.toThrowError(
+        new UserError(SandboxErrEnum.agentSandboxDiskQuotaExceeded)
+      );
+      expect(recordSpy).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          sandboxId: 'user-sandbox-1',
+          claimName: 'claim-1',
+          sourceType: ChatSourceTypeEnum.app,
+          sourceId: appId,
+          teamId: 'team-1',
+          userId: 'user-1'
+        })
+      );
+    } finally {
+      recordSpy.mockRestore();
+    }
   });
 });

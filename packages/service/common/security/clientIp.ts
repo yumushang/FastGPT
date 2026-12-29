@@ -1,11 +1,14 @@
-import type { IncomingHttpHeaders, IncomingMessage } from 'http';
+import type { IncomingHttpHeaders } from 'http';
 import ipaddr from 'ipaddr.js';
 import proxyaddr from 'proxy-addr';
 import { serviceEnv } from '../../env';
+import { getLogger, LogCategories } from '../logger';
+
+const logger = getLogger(LogCategories.SYSTEM);
 
 type IPAddress = ipaddr.IPv4 | ipaddr.IPv6;
 
-type RequestWithClientIp = {
+export type RequestWithClientIp = {
   headers?: IncomingHttpHeaders;
   socket?: {
     remoteAddress?: string | null;
@@ -27,10 +30,14 @@ let cachedTrustProxyFn: TrustProxyFn = proxyaddr.compile([]);
 let warnedInvalidTrustedProxyIpEnv: string | undefined;
 
 // 不区分大小写读取 header 值；数组类型(如 set-cookie 风格)合并为逗号分隔字符串。
-const getHeaderValue = (headers: IncomingHttpHeaders | undefined, key: string) => {
+export const getHeaderValue = (headers: IncomingHttpHeaders | undefined, key: string) => {
+  const normalizedKey = key.toLowerCase();
   const value =
+    headers?.[normalizedKey] ??
     headers?.[key] ??
-    Object.entries(headers ?? {}).find(([headerKey]) => headerKey.toLowerCase() === key)?.[1];
+    Object.entries(headers ?? {}).find(
+      ([headerKey]) => headerKey.toLowerCase() === normalizedKey
+    )?.[1];
   if (Array.isArray(value)) return value.join(',');
   return value;
 };
@@ -98,11 +105,9 @@ const parseTrustedProxyIpEnv = (trustedProxyIpEnv?: string) => {
     warnedInvalidTrustedProxyIpEnv !== trustedProxyIpEnv
   ) {
     warnedInvalidTrustedProxyIpEnv = trustedProxyIpEnv;
-    console.warn(
-      `[security:client-ip] Ignored invalid TRUSTED_PROXY_IPS entries: ${Array.from(
-        invalidAddresses
-      ).join(', ')}`
-    );
+    logger.warn('Ignored invalid TRUSTED_PROXY_IPS entries', {
+      invalidAddresses: Array.from(invalidAddresses)
+    });
   }
 
   return Array.from(validAddresses);
@@ -157,6 +162,14 @@ export const isTrustedProxyIp = (rawIp?: string | null) => {
   return getTrustProxyFn()(ip, 0);
 };
 
+// 对外:判断当前请求连接对端是否属于已开启校验的受信代理,避免各业务自行解析 socket/connection。
+export const isRequestFromTrustedProxy = (req: RequestWithClientIp) => {
+  if (!serviceEnv.TRUSTED_PROXY_ENABLE) return false;
+  const remoteIp = getRemoteIp(req);
+  if (!remoteIp) return false;
+  return getTrustProxyFn()(remoteIp, 0);
+};
+
 // 取 TCP 连接对端地址(socket / 旧版 connection 兜底),作为最可信的回退来源。
 const getRemoteIp = (req: RequestWithClientIp) => {
   return normalizeClientIp(req.socket?.remoteAddress ?? req.connection?.remoteAddress);
@@ -198,33 +211,29 @@ const isForwardedForSafeToParse = (forwardedFor: string) => {
   );
 };
 
-// 构造一个最小化的 IncomingMessage 形状对象供 proxy-addr 使用:
-// 仅保留经过调用方校验的 XFF 头与指定 remoteAddress,避免外部 header 干扰判定。
-const createProxyAddrRequest = (remoteAddress: string, forwardedFor: string) => {
-  return {
-    headers: {
-      'x-forwarded-for': forwardedFor
-    },
-    socket: {
-      remoteAddress
+// 沿可信代理链从近端(socket 远端)向远端(XFF 最左侧)回溯,返回首个不可信地址或最左侧客户端地址。
+const resolveTrustedForwardedIp = (
+  remoteIp: string,
+  forwardedFor: string,
+  trustProxy: TrustProxyFn
+) => {
+  const hops = forwardedFor.split(',').map((hop) => hop.trim());
+  const addrs = [remoteIp, ...hops.reverse()];
+  for (let i = 0; i < addrs.length - 1; i++) {
+    if (!trustProxy(addrs[i], i)) {
+      return addrs[i];
     }
-  } as unknown as IncomingMessage;
+  }
+  return addrs[addrs.length - 1];
 };
 
-// 对外:从请求中解析出最终客户端 IP。
-// 策略:
-//   1. TRUSTED_PROXY_ENABLE=false -> 兼容模式,直接相信 X-Forwarded-For / X-Real-IP,再回退远端 IP。
-//   2. TRUSTED_PROXY_ENABLE=true -> 可信代理校验模式,先取 socket 远端 IP 作为底线;若不可解析直接返回 undefined。
-//   3. 远端不在受信代理列表 -> 直接返回远端 IP,忽略一切转发头(防伪造)。
-//   4. 远端可信 -> 优先用 X-Forwarded-For(经安全校验后交给 proxy-addr 沿信任链回溯),
-//      否则回退 X-Real-IP;校验失败或转发头本身仍是受信代理时退回远端 IP。
-export const getClientIpFromRequest = (req: RequestWithClientIp) => {
-  if (!serviceEnv.TRUSTED_PROXY_ENABLE) {
-    return getClientIpFromForwardingHeaders(req) ?? getRemoteIp(req);
-  }
-
+const resolveTrustedClientIp = (req: RequestWithClientIp) => {
   const remoteIp = getRemoteIp(req);
   if (!remoteIp) return;
+
+  if (!serviceEnv.TRUSTED_PROXY_ENABLE) {
+    return remoteIp;
+  }
 
   const trustProxy = getTrustProxyFn();
   if (trustProxy(remoteIp, 0)) {
@@ -235,7 +244,7 @@ export const getClientIpFromRequest = (req: RequestWithClientIp) => {
       }
 
       const forwardedIp = normalizeClientIp(
-        proxyaddr(createProxyAddrRequest(remoteIp, forwardedFor), trustProxy)
+        resolveTrustedForwardedIp(remoteIp, forwardedFor, trustProxy)
       );
 
       if (forwardedIp && forwardedIp !== remoteIp && !trustProxy(forwardedIp, 0)) {
@@ -250,4 +259,29 @@ export const getClientIpFromRequest = (req: RequestWithClientIp) => {
   }
 
   return remoteIp;
+};
+
+// 对外:从请求中解析出最终客户端 IP。
+// 策略:
+//   1. TRUSTED_PROXY_ENABLE=false -> 兼容模式,直接相信 X-Forwarded-For / X-Real-IP,再回退远端 IP。
+//   2. TRUSTED_PROXY_ENABLE=true -> 可信代理校验模式,先取 socket 远端 IP 作为底线;若不可解析直接返回 undefined。
+//   3. 远端不在受信代理列表 -> 直接返回远端 IP,忽略一切转发头(防伪造)。
+//   4. 远端可信 -> 优先用 X-Forwarded-For(经安全校验后沿信任链回溯),
+//      否则回退 X-Real-IP;校验失败或转发头本身仍是受信代理时退回远端 IP。
+export const getClientIpFromRequest = (req: RequestWithClientIp) => {
+  if (!serviceEnv.TRUSTED_PROXY_ENABLE) {
+    return getClientIpFromForwardingHeaders(req) ?? getRemoteIp(req);
+  }
+
+  return resolveTrustedClientIp(req);
+};
+
+/**
+ * 仅解析可信来源的客户端 IP，用于匿名限流等安全敏感场景。
+ *
+ * 与 getClientIpFromRequest 的区别：当 TRUSTED_PROXY_ENABLE=false（默认部署）时，
+ * 绝不采纳客户端可伪造的 X-Forwarded-For / X-Real-IP，始终回退到连接对端地址。
+ */
+export const getTrustedClientIpFromRequest = (req: RequestWithClientIp) => {
+  return resolveTrustedClientIp(req);
 };

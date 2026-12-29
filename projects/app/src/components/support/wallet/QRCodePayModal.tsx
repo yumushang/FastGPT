@@ -1,6 +1,5 @@
 import MyModal from '@fastgpt/web/components/v2/common/MyModal';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Trans } from 'next-i18next';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import { Box, Flex, Button, Link } from '@chakra-ui/react';
 import { checkBalancePayResult, putUpdatePayment } from '@/web/support/wallet/bill/api';
@@ -16,12 +15,10 @@ import { useSystemStore } from '@/web/common/system/useSystemStore';
 import Markdown from '@/components/Markdown';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { useToast } from '@fastgpt/web/hooks/useToast';
-import type { CreateBillResponseType } from '@fastgpt/global/openapi/support/wallet/bill/api';
-import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import { isKnownBillPayWay, type QRPayBillData } from '@/web/support/wallet/bill/utils';
 import { getPaymentRenderType, type PaymentRenderData } from './utils';
 
-export type QRPayProps = CreateBillResponseType & {
-  billId: string;
+export type QRPayProps = QRPayBillData & {
   tip?: string;
   discountCouponName?: string;
 };
@@ -46,6 +43,9 @@ const QRCodePayModal = ({
   const canvasRef = useRef<HTMLDivElement>(null);
   const toast = useToast();
   const { feConfigs } = useSystemStore();
+  // 防御未知渠道越过上游校验直达弹窗，禁止渲染支付内容或启动查单轮询。
+  const isSupportedPayment = isKnownBillPayWay(payment);
+  const canPollPayResult = isSupportedPayment && Boolean(billId);
 
   const isAlipayConfigured = feConfigs.payConfig?.alipay;
   const isWxConfigured = feConfigs.payConfig?.wx;
@@ -56,9 +56,11 @@ const QRCodePayModal = ({
 
   useEffect(() => {
     const calculateQRSize = () => {
-      const windowHeight = window.innerHeight;
-      const reservedSpace = 470 + (tip ? 60 : 0) + (discountCouponName ? 30 : 0);
-      const availableHeight = windowHeight - reservedSpace;
+      // 弹窗最大高度为 90vh，按实际非二维码区域扣减后计算二维码尺寸，避免常规视口出现多余滚动条。
+      const modalMaxHeight = window.innerHeight * 0.9;
+      const reservedSpace =
+        320 + (tip ? 90 : 0) + (discountCouponName ? 28 : 0) + (feConfigs.payFormUrl ? 36 : 0);
+      const availableHeight = modalMaxHeight - reservedSpace;
 
       const newSize = Math.min(QR_CODE_SIZE, Math.max(MIN_QR_SIZE, availableHeight));
 
@@ -71,19 +73,19 @@ const QRCodePayModal = ({
     return () => {
       window.removeEventListener('resize', calculateQRSize);
     };
-  }, [tip, discountCouponName]);
+  }, [tip, discountCouponName, feConfigs.payFormUrl]);
 
   const [payWayRenderData, setPayWayRenderData] = useState<PaymentRenderData>({
     qrCode,
     iframeCode,
     markdown
   });
-  const paymentRenderType = getPaymentRenderType(payWayRenderData);
+  const paymentRenderType = isSupportedPayment ? getPaymentRenderType(payWayRenderData) : 'empty';
 
   const [selectedPayment, setSelectedPayment] = useState(payment);
   const { runAsync: handlePaymentChange, loading: isUpdating } = useRequest(
     async (newPayment: BillPayWayEnum) => {
-      if (newPayment === selectedPayment) {
+      if (!isSupportedPayment || newPayment === selectedPayment) {
         return;
       }
 
@@ -92,14 +94,15 @@ const QRCodePayModal = ({
       setSelectedPayment(newPayment);
     },
     {
-      refreshDeps: [billId, selectedPayment]
+      refreshDeps: [billId, isSupportedPayment, selectedPayment]
     }
   );
 
   // Check pay result
   useRequest(() => checkBalancePayResult(billId), {
     manual: false,
-    pollingInterval: 2000,
+    ready: canPollPayResult,
+    pollingInterval: canPollPayResult ? 2000 : undefined,
     onSuccess: ({ status, description }) => {
       if (status === BillStatusEnum.SUCCESS) {
         toast.toast({
@@ -117,7 +120,7 @@ const QRCodePayModal = ({
   // UI render
   // Draw QR code
   const drawCode = useCallback(() => {
-    if (!payWayRenderData.qrCode) return;
+    if (!isSupportedPayment || !payWayRenderData.qrCode) return;
 
     const canvas = document.createElement('canvas');
 
@@ -136,7 +139,7 @@ const QRCodePayModal = ({
         }
       })
       .catch(console.error);
-  }, [payWayRenderData.qrCode, dynamicQRSize]);
+  }, [isSupportedPayment, payWayRenderData.qrCode, dynamicQRSize]);
   useEffect(() => {
     drawCode();
   }, [drawCode]);
@@ -207,12 +210,18 @@ const QRCodePayModal = ({
     return null;
   };
 
+  if (!isSupportedPayment) {
+    return null;
+  }
+
   return (
     <MyModal
       isLoading={isUpdating}
       isOpen
+      isCentered
       title={t('common:user.Pay')}
       w={'600px'}
+      maxH={'90vh'}
       onClose={onClose}
       closeOnOverlayClick={false}
       blockScrollOnMount
@@ -231,7 +240,7 @@ const QRCodePayModal = ({
       </Box>
       {discountCouponName && (
         <Box color={'myGray.900'} fontSize={'14px'} fontWeight={'500'} mb={6}>
-          {t('common:discount_coupon_used') + t(discountCouponName as any)}
+          {t('common:discount_coupon_used') + t(discountCouponName)}
         </Box>
       )}
 
@@ -307,12 +316,14 @@ const QRCodePayModal = ({
 
       {feConfigs.payFormUrl && (
         <Box mt={4} textAlign="center" fontSize="sm">
-          <Trans
-            i18nKey={i18nT('common:pay.payment_form_tip')}
-            components={{
-              payLink: <Link href={feConfigs.payFormUrl} target="_blank" color="primary.600" />
-            }}
-          />
+          <Link
+            href={feConfigs.payFormUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            color="primary.600"
+          >
+            {t('common:pay.payment_form_tip')}
+          </Link>
         </Box>
       )}
     </MyModal>

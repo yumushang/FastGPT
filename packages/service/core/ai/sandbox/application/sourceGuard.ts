@@ -1,8 +1,9 @@
 /** Sandbox source 存活校验，作为 provisioning 与删除之间的持久 fence。 */
-import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AgentSkillRepoToken } from '@fastgpt/dal/db/repos/agentSkill/repo';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
 import { isAppSandboxSourceType } from '@fastgpt/global/common/chat/source';
-import { MongoApp } from '../../../app/schema';
-import { MongoAgentSkills } from '../../skill/model/schema';
+import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 
 /** 业务 source 不存在或已软删除；调用方可据此决定是否显式跳过遗留资源。 */
 export class SandboxSourceMissingError extends Error {
@@ -32,13 +33,10 @@ export async function resolveSandboxSourceTeamId(params: {
 }): Promise<string | undefined> {
   const doc = await (async () => {
     if (isAppSandboxSourceType(params.sourceType)) {
-      return MongoApp.findOne({ _id: params.sourceId, deleteTime: null }, { teamId: 1 }).lean();
+      return injectRepo(AppRepoToken).findActiveTeamScopeById({ id: params.sourceId });
     }
     if (params.sourceType === ChatSourceTypeEnum.skillEdit) {
-      return MongoAgentSkills.findOne(
-        { _id: params.sourceId, deleteTime: null },
-        { teamId: 1 }
-      ).lean();
+      return injectRepo(AgentSkillRepoToken).findActiveTeamScopeById({ id: params.sourceId });
     }
     return null;
   })();
@@ -56,12 +54,15 @@ export async function assertSandboxSourceDeleted(params: {
 }) {
   const deleted = await (async () => {
     if (isAppSandboxSourceType(params.sourceType)) {
-      return MongoApp.exists({ _id: params.sourceId, deleteTime: { $ne: null } });
+      return injectRepo(AppRepoToken).existsDeletedById({ id: params.sourceId });
     }
     if (params.sourceType === ChatSourceTypeEnum.skillEdit) {
-      return MongoAgentSkills.exists({ _id: params.sourceId, deleteTime: { $ne: null } });
+      const deletedIds = await injectRepo(AgentSkillRepoToken).findDeletedIdsByIds({
+        ids: [params.sourceId]
+      });
+      return deletedIds.length > 0;
     }
-    return null;
+    return false;
   })();
 
   if (!deleted) {
@@ -69,4 +70,11 @@ export async function assertSandboxSourceDeleted(params: {
       `Sandbox source is not marked for deletion: ${params.sourceType}/${params.sourceId}`
     );
   }
+}
+
+/** 批量查询已标记软删除的 Skill ID 集合，避免删除编排 N+1 查询。 */
+export async function findDeletedSkillIds(skillIds: string[]): Promise<Set<string>> {
+  if (skillIds.length === 0) return new Set();
+  const ids = await injectRepo(AgentSkillRepoToken).findDeletedIdsByIds({ ids: skillIds });
+  return new Set(ids);
 }

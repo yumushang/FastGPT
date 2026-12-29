@@ -46,8 +46,8 @@ const renderLayout = async (
       React.createElement(FixedTableLayout, {
         scrollMode,
         bodyRef,
-        headerProps: { 'data-testid': 'header' },
-        bodyProps: { 'data-testid': 'body' },
+        headerProps: { id: 'header' },
+        bodyProps: { id: 'body' },
         renderHeader: () => React.createElement('div', null, 'header content'),
         renderBody: () => React.createElement('div', null, 'body content'),
         footer: React.createElement('div', { 'data-testid': 'footer' }, 'pagination')
@@ -230,7 +230,7 @@ describe('FixedTableLayout', () => {
     const bodyRef = React.createRef<HTMLDivElement>();
     await renderLayout(root, bodyRef, 'virtual');
 
-    expect(bodyRef.current).toBe(host.querySelector('[data-testid="body"]'));
+    expect(bodyRef.current).toBe(host.querySelector('#body'));
     expect(host.querySelector('[data-fixed-table-scroll-mode="virtual"]')).not.toBeNull();
 
     await act(async () => root.unmount());
@@ -241,7 +241,7 @@ describe('FixedTableLayout', () => {
     const bodyRef = React.createRef<HTMLDivElement>();
     await renderLayout(root, bodyRef, 'normal');
 
-    const body = host.querySelector('[data-testid="body"]');
+    const body = host.querySelector('#body');
     const footer = host.querySelector('[data-testid="footer"]');
     expect(body).not.toBeNull();
     expect(footer).not.toBeNull();
@@ -430,19 +430,6 @@ describe('FixedTableLayout', () => {
     const { host, root } = createTestRoot();
     const ref = React.createRef<HTMLDivElement>();
     const onScroll = vi.fn();
-    const ScrollData = ({
-      children,
-      ScrollContainerRef,
-      ...props
-    }: {
-      children: React.ReactNode;
-      ScrollContainerRef?: React.RefObject<HTMLDivElement>;
-    }) =>
-      React.createElement(
-        'div',
-        { ...props, ref: ScrollContainerRef, onScroll, 'data-testid': 'scroll-loader' },
-        children
-      );
     await act(async () => {
       root.render(
         React.createElement(
@@ -450,13 +437,14 @@ describe('FixedTableLayout', () => {
           {
             ref,
             px: 6,
-            scrollContainer: ScrollData
+            scrollProps: { hasMore: true, loadMore: onScroll }
           },
           React.createElement('table')
         )
       );
     });
-    const body = host.querySelector('[data-testid="scroll-loader"]');
+    const body = host.querySelector('[data-fixed-table-body]');
+    Object.defineProperty(body, 'clientHeight', { value: 100 });
     expect(ref.current).toBe(body);
     expect(body?.hasAttribute('px')).toBe(false);
     expect(body?.firstElementChild?.getAttribute('px')).toBe('6');
@@ -464,6 +452,43 @@ describe('FixedTableLayout', () => {
     expect(host.querySelector('table')?.parentElement).toBe(body?.firstElementChild);
     await act(async () => body?.dispatchEvent(new Event('scroll')));
     expect(onScroll).toHaveBeenCalledTimes(1);
+    await act(async () => root.unmount());
+  });
+
+  it('syncs horizontal scroll bidirectionally between header and body without leaving drift', async () => {
+    const { host, root } = createTestRoot();
+    const bodyRef = React.createRef<HTMLDivElement>();
+    await renderLayout(root, bodyRef, 'normal');
+
+    const header = host.querySelector<HTMLDivElement>('[data-fixed-table-header]');
+    const body = bodyRef.current;
+    expect(header).not.toBeNull();
+    expect(body).not.toBeNull();
+
+    // 1. 表体横向滚动同步到表头
+    body!.scrollLeft = 180;
+    await act(async () => body!.dispatchEvent(new Event('scroll')));
+    expect(header!.scrollLeft).toBe(180);
+
+    // 2. 键盘聚焦屏外交互表头触发 header 独立滚动时，反向同步到表体
+    header!.scrollLeft = 320;
+    await act(async () => header!.dispatchEvent(new Event('scroll')));
+    expect(body!.scrollLeft).toBe(320);
+
+    // 3. 若表体横向滚动上限被浏览器夹紧，回写表头消除偏移差
+    let clampedBodyScrollLeft = 320;
+    Object.defineProperty(body!, 'scrollLeft', {
+      configurable: true,
+      get: () => clampedBodyScrollLeft,
+      set: (value: number) => {
+        clampedBodyScrollLeft = Math.min(value, 260);
+      }
+    });
+    header!.scrollLeft = 400;
+    await act(async () => header!.dispatchEvent(new Event('scroll')));
+    expect(body!.scrollLeft).toBe(260);
+    expect(header!.scrollLeft).toBe(260);
+
     await act(async () => root.unmount());
   });
 });

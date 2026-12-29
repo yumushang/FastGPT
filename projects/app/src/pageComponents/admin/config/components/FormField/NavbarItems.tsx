@@ -233,9 +233,10 @@ const NavbarItemModal = ({
   onSubmit: (data: NavbarItemType) => void;
 }) => {
   const { t } = useSafeTranslation();
-  const { register, setValue, control, handleSubmit } = useForm({
+  const form = useForm({
     defaultValues: currentNavbarItem
   });
+  const { register, setValue, control, handleSubmit } = form;
 
   const avatar = useWatch({ control, name: 'avatar' });
 
@@ -266,10 +267,10 @@ const NavbarItemModal = ({
       }
     >
       <Box color={'myGray.800'} fontWeight={'bold'} mb={2}>
-        {t('admin:avatar_name')}
+        {t('common:avatar_and_name')}
       </Box>
       <Flex>
-        <MyTooltip label={t('admin:click_to_upload_avatar')}>
+        <MyTooltip label={t('common:set_avatar')}>
           {avatar ? (
             <Avatar
               flexShrink={0}
@@ -300,6 +301,7 @@ const NavbarItemModal = ({
           )}
         </MyTooltip>
         <Input
+          isInvalid={Boolean(form.getFieldState('name', form.formState).error)}
           flex={1}
           ml={3}
           autoFocus
@@ -314,7 +316,8 @@ const NavbarItemModal = ({
         {t('admin:redirect_link')}
       </Box>
       <Input
-        flex={1}
+        isInvalid={Boolean(form.getFieldState('url', form.formState).error)}
+        flexShrink={0}
         bg={'myWhite.600'}
         placeholder={t('admin:navbar_item_url_placeholder')}
         {...register('url', {

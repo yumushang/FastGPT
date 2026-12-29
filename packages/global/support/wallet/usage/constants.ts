@@ -14,6 +14,8 @@ export enum UsageSourceEnum {
   official_account = 'official_account',
   pdfParse = 'pdfParse',
   mcp = 'mcp',
+  mcpPublish = 'mcp_publish',
+  plugin = 'plugin',
   evaluation = 'evaluation',
   optimize_prompt = 'optimize_prompt',
   code_copilot = 'code_copilot',
@@ -60,6 +62,12 @@ export const UsageSourceMap = {
   [UsageSourceEnum.mcp]: {
     label: i18nT('account_usage:mcp')
   },
+  [UsageSourceEnum.mcpPublish]: {
+    label: i18nT('account_usage:mcp_publish')
+  },
+  [UsageSourceEnum.plugin]: {
+    label: i18nT('account_usage:plugin')
+  },
   [UsageSourceEnum.evaluation]: {
     label: i18nT('account_usage:evaluation')
   },
@@ -74,6 +82,14 @@ export const UsageSourceMap = {
   }
 };
 
+/** 获取使用来源展示文案键；未识别或跨版本未知来源统一回退为通用未知文案。 */
+export const getUsageSourceLabel = (source?: string): string => {
+  if (source && Object.hasOwn(UsageSourceMap, source)) {
+    return UsageSourceMap[source as UsageSourceEnum].label;
+  }
+  return i18nT('common:UnKnow');
+};
+
 export enum UsageItemTypeEnum {
   training_vector = 1,
   training_qa = 2,
@@ -83,5 +99,8 @@ export enum UsageItemTypeEnum {
   training_imageParse = 6,
 
   evaluation_generateAnswer = 7,
-  evaluation_answerAccuracy = 8
+  evaluation_answerAccuracy = 8,
+
+  training_audioParse = 9,
+  training_videoParse = 10
 }

@@ -1,3 +1,5 @@
+import { getWorkflowContext, isWorkflowStopping } from '../context';
+import { injectIdempotencyHeaderIfAbsent } from '../../memo/policy';
 import {
   contentTypeMap,
   ContentTypes,
@@ -12,9 +14,9 @@ import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/
 import type { DispatchNodeResultType, ModuleDispatchProps } from '../../types/runtime';
 import {
   formatVariableValByType,
-  getReferenceVariableValue,
   valueTypeFormat
 } from '@fastgpt/global/core/workflow/runtime/utils';
+import { getReferenceVariableValue } from '@fastgpt/global/common/workflow/runtime';
 import json5 from 'json5';
 import { JSONPath } from 'jsonpath-plus';
 import { getSecretValue } from '../../../../common/secret/utils';
@@ -23,7 +25,6 @@ import { getLogger, LogCategories } from '../../../../common/logger';
 import { formatHttpError, getNodeErrResponse } from '../utils';
 import { isInternalAddress, PRIVATE_URL_TEXT } from '../../../../common/system/utils';
 import { getServiceRequestMaxContentLength } from '../../../../common/system/constants';
-import { logInstanceConfigRead } from '../../../../common/system/migrationCoverageLog';
 import { getSystemInstanceConfig } from '../../../../common/system/systemInstanceConfig/runtime';
 import { axios, type SafeAxiosRequestConfig } from '../../../../common/api/axios';
 import { replaceEditorVariable } from '../utils/replaceEditorVariable';
@@ -44,16 +45,6 @@ export const getWorkflowHttpNodeHttpsAgentConfig = (
 ): Pick<SafeAxiosRequestConfig, '__safeAxios'> => {
   const ignoreHttpsCertificate =
     getSystemInstanceConfig().security.workflowHttpNode.ignoreHttpsCertificate;
-  logInstanceConfigRead({
-    callsite: 'runtime.workflow.http468.getWorkflowHttpNodeHttpsAgentConfig',
-    source: 'instance-config',
-    fields: [
-      {
-        path: 'security.workflowHttpNode.ignoreHttpsCertificate',
-        value: ignoreHttpsCertificate
-      }
-    ]
-  });
 
   if (!ignoreHttpsCertificate) {
     return {};
@@ -104,6 +95,41 @@ type HttpResponse = DispatchNodeResultType<
   }
 >;
 
+/**
+ * 从 HTTP 响应中按 JSONPath 提取字段值。
+ * 显式禁用脚本与过滤表达式求值（eval: false），避免在主服务进程中执行用户可控表达式；
+ * 被禁用的表达式按用户配置错误归类，保留其它响应读取异常作为系统故障上报。
+ */
+const extractHttpOutputByJsonPath = (path: string, json: unknown) => {
+  const key = path.startsWith('$') ? path : `$.${path}`;
+  let rawResult: unknown;
+  try {
+    rawResult = JSONPath({ path: key, json, eval: false });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      /^Eval \[[^\]]+\] prevented in JSONPath expression\.$/.test(error.message)
+    ) {
+      throw new UserConfigError(error.message, undefined, { cause: error });
+    }
+    throw error;
+  }
+
+  const result = Array.isArray(rawResult) ? rawResult : [];
+  if (result.length === 0) {
+    return undefined;
+  }
+
+  // 以下情况返回数组:
+  // 1. 使用通配符 *
+  // 2. 使用数组切片 [start:end] / [start:end:step]（含负索引，避免误匹配 ['a:b'] 等含冒号键名）
+  // 3. 使用递归下降 ..
+  // 4. 使用多个结果运算符 ,
+  const needArrayResult = /[*]|\[-?\d*:-?\d*(?::-?\d*)?\]|\.\.|,/.test(key);
+
+  return needArrayResult ? result : result[0];
+};
+
 const UNDEFINED_SIGN = 'UNDEFINED_SIGN';
 
 /**
@@ -115,7 +141,6 @@ export const dispatchHttp468Request = async (props: HttpRequestProps): Promise<H
     runningAppInfo,
     chatId,
     responseChatItemId,
-    variableState,
     node,
     runtimeNodesMap,
     histories,
@@ -128,6 +153,8 @@ export const dispatchHttp468Request = async (props: HttpRequestProps): Promise<H
       ...body
     }
   } = props;
+  const workflowContext = getWorkflowContext();
+  const { variableContext: variableState } = workflowContext;
   const appId = getWorkflowAppId(runningAppInfo);
   const httpMethod = props.params.system_httpMethod || 'POST';
   const httpContentType = props.params.system_httpContentType || ContentTypes.json;
@@ -189,7 +216,7 @@ export const dispatchHttp468Request = async (props: HttpRequestProps): Promise<H
 
       return formatHttpProps(requestHeaders).reduce((acc: Record<string, string>, item) => {
         const { key, value } = item;
-        acc[key] = valueTypeFormat(value, WorkflowIOValueTypeEnum.string);
+        acc[key] = valueTypeFormat({ value, valueType: WorkflowIOValueTypeEnum.string });
         return acc;
       }, {});
     } catch (error) {
@@ -211,7 +238,7 @@ export const dispatchHttp468Request = async (props: HttpRequestProps): Promise<H
 
   const params = formatHttpProps(httpParams).reduce((acc: Record<string, string>, item) => {
     const { key, value } = item;
-    acc[key] = valueTypeFormat(value, WorkflowIOValueTypeEnum.string);
+    acc[key] = valueTypeFormat({ value, valueType: WorkflowIOValueTypeEnum.string });
     return acc;
   }, {});
 
@@ -275,17 +302,28 @@ export const dispatchHttp468Request = async (props: HttpRequestProps): Promise<H
   })();
 
   try {
+    if (isWorkflowStopping(workflowContext)) {
+      return {};
+    }
     // 只转换请求边界的失败，避免将后续输出处理中的内部异常一起降级。
+    const requestHeaders = injectIdempotencyHeaderIfAbsent(
+      { ...sensitiveHeaders, ...publicHeaders },
+      workflowContext.nodeIdempotencyKey
+    );
     const { formatResponse, rawResponse } = await fetchData({
       method: httpMethod,
       url: requestUrl,
-      headers: { ...sensitiveHeaders, ...publicHeaders },
+      headers: requestHeaders,
       body: requestBody,
       params,
-      timeout: httpTimeout
+      timeout: httpTimeout,
+      signal: workflowContext.stopSignal
     }).catch((error: unknown) => {
       throw new UserConfigError(getErrText(error), undefined, { cause: error });
     });
+    if (isWorkflowStopping(workflowContext)) {
+      return {};
+    }
 
     // format output value type
     const results: Record<string, any> = {};
@@ -298,25 +336,7 @@ export const dispatchHttp468Request = async (props: HttpRequestProps): Promise<H
           item.id !== NodeOutputKeyEnum.addOutputParam
       )
       .forEach((item) => {
-        const key = item.key.startsWith('$') ? item.key : `$.${item.key}`;
-        results[item.key] = (() => {
-          const result = JSONPath({ path: key, json: formatResponse });
-
-          // 如果结果为空,返回 undefined
-          if (!result || result.length === 0) {
-            return undefined;
-          }
-
-          // 以下情况返回数组:
-          // 1. 使用通配符 *
-          // 2. 使用数组切片 [start:end]
-          // 3. 使用过滤表达式 [?(...)]
-          // 4. 使用递归下降 ..
-          // 5. 使用多个结果运算符 ,
-          const needArrayResult = /[*]|[\[][:?]|\.\.|\,/.test(key);
-
-          return needArrayResult ? result : result[0];
-        })();
+        results[item.key] = extractHttpOutputByJsonPath(item.key, formatResponse);
       });
 
     return {
@@ -335,6 +355,9 @@ export const dispatchHttp468Request = async (props: HttpRequestProps): Promise<H
         Object.keys(results).length > 0 ? results : rawResponse
     };
   } catch (error) {
+    if (isWorkflowStopping(workflowContext)) {
+      return {};
+    }
     // 分类包装不改变 HTTP 输出字段，摘要仍从原始异常提取状态码、响应体等信息。
     const httpError =
       error instanceof UserConfigError && Object.hasOwn(error, 'cause') ? error.cause : error;
@@ -578,7 +601,8 @@ async function fetchData({
   headers,
   body,
   params,
-  timeout
+  timeout,
+  signal
 }: {
   method: string;
   url: string;
@@ -586,6 +610,7 @@ async function fetchData({
   body: Record<string, any> | string;
   params: Record<string, any>;
   timeout: number;
+  signal?: AbortSignal;
 }) {
   if (await isInternalAddress(url)) {
     return Promise.reject(PRIVATE_URL_TEXT);
@@ -602,6 +627,7 @@ async function fetchData({
     timeout: timeout * 1000,
     params: params,
     data: ['POST', 'PUT', 'PATCH'].includes(method) ? body : undefined,
+    signal,
     ...getWorkflowHttpNodeHttpsAgentConfig(url)
   });
 

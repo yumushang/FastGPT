@@ -1,3 +1,9 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { MemberGroupRepoToken } from '@fastgpt/dal/db/repos/memberGroup/repo';
+import type { MemberGroupDTO } from '@fastgpt/dal/db/repos/memberGroup/repo.type';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import {
   TeamApikeyCreateRoleVal,
   TeamAppCreateRoleVal,
@@ -6,10 +12,7 @@ import {
 } from '@fastgpt/global/support/permission/user/constant';
 import { DefaultGroupName } from '@fastgpt/global/support/user/team/group/constant';
 import { serviceEnv } from '../../../env';
-import type { ClientSession } from '../../../common/mongo';
-import { mongoSessionRun } from '../../../common/mongo/sessionRun';
-import { updateTeamCollaborator } from '../resourcePermissionService';
-import { MongoMemberGroupModel } from './memberGroupSchema';
+import { resourcePermissionService } from '../resourcePermissionService';
 
 const defaultTeamBasicRole =
   TeamAppCreateRoleVal |
@@ -19,40 +22,45 @@ const defaultTeamBasicRole =
 
 /**
  * 创建团队默认全员组，并按环境配置初始化团队级基础权限。
- * 调用方传入 session 时复用现有事务，否则为组和权限写入开启独立事务。
+ * 调用方传入事务会话时复用现有事务，否则为组和权限写入开启独立事务。
  */
 export async function createTeamDefaultGroup({
   teamId,
   avatar,
-  session
+  tx
 }: {
   teamId: string;
   avatar?: string;
-  session?: ClientSession;
-}) {
-  const create = async (activeSession: ClientSession) => {
-    const [group] = await MongoMemberGroupModel.create(
-      [
-        {
-          teamId,
-          name: DefaultGroupName,
-          avatar
-        }
-      ],
-      { session: activeSession, ordered: true }
-    );
+  tx?: DbSession;
+}): Promise<MemberGroupDTO> {
+  // 兼容未迁入 DAL 的存量调用方传入运行时 ObjectId；保留 string 归一化。
+  const normalizedTeamId = teamId !== null && typeof teamId === 'object' ? String(teamId) : teamId;
+
+  const create = async (activeTx: DbSession): Promise<MemberGroupDTO> => {
+    const group = await injectRepo(MemberGroupRepoToken).create({
+      data: {
+        teamId: normalizedTeamId,
+        name: DefaultGroupName,
+        ...(avatar !== undefined ? { avatar } : {})
+      },
+      tx: activeTx
+    });
 
     if (serviceEnv.DEFAULT_TEAM_BASIC_PERMISSIONS_ENABLED) {
-      await updateTeamCollaborator({
-        teamId,
-        collaborator: { groupId: String(group._id) },
+      await resourcePermissionService.updateTeamCollaborator({
+        teamId: normalizedTeamId,
+        collaborator: { groupId: group._id },
         permission: defaultTeamBasicRole,
-        session: activeSession
+        tx: activeTx
       });
     }
 
     return group;
   };
 
-  return session ? create(session) : mongoSessionRun(create);
+  return tx
+    ? create(tx)
+    : runInTransaction(create, {
+        repos: [MemberGroupRepoToken, ResourcePermissionRepoToken]
+      });
 }

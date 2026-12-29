@@ -1,5 +1,6 @@
 import { authModelScope } from '@/service/core/ai/model/auth';
 import { NextAPI } from '@/service/middleware/entry';
+import { ChannelStatusEnum } from '@fastgpt/global/core/ai/model/channel';
 import {
   UpdateChannelStatusBodySchema,
   type UpdateChannelStatusBody
@@ -15,9 +16,19 @@ async function handler(req: ApiRequestProps<UpdateChannelStatusBody>): Promise<v
     bodySchema: UpdateChannelStatusBodySchema
   }).body;
 
-  const { tmbId } = await authModelScope({ req, channelType });
+  const { userId, teamId, tmbId } = await authModelScope({
+    req,
+    channelType,
+    requirePlanSupport: status === ChannelStatusEnum.ChannelStatusEnabled
+  });
 
-  await updateChannelStatus({ id, status, channelType, tmbId });
+  await updateChannelStatus({
+    id,
+    status,
+    channelType,
+    tmbId,
+    audit: { userId, teamId, tmbId }
+  });
 }
 
 export default NextAPI(handler);

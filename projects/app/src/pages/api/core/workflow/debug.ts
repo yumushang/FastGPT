@@ -1,4 +1,4 @@
-import { createWorkflowResourceContext } from '@fastgpt/service/core/workflow/resource/context';
+import { createWorkflowResourceContext } from '@fastgpt/service/core/workflow/dispatch/context/resource';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { UsageSourceEnum } from '@fastgpt/global/support/wallet/usage/constants';
 import { authApp } from '@fastgpt/service/support/permission/app/auth';
@@ -8,8 +8,12 @@ import { authCert } from '@fastgpt/service/support/permission/auth/common';
 import { getRunningUserInfoByTmbId } from '@fastgpt/service/support/user/team/utils';
 import { NextAPI } from '@/service/middleware/entry';
 import { WritePermissionVal } from '@fastgpt/global/support/permission/constant';
-import { getWorkflowMaxRunTimes } from '@fastgpt/service/core/workflow/constants';
-import { getLastInteractiveValue } from '@fastgpt/global/core/workflow/runtime/utils';
+import { UserError } from '@fastgpt/global/common/error/utils';
+import {
+  createWorkflowCheckpointContext,
+  ROOT_WORKFLOW_SCOPE_PATH
+} from '@fastgpt/service/core/workflow/checkpoint/context';
+import { WORKFLOW_INTERRUPT_EXPIRED_ERROR } from '@fastgpt/service/core/workflow/checkpoint/service';
 import { getLocale } from '@fastgpt/service/common/middle/i18n';
 import { createChatUsageRecord } from '@fastgpt/service/support/wallet/usage/controller';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
@@ -26,19 +30,21 @@ import {
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { prepareAppWorkflowResources } from '@fastgpt/service/core/app/resource/service';
 import { getAppDraftWorkflow } from '@fastgpt/service/core/app/version/controller';
+import { assertNodesTeamSecretAccess } from '@fastgpt/service/core/plugin/secret/nodeGuard';
 
 async function handler(req: NextApiRequest, res: NextApiResponse): Promise<WorkflowDebugResponse> {
   const {
     nodes = [],
     edges = [],
-    skipNodeQueue,
     variables = {},
     appId,
     query = [],
     history = [],
     chatConfig,
     usageId,
-    chatId: debugChatId
+    chatId: debugChatId,
+    interruptId,
+    debugCheckpoint
   } = parseApiInput({ req, bodySchema: WorkflowDebugBodySchema }).body;
 
   /* user auth */
@@ -50,10 +56,45 @@ async function handler(req: NextApiRequest, res: NextApiResponse): Promise<Workf
     // 工作流调试会执行用户传入的节点定义（包括代码节点），需要写入权限
     authApp({ req, authToken: true, appId, per: WritePermissionVal })
   ]);
-  // 兼容未传 chatConfig 的旧客户端；App 主表不再保存工作流配置，默认值从草稿 Version 读取。
-  const workflowChatConfig = chatConfig ?? (await getAppDraftWorkflow(appId, app)).chatConfig;
+  // 兼容未传 chatConfig 的旧客户端；仅在缺省 chatConfig 或节点含团队托管密钥时按需加载一次草稿。
+  let draftWorkflowPromise: ReturnType<typeof getAppDraftWorkflow> | undefined;
+  const loadDraftWorkflow = () => {
+    if (!draftWorkflowPromise) {
+      draftWorkflowPromise = getAppDraftWorkflow(appId, app);
+    }
+    return draftWorkflowPromise;
+  };
+  const workflowChatConfig = chatConfig ?? (await loadDraftWorkflow()).chatConfig;
+  await assertNodesTeamSecretAccess({
+    nodes,
+    loadPreviousNodes: async () => (await loadDraftWorkflow()).nodes,
+    teamId: String(app.teamId),
+    tmbId
+  });
 
-  const interactive = getLastInteractiveValue(history);
+  const normalizedInterruptId = interruptId?.trim() || undefined;
+  // 未显式传 interruptId 且 query 为空时表示用户在调试画布点击非交互节点的「下一步」，仅保留 carryover 不误消费队列头中断。
+  const shouldAnswerInterrupt = Boolean(normalizedInterruptId || query.length > 0);
+  const answeringInterrupt =
+    debugCheckpoint && shouldAnswerInterrupt
+      ? normalizedInterruptId
+        ? debugCheckpoint.pendingInterrupts.find(
+            (entry) => entry.interruptId === normalizedInterruptId
+          )
+        : debugCheckpoint.pendingInterrupts[0]
+      : undefined;
+  if (normalizedInterruptId && !answeringInterrupt) {
+    throw new UserError(WORKFLOW_INTERRUPT_EXPIRED_ERROR);
+  }
+  const checkpointContext = createWorkflowCheckpointContext(
+    debugCheckpoint
+      ? {
+          checkpoint: debugCheckpoint,
+          answeringInterrupt: answeringInterrupt ?? null
+        }
+      : undefined
+  );
+
   const newUsageId = usageId
     ? usageId
     : await createChatUsageRecord({
@@ -88,41 +129,46 @@ async function handler(req: NextApiRequest, res: NextApiResponse): Promise<Workf
   });
 
   /* start process */
-  const { debugResponse, newVariables, flatNodeResponses } = await dispatchWorkFlow({
-    res,
-    lang: getLocale(req),
-    requestOrigin: req.headers.origin,
-    mode: 'debug',
-    uid: tmbId,
-    usageId: newUsageId,
-    runningAppInfo: {
-      sourceType: ChatSourceTypeEnum.app,
-      sourceId: String(app._id),
-      name: app.name,
-      teamId: app.teamId,
-      tmbId: app.tmbId
-    },
-    runningUserInfo: await getRunningUserInfoByTmbId(tmbId),
-    chatId: debugChatId ?? getNanoid(),
-    responseChatItemId,
-    runtimeNodes: nodes,
-    runtimeEdges: edges,
-    defaultSkipNodeQueue: skipNodeQueue,
-    lastInteractive: interactive,
-    variables,
-    query: workflowQuery,
-    maxFileAmount,
-    maxBytesPerFile,
-    chatConfig: workflowChatConfig,
-    histories: history,
-    stream: false,
-    maxRunTimes: getWorkflowMaxRunTimes(),
-    nodeResponseWriteConfig: {
-      persistToDb: false,
-      retainInMemory: true
-    },
-    resourceContext
-  });
+  const { debugResponse, newVariables, flatNodeResponses, workflowSuspendResult } =
+    await dispatchWorkFlow({
+      res,
+      lang: getLocale(req),
+      requestOrigin: req.headers.origin,
+      mode: 'debug',
+      uid: tmbId,
+      usageId: newUsageId,
+      runningAppInfo: {
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: String(app._id),
+        name: app.name,
+        teamId: app.teamId,
+        tmbId: app.tmbId
+      },
+      runningUserInfo: {
+        ...(await getRunningUserInfoByTmbId(tmbId)),
+        hasVerifiedMember: true
+      },
+      chatId: debugChatId ?? getNanoid(),
+      responseChatItemId,
+      runtimeNodes: nodes,
+      runtimeEdges: edges,
+      checkpointContext,
+      debugResumeNodeIds: debugCheckpoint?.debugResumeNodeIds,
+      debugSchedule: debugCheckpoint?.schedule,
+      variables,
+      query: workflowQuery,
+      maxFileAmount,
+      maxBytesPerFile,
+      chatConfig: workflowChatConfig,
+      histories: history,
+      stream: false,
+      nodeResponseWriteConfig: {
+        persistToDb: false,
+        retainInMemory: true
+      },
+      resourceContext
+    });
+  if (debugResponse?.scheduleError) throw new UserError(debugResponse.scheduleError);
   const nodeResponses = composeDebugNodeResponseMap({
     detailTree: getWorkflowFinalResponseData({
       flatNodeResponses,
@@ -131,11 +177,49 @@ async function handler(req: NextApiRequest, res: NextApiResponse): Promise<Workf
     currentNodeResponses: debugResponse?.nodeResponses ?? {}
   });
 
+  // 画布仍负责保存输出值。调度游标仅携带轮次和信号，无交互的中间步骤也需要回传。
+  const nextDebugCheckpoint = (() => {
+    if (!workflowSuspendResult || workflowSuspendResult.pendingInterrupts.length === 0) {
+      return debugResponse?.schedule
+        ? { scopes: {}, pendingInterrupts: [], schedule: debugResponse.schedule }
+        : undefined;
+    }
+    const nestedScopes = Object.fromEntries(
+      Object.entries(workflowSuspendResult.scopes).filter(
+        ([scopePath]) => scopePath !== ROOT_WORKFLOW_SCOPE_PATH
+      )
+    );
+    const pausedRootNodeIds = [
+      ...new Set([
+        ...Object.keys(
+          workflowSuspendResult.scopes[ROOT_WORKFLOW_SCOPE_PATH]?.dag?.pausedNodes ?? {}
+        ),
+        ...Object.entries(debugResponse?.nodeResponses ?? {})
+          .filter(([, item]) => Boolean(item.interactiveResponse))
+          .map(([nodeId]) => nodeId)
+      ])
+    ];
+    const nextResumeNodeIds =
+      pausedRootNodeIds.length > 0
+        ? pausedRootNodeIds
+        : [...new Set(workflowSuspendResult.pendingInterrupts.map((item) => item.rootEntryNodeId))];
+
+    return {
+      schedule: debugResponse?.schedule,
+      scopes: nestedScopes,
+      pendingInterrupts: workflowSuspendResult.pendingInterrupts,
+      ...(nextResumeNodeIds.length > 0 ? { debugResumeNodeIds: nextResumeNodeIds } : {})
+    };
+  })();
+
   return WorkflowDebugResponseSchema.parse({
     ...debugResponse!,
+    // 旧画布读取该数组，新调试只通过 debugCheckpoint.schedule 恢复。
+    skipNodeQueue: [],
     nodeResponses,
     newVariables,
-    usageId: newUsageId
+    usageId: newUsageId,
+    ...(nextDebugCheckpoint ? { debugCheckpoint: nextDebugCheckpoint } : {})
   });
 }
 

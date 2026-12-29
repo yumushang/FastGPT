@@ -7,9 +7,12 @@ import type {
   GetTrainingDataDetailBody,
   GetTrainingDataDetailResponse
 } from '@fastgpt/global/openapi/core/dataset/training/api';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { MongoDatasetTraining } from '@fastgpt/service/core/dataset/training/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
+import { insertDatasetDataDoc } from '@test/utils/datasetDataFixture';
+import { DatasetDataIndexStageEnum } from '@fastgpt/global/core/dataset/data/constants';
 import { getRootUser } from '@test/datas/users';
 import { Call } from '@test/utils/request';
 import { describe, expect, it, vi } from 'vitest';
@@ -25,27 +28,33 @@ vi.mock('@fastgpt/service/common/s3/accessLink', () => ({
 describe('get training data detail test', () => {
   it('should return training data detail', async () => {
     const root = await getRootUser();
-    const dataset = await MongoDataset.create({
-      name: 'test',
-      teamId: root.teamId,
-      tmbId: root.tmbId,
-      vectorModel: 'test',
-      agentModel: 'test'
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        name: 'test',
+        teamId: String(root.teamId),
+        tmbId: String(root.tmbId),
+        vectorModel: 'test',
+        agentModel: 'test'
+      }
     });
-    const collection = await MongoDatasetCollection.create({
-      name: 'test',
-      type: DatasetCollectionTypeEnum.file,
-      teamId: root.teamId,
-      tmbId: root.tmbId,
-      datasetId: dataset._id
+    const [collection] = await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          name: 'test',
+          nameSortKey: buildDatasetCollectionNameSortKey('test'),
+          type: DatasetCollectionTypeEnum.file,
+          teamId: String(root.teamId),
+          tmbId: String(root.tmbId),
+          datasetId: String(dataset._id)
+        }
+      ]
     });
-    const trainingData = await MongoDatasetTraining.create({
+    const trainingData = await insertDatasetDataDoc({
       teamId: root.teamId,
       tmbId: root.tmbId,
       datasetId: dataset._id,
       collectionId: collection._id,
-      billId: 'test',
-      mode: TrainingModeEnum.rebuildIndex,
+      indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending,
       q: 'test',
       a: 'test'
     });
@@ -58,7 +67,7 @@ describe('get training data detail test', () => {
       auth: root,
       body: {
         collectionId: collection._id,
-        dataId: trainingData._id
+        dataId: String(trainingData._id)
       }
     });
 
@@ -76,28 +85,34 @@ describe('get training data detail test', () => {
     mockCreateS3DownloadAccessUrl.mockResolvedValue('https://example.com/signed-url');
 
     const root = await getRootUser();
-    const dataset = await MongoDataset.create({
-      name: 'test',
-      teamId: root.teamId,
-      tmbId: root.tmbId,
-      vectorModel: 'test',
-      agentModel: 'test'
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        name: 'test',
+        teamId: String(root.teamId),
+        tmbId: String(root.tmbId),
+        vectorModel: 'test',
+        agentModel: 'test'
+      }
     });
-    const collection = await MongoDatasetCollection.create({
-      name: 'test',
-      type: DatasetCollectionTypeEnum.file,
-      teamId: root.teamId,
-      tmbId: root.tmbId,
-      datasetId: dataset._id
+    const [collection] = await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          name: 'test',
+          nameSortKey: buildDatasetCollectionNameSortKey('test'),
+          type: DatasetCollectionTypeEnum.file,
+          teamId: String(root.teamId),
+          tmbId: String(root.tmbId),
+          datasetId: String(dataset._id)
+        }
+      ]
     });
     const ownImageId = `dataset/${dataset._id}/image.png`;
-    const trainingData = await MongoDatasetTraining.create({
+    const trainingData = await insertDatasetDataDoc({
       teamId: root.teamId,
       tmbId: root.tmbId,
       datasetId: dataset._id,
       collectionId: collection._id,
-      billId: 'test',
-      mode: TrainingModeEnum.rebuildIndex,
+      indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending,
       q: 'test',
       a: 'test',
       imageId: ownImageId
@@ -111,7 +126,7 @@ describe('get training data detail test', () => {
       auth: root,
       body: {
         collectionId: collection._id,
-        dataId: trainingData._id
+        dataId: String(trainingData._id)
       }
     });
 
@@ -127,27 +142,33 @@ describe('get training data detail test', () => {
     mockCreateS3DownloadAccessUrl.mockResolvedValue('https://example.com/signed-url');
 
     const root = await getRootUser();
-    const dataset = await MongoDataset.create({
-      name: 'test',
-      teamId: root.teamId,
-      tmbId: root.tmbId,
-      vectorModel: 'test',
-      agentModel: 'test'
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        name: 'test',
+        teamId: String(root.teamId),
+        tmbId: String(root.tmbId),
+        vectorModel: 'test',
+        agentModel: 'test'
+      }
     });
-    const collection = await MongoDatasetCollection.create({
-      name: 'test',
-      type: DatasetCollectionTypeEnum.file,
-      teamId: root.teamId,
-      tmbId: root.tmbId,
-      datasetId: dataset._id
+    const [collection] = await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          name: 'test',
+          nameSortKey: buildDatasetCollectionNameSortKey('test'),
+          type: DatasetCollectionTypeEnum.file,
+          teamId: String(root.teamId),
+          tmbId: String(root.tmbId),
+          datasetId: String(dataset._id)
+        }
+      ]
     });
-    const trainingData = await MongoDatasetTraining.create({
+    const trainingData = await insertDatasetDataDoc({
       teamId: root.teamId,
       tmbId: root.tmbId,
       datasetId: dataset._id,
       collectionId: collection._id,
-      billId: 'test',
-      mode: TrainingModeEnum.rebuildIndex,
+      indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending,
       q: 'test',
       a: 'test',
       imageId: 'dataset/foreign-dataset/secret.png'
@@ -161,7 +182,7 @@ describe('get training data detail test', () => {
       auth: root,
       body: {
         collectionId: collection._id,
-        dataId: trainingData._id
+        dataId: String(trainingData._id)
       }
     });
 
@@ -173,44 +194,53 @@ describe('get training data detail test', () => {
   it('should ignore legacy datasetId and only read data from the authorized collection', async () => {
     const root = await getRootUser();
     const [dataset, foreignDataset] = await Promise.all([
-      MongoDataset.create({
-        name: 'test',
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        vectorModel: 'test',
-        agentModel: 'test'
+      injectRepo(DatasetRepoToken).create({
+        data: {
+          name: 'test',
+          teamId: String(root.teamId),
+          tmbId: String(root.tmbId),
+          vectorModel: 'test',
+          agentModel: 'test'
+        }
       }),
-      MongoDataset.create({
-        name: 'foreign',
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        vectorModel: 'test',
-        agentModel: 'test'
+      injectRepo(DatasetRepoToken).create({
+        data: {
+          name: 'foreign',
+          teamId: String(root.teamId),
+          tmbId: String(root.tmbId),
+          vectorModel: 'test',
+          agentModel: 'test'
+        }
       })
     ]);
-    const [collection, foreignCollection] = await Promise.all([
-      MongoDatasetCollection.create({
-        name: 'test',
-        type: DatasetCollectionTypeEnum.file,
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id
-      }),
-      MongoDatasetCollection.create({
-        name: 'foreign',
-        type: DatasetCollectionTypeEnum.file,
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: foreignDataset._id
-      })
-    ]);
-    const foreignTrainingData = await MongoDatasetTraining.create({
+    const [collection, foreignCollection] = await injectRepo(DatasetCollectionRepoToken).createMany(
+      {
+        items: [
+          {
+            name: 'test',
+            nameSortKey: buildDatasetCollectionNameSortKey('test'),
+            type: DatasetCollectionTypeEnum.file,
+            teamId: String(root.teamId),
+            tmbId: String(root.tmbId),
+            datasetId: String(dataset._id)
+          },
+          {
+            name: 'foreign',
+            nameSortKey: buildDatasetCollectionNameSortKey('foreign'),
+            type: DatasetCollectionTypeEnum.file,
+            teamId: String(root.teamId),
+            tmbId: String(root.tmbId),
+            datasetId: String(foreignDataset._id)
+          }
+        ]
+      }
+    );
+    const foreignTrainingData = await insertDatasetDataDoc({
       teamId: root.teamId,
       tmbId: root.tmbId,
       datasetId: foreignDataset._id,
       collectionId: foreignCollection._id,
-      billId: 'test',
-      mode: TrainingModeEnum.rebuildIndex,
+      indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending,
       q: 'foreign',
       a: 'foreign'
     });

@@ -2,16 +2,15 @@ import { type DispatchNodeResponseType } from '../workflow/runtime/type';
 import { FlowNodeTypeEnum } from '../workflow/node/constant';
 import { ChatRoleEnum, ChatSourceEnum } from './constants';
 import {
-  type AIChatItemValueItemType,
   type ChatHistoryItemResType,
   type ChatItemMiniType,
+  type HistoricalAIChatItemValueItemType,
+  type HistoricalChatItemType,
   type UserChatItemValueItemType
 } from './type';
 import { sliceStrStartEnd } from '../../common/string/tools';
 import { PublishChannelEnum } from '../../support/outLink/constant';
 import { removeDatasetCiteText } from '../ai/llm/utils';
-import type { WorkflowInteractiveResponseType } from '../workflow/template/system/interactive/type';
-import { isAskInteractive, extractDeepestInteractive } from '../workflow/runtime/utils';
 import { childrenResponseFields, getChildrenResponses } from './utils/mergeNode';
 import { getUserChatSelect } from './input/utils';
 
@@ -21,13 +20,19 @@ import { getUserChatSelect } from './input/utils';
  * 比较函数必须同时看 a、b：只看 a 时两条 system 消息互相都「更小」，排序结果依赖引擎实现，
  * 多条 system 会被倒序。按「是否 system」比较后依赖 sort 的稳定性，各组内部保持原顺序。
  */
-export const concatHistories = (histories1: ChatItemMiniType[], histories2: ChatItemMiniType[]) => {
-  const newHistories = [...histories1, ...histories2];
-  const rolePriority = (item: ChatItemMiniType) => (item.obj === ChatRoleEnum.System ? 0 : 1);
+export const concatHistories = <
+  T1 extends HistoricalChatItemType,
+  T2 extends HistoricalChatItemType = T1
+>(
+  histories1: readonly T1[],
+  histories2: readonly T2[]
+): (T1 | T2)[] => {
+  const newHistories: (T1 | T2)[] = [...histories1, ...histories2];
+  const rolePriority = (item: HistoricalChatItemType) => (item.obj === ChatRoleEnum.System ? 0 : 1);
   return newHistories.sort((a, b) => rolePriority(a) - rolePriority(b));
 };
 
-export const hasContextCheckpoint = (history: ChatItemMiniType) =>
+export const hasContextCheckpoint = (history: HistoricalChatItemType) =>
   history.obj === ChatRoleEnum.AI &&
   history.value.some((value) => !value.displayOnly && Boolean(value.contextCheckpoint));
 
@@ -86,11 +91,15 @@ export const findFailedResponseNode = (
 };
 
 // Keep the first n and last n characters
-export const getHistoryPreview = (
-  completeMessages: ChatItemMiniType[],
+export const getHistoryPreview = ({
+  completeMessages,
   size = 100,
   useVision = false
-): {
+}: {
+  completeMessages: ChatItemMiniType[];
+  size?: number;
+  useVision?: boolean;
+}): {
   obj: ChatRoleEnum;
   value: string;
 }[] => {
@@ -124,8 +133,7 @@ export const getHistoryPreview = (
                 ''
               );
             })
-            .join('')
-            .trim() || ''
+            .join('') || ''
         );
       }
       return '';
@@ -133,7 +141,7 @@ export const getHistoryPreview = (
 
     return {
       obj: item.obj,
-      value: sliceStrStartEnd(rawText, n, n)
+      value: sliceStrStartEnd({ str: rawText, start: n, end: n })
     };
   });
 };
@@ -291,7 +299,7 @@ export const stripModerationRecordsFromNodeResponses = (
 };
 
 // Remove dataset cite in ai response
-export const removeAIResponseCite = <T extends AIChatItemValueItemType[] | string>(
+export const removeAIResponseCite = <T extends HistoricalAIChatItemValueItemType[] | string>(
   value: T,
   retainCite: boolean
 ): T => {
@@ -301,7 +309,7 @@ export const removeAIResponseCite = <T extends AIChatItemValueItemType[] | strin
     return removeDatasetCiteText(value, false) as T;
   }
 
-  return value.map<AIChatItemValueItemType>((item) => ({
+  return value.map<HistoricalAIChatItemValueItemType>((item) => ({
     ...item,
     ...(item.text?.content
       ? {
@@ -356,6 +364,8 @@ export const getChatSourceByPublishChannel = (publishChannel: PublishChannelEnum
       return ChatSourceEnum.share;
     case PublishChannelEnum.apikey:
       return ChatSourceEnum.api;
+    case PublishChannelEnum.mcp:
+      return ChatSourceEnum.mcpPublish;
     case PublishChannelEnum.dingtalk:
       return ChatSourceEnum.dingtalk;
     case PublishChannelEnum.feishu:
@@ -386,17 +396,17 @@ export const getFlatAppResponses = (res: ChatHistoryItemResType[]): ChatHistoryI
     .flat();
 };
 
-/*
-  对于交互模式下，有两种响应：
-  1. 提交交互结果，此时不会新增一条 user 消息
-  2. 发送 user 消息，此时对话会新增一条 user 消息
-*/
-export const checkInteractiveResponseStatus = ({
-  interactive
-}: {
-  interactive: WorkflowInteractiveResponseType;
-  input: string;
-}): 'submit' | 'query' => {
-  const finalInteractive = extractDeepestInteractive(interactive);
-  return isAskInteractive(finalInteractive) ? 'query' : 'submit';
+/**
+ * 提取一组用户消息值里的纯文本（file/select 等非文本项忽略），多段以换行拼接。
+ *
+ * 场景：同义词映射装饰需要「用户原始问题」——Agent 生成的检索词往往已被 LLM
+ * 改写成标准词（例：问题「枕瓜排骨汤」→ 检索词「冬瓜排骨汤的做法」），别名只
+ * 存在于用户原始输入里；工作流 dispatch、agent 工具 provider、agentic 路由
+ * 三处共用本函数，避免各写一份提取逻辑在结构变化时互相漂移。
+ */
+export const getChatItemTextContent = (values?: UserChatItemValueItemType[]): string => {
+  return (values ?? [])
+    .map((item) => ('text' in item && item.text?.content ? item.text.content : ''))
+    .filter(Boolean)
+    .join('\n');
 };

@@ -14,10 +14,15 @@ async function handler(req: ApiRequestProps<UpdateModelBody>): Promise<void> {
     bodySchema: UpdateModelBodySchema
   }).body;
   const {
-    actor: { tmbId, teamId }
-  } = await authModelConfig({ req, modelIds: [input.modelId], channelType: input.channelType });
+    actor: { userId, tmbId, teamId }
+  } = await authModelConfig({
+    req,
+    modelIds: [input.modelId],
+    channelType: input.channelType,
+    requirePlanSupport: true
+  });
 
-  await updateModel({ ...input, teamId, tmbId });
+  await updateModel({ ...input, teamId, tmbId, audit: { userId, teamId, tmbId } });
 }
 
 export default NextAPI(handler);

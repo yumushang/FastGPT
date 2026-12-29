@@ -1,14 +1,18 @@
-import { SelectedDatasetSchema } from '../../workflow/type/io';
+import { SelectedDatasetSchema, type FlowNodeInputItemType } from '../../workflow/type/io';
 import z from 'zod';
 import { AppChatConfigTypeSchema, AppDatasetSearchParamsTypeSchema } from '../type';
 import { FlowNodeTemplateTypeSchema } from '../../workflow/type/node';
 import { NodeInputKeyEnum } from '../../workflow/constants';
+import { AiChatQuoteRoleSchema } from '../../workflow/template/system/aiChat/type';
 import { SANDBOX_ENTRYPOINT_MAX_LENGTH } from '../../ai/sandbox/constants';
 import { AgentToolSchema } from '../tool/type';
+import { AgentSkillSourceReadSchema, AgentSkillSourceWriteSchema } from '../../ai/skill/type';
+import { ReasoningEffortLevelReadSchema, ReasoningEffortLevelSchema } from '../../ai/model/schema';
 
 /* ===== Agent Skill ===== */
 export const SelectedAgentSkillItemTypeSchema = z.object({
   skillId: z.string(),
+  source: AgentSkillSourceReadSchema.optional(),
   name: z.string(),
   description: z.string().default(''),
   avatar: z.string().optional(),
@@ -18,6 +22,7 @@ export const SelectedAgentSkillItemTypeSchema = z.object({
 export type SelectedAgentSkillItemType = z.infer<typeof SelectedAgentSkillItemTypeSchema>;
 export const StoredSelectedAgentSkillItemTypeSchema = z.object({
   skillId: z.string(),
+  source: AgentSkillSourceWriteSchema.optional(),
   name: z.string().optional(),
   avatar: z.string().optional(),
   description: z.string().optional()
@@ -44,15 +49,15 @@ export const AppFormEditFormV1TypeSchema = z.object({
     [NodeInputKeyEnum.aiChatTemperature]: z.number().optional(),
     [NodeInputKeyEnum.aiChatMaxToken]: z.number().optional(),
     [NodeInputKeyEnum.aiChatIsResponseText]: z.boolean(),
+    /** @deprecated 仅兼容旧节点。 */
+    [NodeInputKeyEnum.aiChatQuoteRole]: AiChatQuoteRoleSchema.optional().meta({ deprecated: true }),
     maxHistories: z.int().min(0).max(100),
     [NodeInputKeyEnum.aiChatVision]: z.boolean().optional(),
     [NodeInputKeyEnum.aiChatAudio]: z.boolean().optional(),
     [NodeInputKeyEnum.aiChatVideo]: z.boolean().optional(),
     [NodeInputKeyEnum.aiChatExtractFiles]: z.boolean().optional(),
     [NodeInputKeyEnum.aiChatReasoning]: z.boolean().optional(),
-    [NodeInputKeyEnum.aiChatReasoningEffort]: z
-      .enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh'])
-      .nullish(),
+    [NodeInputKeyEnum.aiChatReasoningEffort]: ReasoningEffortLevelSchema.nullish(),
     [NodeInputKeyEnum.aiChatTopP]: z.number().optional(),
     [NodeInputKeyEnum.aiChatStopSign]: z.string().optional(),
     [NodeInputKeyEnum.aiChatResponseFormat]: z.string().optional(),
@@ -67,4 +72,18 @@ export const AppFormEditFormV1TypeSchema = z.object({
   selectedAgentSkills: z.array(SelectedAgentSkillItemTypeSchema).optional(),
   chatConfig: AppChatConfigTypeSchema
 });
-export type AppFormEditFormType = z.infer<typeof AppFormEditFormV1TypeSchema>;
+export type AppFormEditFormType = z.infer<typeof AppFormEditFormV1TypeSchema> & {
+  aiSettings: z.infer<typeof AppFormEditFormV1TypeSchema>['aiSettings'] & {
+    /** 仅用于编辑器态保留当前版本无法识别的原始持久化思考等级（如未来等级）；未显式修改时原样写回工作流节点，不写入模板写契约。 */
+    rawAiChatReasoningEffort?: string;
+    /** 仅保留已存工作流中简易应用无法编辑的引用设置。 */
+    rawQuoteInputs?: FlowNodeInputItemType[];
+  };
+};
+
+/** 历史或跨版本简单应用表单读契约：未知思考等级降级为 `undefined`，保留 `null`（跟随模型默认）与合法等级。 */
+export const AppFormEditFormV1ReadSchema = AppFormEditFormV1TypeSchema.extend({
+  aiSettings: AppFormEditFormV1TypeSchema.shape.aiSettings.extend({
+    [NodeInputKeyEnum.aiChatReasoningEffort]: ReasoningEffortLevelReadSchema
+  })
+});

@@ -1,9 +1,14 @@
+import { ApiHttpError } from '../../../common/http/apiError';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
-import { MongoDataset } from '../../../core/dataset/schema';
-import type { ClientSession } from '../../../common/mongo';
+import { isPermissionSyncDataset } from '@fastgpt/global/core/dataset/apiDataset/utils';
 
 /**
- * Dataset 级 collection 权限开关（`collectionPermissionEnabled`）读写。
+ * Dataset 级 collection 权限开关读写。
+ *
+ * 1. `collectionPermissionEnabled`（collection 级自定义权限）：
  *
  * 语义：开关是 collection 级自定义权限的**唯一入口**。
  *  - `false`（默认，含全部存量数据）：读路径短路到 dataset 有效权限，不查询也不依赖任何
@@ -14,25 +19,25 @@ import type { ClientSession } from '../../../common/mongo';
  * 只有启用/关闭接口（enable.ts）可以改变该字段；其余写路径统一通过
  * `assertDatasetCollectionPermissionEnabled` 做前置断言，禁止任何形式的「隐式开启」——
  * 隐式开启会让关闭态数据被按逐 collection 解析，而关闭态并不保证存在快照行。
+ *
+ * 2. `apiDatasetServer.permissionSync`（外部权限同步托管）：见 `assertCollectionPermissionEditable`。
  */
 
 /** 读取开关；字段缺失（旧数据）视为关闭。 */
 export const getDatasetCollectionPermissionEnabled = async ({
   teamId,
   datasetId,
-  session
+  tx
 }: {
   teamId: string;
   datasetId: string;
-  session?: ClientSession;
+  tx?: DbSession;
 }): Promise<boolean> => {
-  const dataset = await MongoDataset.findOne(
-    { _id: datasetId, teamId },
-    'collectionPermissionEnabled',
-    {
-      ...(session ? { session } : {})
-    }
-  ).lean();
+  const dataset = await injectRepo(DatasetRepoToken).findCollectionPermissionFlag({
+    datasetId: String(datasetId),
+    teamId: String(teamId),
+    tx
+  });
 
   return dataset?.collectionPermissionEnabled === true;
 };
@@ -43,40 +48,28 @@ export const getDatasetCollectionPermissionEnabled = async ({
  * 锁仅覆盖调用方事务，按 dataset 一次获取，不按 collection 查询。
  */
 export const lockDatasetCollectionPermissionState = async ({
+  creating,
   teamId,
   datasetId,
-  session
+  tx
 }: {
   teamId: string;
   datasetId: string;
-  session: ClientSession;
+  tx: DbSession;
+  creating?: boolean;
 }): Promise<boolean> => {
-  const dataset = await MongoDataset.findOneAndUpdate(
-    { _id: datasetId, teamId },
-    { $inc: { collectionPermissionVersion: 1 } },
-    { session, new: true }
-  )
-    .select('collectionPermissionEnabled')
-    .lean();
+  const dataset = await injectRepo(DatasetRepoToken).lockCollectionPermissionFlag({
+    datasetId: String(datasetId),
+    teamId: String(teamId),
+    tx
+  });
   if (!dataset) throw DatasetErrEnum.unExist;
+  // 新文档必须和重建登记互斥。移动和删除不产生新分块，仍沿用权限开关的限制。
+  if (creating && dataset.rebuilding)
+    throw new ApiHttpError(409, 'Dataset index rebuild in progress');
+  if (dataset.collectionPermissionTask) throw DatasetErrEnum.collectionPermissionBusy;
   return dataset.collectionPermissionEnabled === true;
 };
-
-/** 置位开关。仅允许启用/关闭接口调用，且必须在同一事务会话内完成。 */
-export const setDatasetCollectionPermissionEnabled = ({
-  datasetId,
-  enabled,
-  session
-}: {
-  datasetId: string;
-  enabled: boolean;
-  session: ClientSession;
-}) =>
-  MongoDataset.updateOne(
-    { _id: datasetId },
-    { $set: { collectionPermissionEnabled: enabled } },
-    { session }
-  );
 
 /**
  * 断言 dataset 已启用 collection 权限。
@@ -88,15 +81,52 @@ export const setDatasetCollectionPermissionEnabled = ({
 export const assertDatasetCollectionPermissionEnabled = async ({
   teamId,
   datasetId,
-  session
+  tx
 }: {
   teamId: string;
   datasetId: string;
-  session?: ClientSession;
+  tx?: DbSession;
 }): Promise<void> => {
-  const enabled = await getDatasetCollectionPermissionEnabled({ teamId, datasetId, session });
+  const enabled = await getDatasetCollectionPermissionEnabled({ teamId, datasetId, tx });
 
   if (!enabled) {
     return Promise.reject(DatasetErrEnum.collectionPermissionDisabled);
+  }
+};
+
+/**
+ * 写入口守卫：权限由外部同步托管时，本地不允许修改 collection ACL。
+ *
+ * 外部每一轮同步都会整份替换 ACL；本地改动要么立刻被抹掉，要么与外部列表产生长期冲突。
+ * 因此所有人工写入口（协作者、恢复继承、转移 owner、关闭 collection 权限）都在进入写事务后拒绝。
+ *
+ * 传 `tx` 时先递增 `collectionPermissionVersion` 再断言：只读查询与开启托管的事务不冲突，
+ * 快照读会在开关提交后仍然通过；版本自增制造写冲突，快照过期的一方被 driver 重试后重新断言。
+ */
+export const assertCollectionPermissionEditable = async ({
+  teamId,
+  datasetId,
+  tx
+}: {
+  teamId: string;
+  datasetId: string;
+  tx?: DbSession;
+}): Promise<void> => {
+  const datasetRepo = injectRepo(DatasetRepoToken);
+  const dataset = tx
+    ? await datasetRepo.bumpCollectionPermissionVersion({
+        datasetId: String(datasetId),
+        teamId: String(teamId),
+        tx
+      })
+    : await datasetRepo.findApiServerById({
+        datasetId: String(datasetId),
+        teamId: String(teamId)
+      });
+
+  if (!dataset) return Promise.reject(DatasetErrEnum.unExist);
+  if (dataset.collectionPermissionTask) throw DatasetErrEnum.collectionPermissionBusy;
+  if (isPermissionSyncDataset(dataset.apiDatasetServer)) {
+    return Promise.reject(DatasetErrEnum.permissionSyncManaged);
   }
 };

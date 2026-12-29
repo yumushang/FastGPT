@@ -1,61 +1,61 @@
-import type { AIChatItemValueItemType } from '@fastgpt/global/core/chat/type';
-import { hasUnfinishedAgentPlan } from '@fastgpt/global/core/ai/agent/utils';
+import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+import type { AIChatItemValueItemType, ChatItemMiniType } from '@fastgpt/global/core/chat/type';
 
-/**
- * 将 agent-loop 生成的多个 plan 快照收敛为最后状态。
- * 完成计划只保留 null 终止标记，避免下一轮恢复更早的未完成计划。
- */
-export const compactAgentLoopCorePlanSnapshots = (
-  assistantResponses: AIChatItemValueItemType[]
-): AIChatItemValueItemType[] => {
-  const lastPlanIndex = assistantResponses.findLastIndex(
-    (value) =>
-      !value.displayOnly &&
-      Object.prototype.hasOwnProperty.call(value, 'plan') &&
-      value.plan !== undefined
-  );
-  if (lastPlanIndex < 0) return assistantResponses;
+/** 从单条 AI 响应步骤列表中逆序解析暂停工具的归属（modelResponseId + functionName），供 Agent 与 ToolCall 共用。 */
+export const resolvePausedToolOwnershipFromValues = (
+  values: readonly AIChatItemValueItemType[],
+  toolCallId: string
+): { modelResponseId?: string; functionName?: string } => {
+  const isUnresolved = (response?: string | null) =>
+    response === undefined || response === null || response === '' || response === 'none';
+  let fallbackToolOwnership: { modelResponseId?: string; functionName?: string } | undefined;
+  let fallbackCallIdResponseId: string | undefined;
 
-  /** 移除已结束的计划卡后，内部工具记录仍需隐藏，避免留下只有元信息的空气泡。 */
-  const hideInternalOnlyValue = (value: AIChatItemValueItemType) => {
+  for (let i = values.length - 1; i >= 0; i--) {
+    const item = values[i];
+    if (item.displayOnly) continue;
+    const matchedTool =
+      item.tools?.find((tool) => tool.id === toolCallId) ??
+      (item.tool?.id === toolCallId ? item.tool : undefined);
+    if (matchedTool) {
+      const ownership = {
+        ...(item.modelResponseId ? { modelResponseId: item.modelResponseId } : {}),
+        ...(matchedTool.functionName ? { functionName: matchedTool.functionName } : {})
+      };
+      if (isUnresolved(matchedTool.response)) {
+        return ownership;
+      }
+      fallbackToolOwnership ??= ownership;
+      continue;
+    }
     if (
-      !value.plan &&
-      !value.interactive &&
-      !value.text?.content &&
-      (!value.reasoning?.content || value.hideReason) &&
-      value.tools?.length &&
-      value.tools.every((tool) => tool.hideInUI)
-    )
-      return { ...value, hideInUI: true };
-    return value;
-  };
-
-  return assistantResponses.flatMap((value, index) => {
-    const currentPlan = value.plan;
-    if (
-      value.displayOnly ||
-      !Object.prototype.hasOwnProperty.call(value, 'plan') ||
-      currentPlan === undefined
+      !fallbackCallIdResponseId &&
+      item.toolCallIds?.includes(toolCallId) &&
+      item.modelResponseId
     ) {
-      return [value];
+      fallbackCallIdResponseId = item.modelResponseId;
     }
+  }
+  return (
+    fallbackToolOwnership ??
+    (fallbackCallIdResponseId ? { modelResponseId: fallbackCallIdResponseId } : {})
+  );
+};
 
-    const valueWithoutPlan = Object.fromEntries(
-      Object.entries(value).filter(
-        ([key, itemValue]) => key !== 'plan' && itemValue !== undefined && itemValue !== null
-      )
-    ) as AIChatItemValueItemType;
-    if (index === lastPlanIndex) {
-      const plan =
-        currentPlan === null || !hasUnfinishedAgentPlan(currentPlan) ? null : currentPlan;
-      return [hideInternalOnlyValue({ ...valueWithoutPlan, plan })];
+/** 从恢复 transcript 逆序定位最近 AI 消息中未决暂停工具的归属。 */
+export const resolvePausedToolOwnershipFromTranscript = (
+  transcript: readonly ChatItemMiniType[],
+  toolCallId: string
+): { modelResponseId?: string; functionName?: string } => {
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    const msg = transcript[i];
+    if (msg.obj !== ChatRoleEnum.AI) continue;
+    const ownership = resolvePausedToolOwnershipFromValues(msg.value, toolCallId);
+    if (ownership.modelResponseId || ownership.functionName) {
+      return ownership;
     }
-
-    const hasSemanticValue = Object.entries(valueWithoutPlan).some(
-      ([key, itemValue]) => key !== 'id' && itemValue !== undefined && itemValue !== null
-    );
-    return hasSemanticValue ? [hideInternalOnlyValue(valueWithoutPlan)] : [];
-  });
+  }
+  return {};
 };
 
 /**

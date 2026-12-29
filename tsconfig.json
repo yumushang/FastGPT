@@ -24,7 +24,8 @@
     "pro/admin/worker/**",
     "**/.next/**",
     "**/dist/**",
-    "**/coverage/**"
+    "**/coverage/**",
+    "**/.tsc-out/**"
   ],
   "include": [
     "*.ts",
@@ -42,16 +43,15 @@
     "pro/sso/test/**/*",
     "pro/browser-sandbox/*.ts",
     "pro/browser-sandbox/*.cjs",
+    "pro/volume-manager/*.ts",
     "pro/admin/*.ts",
     "pro/admin/*.js",
     "pro/admin/test/api/support/wallet/**/*.ts",
     "projects/code-sandbox/*.ts",
     "projects/code-sandbox/test/**/*",
-    "projects/volume-manager/*.ts",
     "projects/marketplace/*.ts",
     "projects/marketplace/*.js",
     "projects/marketplace/*.mjs",
-    "projects/app/*.js",
-    "sdk/sandbox-adapter/*.ts"
+    "projects/app/*.js"
   ]
 }

@@ -1,11 +1,15 @@
-import { createWorkflowToolInteractive } from '@fastgpt/service/core/workflow/dispatch/ai/agentLoopCore/adapter/interactive/child';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockCreateLLMResponseQueue, text, toolCall } from './_mocks/llmQueue';
+import { ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import type {
   ChatCompletionMessageParam,
   ChatCompletionMessageToolCall
 } from '@fastgpt/global/core/ai/llm/type';
+import type { LLMModelDataType } from '@fastgpt/global/core/ai/model/schema';
 import type { AgentLoopRuntime } from '@fastgpt/service/core/ai/llm/agentLoop/domain/runtime';
+import { runAgentLoop } from '@fastgpt/service/core/ai/llm/agentLoop/interface/run';
+import { useLLMResponseAccumulator } from '@fastgpt/service/core/ai/llm/request/hooks/useLLMResponseAccumulator';
+import { loadRequestMessages } from '@fastgpt/service/core/ai/llm/utils';
 import {
   runAgentLoopCore,
   runAgentLoopCoreWithSummary
@@ -15,7 +19,11 @@ import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import type { ChatItemMiniType } from '@fastgpt/global/core/chat/type';
 import { formatAgentAskAnswers } from '@fastgpt/global/core/ai/agent/utils';
 import { readAgentLoopCoreActivePlan } from '@fastgpt/service/core/workflow/dispatch/ai/agentLoopCore/application/context/activePlan';
-import { appendWorkflowInteractiveValue } from '@fastgpt/global/core/workflow/runtime/utils';
+import { attachClientInteractiveCard } from '@fastgpt/global/core/workflow/runtime/utils';
+import type {
+  ClientInteractiveCard,
+  PersistedInteractiveCard
+} from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import { WORKFLOW_BUILDER_PREVIEW_TOOL_NAME } from '@fastgpt/global/core/workflow/builder/constants';
 import { getWorkflowBuilderPreviewToolResponse } from '@fastgpt/global/core/workflow/builder/utils';
 
@@ -114,7 +122,6 @@ describe('FastAgent ChatItem replay', () => {
     };
     const completed: string[] = [];
     const result = await runAgentLoopCore({
-      provider: 'fastAgent',
       input: { messages: rebuild([initial]) },
       runtime: runtime({
         executeTool: async ({ call }) => {
@@ -140,7 +147,6 @@ describe('FastAgent ChatItem replay', () => {
       })
     });
     expect(result.status).toBe('interactive');
-    expect(result.providerState).toBeUndefined();
     expect(completed).toEqual(['b', 'a']);
     const values = result.assistantResponses;
     const research = values.find((value) => value.text?.content === 'Research')!;
@@ -203,7 +209,6 @@ describe('FastAgent ChatItem replay', () => {
       text({ content: 'Correcting the preview' })
     ]);
     const result = await runAgentLoopCore({
-      provider: 'fastAgent',
       input: { messages: [] },
       runtime: runtime({
         executeTool: async () => ({
@@ -277,7 +282,6 @@ describe('FastAgent ChatItem replay', () => {
       value: [{ text: { content: 'Build' } }]
     };
     const { result, summary } = await runAgentLoopCoreWithSummary({
-      provider: 'fastAgent',
       input: { messages: rebuild([initial]) },
       runtime: runtime({
         executeTool: async () => ({
@@ -291,14 +295,13 @@ describe('FastAgent ChatItem replay', () => {
     });
     if (!summary.interactive) throw new Error('Expected Preview interactive');
     const values = result.assistantResponses;
-    appendWorkflowInteractiveValue({
-      values,
-      interactive: { ...summary.interactive, entryNodeIds: [], memoryEdges: [], nodeOutputs: [] }
-    });
-    appendWorkflowInteractiveValue({
-      values,
-      interactive: { ...summary.interactive, entryNodeIds: [], memoryEdges: [], nodeOutputs: [] }
-    });
+    const previewCard: ClientInteractiveCard = {
+      ...summary.interactive,
+      interruptId: preview.params.toolCallId,
+      status: 'pending'
+    };
+    attachClientInteractiveCard(values, previewCard);
+    attachClientInteractiveCard(values, previewCard);
     expect(values).toHaveLength(1);
     expect(values[0]).not.toHaveProperty('tools');
     expect(values[0].hideInUI).toBe(false);
@@ -339,7 +342,6 @@ describe('FastAgent ChatItem replay', () => {
       value: [{ text: { content: 'Build' } }]
     };
     const result = await runAgentLoopCore({
-      provider: 'fastAgent',
       input: { messages: rebuild([initial]) },
       runtime: runtime({
         completionPolicy: ({ requestIndex }) =>
@@ -384,8 +386,11 @@ describe('FastAgent ChatItem replay', () => {
   });
 
   it('restores the actual parent result after two child pauses without duplicating its tool call', async () => {
-    const child = {
-      type: 'agentAsk' as const,
+    const child: PersistedInteractiveCard = {
+      type: 'agentAsk',
+      interruptId: 'child-ask',
+      status: 'pending',
+      parentToolCallId: 'parent-call',
       params: {
         toolCallId: 'child-ask',
         arguments: JSON.stringify({
@@ -393,10 +398,7 @@ describe('FastAgent ChatItem replay', () => {
           blockerType: ask.blockerType,
           questions: ask.questions
         })
-      },
-      entryNodeIds: [],
-      memoryEdges: [],
-      nodeOutputs: []
+      }
     };
     const initial: ChatItemMiniType = {
       obj: ChatRoleEnum.Human,
@@ -404,71 +406,47 @@ describe('FastAgent ChatItem replay', () => {
     };
     mockCreateLLMResponseQueue(mocks.llm, [toolCall({ id: 'parent-call', name: 'search' })]);
     const first = await runAgentLoopCore({
-      provider: 'fastAgent',
       input: { messages: rebuild([initial]) },
       runtime: runtime({
         executeTool: async () => ({
           response: 'Waiting for child',
-          interactive: createWorkflowToolInteractive({
-            interactive: child,
-            toolCallId: 'parent-call'
-          }),
+          interactive: child,
           assistantMessages: [],
           usages: []
         })
       })
     });
-    appendWorkflowInteractiveValue({
-      values: first.assistantResponses,
-      interactive: {
-        type: 'toolChildrenInteractive',
-        entryNodeIds: [],
-        memoryEdges: [],
-        nodeOutputs: [],
-        params: { childrenResponse: child, toolCallId: 'parent-call' }
-      }
-    });
-    const nextChild = { ...child, params: { ...child.params, toolCallId: 'next-child-ask' } };
+    attachClientInteractiveCard(first.assistantResponses, child);
+    const nextChild: ClientInteractiveCard = {
+      ...child,
+      interruptId: 'next-child-ask',
+      params: { ...child.params, toolCallId: 'next-child-ask' }
+    };
     const middle = await runAgentLoopCoreWithSummary({
-      provider: 'fastAgent',
       input: {
         messages: first.completeMessages,
         childrenInteractiveParams: {
-          childrenResponse: child,
           toolCallId: 'parent-call'
         }
       },
       runtime: runtime({
         executeInteractiveTool: async () => ({
           response: 'Waiting for next child',
-          interactive: createWorkflowToolInteractive({
-            interactive: nextChild,
-            toolCallId: 'parent-call'
-          }),
+          interactive: nextChild,
           assistantMessages: [],
           usages: []
         })
       })
     });
     expect(middle.summary.status).toBe('interactive');
-    expect(middle.summary.interactive?.type).toBe('toolChildrenInteractive');
+    expect(middle.summary.pause?.toolCallId).toBe('parent-call');
     expect(mocks.llm).toHaveBeenCalledTimes(1);
-    appendWorkflowInteractiveValue({
-      values: middle.result.assistantResponses,
-      interactive: {
-        ...middle.summary.interactive!,
-        entryNodeIds: [],
-        memoryEdges: [],
-        nodeOutputs: []
-      }
-    });
+    attachClientInteractiveCard(middle.result.assistantResponses, nextChild);
     mockCreateLLMResponseQueue(mocks.llm, [text({ content: 'Parent finished' })]);
     const second = await runAgentLoopCore({
-      provider: 'fastAgent',
       input: {
         messages: middle.result.completeMessages,
         childrenInteractiveParams: {
-          childrenResponse: nextChild,
           toolCallId: 'parent-call'
         }
       },
@@ -534,7 +512,6 @@ describe('FastAgent ChatItem replay', () => {
       value: [{ text: { content: 'Old request' } }]
     };
     const result = await runAgentLoopCore({
-      provider: 'fastAgent',
       input: { messages: rebuild([initial]) },
       runtime: runtime()
     });
@@ -549,7 +526,6 @@ describe('FastAgent ChatItem replay', () => {
   it('does not invent transcript messages when the completion policy fails', async () => {
     mockCreateLLMResponseQueue(mocks.llm, [text({ content: 'Check' })]);
     const result = await runAgentLoopCore({
-      provider: 'fastAgent',
       input: { messages: [] },
       runtime: runtime({
         completionPolicy: () => {
@@ -578,14 +554,19 @@ describe('FastAgent ChatItem replay', () => {
         return text({ content: 'Done' });
       }
     ]);
+    type SandboxToolClient = NonNullable<
+      NonNullable<NonNullable<Parameters<typeof runtime>[0]>['systemTools']>['sandbox']
+    >['client'];
+    const sandboxClient: Partial<SandboxToolClient> = {
+      resolveRuntimePath: (path: string) => path
+    };
     const result = await runAgentLoopCore({
-      provider: 'fastAgent',
       input: { messages: [] },
       runtime: runtime({
         systemTools: {
           sandbox: {
             enabled: true,
-            client: { resolveRuntimePath: (path: string) => path } as never,
+            client: sandboxClient as SandboxToolClient,
             internalReadDirectories: ['/private']
           }
         },
@@ -612,16 +593,8 @@ describe('FastAgent ChatItem replay', () => {
       toolCall({ id: 'ask-context', name: 'ask_user', args: ask })
     ]);
     const result = await runAgentLoopCore({
-      provider: 'fastAgent',
       input: {
-        messages: [{ role: 'user', content: prepared }],
-        providerState: {
-          pendingMainContext: {
-            messages: [{ role: 'assistant', tool_calls: [call('legacy', 'ask_user')] }],
-            askToolCallId: 'legacy'
-          }
-        },
-        userAnswer: 'Legacy answer'
+        messages: [{ role: 'user', content: prepared }]
       },
       runtime: runtime(),
       assistantResponses: { persistInputContext: true }
@@ -630,7 +603,235 @@ describe('FastAgent ChatItem replay', () => {
     expect(
       transcript(rebuild([original, { obj: ChatRoleEnum.AI, value: result.assistantResponses }]))
     ).toEqual(transcript(result.completeMessages));
-    expect(result).not.toHaveProperty('pendingMainContext');
-    expect(result.providerState).toBeUndefined();
+  });
+
+  it('preserves reasoning_content across ChatItem replay even when showReasoning is false', async () => {
+    mockCreateLLMResponseQueue(mocks.llm, [
+      {
+        ...text({ content: 'Step 1', reasoning: 'Analyze hidden reasoning' }),
+        toolCalls: [call('ask-reason', 'ask_user', ask)],
+        finishReason: 'tool_calls'
+      }
+    ]);
+    const initial: ChatItemMiniType = {
+      obj: ChatRoleEnum.Human,
+      value: [{ text: { content: 'Plan with hidden reasoning' } }]
+    };
+
+    const result = await runAgentLoopCore({
+      input: { messages: rebuild([initial]) },
+      runtime: runtime(),
+      assistantResponses: { showReasoning: false }
+    });
+
+    expect(result.status).toBe('interactive');
+    expect(result.assistantResponses[0]).toMatchObject({
+      reasoning: { content: 'Analyze hidden reasoning' },
+      hideReason: true
+    });
+
+    const humanReply: ChatItemMiniType = {
+      obj: ChatRoleEnum.Human,
+      value: [
+        {
+          select: { type: 'agentAsk', questions: [{ question: 'Format?', value: 'Keep it brief' }] }
+        }
+      ]
+    };
+    const replayed = rebuild([
+      initial,
+      { obj: ChatRoleEnum.AI, value: result.assistantResponses },
+      humanReply
+    ]);
+    expect(replayed).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'assistant',
+          reasoning_content: 'Analyze hidden reasoning',
+          tool_calls: [expect.objectContaining({ id: 'ask-reason' })]
+        })
+      ])
+    );
+  });
+});
+
+describe('fastAgent reasoning/thinking field round-trip regression', () => {
+  const createReasoningModel = (reasoning: boolean): LLMModelDataType => ({
+    modelId: '68ad85a7463006c963799a62',
+    type: ModelTypeEnum.llm,
+    scope: ModelScopeEnum.system,
+    provider: 'openai',
+    model: 'deepseek-r1',
+    name: 'DeepSeek R1',
+    config: {
+      maxContext: 128000,
+      maxResponse: 4096,
+      quoteMaxToken: 60000,
+      functionCall: true,
+      toolChoice: true,
+      reasoning,
+      reasoningEffort: true
+    }
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.compress.mockImplementation(async ({ messages }) => ({ messages }));
+  });
+
+  it.each(['Step 1 deep thinking', ''])(
+    'preserves reasoning_content (%j) across multi-turn tool calls when model supports reasoning, and forwards reasoning_effort',
+    async (round1Reasoning) => {
+      const capturedBodies: Array<{
+        messages: ChatCompletionMessageParam[];
+        reasoning_effort?: unknown;
+        supportReason?: boolean;
+      }> = [];
+      const events: Array<{ type: string; reasoningText?: string }> = [];
+
+      const searchCall = toolCall({ id: 'call_search_1', name: 'search', args: { q: 'FastGPT' } });
+      mocks.llm
+        .mockImplementationOnce(async ({ body }) => {
+          capturedBodies.push({
+            messages: structuredClone(body.messages),
+            reasoning_effort: body.reasoning_effort,
+            supportReason: body.model.config.reasoning
+          });
+          // 走真实 useLLMResponseAccumulator 验证思考模型空/非空 reasoning_content 构造不回归
+          const accumulator = useLLMResponseAccumulator({
+            supportReason: body.model.config.reasoning
+          });
+          accumulator.appendResponse({
+            answerText: '',
+            reasoningText: round1Reasoning,
+            toolCalls: searchCall.toolCalls,
+            finish_reason: 'tool_calls'
+          });
+          const accumulated = accumulator.getResponse();
+          return {
+            requestId: 'req_reason_1',
+            isStreamResponse: false,
+            answerText: accumulated.answerText,
+            reasoningText: accumulated.reasoningText,
+            toolCalls: accumulated.toolCalls,
+            finish_reason: accumulated.finish_reason,
+            usage: { inputTokens: 100, outputTokens: 20, usedUserOpenAIKey: false },
+            requestMessages: body.messages,
+            assistantMessage: accumulated.assistantMessage,
+            completeMessages: [...body.messages, accumulated.assistantMessage]
+          };
+        })
+        .mockImplementationOnce(async ({ body }) => {
+          capturedBodies.push({
+            messages: structuredClone(body.messages),
+            reasoning_effort: body.reasoning_effort,
+            supportReason: body.model.config.reasoning
+          });
+          const accumulator = useLLMResponseAccumulator({
+            supportReason: body.model.config.reasoning
+          });
+          accumulator.appendResponse({
+            answerText: 'Final reasoned answer',
+            reasoningText: 'Step 2 synthesis',
+            finish_reason: 'stop'
+          });
+          const accumulated = accumulator.getResponse();
+          return {
+            requestId: 'req_reason_2',
+            isStreamResponse: false,
+            answerText: accumulated.answerText,
+            reasoningText: accumulated.reasoningText,
+            finish_reason: accumulated.finish_reason,
+            usage: { inputTokens: 120, outputTokens: 30, usedUserOpenAIKey: false },
+            requestMessages: body.messages,
+            assistantMessage: accumulated.assistantMessage,
+            completeMessages: [...body.messages, accumulated.assistantMessage]
+          };
+        });
+
+      const result = await runAgentLoop({
+        input: {
+          messages: [{ role: 'user', content: 'Research FastGPT' }]
+        },
+        runtime: runtime({
+          llmParams: {
+            model: createReasoningModel(true),
+            reasoningEffort: 'high',
+            stream: true
+          },
+          emitEvent: (event) => {
+            if (event.type === 'llm_request_end') {
+              events.push({ type: event.type, reasoningText: event.reasoningText });
+            }
+          }
+        })
+      });
+
+      expect(result.status).toBe('done');
+      expect(capturedBodies.map((item) => item.reasoning_effort)).toEqual(['high', 'high']);
+      expect(capturedBodies).toHaveLength(2);
+      // 第二轮真实经 loadRequestMessages 出站时，必须原样回传首轮思考字段（含空串）
+      const outboundSecondTurn = await loadRequestMessages({
+        messages: capturedBodies[1].messages,
+        supportReason: capturedBodies[1].supportReason
+      });
+      const serializedSecondTurn = JSON.parse(JSON.stringify(outboundSecondTurn));
+      expect(serializedSecondTurn[1]).toMatchObject({
+        role: 'assistant',
+        reasoning_content: round1Reasoning,
+        tool_calls: [expect.objectContaining({ id: 'call_search_1' })]
+      });
+      expect(events).toEqual([
+        { type: 'llm_request_end', reasoningText: round1Reasoning },
+        { type: 'llm_request_end', reasoningText: 'Step 2 synthesis' }
+      ]);
+    }
+  );
+
+  it('strips reasoning_content on outbound loadRequestMessages when target model does not support reasoning', async () => {
+    const capturedBodies: Array<{
+      messages: ChatCompletionMessageParam[];
+      supportReason?: boolean;
+    }> = [];
+
+    mockCreateLLMResponseQueue(mocks.llm, [
+      ({ body }) => {
+        capturedBodies.push({
+          messages: structuredClone(body.messages),
+          supportReason: body.model.config.reasoning
+        });
+        return text({ content: 'Plain answer' });
+      }
+    ]);
+
+    const result = await runAgentLoop({
+      input: {
+        messages: [
+          { role: 'user', content: 'Previous question' },
+          {
+            role: 'assistant',
+            content: 'Previous answer',
+            reasoning_content: 'Old model thinking'
+          },
+          { role: 'user', content: 'Follow-up' }
+        ]
+      },
+      runtime: runtime({
+        llmParams: {
+          model: createReasoningModel(false),
+          stream: true
+        }
+      })
+    });
+
+    expect(result.status).toBe('done');
+    expect(capturedBodies).toHaveLength(1);
+    const outbound = await loadRequestMessages({
+      messages: capturedBodies[0].messages,
+      supportReason: capturedBodies[0].supportReason
+    });
+    const serialized = JSON.parse(JSON.stringify(outbound));
+    expect(serialized[1]).toEqual({ role: 'assistant', content: 'Previous answer' });
+    expect(serialized[1]).not.toHaveProperty('reasoning_content');
   });
 });

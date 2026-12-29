@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type {
-  FullTextStore,
   FullTextSearchProps,
   FullTextSearchItem
 } from '@fastgpt/service/common/vectorDB/type';
 import {
-  InsertVectorControllerPropsSchema,
-  GetVectorDataByTimeResponseSchema
+  assertNumericVectorIds,
+  DeleteVectorControllerPropsSchema,
+  InsertVectorControllerPropsSchema
 } from '@fastgpt/service/common/vectorDB/type';
 
 describe('vectorDB type schemas', () => {
@@ -17,6 +17,20 @@ describe('vectorDB type schemas', () => {
     vectors: [[0.1, 0.2]]
   };
 
+  it('cannot widen an invalid scoped delete or coerce ambiguous numeric IDs', () => {
+    const scope = { teamId: 't', datasetId: 'd', collectionId: 'c' };
+    expect(DeleteVectorControllerPropsSchema.safeParse({ ...scope, idList: [] }).success).toBe(
+      false
+    );
+    expect(
+      DeleteVectorControllerPropsSchema.safeParse({ teamId: 't', datasetId: 'd', idList: ['12'] })
+        .success
+    ).toBe(false);
+    for (const id of ['0', '012', '1.0', '12x', '9223372036854775808']) {
+      expect(() => assertNumericVectorIds([id])).toThrow('Invalid numeric');
+    }
+    expect(() => assertNumericVectorIds(['1', '9223372036854775807'])).not.toThrow();
+  });
   it('TC-5.1 accepts optional texts on insert', () => {
     // 被测: InsertVectorControllerPropsSchema  等级: 3-High
     // (正常场景) texts 为可选字段:缺省时解析成功;提供时字段须被保留在结果中
@@ -34,39 +48,7 @@ describe('vectorDB type schemas', () => {
     }
   });
 
-  it('TC-5.2 accepts getVectorDataByTime rows without dataId', () => {
-    // 被测: GetVectorDataByTimeResponseSchema  等级: 3-High
-    // (正常场景) 行对象仅含 id/teamId/datasetId,不含冗余 dataId 字段
-    const res = GetVectorDataByTimeResponseSchema.safeParse([
-      { id: '1', teamId: 't', datasetId: 'd' }
-    ]);
-    expect(res.success).toBe(true);
-    if (res.success) {
-      expect(res.data[0].id).toBe('1');
-      expect(res.data[0].teamId).toBe('t');
-    }
-  });
-
-  it('TC-5.3 FullTextStore type exposes search + write/delete (compile-time contract)', () => {
-    // 被测: FullTextStore / FullTextSearchProps / FullTextSearchItem / FullTextWriteProps  等级: 3-High
-    // (契约场景) FullTextStore 含 search 与写/删方法(milvus 实现为空,mongo 真实落库);
-    // props/item 字段形状与下游 Task 6/7 的消费一致。
-    const store: FullTextStore = {
-      search: async () => [],
-      write: async () => {},
-      deleteByDataId: async () => {},
-      deleteByDatasetIds: async () => {},
-      deleteByCollectionIds: async () => {}
-    };
-    // 类型层面:FullTextStore 包含 search + 写/删方法
-    const keys = Object.keys(store);
-    expect(keys).toEqual([
-      'search',
-      'write',
-      'deleteByDataId',
-      'deleteByDatasetIds',
-      'deleteByCollectionIds'
-    ]);
+  it('TC-5.3 FullTextSearchProps and FullTextSearchItem types expose search contract', () => {
     const searchProps: FullTextSearchProps = {
       teamId: 't',
       datasetIds: ['d'],

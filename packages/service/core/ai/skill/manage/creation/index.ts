@@ -1,23 +1,25 @@
-import { type Job, type Worker } from '@fastgpt/dal/redis/bullmq';
-import { skillCreateMQService, type AgentSkillCreateJobData } from '@fastgpt/dal/redis/bullmq';
+import { recoverJobs } from '../../../../../common/system/mqRecovery';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AgentSkillRepoToken } from '@fastgpt/dal/db/repos/agentSkill/repo';
+import { AgentSkillsVersionRepoToken } from '@fastgpt/dal/db/repos/agentSkillsVersion/repo';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
+import {
+  skillCreateMQService,
+  type AgentSkillCreateJobData,
+  type Job,
+  type Worker
+} from '@fastgpt/dal/redis/bullmq';
+import { getErrText } from '@fastgpt/global/common/error/utils';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { AgentSkillCreationStatusEnum } from '@fastgpt/global/core/ai/skill/constants';
+import { isPendingCreatableAgentSkill } from '@fastgpt/global/core/ai/skill/utils';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import { getLogger, LogCategories } from '../../../../../common/logger';
+import { removeSkillPackageTTL, uploadSkillPackage } from '../../package/storage';
+import { createBlankSkillWorkspacePackage } from '../../package/workspace';
+import { updateCurrentVersion, updateSkillCreationFailed } from '../update';
 
 export type { AgentSkillCreateJobData } from '@fastgpt/dal/redis/bullmq';
-import { Types } from '../../../../../common/mongo';
-import { mongoSessionRun } from '../../../../../common/mongo/sessionRun';
-import { MongoAgentSkills } from '../../model/schema';
-import { updateCurrentVersion, updateSkillCreationFailed } from '../update';
-import {
-  createBlankSkillWorkspacePackage,
-  deleteSkillPackage,
-  extractRuntimeSkillsFromPackage,
-  removeSkillPackageTTL,
-  type SkillStorageInfo,
-  uploadSkillPackage
-} from '../../package';
-import { createVersion } from '../../version';
-import { getLogger, LogCategories } from '../../../../../common/logger';
-import { getErrText } from '@fastgpt/global/common/error/utils';
-import { AgentSkillCreationStatusEnum } from '@fastgpt/global/core/ai/skill/constants';
 
 const logger = getLogger(LogCategories.MODULE.AGENT_SKILLS.CREATION);
 
@@ -33,51 +35,19 @@ let hookedWorker: Worker<AgentSkillCreateJobData> | null = null;
 export const addAgentSkillCreateJob = (data: AgentSkillCreateJobData) =>
   skillCreateMQService.addJob(data);
 
-/**
- * worker 启动时恢复仍处于 creating 的可见 skill。
- *
- * 创建 API 会先持久化生成输入，再写入 BullMQ。如果进程刚好在这两步之间退出，
- * 启动扫描会把 pending 数据重新转成幂等 job，避免详情页永久停留在创建中。
- */
-async function resumePendingSkillCreationJobs(): Promise<void> {
-  const pendingSkills = await MongoAgentSkills.find(
-    {
-      creationStatus: AgentSkillCreationStatusEnum.creating,
-      deleteTime: null
-    },
-    {
-      _id: 1,
-      teamId: 1,
-      tmbId: 1
-    }
-  ).lean();
-
-  const results = await Promise.allSettled(
-    pendingSkills.flatMap((skill) => {
-      if (!skill.teamId || !skill.tmbId) {
-        // 老数据或异常数据缺少归属信息时不能安全计费/生成，跳过并留下日志即可。
-        logger.warn('Pending skill missing owner info, skip resume', {
-          skillId: skill._id.toString()
-        });
-        return [];
+/** 仅恢复可见且仍在创建的技能，缺少归属时无法安全生成。 */
+export const resumePendingSkillCreationJobs = (assertValid: () => void) =>
+  recoverJobs({
+    rows: injectRepo(AgentSkillRepoToken).iteratePendingCreationSkills(),
+    assertValid,
+    enqueue: async ({ _id: skillId, teamId, tmbId }) => {
+      if (!teamId || !tmbId) {
+        logger.warn('Pending skill missing owner info, skip resume', { skillId });
+        return;
       }
-
-      return addAgentSkillCreateJob({
-        skillId: skill._id.toString(),
-        teamId: skill.teamId.toString(),
-        tmbId: skill.tmbId.toString()
-      });
-    })
-  );
-
-  const failedCount = results.filter((result) => result.status === 'rejected').length;
-  if (pendingSkills.length > 0) {
-    logger.info('Pending skill creation jobs resumed', {
-      total: pendingSkills.length,
-      failed: failedCount
-    });
-  }
-}
+      await addAgentSkillCreateJob({ teamId, tmbId, skillId });
+    }
+  });
 
 /**
  * 完成一个 pending skill 的空白初始工作区上传和 v0 版本绑定。
@@ -88,12 +58,10 @@ async function resumePendingSkillCreationJobs(): Promise<void> {
  */
 export async function completePendingSkillCreation(data: AgentSkillCreateJobData): Promise<void> {
   const { skillId, teamId, tmbId } = data;
-  let uploadedStorageInfo: SkillStorageInfo | undefined;
 
-  const skill = await MongoAgentSkills.findOne({
-    _id: skillId,
-    teamId,
-    deleteTime: null
+  const skill = await injectRepo(AgentSkillRepoToken).findActiveById({
+    id: skillId,
+    teamId
   });
 
   if (!skill) {
@@ -107,70 +75,65 @@ export async function completePendingSkillCreation(data: AgentSkillCreateJobData
     return;
   }
 
+  if (!isPendingCreatableAgentSkill(skill)) {
+    // Fail-closed: 未知跨版本来源/类型/创建状态或已绑定版本的记录静默跳过，严禁上传空白包或落入 catch 写回 failed。
+    logger.warn('Pending skill is not eligible for creation job, skip silently', {
+      skillId,
+      teamId,
+      source: skill.source,
+      type: skill.type,
+      creationStatus: skill.creationStatus,
+      hasCurrentVersion: Boolean(skill.currentVersionId)
+    });
+    return;
+  }
+
   try {
-    const zipBuffer = await createBlankSkillWorkspacePackage();
-    const runtimeSkills = await extractRuntimeSkillsFromPackage(zipBuffer, { allowEmpty: true });
-    const versionId = new Types.ObjectId().toString();
+    const packageBuffer = await createBlankSkillWorkspacePackage();
+    const runtimeSkills: [] = [];
+    const versionId = createEntityId();
 
     const storageInfo = await uploadSkillPackage({
       teamId,
       skillId,
       packageObjectId: versionId,
-      zipBuffer
+      packageBuffer
     });
-    uploadedStorageInfo = storageInfo;
 
     // versionId 必须在同一个事务里绑定；否则可能出现版本列表有记录但当前指针缺失。
-    const isStorageLinked = await mongoSessionRun(async (session) => {
-      const isUpdated = await updateCurrentVersion({
-        skillId,
-        currentVersionId: versionId,
-        runtimeSkills,
-        session
-      });
-      if (!isUpdated) {
-        return false;
+    // 若 skill 在生成期间已被删除，未命中即退出，已上传的包由 1h 兜底 TTL 回收。
+    await runInTransaction(
+      async (tx) => {
+        const isUpdated = await updateCurrentVersion({
+          skillId,
+          currentVersionId: versionId,
+          runtimeSkills,
+          onlyInitialCreation: true,
+          tx
+        });
+        if (!isUpdated) {
+          return;
+        }
+        await injectRepo(AgentSkillsVersionRepoToken).create({
+          data: {
+            id: versionId,
+            skillId,
+            tmbId,
+            versionName: 'Initial blank workspace',
+            storageKey: storageInfo.key,
+            runtimeSkills
+          },
+          tx
+        });
+        await removeSkillPackageTTL(storageInfo.key, tx);
+      },
+      {
+        repos: [AgentSkillRepoToken, AgentSkillsVersionRepoToken, S3TtlRepoToken]
       }
-      await createVersion(
-        {
-          versionId,
-          skillId,
-          tmbId,
-          versionName: 'Initial blank workspace',
-          storageKey: storageInfo.key,
-          runtimeSkills
-        },
-        session
-      );
-      await removeSkillPackageTTL(storageInfo.key, session);
-
-      return true;
-    });
-
-    if (!isStorageLinked) {
-      uploadedStorageInfo = undefined;
-      // skill 可能在 worker 生成期间被删除。数据库未绑定成功时，刚上传的包不应残留。
-      await deleteSkillPackage(storageInfo.key).catch((cleanupError) => {
-        logger.error('Failed to clean uploaded package for deleted pending skill', {
-          skillId,
-          cleanupError
-        });
-      });
-      return;
-    }
-
-    uploadedStorageInfo = undefined;
+    );
   } catch (error) {
-    if (uploadedStorageInfo) {
-      // 打包上传已经完成但后续步骤失败时，需要主动清理对象存储，避免形成孤儿包。
-      await deleteSkillPackage(uploadedStorageInfo.key).catch((cleanupError) => {
-        logger.error('Failed to clean uploaded skill package after creation error', {
-          skillId,
-          cleanupError
-        });
-      });
-    }
-
+    // 已上传的包已自带 1h TTL：事务回滚时由 TTL 回收，不在此处物理删 S3，避免模糊提交超时时误删已绑定对象。
+    // updateSkillCreationFailed 仅在 creating 且未绑定版本时原子落失败态，防止覆盖已提交的 ready 状态。
     const errorText = getErrText(error, 'Skill creation failed');
     await updateSkillCreationFailed({
       skillId,
@@ -197,17 +160,7 @@ export const initAgentSkillCreateWorker = () => {
         const skillId = job?.data.skillId;
         if (!skillId) return;
 
-        const skill = await MongoAgentSkills.findOne(
-          {
-            _id: skillId,
-            creationStatus: AgentSkillCreationStatusEnum.creating,
-            deleteTime: null
-          },
-          { _id: 1 }
-        ).lean();
-        if (!skill) return;
-
-        // completePendingSkillCreation 内部会优先写失败态；这里兜底处理 worker 级异常。
+        // completePendingSkillCreation 内部会优先写失败态；updateSkillCreationFailed 原子校验 creating 且未绑定版本。
         await updateSkillCreationFailed({
           skillId,
           error: getErrText(error, 'Skill creation failed')
@@ -222,10 +175,6 @@ export const initAgentSkillCreateWorker = () => {
 
     hookedWorker = worker;
   }
-
-  resumePendingSkillCreationJobs().catch((error) => {
-    logger.error('Failed to resume pending skill creation jobs', { error });
-  });
 
   return worker;
 };

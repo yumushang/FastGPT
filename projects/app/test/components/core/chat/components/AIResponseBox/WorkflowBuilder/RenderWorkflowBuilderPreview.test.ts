@@ -1,7 +1,7 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import type { WorkflowBuilderPreviewInteractive } from '@fastgpt/global/core/workflow/builder/type';
+import type { ClientInteractiveCard } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import RenderWorkflowBuilderPreview from '@/components/core/chat/components/AIResponseBox/WorkflowBuilder/RenderWorkflowBuilderPreview';
 
 vi.mock('@chakra-ui/react', () => {
@@ -25,9 +25,10 @@ vi.mock('@/components/Markdown', () => ({
     React.createElement('pre', { 'data-forbid-zh-format': String(forbidZhFormat ?? false) }, source)
 }));
 
-const preview: WorkflowBuilderPreviewInteractive = {
+const preview: Extract<ClientInteractiveCard, { type: 'workflowBuilderPreview' }> = {
   type: 'workflowBuilderPreview',
-
+  interruptId: 'int-preview-1',
+  status: 'pending',
   params: {
     toolCallId: 'preview-1',
     arguments: JSON.stringify({
@@ -42,14 +43,16 @@ describe('RenderWorkflowBuilderPreview', () => {
   it.each([undefined, 'confirm', 'revise', 'cancel'] as const)(
     'renders the plan without waiting or selected-answer UI when the answer is %s',
     (answerValue) => {
-      const html = renderToStaticMarkup(
-        React.createElement(RenderWorkflowBuilderPreview, {
+      const element: React.ReactElement = Reflect.apply(React.createElement, React, [
+        RenderWorkflowBuilderPreview,
+        {
           interactive: {
             ...preview,
             params: { ...preview.params, answerValue, answerText: 'User revision' }
           }
-        })
-      );
+        }
+      ]);
+      const html = renderToStaticMarkup(element);
 
       expect(html).toContain('```mermaid');
       expect(html).toContain('Workflow plan');
@@ -69,7 +72,10 @@ describe('RenderWorkflowBuilderPreview', () => {
   ])('ignores invalid preview arguments: %s', (argumentsText) => {
     const html = renderToStaticMarkup(
       React.createElement(RenderWorkflowBuilderPreview, {
-        interactive: { ...preview, params: { arguments: argumentsText } }
+        interactive: {
+          ...preview,
+          params: { toolCallId: preview.params.toolCallId, arguments: argumentsText }
+        }
       })
     );
     expect(html).toBe('');
@@ -85,11 +91,11 @@ describe('RenderWorkflowBuilderPreview', () => {
       sections: [{ title: 'Details', content: 'Legacy preview' }]
     }
   ])('ignores missing or legacy preview params: %j', (params) => {
-    const html = renderToStaticMarkup(
-      React.createElement(RenderWorkflowBuilderPreview, {
-        interactive: { ...preview, params } as unknown as WorkflowBuilderPreviewInteractive
-      })
-    );
+    const element: React.ReactElement = Reflect.apply(React.createElement, React, [
+      RenderWorkflowBuilderPreview,
+      { interactive: { ...preview, params } }
+    ]);
+    const html = renderToStaticMarkup(element);
 
     expect(html).toBe('');
   });
@@ -102,6 +108,7 @@ describe('RenderWorkflowBuilderPreview', () => {
         interactive: {
           ...preview,
           params: {
+            toolCallId: preview.params.toolCallId,
             arguments: JSON.stringify({ ...JSON.parse(preview.params.arguments), mermaid })
           }
         }
@@ -134,11 +141,21 @@ describe('RenderWorkflowBuilderPreview', () => {
     expect(html).toContain('Select a knowledge base.');
   });
 
-  it.each([true, false])('only labels the active preview as pending: %s', (isPending) => {
-    const html = renderToStaticMarkup(
-      React.createElement(RenderWorkflowBuilderPreview, { interactive: preview, isPending })
-    );
-    expect(html.includes('workflow_builder_preview_pending')).toBe(isPending);
-    expect(html.includes('data-chat-scroll-anchor="preview-1"')).toBe(isPending);
-  });
+  it.each([
+    { status: 'pending' as const, isPending: true, expected: true },
+    { status: 'pending' as const, isPending: false, expected: false },
+    { status: 'expired' as const, isPending: true, expected: false }
+  ])(
+    'shows pending badge only when pending and active ($status, isPending=$isPending)',
+    ({ status, isPending, expected }) => {
+      const html = renderToStaticMarkup(
+        React.createElement(RenderWorkflowBuilderPreview, {
+          interactive: { ...preview, status },
+          isPending
+        })
+      );
+      expect(html.includes('workflow_builder_preview_pending')).toBe(expected);
+      expect(html.includes('data-chat-scroll-anchor="preview-1"')).toBe(expected);
+    }
+  );
 });

@@ -1,6 +1,7 @@
+import { XLSX_CONTENT_TYPE } from '../../../common/file/constants';
+import { XlsxDownloadResponseSchema } from '../../api';
 import type { OpenAPIPath } from '../../type';
-import { DevApiTagsMap } from '../../tag';
-import { SystemOpenApiTagMap } from '../../tag';
+import { DevApiTagsMap, SystemOpenApiTagMap } from '../../tag';
 import { DatasetDataPath } from './data';
 import { DatasetCollectionPath } from './collection';
 import { ApiDatasetPath } from './apiDataset';
@@ -12,6 +13,7 @@ import { DatasetBatchPath } from './batch';
 import { DatasetSearchPath } from './search';
 import {
   CreateDatasetBodySchema,
+  CreateDatasetResponseSchema,
   CreateDatasetWithFilesBodySchema,
   DeleteDatasetQuerySchema,
   GetDatasetDetailQuerySchema,
@@ -47,6 +49,10 @@ export const DatasetPath: OpenAPIPath = {
       summary: '创建知识库',
       description: '创建新的知识库,支持多种类型(普通知识库、文件夹、网站知识库等)',
       tags: [DevApiTagsMap.datasetCommon, SystemOpenApiTagMap.dataset],
+      'x-fastgpt-sdk': {
+        resource: 'datasets',
+        method: 'create'
+      },
       requestBody: {
         content: {
           'application/json': {
@@ -56,7 +62,12 @@ export const DatasetPath: OpenAPIPath = {
       },
       responses: {
         200: {
-          description: '成功返回新创建的知识库 ID'
+          description: '成功返回新创建的知识库 ID',
+          content: {
+            'application/json': {
+              schema: CreateDatasetResponseSchema
+            }
+          }
         }
       }
     }
@@ -131,6 +142,10 @@ export const DatasetPath: OpenAPIPath = {
       description:
         '分页获取或按 datasetIds 精确查询当前用户有权限访问的知识库；提供 datasetIds 时优先按 ID 查询，解析时过滤 parentId 和分页参数，保留公共筛选字段',
       tags: [DevApiTagsMap.datasetCommon, SystemOpenApiTagMap.dataset],
+      'x-fastgpt-sdk': {
+        resource: 'datasets',
+        method: 'list'
+      },
       requestBody: {
         content: {
           'application/json': {
@@ -170,6 +185,10 @@ export const DatasetPath: OpenAPIPath = {
       summary: '获取知识库详情',
       description: '获取知识库详细信息,包括模型配置、权限和同步状态',
       tags: [DevApiTagsMap.datasetCommon, SystemOpenApiTagMap.dataset],
+      'x-fastgpt-sdk': {
+        resource: 'datasets',
+        method: 'detail'
+      },
       requestParams: {
         query: GetDatasetDetailQuerySchema
       },
@@ -277,6 +296,10 @@ export const DatasetPath: OpenAPIPath = {
       summary: '删除知识库',
       description: '删除知识库及其所有子知识库,需要所有者权限',
       tags: [DevApiTagsMap.datasetCommon, SystemOpenApiTagMap.dataset],
+      'x-fastgpt-sdk': {
+        resource: 'datasets',
+        method: 'delete'
+      },
       requestParams: {
         query: DeleteDatasetQuerySchema
       },
@@ -292,6 +315,10 @@ export const DatasetPath: OpenAPIPath = {
       summary: '更新知识库',
       description: '更新知识库信息、配置或移动知识库到其他目录',
       tags: [DevApiTagsMap.datasetCommon, SystemOpenApiTagMap.dataset],
+      'x-fastgpt-sdk': {
+        resource: 'datasets',
+        method: 'update'
+      },
       requestBody: {
         content: {
           'application/json': {
@@ -329,7 +356,7 @@ export const DatasetPath: OpenAPIPath = {
     post: {
       summary: '启用知识库的文件级权限',
       description:
-        '开启该知识库的文件/文件夹级权限：物化全部文件/文件夹的权限快照后置位开关。开启后可为单个文件/文件夹单独配置协作者；未单独配置的仍继承知识库权限。需要知识库管理权限',
+        '需要知识库管理权限。分批生成文件和文件夹权限快照，全部完成后才启用。未单独配置协作者的文件仍继承知识库权限。中断后后台自动续跑，可通过知识库详情或训练状态查询切换状态。',
       tags: [DevApiTagsMap.datasetCommon],
       requestBody: {
         content: {
@@ -354,7 +381,7 @@ export const DatasetPath: OpenAPIPath = {
     post: {
       summary: '关闭知识库的文件级权限',
       description:
-        '关闭该知识库的文件/文件夹级权限：删除全部文件/文件夹的协作者配置并重置为继承态，随后关闭开关。该操作不可恢复，需要知识库管理权限',
+        '需要知识库管理权限。任务登记成功即关闭文件级权限，按知识库权限鉴权。随后分批清除全部文件和文件夹的协作者配置并恢复继承，操作不可撤销。中断后后台自动续跑，可通过知识库详情或训练状态查询切换状态。',
       tags: [DevApiTagsMap.datasetCommon],
       requestBody: {
         content: {
@@ -407,14 +434,18 @@ export const DatasetPath: OpenAPIPath = {
   '/core/dataset/exportAll': {
     get: {
       summary: '导出知识库全部数据',
-      description: '以流式 CSV 格式导出单个知识库的数据；目录不支持导出',
+      description: '以流式 XLSX 格式导出单个知识库的数据；目录不支持导出',
       tags: [DevApiTagsMap.datasetCommon],
       requestParams: {
         query: ExportDatasetQuerySchema
       },
       responses: {
         200: {
-          description: '流式返回 CSV 文件'
+          description: '流式返回 XLSX 文件',
+          content: { [XLSX_CONTENT_TYPE]: { schema: XlsxDownloadResponseSchema } }
+        },
+        400: {
+          description: '目标为目录，或备份超过当前回导限制'
         }
       }
     }

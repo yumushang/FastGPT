@@ -1,3 +1,4 @@
+import { PassThrough } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CosStorageAdapter } from '../../../src/adapters/cos.adapter';
 
@@ -14,9 +15,9 @@ const createAdapter = () =>
 
 describe('CosStorageAdapter.constructor', () => {
   it('rejects a non-COS vendor', () => {
-    expect(
-      () =>
-        new CosStorageAdapter({
+    expect(() =>
+      Reflect.construct(CosStorageAdapter, [
+        {
           vendor: 'oss',
           bucket: 'fastgpt-private',
           region: 'ap-guangzhou',
@@ -24,7 +25,8 @@ describe('CosStorageAdapter.constructor', () => {
             accessKeyId: 'secret-id',
             secretAccessKey: 'secret-key'
           }
-        } as never)
+        }
+      ])
     ).toThrow('Invalid storage vendor: expected "cos"');
   });
 });
@@ -413,4 +415,68 @@ describe('CosStorageAdapter.generatePublicGetUrl', () => {
 
     expect(adapter.generatePublicGetUrl({ key: 'folder #/file+.txt' }).url).toBe(expectedUrl);
   });
+});
+
+describe('CosStorageAdapter.uploadObject', () => {
+  it('rejects a pre-aborted upload without dispatching a COS request', async () => {
+    const adapter = createAdapter();
+    const putObject = vi.fn();
+    (adapter as any).client.putObject = putObject;
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      adapter.uploadObject({
+        key: 'dataset/team/file.txt',
+        body: Buffer.from('file'),
+        abortSignal: controller.signal
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(putObject).not.toHaveBeenCalled();
+  });
+
+  it('aborts an in-flight upload via COS task cancellation and destroys the body stream', async () => {
+    const adapter = createAdapter();
+    const body = new PassThrough();
+    const cancelTask = vi.fn();
+    const putObject = vi.fn((params) => {
+      params.onTaskReady?.('cos-task-1');
+    });
+    (adapter as any).client.putObject = putObject;
+    (adapter as any).client.cancelTask = cancelTask;
+    const controller = new AbortController();
+
+    const uploadPromise = adapter.uploadObject({
+      key: 'dataset/team/file.txt',
+      body,
+      contentLength: 4,
+      abortSignal: controller.signal
+    });
+    controller.abort();
+
+    await expect(uploadPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(body.destroyed).toBe(true);
+    expect(cancelTask).toHaveBeenCalledWith('cos-task-1');
+    expect(putObject).toHaveBeenCalledTimes(1);
+    expect(putObject).toHaveBeenCalledWith(
+      expect.objectContaining({ Body: body }),
+      expect.any(Function)
+    );
+  });
+});
+
+it('stops COS pagination when the consumer fails', async () => {
+  const adapter = createAdapter();
+  const getBucket = vi.fn((_: unknown, callback: (error: null, data: unknown) => void) =>
+    callback(null, {
+      Contents: [{ Key: 'dataset/a', LastModified: new Date(123456).toISOString() }],
+      IsTruncated: 'true',
+      NextMarker: 'next'
+    })
+  );
+  Object.assign(adapter, { client: { getBucket } });
+  const onPage = vi.fn().mockRejectedValue(new Error('lease lost'));
+  await expect(adapter.listObjects({ prefix: 'dataset/', onPage })).rejects.toThrow('lease lost');
+  expect(onPage).toHaveBeenCalledExactlyOnceWith(['dataset/a'], new Map([['dataset/a', 123456]]));
+  expect(getBucket).toHaveBeenCalledOnce();
 });

@@ -1,9 +1,14 @@
+import ScrollList, { type ScrollProps } from '@fastgpt/web/components/common/ScrollList';
 import CostTooltip from '@/components/core/app/tool/CostTooltip';
 import { useSystemStore } from '@/web/common/system/useSystemStore';
 import { getModelDefault } from '@/web/core/ai/model/modelData';
-import { getNewToolPreviewNode } from '@/web/core/app/api/tool';
+import {
+  getNewToolPreviewNode,
+  isUnknownTeamAppTemplate,
+  type TeamAppTemplateListItemType
+} from '@/web/core/app/api/tool';
 import { nodeTemplate2FlowNode } from '@/web/core/workflow/utils';
-import { applyWorkflowStartInputAutoFill } from '@/web/core/workflow/workflowStartAutoFill';
+import { applyWorkflowStartInputAutoFill } from '@fastgpt/global/common/workflow/editor/startAutoFill';
 import {
   Accordion,
   AccordionButton,
@@ -31,11 +36,7 @@ import {
   isNestedParentNodeType
 } from '@fastgpt/global/core/workflow/node/constant';
 import { moduleTemplatesFlat } from '@fastgpt/global/core/workflow/template/constants';
-import {
-  buildNodeTemplateContext,
-  getNodeContainerCheckError,
-  translateNodeContainerCheckError
-} from '@fastgpt/global/core/workflow/template/context';
+import { translateNodeContainerCheckError } from '@fastgpt/global/core/workflow/template/context';
 import { LoopEndNode } from '@fastgpt/global/core/workflow/template/system/loop/loopEnd';
 import { LoopStartNode } from '@fastgpt/global/core/workflow/template/system/loop/loopStart';
 import { LoopRunStartNode } from '@fastgpt/global/core/workflow/template/system/loopRun/loopRunStart';
@@ -58,24 +59,33 @@ import { useToast } from '@fastgpt/web/hooks/useToast';
 import { useLocalStorageState, useMemoizedFn } from 'ahooks';
 import { useTranslation } from 'next-i18next';
 import React, { useCallback, useMemo } from 'react';
-import { type Node, useReactFlow } from 'reactflow';
-
-import { useContextSelector } from 'use-context-selector';
-import { WorkflowBufferDataContext } from '../../../context/workflowInitContext';
-import { WorkflowModalContext } from '../../../context/workflowModalContext';
+import type { Node } from '@xyflow/react';
+import { useReactFlow } from '@xyflow/react';
+import type { WorkflowDispatchResult } from '@fastgpt/global/core/workflow/editor/types';
+import { useDocumentGetNodeById } from '../../nodes/render/useWorkflowDocument';
+import { useWorkflowModalValue } from '../../panels/workflowPanelState';
+import {
+  useWorkflowCanvasRendererValue,
+  useWorkflowCanvasValue
+} from '../../canvas/workflowCanvasContext';
+import { areNodeRectsIntersecting, getNodeRect } from '../../canvas/nodeDimensions';
 import { useWorkflowUtils } from '../../hooks/useUtils';
 import { sliderWidth } from '../../NodeTemplatesModal';
 import { TemplateTypeEnum } from './header';
 import { normalizeFlowNodeInputType } from '@fastgpt/global/core/app/formEdit/utils';
-import type { ScrollListType } from '@fastgpt/web/hooks/useScrollPagination';
 
 export type TemplateListProps = {
-  onAddNode: ({ newNodes }: { newNodes: Node<FlowNodeItemType>[] }) => void;
+  /** 返回本次添加的 dispatch 结果；被拒时由列表统一按 error.reason 出提示。 */
+  onAddNode: ({
+    newNodes
+  }: {
+    newNodes: Node<FlowNodeItemType, FlowNodeTypeEnum>[];
+  }) => Promise<WorkflowDispatchResult | undefined>;
   isPopover?: boolean;
-  templates: NodeTemplateListItemType[];
+  templates: TeamAppTemplateListItemType[];
   templateType: TemplateTypeEnum;
   onUpdateParentId: (parentId: string, source?: string) => void;
-  ScrollData?: ScrollListType;
+  scrollProps?: ScrollProps;
 };
 
 type ToolSetTemplate = Pick<NodeTemplateListItemType, 'id' | 'flowNodeType' | 'templateType'>;
@@ -104,10 +114,10 @@ const NodeTemplateListItem = ({
   isPopover,
   onUpdateParentId
 }: {
-  template: NodeTemplateListItemType;
+  template: TeamAppTemplateListItemType;
   templateType: TemplateTypeEnum;
   handleAddNode: (e: {
-    template: NodeTemplateListItemType;
+    template: TeamAppTemplateListItemType;
     position: { x: number; y: number };
   }) => void;
   isPopover?: boolean;
@@ -117,15 +127,19 @@ const NodeTemplateListItem = ({
   const { feConfigs } = useSystemStore();
 
   const { screenToFlowPosition } = useReactFlow();
-  const handleParams = useContextSelector(WorkflowModalContext, (v) => v.handleParams);
+  const handleParams = useWorkflowModalValue((v) => v.handleParams);
   const isSystemTool = templateType === TemplateTypeEnum.systemTools;
+  const isUnknownAppType = isUnknownTeamAppTemplate(template);
   const isToolSet = template.flowNodeType === FlowNodeTypeEnum.toolSet;
   const isToolSelector = handleParams?.handleId === NodeOutputKeyEnum.selectedTools;
   const isLocalToolSet = isLocalToolSetTemplate(template);
   const allowDirectAddToolSet = canDirectAddToolSet({ template, isPopover, isToolSelector });
   const canDragCreateNode =
-    !isPopover && (!template.isFolder || isToolSet) && (!isToolSet || allowDirectAddToolSet);
-  const showExpandArrow = (template.isFolder || isToolSet) && !isLocalToolSet;
+    !isUnknownAppType &&
+    !isPopover &&
+    (!template.isFolder || isToolSet) &&
+    (!isToolSet || allowDirectAddToolSet);
+  const showExpandArrow = !isUnknownAppType && (template.isFolder || isToolSet) && !isLocalToolSet;
   const isDebugTool = isDebugToolSource(template.source);
   const isSystemSource = template.source === 'system';
 
@@ -152,8 +166,10 @@ const NodeTemplateListItem = ({
             )}
           </Flex>
           <Box mt={2} color={'myGray.500'} maxH={'100px'} overflow={'hidden'}>
-            {t(selectPluginText(template.intro, i18n.language)) ||
-              t('common:core.workflow.Not intro')}
+            {isUnknownAppType
+              ? t('app:unknown_app_type_tip')
+              : t(selectPluginText(template.intro, i18n.language)) ||
+                t('common:core.workflow.Not intro')}
           </Box>
           {isSystemTool && (
             <CostTooltip
@@ -171,13 +187,19 @@ const NodeTemplateListItem = ({
         alignItems={'center'}
         py={isPopover ? 2 : 3}
         px={isPopover ? 2 : 3}
-        cursor={'pointer'}
-        _hover={{
-          bg: 'myWhite.600',
-          '& .arrowIcon': {
-            display: 'flex'
-          }
-        }}
+        cursor={isUnknownAppType ? 'not-allowed' : 'pointer'}
+        opacity={isUnknownAppType ? 0.5 : 1}
+        aria-disabled={isUnknownAppType || undefined}
+        _hover={
+          isUnknownAppType
+            ? undefined
+            : {
+                bg: 'myWhite.600',
+                '& .arrowIcon': {
+                  display: 'flex'
+                }
+              }
+        }
         borderRadius={'sm'}
         whiteSpace={'nowrap'}
         overflow={'hidden'}
@@ -193,6 +215,7 @@ const NodeTemplateListItem = ({
           });
         }}
         onClick={() => {
+          if (isUnknownAppType) return;
           if (isToolSet && !allowDirectAddToolSet) {
             onUpdateParentId(template.id, template.source);
             return;
@@ -270,15 +293,17 @@ const NodeTemplateList = ({
   templates,
   templateType,
   onUpdateParentId,
-  ScrollData
+  scrollProps
 }: TemplateListProps) => {
   const { t, i18n } = useTranslation();
   const { toast } = useToast();
-  const { computedNewNodeName } = useWorkflowUtils();
-  const { edges, getNodeById, getNodes } = useContextSelector(WorkflowBufferDataContext, (v) => v);
-  const handleParams = useContextSelector(WorkflowModalContext, (v) => v.handleParams);
+  const { createNodeNameAllocator } = useWorkflowUtils();
+  const handleParams = useWorkflowModalValue((v) => v.handleParams);
   const isToolSelector = handleParams?.handleId === NodeOutputKeyEnum.selectedTools;
-  const { getIntersectingNodes } = useReactFlow();
+  const getCanvasNodes = useWorkflowCanvasRendererValue((v) => v.getNodes);
+  const getNodeDimension = useWorkflowCanvasValue((v) => v.getNodeDimension);
+  // 落点归属读文档：只用来解析来源节点的父容器，容器合法性由 runtime 判定。
+  const getNodeById = useDocumentGetNodeById();
   const [lastSelectedModelId] = useLocalStorageState<string>('workflow_default_llm_model', {
     defaultValue: ''
   });
@@ -288,9 +313,10 @@ const NodeTemplateList = ({
       template,
       position
     }: {
-      template: NodeTemplateListItemType;
+      template: TeamAppTemplateListItemType;
       position: { x: number; y: number };
     }) => {
+      if (isUnknownTeamAppTemplate(template)) return;
       try {
         const templateNode = await (async () => {
           try {
@@ -338,52 +364,18 @@ const NodeTemplateList = ({
         // 工具选择器保留历史可选项；未声明 isTool 的节点按普通节点初始化输入类型。
         const isToolMode = isToolSelector && templateNode.isTool === true;
 
-        // 快捷添加继承源节点所在容器；侧边栏添加（点击/拖拽）没有源节点，按落点命中容器，
-        // 保证拖入容器内部与快捷添加走同一套嵌套限制校验，无法通过拖拽绕过。
+        // 快捷添加继承源节点所在容器；侧边栏添加（点击/拖拽）没有源节点，按落点命中容器。
+        // 这里只决定落点，不做容器校验：拖入容器与快捷添加走同一套 runtime 规则，无法通过拖拽绕过。
         let effectiveParentNodeId: string | undefined = currentNode?.parentNodeId;
         if (!effectiveParentNodeId && !handleParams) {
-          const dropContainer = getIntersectingNodes({
-            x: position.x,
-            y: position.y,
-            width: 1,
-            height: 1
-          }).find((n) => isNestedParentNodeType(n.type ?? '') && !n.data?.isFolded);
+          const dropRect = getNodeRect({ id: 'template-drop', position }, { width: 1, height: 1 })!;
+          const dropContainer = getCanvasNodes().find((n) => {
+            if (n.data?.isFolded || !isNestedParentNodeType(n.type ?? '')) return false;
+            const containerRect = getNodeRect(n, getNodeDimension(n.id));
+            return !!containerRect && areNodeRectsIntersecting(dropRect, containerRect);
+          });
           if (dropContainer) {
             effectiveParentNodeId = dropContainer.id;
-          }
-        }
-        const effectiveParentNode = effectiveParentNodeId
-          ? getNodeById(effectiveParentNodeId)
-          : undefined;
-
-        const containerChildNodes = effectiveParentNode
-          ? getNodes().filter((item) => item.data.parentNodeId === effectiveParentNode.nodeId)
-          : [];
-        const containerContext = buildNodeTemplateContext({
-          sourceNode: handleParams ? currentNode : undefined,
-          edges,
-          getNodeById,
-          handleId: handleParams?.handleId,
-          isSidebar: !handleParams,
-          targetParentType: effectiveParentNode?.flowNodeType,
-          hasToolNode: containerChildNodes.some(
-            (item) => item.data.flowNodeType === FlowNodeTypeEnum.toolCall
-          ),
-          hasLoopRunNode: containerChildNodes.some(
-            (item) => item.data.flowNodeType === FlowNodeTypeEnum.loopRun
-          )
-        });
-        if (containerContext) {
-          const checkError = getNodeContainerCheckError({
-            node: templateNode,
-            context: containerContext
-          });
-          if (checkError) {
-            toast({
-              status: 'warning',
-              title: translateNodeContainerCheckError(checkError, t)
-            });
-            return;
           }
         }
 
@@ -434,11 +426,7 @@ const NodeTemplateList = ({
           initialModelId: initialModel?.modelId,
           template: {
             ...templateNode,
-            name: computedNewNodeName({
-              templateName: t(selectPluginText(templateNode.name, i18n.language)),
-              flowNodeType: templateNode.flowNodeType,
-              pluginId: templateNode.pluginId
-            }),
+            name: selectPluginText(templateNode.name, i18n.language),
             intro: t(selectPluginText(templateNode.intro, i18n.language)),
             inputs: inputsWithAutoFill.map((input) =>
               normalizeFlowNodeInputType(input, {
@@ -460,12 +448,7 @@ const NodeTemplateList = ({
           selected: true,
           parentNodeId: effectiveParentNodeId,
           t,
-          formatName: (templateName) =>
-            computedNewNodeName({
-              templateName,
-              flowNodeType: templateNode.flowNodeType,
-              pluginId: templateNode.pluginId
-            })
+          formatName: createNodeNameAllocator()
         });
 
         const newNodes = [newNode];
@@ -498,23 +481,27 @@ const NodeTemplateList = ({
         }
 
         if (newNodes && newNodes.length > 0) {
-          onAddNode({
-            newNodes
-          });
+          // 拒绝原因由 dispatch 结果携带，app 只负责翻译。
+          const reason = (await onAddNode({ newNodes }))?.error?.reason;
+          if (reason) {
+            toast({
+              status: 'warning',
+              title: translateNodeContainerCheckError(reason, t)
+            });
+          }
         }
       } catch (error) {
         console.error('Failed to create node template:', error);
       }
     },
     [
-      computedNewNodeName,
+      createNodeNameAllocator,
       i18n.language,
       getNodeById,
-      getNodes,
-      edges,
       handleParams,
       isToolSelector,
-      getIntersectingNodes,
+      getCanvasNodes,
+      getNodeDimension,
       onAddNode,
       lastSelectedModelId,
       t,
@@ -665,13 +652,13 @@ const NodeTemplateList = ({
     </Accordion>
   );
 
-  if (ScrollData) {
+  if (scrollProps) {
     return (
-      <ScrollData flex={1} minH={0}>
+      <ScrollList {...scrollProps} flex={1} minH={0}>
         <Box flexShrink={0} px={formatTemplatesArrayData.length > 1 ? 2 : 5}>
           {listContent}
         </Box>
-      </ScrollData>
+      </ScrollList>
     );
   }
 

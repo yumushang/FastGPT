@@ -1,20 +1,29 @@
 import React, { useState, useMemo } from 'react';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
-import { Flex, Input, Button, ModalBody, ModalFooter, Box } from '@chakra-ui/react';
+import type { DatasetTypeRead } from '@fastgpt/global/core/dataset/type';
+import { Flex, Input, Button, ModalBody, ModalFooter, Box, Switch } from '@chakra-ui/react';
 import type { UseFormReturn } from 'react-hook-form';
 import { useTranslation } from 'next-i18next';
 import { getApiDatasetPaths, getApiDatasetCatalog } from '@/web/core/dataset/api/apiDataset';
 import type {
-  GetResourceFolderListItemResponse,
   GetResourceFolderListProps,
   ParentIdType
 } from '@fastgpt/global/common/parentFolder/type';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
-import type { GetApiDatasetCatalogBody } from '@fastgpt/global/openapi/core/dataset/apiDataset/api';
+import type {
+  GetApiDatasetCatalogBody,
+  GetApiDatasetCatalogResponse
+} from '@fastgpt/global/openapi/core/dataset/apiDataset/api';
+import {
+  canConfirmCatalogSelection,
+  mapApiCatalogItemsToFolderNodes,
+  type ApiCatalogFolderItemType
+} from './apiDatasetCatalogUtils';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import { useBoolean, useMemoizedFn, useMount } from 'ahooks';
 import { isValidHttpUrl } from '@fastgpt/global/common/string/url';
 import FormLabel from '@fastgpt/web/components/common/MyBox/FormLabel';
+import QuestionTip from '@fastgpt/web/components/common/MyTooltip/QuestionTip';
 import MyModal from '@fastgpt/web/components/common/MyModal';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { FolderIcon } from '@fastgpt/global/common/file/image/constants';
@@ -25,7 +34,7 @@ const ApiDatasetForm = ({
   form,
   controlWidth
 }: {
-  type: `${DatasetTypeEnum}`;
+  type: DatasetTypeRead;
   datasetId?: string;
   controlWidth?: string | string[];
   form: UseFormReturn<any>;
@@ -227,6 +236,27 @@ const ApiDatasetForm = ({
           </Flex>
           {renderBaseUrlSelector()}
           {renderDirectoryModal()}
+          {!datasetId && (
+            <Flex mt={rowTopMargin} alignItems={'center'} {...rowLayoutProps}>
+              <Flex alignItems={'center'} flex={['', '0 0 110px']}>
+                <FormLabel fontSize={'sm'}>{t('dataset:permission_sync')}</FormLabel>
+                <QuestionTip ml={1} label={t('dataset:permission_sync_tip')} />
+              </Flex>
+              {controlWidth ? (
+                <Flex alignItems={'center'} w={controlWidth}>
+                  <Switch
+                    isChecked={Boolean(apiDatasetServer?.permissionSync)}
+                    onChange={(e) => setValue('apiDatasetServer.permissionSync', e.target.checked)}
+                  />
+                </Flex>
+              ) : (
+                <Switch
+                  isChecked={Boolean(apiDatasetServer?.permissionSync)}
+                  onChange={(e) => setValue('apiDatasetServer.permissionSync', e.target.checked)}
+                />
+              )}
+            </Flex>
+          )}
         </>
       )}
       {type === DatasetTypeEnum.feishu && (
@@ -347,16 +377,10 @@ const ApiDatasetForm = ({
 
 export default ApiDatasetForm;
 
-type FolderItemType = {
-  id: string;
-  name: string;
-  open: boolean;
-  children?: FolderItemType[];
-};
 const rootId = 'root';
 type Props = {
   selectId: string;
-  server: (e: GetResourceFolderListProps) => Promise<GetResourceFolderListItemResponse[]>;
+  server: (e: GetResourceFolderListProps) => Promise<GetApiDatasetCatalogResponse>;
   onConfirm: (id: ParentIdType) => Promise<any>;
   onClose: () => void;
 };
@@ -364,7 +388,7 @@ const BaseUrlSelector = ({ selectId, server, onConfirm, onClose }: Props) => {
   const { t } = useTranslation();
   const [selectedId, setSelectedId] = React.useState<string>(selectId);
   const [requestingIdList, setRequestingIdList] = useState<ParentIdType[]>([]);
-  const [folderList, setFolderList] = useState<FolderItemType[]>([]);
+  const [folderList, setFolderList] = useState<ApiCatalogFolderItemType[]>([]);
 
   const { runAsync: requestServer } = useRequest(async (e: GetResourceFolderListProps) => {
     if (requestingIdList.includes(e.parentId)) return Promise.reject(null);
@@ -383,92 +407,112 @@ const BaseUrlSelector = ({ selectId, server, onConfirm, onClose }: Props) => {
         id: rootId,
         name: t('common:root_folder'),
         open: true,
-        children: data.map((item) => ({
-          id: item.id,
-          name: item.name,
-          open: false
-        }))
+        isSelectable: true,
+        children: mapApiCatalogItemsToFolderNodes(data)
       }
     ]);
   });
 
+  const canConfirmSelected = useMemo(
+    () => canConfirmCatalogSelection(folderList, selectedId),
+    [folderList, selectedId]
+  );
+
   const RenderList = useMemoizedFn(
-    ({ list, index = 0 }: { list: FolderItemType[]; index?: number }) => {
+    ({ list, index = 0 }: { list: ApiCatalogFolderItemType[]; index?: number }) => {
       return (
         <>
-          {list.map((item) => (
-            <Box key={item.id} _notLast={{ mb: 0.5 }} userSelect={'none'}>
-              <Flex
-                alignItems={'center'}
-                cursor={'pointer'}
-                py={1}
-                pl={index === 0 ? '0.5rem' : `${1.75 * (index - 1) + 0.5}rem`}
-                pr={2}
-                borderRadius={'md'}
-                _hover={{
-                  bg: 'myGray.100'
-                }}
-                {...(item.id === selectedId
-                  ? {
-                      bg: 'primary.50 !important',
-                      onClick: () => setSelectedId('')
-                    }
-                  : {
-                      onClick: () => setSelectedId(item.id)
-                    })}
-              >
-                {index !== 0 && (
-                  <Flex
-                    alignItems={'center'}
-                    justifyContent={'center'}
-                    visibility={!item.children || item.children.length > 0 ? 'visible' : 'hidden'}
-                    w={'1.25rem'}
-                    h={'1.25rem'}
-                    cursor={'pointer'}
-                    borderRadius={'xs'}
-                    _hover={{
-                      bg: 'rgba(31, 35, 41, 0.08)'
-                    }}
-                    onClick={async (e) => {
-                      e.stopPropagation();
-                      if (requestingIdList.includes(item.id)) return;
-
-                      if (!item.children) {
-                        const data = await requestServer({ parentId: item.id });
-                        item.children = data.map((item) => ({
-                          id: item.id,
-                          name: item.name,
-                          open: false
-                        }));
-                      }
-                      item.open = !item.open;
-                      setFolderList([...folderList]);
-                    }}
-                  >
-                    <MyIcon
-                      name={
-                        requestingIdList.includes(item.id)
-                          ? 'common/loading'
-                          : 'common/rightArrowFill'
+          {list.map((item) => {
+            const canExpand = item.isSelectable;
+            return (
+              <Box key={item.id} _notLast={{ mb: 0.5 }} userSelect={'none'}>
+                <Flex
+                  alignItems={'center'}
+                  cursor={item.isSelectable ? 'pointer' : 'not-allowed'}
+                  color={item.isSelectable ? undefined : 'myGray.500'}
+                  py={1}
+                  pl={index === 0 ? '0.5rem' : `${1.75 * (index - 1) + 0.5}rem`}
+                  pr={2}
+                  borderRadius={'md'}
+                  _hover={
+                    item.isSelectable
+                      ? {
+                          bg: 'myGray.100'
+                        }
+                      : undefined
+                  }
+                  {...(item.isSelectable
+                    ? item.id === selectedId
+                      ? {
+                          bg: 'primary.50 !important',
+                          onClick: () => setSelectedId('')
+                        }
+                      : {
+                          onClick: () => setSelectedId(item.id)
+                        }
+                    : {})}
+                >
+                  {index !== 0 && (
+                    <Flex
+                      alignItems={'center'}
+                      justifyContent={'center'}
+                      visibility={
+                        canExpand && (!item.children || item.children.length > 0)
+                          ? 'visible'
+                          : 'hidden'
                       }
                       w={'1.25rem'}
-                      color={'myGray.500'}
-                      transform={item.open ? 'rotate(90deg)' : 'none'}
-                    />
-                  </Flex>
+                      h={'1.25rem'}
+                      cursor={canExpand ? 'pointer' : 'default'}
+                      borderRadius={'xs'}
+                      _hover={
+                        canExpand
+                          ? {
+                              bg: 'rgba(31, 35, 41, 0.08)'
+                            }
+                          : undefined
+                      }
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        if (!canExpand || requestingIdList.includes(item.id)) return;
+
+                        if (!item.children) {
+                          const data = await requestServer({ parentId: item.id });
+                          item.children = mapApiCatalogItemsToFolderNodes(data);
+                        }
+                        item.open = !item.open;
+                        setFolderList([...folderList]);
+                      }}
+                    >
+                      <MyIcon
+                        name={
+                          requestingIdList.includes(item.id)
+                            ? 'common/loading'
+                            : 'common/rightArrowFill'
+                        }
+                        w={'1.25rem'}
+                        color={'myGray.500'}
+                        transform={item.open ? 'rotate(90deg)' : 'none'}
+                      />
+                    </Flex>
+                  )}
+                  <MyIcon
+                    ml={index !== 0 ? '0.5rem' : 0}
+                    name={item.isSelectable ? FolderIcon : 'common/info'}
+                    w={'1.25rem'}
+                  />
+                  <Box fontSize={'sm'} ml={2}>
+                    {item.name}
+                  </Box>
+                </Flex>
+                {item.children && item.open && (
+                  <Box mt={0.5}>
+                    <RenderList list={item.children} index={index + 1} />
+                  </Box>
                 )}
-                <MyIcon ml={index !== 0 ? '0.5rem' : 0} name={FolderIcon} w={'1.25rem'} />
-                <Box fontSize={'sm'} ml={2}>
-                  {item.name}
-                </Box>
-              </Flex>
-              {item.children && item.open && (
-                <Box mt={0.5}>
-                  <RenderList list={item.children} index={index + 1} />
-                </Box>
-              )}
-            </Box>
-          ))}
+              </Box>
+            );
+          })}
         </>
       );
     }
@@ -476,7 +520,7 @@ const BaseUrlSelector = ({ selectId, server, onConfirm, onClose }: Props) => {
 
   const { runAsync: onConfirmSelect, loading: confirming } = useRequest(
     () => {
-      if (selectedId) {
+      if (canConfirmSelected) {
         return onConfirm(selectedId === rootId ? null : selectedId);
       }
       return Promise.reject('');
@@ -501,7 +545,7 @@ const BaseUrlSelector = ({ selectId, server, onConfirm, onClose }: Props) => {
         <RenderList list={folderList} />
       </ModalBody>
       <ModalFooter>
-        <Button isLoading={confirming} isDisabled={!selectedId} onClick={onConfirmSelect}>
+        <Button isLoading={confirming} isDisabled={!canConfirmSelected} onClick={onConfirmSelect}>
           {t('common:Confirm')}
         </Button>
       </ModalFooter>

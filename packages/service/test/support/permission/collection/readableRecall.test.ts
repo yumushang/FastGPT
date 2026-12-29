@@ -1,13 +1,19 @@
 import { DatasetCollectionTypeEnum, DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { PerResourceTypeEnum, ReadRoleVal } from '@fastgpt/global/support/permission/constant';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
-import { resolveReadableCollectionIds } from '@fastgpt/service/support/permission/collection/auth';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
+import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
+import {
+  getReadableCollectionIds,
+  resolveReadableCollectionIds
+} from '@fastgpt/service/support/permission/collection/auth';
 import { createCollectionPermission } from '@fastgpt/service/support/permission/collection/controller';
 import { enableDatasetCollectionPermissions } from '@fastgpt/service/support/permission/collection/enable';
 import { createResourceDefaultCollaborators } from '@fastgpt/service/support/permission/controller';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
+import { insertResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
 import { getFakeUsers } from '@test/datas/users';
 import type { parseHeaderCertRet } from '@test/mocks/request';
 import { describe, expect, it } from 'vitest';
@@ -24,12 +30,14 @@ import { describe, expect, it } from 'vitest';
 type User = parseHeaderCertRet;
 
 const createDataset = async ({ user }: { user: User }) =>
-  mongoSessionRun(async (session) => {
-    const dataset = await MongoDataset.create({
-      teamId: user.teamId,
-      tmbId: user.tmbId,
-      type: DatasetTypeEnum.dataset,
-      name: 'readable-recall-dataset'
+  runInTransaction(async (tx) => {
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId),
+        type: DatasetTypeEnum.dataset,
+        name: 'readable-recall-dataset'
+      }
     });
     await createResourceDefaultCollaborators({
       resource: {
@@ -38,7 +46,7 @@ const createDataset = async ({ user }: { user: User }) =>
         teamId: String(dataset.teamId)
       },
       resourceType: PerResourceTypeEnum.dataset,
-      session,
+      tx,
       tmbId: String(user.tmbId)
     });
     return dataset;
@@ -55,13 +63,18 @@ const createCollection = async ({
   name: string;
   type?: DatasetCollectionTypeEnum;
 }) =>
-  mongoSessionRun(async (session) => {
-    const collection = await MongoDatasetCollection.create({
-      teamId: user.teamId,
-      tmbId: user.tmbId,
-      datasetId,
-      type,
-      name
+  runInTransaction(async (tx) => {
+    const [collection] = await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          teamId: String(user.teamId),
+          tmbId: String(user.tmbId),
+          datasetId,
+          type,
+          name,
+          nameSortKey: buildDatasetCollectionNameSortKey(name)
+        }
+      ]
     });
     await createCollectionPermission({
       resource: {
@@ -74,7 +87,7 @@ const createCollection = async ({
         inheritPermission: collection.inheritPermission
       },
       tmbId: String(user.tmbId),
-      session
+      tx
     });
     return collection;
   });
@@ -89,7 +102,7 @@ const grantCollectionRead = ({
   collectionId: string;
   tmbId: string;
 }) =>
-  MongoResourcePermission.create({
+  insertResourcePermissionDoc({
     teamId,
     resourceType: PerResourceTypeEnum.collection,
     resourceId: collectionId,
@@ -217,6 +230,26 @@ describe.sequential('resolveReadableCollectionIds', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('honours file ACL for a team owner when ignoreTeamOwner is set', async () => {
+    const users = await getFakeUsers(1);
+    const teamId = String(users.owner.teamId);
+    const member = users.members[0];
+    // dataset 与文件都归 member：快照里的 owner 行只属于 member，团队 owner 没有任何 collection ACL
+    const dataset = await createDataset({ user: member });
+    const datasetId = String(dataset._id);
+    await createCollection({ user: member, datasetId, name: 'member-file' });
+    await enableDatasetCollectionPermissions({ teamId, datasetId });
+
+    await expect(
+      resolveReadableCollectionIds({
+        teamId,
+        datasetIds: [datasetId],
+        tmbId: String(users.owner.tmbId),
+        ignoreTeamOwner: true
+      })
+    ).resolves.toEqual([]);
+  });
+
   it('filters collection ACL for a team manager instead of bypassing it', async () => {
     const users = await getFakeUsers(1);
     const teamId = String(users.owner.teamId);
@@ -240,5 +273,111 @@ describe.sequential('resolveReadableCollectionIds', () => {
         tmbId: String(users.manager.tmbId)
       })
     ).resolves.toEqual([String(grantedFile._id)]);
+  });
+
+  it('keeps strict filtering (returns []) when only unparseable collection rows exist', async () => {
+    const users = await getFakeUsers(2);
+    const teamId = String(users.owner.teamId);
+    const dataset = await createDataset({ user: users.owner });
+    const datasetId = String(dataset._id);
+
+    await enableDatasetCollectionPermissions({ teamId, datasetId });
+    await connectionMongo.connection.db!.collection('dataset_collections').insertOne({
+      _id: new Types.ObjectId(),
+      teamId: new Types.ObjectId(teamId),
+      tmbId: new Types.ObjectId(String(users.owner.tmbId)),
+      datasetId: new Types.ObjectId(datasetId),
+      parentId: null,
+      type: 'corrupted_invalid_type',
+      name: 'Corrupted Only Row'
+    });
+
+    // 候选集读取不完整（skippedCount > 0）时绝不短路返回 undefined，必须保留严过滤（[]）
+    await expect(
+      resolveReadableCollectionIds({
+        teamId,
+        datasetIds: [datasetId],
+        tmbId: String(users.members[0].tmbId)
+      })
+    ).resolves.toEqual([]);
+  });
+
+  it('keeps strict filtering when valid readable collections coexist with unparseable rows', async () => {
+    const users = await getFakeUsers(2);
+    const teamId = String(users.owner.teamId);
+    const dataset = await createDataset({ user: users.owner });
+    const datasetId = String(dataset._id);
+    const validFile = await createCollection({ user: users.owner, datasetId, name: 'valid-file' });
+
+    await enableDatasetCollectionPermissions({ teamId, datasetId });
+    await grantCollectionRead({
+      teamId,
+      collectionId: String(validFile._id),
+      tmbId: String(users.members[0].tmbId)
+    });
+
+    await connectionMongo.connection.db!.collection('dataset_collections').insertOne({
+      _id: new Types.ObjectId(),
+      teamId: new Types.ObjectId(teamId),
+      tmbId: new Types.ObjectId(String(users.owner.tmbId)),
+      datasetId: new Types.ObjectId(datasetId),
+      parentId: null,
+      type: 'corrupted_invalid_type',
+      name: 'Corrupted Coexisting Row'
+    });
+
+    // 即使已读出的合法行全部可读，因 skippedCount > 0 仍不得短路为 undefined，只返回已确认可读集合 ID
+    await expect(
+      resolveReadableCollectionIds({
+        teamId,
+        datasetIds: [datasetId],
+        tmbId: String(users.members[0].tmbId)
+      })
+    ).resolves.toEqual([String(validFile._id)]);
+  });
+
+  it('does not bypass collection permission filtering when datasetId is uppercase 24-hex', async () => {
+    const users = await getFakeUsers(2);
+    const teamId = String(users.owner.teamId);
+    const dataset = await createDataset({ user: users.owner });
+    const datasetId = String(dataset._id);
+    const readableFile = await createCollection({ user: users.owner, datasetId, name: 'readable' });
+    await createCollection({ user: users.owner, datasetId, name: 'hidden' });
+
+    await enableDatasetCollectionPermissions({ teamId, datasetId });
+    await grantCollectionRead({
+      teamId,
+      collectionId: String(readableFile._id),
+      tmbId: String(users.members[0].tmbId)
+    });
+
+    await expect(
+      resolveReadableCollectionIds({
+        teamId: teamId.toUpperCase(),
+        datasetIds: [datasetId.toUpperCase()],
+        tmbId: String(users.members[0].tmbId).toUpperCase()
+      })
+    ).resolves.toEqual([String(readableFile._id)]);
+
+    await expect(
+      getReadableCollectionIds({
+        collections: [
+          {
+            _id: String(readableFile._id).toUpperCase(),
+            tmbId: String(readableFile.tmbId),
+            parentId: readableFile.parentId,
+            inheritPermission: readableFile.inheritPermission,
+            type: readableFile.type,
+            datasetId: datasetId.toUpperCase()
+          }
+        ],
+        teamId: teamId.toUpperCase(),
+        tmbId: String(users.members[0].tmbId).toUpperCase(),
+        groupIds: [],
+        orgIds: [],
+        datasetPermission: ReadRoleVal,
+        collectionPermissionEnabled: true
+      })
+    ).resolves.toEqual([String(readableFile._id)]);
   });
 });

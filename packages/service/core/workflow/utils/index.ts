@@ -7,11 +7,13 @@ import { selectPluginText } from '@fastgpt/global/common/i18n/utils';
 import { SystemToolRepo } from '../../app/tool/systemTool/systemTool.repo';
 import { jsonSchema2NodeInput, jsonSchema2NodeOutput } from '@fastgpt/global/core/app/jsonschema';
 import {
+  getSystemToolSetChildId,
   getToolSetChildDescription,
   isDebugToolSource,
   isTeamPluginSource
 } from '@fastgpt/global/core/app/tool/utils';
 import {
+  assertDebugToolSourceAccess,
   assertTeamPluginSourceAccess,
   getRawPluginIdFromSystemToolId
 } from '../../plugin/teamPluginPolicy';
@@ -23,7 +25,10 @@ export const filterSearchResultsByMaxChars = async (
 ) => {
   const results: SearchDataResponseItemType[] = [];
   let totalTokens = 0;
-  const itemTokens = await countPromptTokensBatch(list.map((item) => item.q + item.a));
+  const itemTokens = await countPromptTokensBatch(
+    list.map((item) => item.q + item.a),
+    'dataset_recall'
+  );
 
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
@@ -45,16 +50,19 @@ export const filterSearchResultsByMaxChars = async (
  */
 export async function getSystemToolRunTimeNodeFromSystemToolset({
   toolSetNode,
-  teamId
+  teamId,
+  tmbId
 }: {
   toolSetNode: Pick<
     RuntimeNodeItemType,
     'toolConfig' | 'inputs' | 'nodeId' | 'version' | 'metadataLocale'
   >;
   teamId?: string;
+  tmbId?: string;
 }): Promise<RuntimeNodeItemType[]> {
   const metadataLocale = toolSetNode.metadataLocale ?? 'en';
-  const systemToolId = toolSetNode.toolConfig?.systemToolSet?.toolId!;
+  const systemToolId = toolSetNode.toolConfig?.systemToolSet?.toolId;
+  if (!systemToolId) return [];
   const toolConfigSource = (() => {
     const toolConfigSource = toolSetNode.toolConfig?.systemToolSet?.source;
     if (isDebugToolSource(toolConfigSource)) return toolConfigSource;
@@ -63,6 +71,9 @@ export async function getSystemToolRunTimeNodeFromSystemToolset({
     return 'system';
   })();
   const systemToolSource = await (async () => {
+    if (isDebugToolSource(toolConfigSource)) {
+      return assertDebugToolSourceAccess({ tmbId, source: toolConfigSource });
+    }
     if (!isTeamPluginSource(toolConfigSource)) return toolConfigSource;
     if (!teamId) return Promise.reject('plugin.team_id_required');
 
@@ -93,7 +104,7 @@ export async function getSystemToolRunTimeNodeFromSystemToolset({
 
   const runtimeVersion = tool.version || toolSetNode.version;
   const childMap = new Map<string, (typeof tool.children)[number]>(
-    tool.children.map((child) => [`${systemToolId}/${child.id}`, child])
+    tool.children.map((child) => [getSystemToolSetChildId(systemToolId, child.id), child])
   );
   tool.children.forEach((child) => {
     childMap.set(child.id, child);
@@ -103,7 +114,7 @@ export async function getSystemToolRunTimeNodeFromSystemToolset({
     const child = childMap.get(selectedTool.toolId);
     if (!child) return [];
 
-    const pluginId = `${systemToolId}/${child.id}`;
+    const pluginId = getSystemToolSetChildId(systemToolId, child.id);
     const childDescription = selectPluginText(child.description, metadataLocale);
     const intro = getToolSetChildDescription(selectedTool.description, childDescription);
     const childInputs = jsonSchema2NodeInput({

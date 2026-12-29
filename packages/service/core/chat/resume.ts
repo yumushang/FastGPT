@@ -1,5 +1,5 @@
 import { ChatGenerateStatusEnum } from '@fastgpt/global/core/chat/constants';
-import { getChatGenerationStatuses } from './generationLease';
+import { getChatGenerationLeaseState } from './generationLease';
 import { getLogger, LogCategories } from '../../common/logger';
 import {
   StreamResumeCache,
@@ -9,70 +9,46 @@ import {
 import type { NodeHttpResponse } from '../../types/http';
 import type { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import {
-  StreamResumeUnavailableReasonEnum,
+  type StreamResumeUnavailableReasonEnum,
   SseResponseEventEnum
 } from '@fastgpt/global/core/workflow/runtime/constants';
 import { stripModerationRecordsFromNodeResponses } from '@fastgpt/global/core/chat/utils';
 
 const logger = getLogger(LogCategories.MODULE.CHAT.RESUME);
 
-/** 流式恢复统一采用固定策略，后台配置与环境变量均不能覆盖。 */
+/**
+ * 滚动升级过渡期只读兼容策略（旧版无 `runId` 租约仍可走旧 Stream 追平与恢复；
+ * 新版全部通过 Worker `WorkflowStreamWriter` + `WorkflowStreamMux` 传输，已清除旧镜像双写）。
+ */
 const streamResumePolicy = {
   ttlSeconds: 300,
-  postCompleteTtlSeconds: 30,
-  redisMaxmemoryRatio: 0.5,
-  redisMemoryCheckIntervalMs: 5_000
+  postCompleteTtlSeconds: 30
 } as const;
 
-/** 生成中镜像定期续期，固定保留 300 秒。 */
+/** 旧版镜像默认 TTL（秒），同时作为 `/api/core/chat/resume` 轮询上限参考。 */
 export const getStreamResumeTtlSeconds = () => streamResumePolicy.ttlSeconds;
 
-/** 流结束后固定保留 30 秒，供客户端完成恢复。 */
-export const getStreamResumePostCompleteTtlSeconds = () =>
-  streamResumePolicy.postCompleteTtlSeconds;
-
-/** Redis 已用内存达到 maxmemory 的 50% 时，停止为新请求创建镜像。 */
-export const getStreamResumeRedisMaxmemoryRatio = () => streamResumePolicy.redisMaxmemoryRatio;
-
-/** Redis 内存检测结果固定缓存 5 秒，避免每个流请求都调用 INFO MEMORY。 */
-const getStreamResumeRedisMemoryCheckIntervalMs = () =>
-  streamResumePolicy.redisMemoryCheckIntervalMs;
 /**
- * One active resume request keeps one dedicated blocking Redis connection alive for at most this
- * long before the XREAD call returns and the loop re-checks the HTTP socket state.
+ * One active legacy resume request keeps one dedicated blocking Redis connection alive for at most
+ * this long before the XREAD call returns and the loop re-checks the HTTP socket state.
  */
 export const STREAM_RESUME_BLOCK_MS = 30000;
 export const STREAM_RESUME_TTL_TOUCH_INTERVAL_MS = 1000;
-/** 按固定 TTL 确定保活周期；生成期间每 30 秒续期一次。 */
-export const STREAM_RESUME_MIRROR_KEEPALIVE_INTERVAL_MS = 30_000;
 
 let streamResumeCache: StreamResumeCache | undefined;
 
-/** 惰性创建使用系统固定 TTL 策略的流恢复缓存。 */
 const getStreamResumeCache = () => {
   if (!streamResumeCache) {
     streamResumeCache = new StreamResumeCache({
       logger,
-      streamTtlSeconds: getStreamResumeTtlSeconds(),
-      postCompleteTtlSeconds: getStreamResumePostCompleteTtlSeconds(),
+      streamTtlSeconds: streamResumePolicy.ttlSeconds,
+      postCompleteTtlSeconds: streamResumePolicy.postCompleteTtlSeconds,
       ttlTouchIntervalMs: STREAM_RESUME_TTL_TOUCH_INTERVAL_MS
     });
   }
 
   return streamResumeCache;
 };
-
-type ResumeRequestHeaderValue = string | string[] | undefined;
-type RedisMemoryPressureCache = {
-  checkedAt: number;
-  blocked: boolean;
-  usedMemory?: number;
-  maxMemory?: number;
-};
-
-let redisMemoryPressureCache: RedisMemoryPressureCache | undefined;
-let redisMemoryPressurePromise: Promise<boolean> | undefined;
-let lastLoggedMemoryPressureState: boolean | undefined;
 
 export type StreamResumeRedisKeysParams = StreamResumeParams & {
   sourceType: ChatSourceTypeEnum;
@@ -92,104 +68,12 @@ export type StreamResumeUnavailableState = DalStreamResumeUnavailableState & {
 
 const resumeRequestEnabledValues = new Set(['1', 'true', 'yes', 'on']);
 
-const getNormalizedHeaderValue = (value: string | string[] | undefined) => {
-  if (Array.isArray(value)) {
-    return value[0]?.trim().toLowerCase();
-  }
-  return value?.trim().toLowerCase();
-};
-
-export const isStreamResumeMirrorRequested = (headerValue?: ResumeRequestHeaderValue) => {
-  const normalizedHeaderValue = getNormalizedHeaderValue(headerValue);
-  if (!normalizedHeaderValue) return false;
-
-  return resumeRequestEnabledValues.has(normalizedHeaderValue);
-};
-
-const logRedisMemoryPressureState = (cache: RedisMemoryPressureCache) => {
-  if (lastLoggedMemoryPressureState === cache.blocked) return;
-
-  const usageRatio =
-    cache.maxMemory && cache.maxMemory > 0 && cache.usedMemory !== undefined
-      ? Number((cache.usedMemory / cache.maxMemory).toFixed(4))
-      : undefined;
-
-  if (cache.blocked) {
-    lastLoggedMemoryPressureState = true;
-    logger.warn('Disabling new stream resume mirrors due to Redis memory pressure', {
-      usedMemory: cache.usedMemory,
-      maxMemory: cache.maxMemory,
-      usageRatio,
-      threshold: getStreamResumeRedisMaxmemoryRatio()
-    });
-    return;
-  }
-
-  if (lastLoggedMemoryPressureState === undefined) {
-    lastLoggedMemoryPressureState = false;
-    return;
-  }
-
-  lastLoggedMemoryPressureState = false;
-  logger.info('Redis memory pressure recovered; stream resume mirror creation resumed', {
-    usedMemory: cache.usedMemory,
-    maxMemory: cache.maxMemory,
-    usageRatio,
-    threshold: getStreamResumeRedisMaxmemoryRatio()
-  });
-};
-
-const isRedisMemoryPressureBlockingStreamResume = async () => {
-  const now = Date.now();
-  if (
-    redisMemoryPressureCache &&
-    now - redisMemoryPressureCache.checkedAt < getStreamResumeRedisMemoryCheckIntervalMs()
-  ) {
-    return redisMemoryPressureCache.blocked;
-  }
-
-  if (redisMemoryPressurePromise) {
-    return redisMemoryPressurePromise;
-  }
-
-  redisMemoryPressurePromise = (async () => {
-    try {
-      const { usedMemory, maxMemory } = await getStreamResumeCache().getMemoryInfo();
-      const blocked =
-        typeof usedMemory === 'number' &&
-        typeof maxMemory === 'number' &&
-        maxMemory > 0 &&
-        usedMemory / maxMemory >= getStreamResumeRedisMaxmemoryRatio();
-
-      redisMemoryPressureCache = {
-        checkedAt: now,
-        blocked,
-        usedMemory,
-        maxMemory
-      };
-      logRedisMemoryPressureState(redisMemoryPressureCache);
-
-      return blocked;
-    } catch (error) {
-      logger.warn('Failed to inspect Redis memory pressure for stream resume mirror', { error });
-
-      if (redisMemoryPressureCache) {
-        return redisMemoryPressureCache.blocked;
-      }
-
-      return false;
-    } finally {
-      redisMemoryPressurePromise = undefined;
-    }
-  })();
-
-  return redisMemoryPressurePromise;
-};
-
-export const resetStreamResumeMirrorGuardForTest = () => {
-  redisMemoryPressureCache = undefined;
-  redisMemoryPressurePromise = undefined;
-  lastLoggedMemoryPressureState = undefined;
+/** 判断客户端请求头是否显式请求开启流式断线续传（对齐 `x-fastgpt-stream-resume` 历史真值集合）。 */
+export const isStreamResumeMirrorRequested = (headerValue?: string | string[]): boolean => {
+  const normalized = (Array.isArray(headerValue) ? headerValue[0] : headerValue)
+    ?.trim()
+    .toLowerCase();
+  return Boolean(normalized && resumeRequestEnabledValues.has(normalized));
 };
 
 const isResponseClosed = (res: NodeHttpResponse) =>
@@ -199,73 +83,62 @@ export const getStreamResumeUnavailableState = async (params: StreamResumeRedisK
   return getStreamResumeCache().getUnavailable(params);
 };
 
-const chunkToString = (chunk: string | Buffer | Uint8Array, encoding?: BufferEncoding) => {
-  if (typeof chunk === 'string') return chunk;
-  if (Buffer.isBuffer(chunk)) return chunk.toString(encoding || 'utf8');
-  return Buffer.from(chunk).toString(encoding || 'utf8');
-};
-
-export const mirrorChatStream = (params: StreamResumeRedisKeysParams) => {
-  const mirror = getStreamResumeCache().createMirror(params);
-
-  return {
-    ...getStreamResumeRedisKeys(params),
-    enqueueRaw: (chunk: string | Buffer | Uint8Array, encoding?: BufferEncoding) =>
-      mirror.enqueueRaw(chunkToString(chunk, encoding)),
-    touch: mirror.touch,
-    flush: mirror.flush,
-    shrinkTTLAfterComplete: mirror.shrinkTTLAfterComplete
-  };
-};
-
-/**
- * Resume mirror 的 TTL 由执行体保活，不能依赖客户端 SSE 连接。
- * 客户端断开后仍持续续期，直到 workflow/auxiliary generation 收尾。
- */
-export const startStreamResumeMirrorKeepAlive = (
-  mirror: { touch?: () => Promise<void> } | undefined
+export const setStreamResumeUnavailableState = async (
+  params: StreamResumeRedisKeysParams,
+  state: StreamResumeUnavailableState
 ) => {
-  const touch = mirror?.touch;
-  if (!touch) return () => undefined;
-
-  // 固定每 30 秒续期，覆盖客户端断开后仍在生成的场景。
-  const timer = setInterval(() => {
-    void touch().catch((error) => {
-      logger.warn('Stream resume mirror keepalive failed', { error });
-    });
-  }, STREAM_RESUME_MIRROR_KEEPALIVE_INTERVAL_MS);
-  timer.unref?.();
-
-  return () => clearInterval(timer);
+  return getStreamResumeCache().setUnavailable(params, state);
 };
 
-export const getStreamResumeMirror = async ({
-  resumeRequestHeaderValue,
-  ...params
-}: StreamResumeRedisKeysParams & { resumeRequestHeaderValue?: ResumeRequestHeaderValue }) => {
-  if (!isStreamResumeMirrorRequested(resumeRequestHeaderValue)) return;
+export const clearStreamResumeUnavailableState = async (params: StreamResumeRedisKeysParams) => {
+  return getStreamResumeCache().clearUnavailable(params);
+};
 
-  if (await isRedisMemoryPressureBlockingStreamResume()) {
-    await getStreamResumeCache()
-      .setUnavailable(params, {
-        reason: StreamResumeUnavailableReasonEnum.memoryPressure
-      })
-      .catch((error) => {
-        logger.warn('Failed to persist stream resume unavailable state', { params, error });
-      });
-    return;
-  }
-
-  return mirrorChatStream(params);
+export const getStreamResumeActiveState = async (params: StreamResumeRedisKeysParams) => {
+  return getStreamResumeCache().getActive(params);
 };
 
 type RedisStreamFields = Record<string, string>;
 
+const parseSseFrame = (frame: string): { event?: string; data?: string } => {
+  let event: string | undefined;
+  const dataLines: string[] = [];
+
+  for (const rawLine of frame.split(/\r?\n/)) {
+    if (!rawLine || rawLine.startsWith(':')) continue;
+
+    const colonIndex = rawLine.indexOf(':');
+    const fieldName = colonIndex === -1 ? rawLine : rawLine.slice(0, colonIndex);
+    const rawValue = colonIndex === -1 ? '' : rawLine.slice(colonIndex + 1);
+    const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
+
+    if (fieldName === 'event') {
+      event = value;
+    } else if (fieldName === 'data') {
+      dataLines.push(value);
+    }
+  }
+
+  return {
+    event,
+    data: dataLines.length > 0 ? dataLines.join('\n') : undefined
+  };
+};
+
+const isTerminalSseEvent = ({ event, data }: { event?: string; data?: string }) =>
+  event === 'done' || event === SseResponseEventEnum.error || data === '[DONE]';
+
 const isTerminalRedisStreamFields = (fields: RedisStreamFields) => {
-  if (fields.event === 'done' || fields.event === 'error') return true;
-  if (fields.data === '[DONE]') return true;
-  if (fields.raw?.includes('data: [DONE]')) return true;
-  return false;
+  if (isTerminalSseEvent({ event: fields.event, data: fields.data })) {
+    return true;
+  }
+  if (!fields.raw) {
+    return false;
+  }
+
+  return fields.raw
+    .split(/\r?\n\r?\n/)
+    .some((frame) => frame.trim() && isTerminalSseEvent(parseSseFrame(frame)));
 };
 
 const filterRawNodeResponse = (raw: string): string => {
@@ -279,7 +152,7 @@ const filterRawNodeResponse = (raw: string): string => {
       const stripped = stripModerationRecordsFromNodeResponses([data])[0];
       return `event: flowNodeResponse\ndata: ${JSON.stringify(stripped)}\n\n`;
     }
-  } catch (err) {
+  } catch {
     // If parse fails, return raw
   }
   return raw;
@@ -331,16 +204,57 @@ type ResumeBaseParams = StreamResumeRedisKeysParams & {
   canReadModerationRecords?: boolean;
 };
 
+export type StreamResumeReadResult = {
+  cursor: string;
+  roundChanged: boolean;
+  reachedTerminalEvent: boolean;
+};
+
+const replayStreamItems = ({
+  res,
+  items,
+  cursor,
+  expectedLeaseToken,
+  canReadModerationRecords
+}: {
+  res: NodeHttpResponse;
+  items: { id: string; fields: Record<string, string> }[];
+  cursor: string;
+  expectedLeaseToken?: string;
+  canReadModerationRecords?: boolean;
+}): StreamResumeReadResult & { done: boolean } => {
+  let lastStreamId = cursor;
+  for (const { id: streamId, fields } of items) {
+    if (expectedLeaseToken && fields.token !== expectedLeaseToken) {
+      return { cursor: lastStreamId, roundChanged: true, reachedTerminalEvent: false, done: true };
+    }
+
+    lastStreamId = streamId;
+    writeRedisStreamFields({ res, fields, canReadModerationRecords });
+
+    if (isTerminalRedisStreamFields(fields)) {
+      return { cursor: lastStreamId, roundChanged: false, reachedTerminalEvent: true, done: true };
+    }
+
+    if (isResponseClosed(res)) {
+      return { cursor: lastStreamId, roundChanged: false, reachedTerminalEvent: false, done: true };
+    }
+  }
+  return { cursor: lastStreamId, roundChanged: false, reachedTerminalEvent: false, done: false };
+};
+
 /**
- * Replay the mirrored stream from the beginning for this HTTP connection only.
- * Does not read or write the shared Redis cursor key so multiple tabs / refresh-during-resume
- * each receive the full buffered stream, then pass `lastStreamId` to `_resume` for live tail.
+ * 过渡期只读回放旧版镜像流历史帧（仅当滚动升级窗口内遇到不含 `runId` 的旧租约时由 `/api/core/chat/resume` 调用）。
  */
 export const catchUpAllHistoryItems = async ({
   res,
   maxReplayLength = 50,
+  expectedLeaseToken,
   ...params
-}: ResumeBaseParams & { maxReplayLength?: number }) => {
+}: ResumeBaseParams & {
+  maxReplayLength?: number;
+  expectedLeaseToken?: string;
+}): Promise<StreamResumeReadResult> => {
   let lastStreamId = '';
 
   while (!isResponseClosed(res)) {
@@ -354,37 +268,41 @@ export const catchUpAllHistoryItems = async ({
     });
 
     if (historyItems.length === 0) {
-      return lastStreamId;
+      return { cursor: lastStreamId, roundChanged: false, reachedTerminalEvent: false };
     }
 
-    for (const { id: streamId, fields } of historyItems) {
-      lastStreamId = streamId;
+    const batch = replayStreamItems({
+      res,
+      items: historyItems,
+      cursor: lastStreamId,
+      expectedLeaseToken,
+      canReadModerationRecords: params.canReadModerationRecords
+    });
+    lastStreamId = batch.cursor;
 
-      writeRedisStreamFields({
-        res,
-        fields,
-        canReadModerationRecords: params.canReadModerationRecords
-      });
-
-      if (isResponseClosed(res)) {
-        break;
-      }
-    }
-
-    if (historyItems.length < maxReplayLength || isResponseClosed(res)) {
-      return lastStreamId;
+    if (batch.done || historyItems.length < maxReplayLength) {
+      return {
+        cursor: lastStreamId,
+        roundChanged: batch.roundChanged,
+        reachedTerminalEvent: batch.reachedTerminalEvent
+      };
     }
 
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
-  return lastStreamId;
+  return { cursor: lastStreamId, roundChanged: false, reachedTerminalEvent: false };
 };
 
+/** 过渡期只读追读旧版镜像流增量帧（供滚动升级旧格式 lease 兼容使用）。 */
 export const _resume = async ({
   res,
   cursor: initialCursor,
+  expectedLeaseToken,
   ...params
-}: ResumeBaseParams & { cursor?: string }) => {
+}: ResumeBaseParams & {
+  cursor?: string;
+  expectedLeaseToken?: string;
+}): Promise<StreamResumeReadResult> => {
   let cursor = initialCursor ?? '';
 
   if (cursor) {
@@ -395,8 +313,14 @@ export const _resume = async ({
       count: 1
     });
 
-    if (currentItems.length > 0 && isTerminalRedisStreamFields(currentItems[0].fields)) {
-      return cursor;
+    if (currentItems.length > 0) {
+      const currentFields = currentItems[0].fields;
+      if (expectedLeaseToken && currentFields.token !== expectedLeaseToken) {
+        return { cursor, roundChanged: true, reachedTerminalEvent: false };
+      }
+      if (isTerminalRedisStreamFields(currentFields)) {
+        return { cursor, roundChanged: false, reachedTerminalEvent: true };
+      }
     }
   }
 
@@ -410,32 +334,38 @@ export const _resume = async ({
         const streamItems = await blockingReader.read(streamId);
 
         if (streamItems.length === 0) {
-          // Redis Stream 无终止事件时也要检查生成租约，避免进程退出后恢复连接永久等待。
-          // 读取异常也按空闲结束本次恢复；Redis 恢复且原 lease 有效时，后续发送冲突可触发客户端重新恢复。
-          const statuses = await getChatGenerationStatuses({
-            ...params,
-            chatIds: [params.chatId]
+          const leaseState = await getChatGenerationLeaseState({
+            sourceType: params.sourceType,
+            sourceId: params.sourceId,
+            chatId: params.chatId
           });
-          if (statuses.get(params.chatId) !== ChatGenerateStatusEnum.generating) return cursor;
+          if (leaseState.status !== ChatGenerateStatusEnum.generating) {
+            return { cursor, roundChanged: false, reachedTerminalEvent: false };
+          }
+          if (expectedLeaseToken && leaseState.token !== expectedLeaseToken) {
+            return { cursor, roundChanged: true, reachedTerminalEvent: false };
+          }
           continue;
         }
 
-        for (const { id: streamItemId, fields } of streamItems) {
-          cursor = streamItemId;
-
-          writeRedisStreamFields({
-            res,
-            fields,
-            canReadModerationRecords: params.canReadModerationRecords
-          });
-
-          if (isTerminalRedisStreamFields(fields) || isResponseClosed(res)) {
-            return cursor;
-          }
+        const batch = replayStreamItems({
+          res,
+          items: streamItems,
+          cursor,
+          expectedLeaseToken,
+          canReadModerationRecords: params.canReadModerationRecords
+        });
+        cursor = batch.cursor;
+        if (batch.done) {
+          return {
+            cursor,
+            roundChanged: batch.roundChanged,
+            reachedTerminalEvent: batch.reachedTerminalEvent
+          };
         }
       }
 
-      return cursor;
+      return { cursor, roundChanged: false, reachedTerminalEvent: false };
     }
   });
 };

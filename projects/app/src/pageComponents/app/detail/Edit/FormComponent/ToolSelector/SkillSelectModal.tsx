@@ -1,3 +1,4 @@
+import ScrollList from '@fastgpt/web/components/common/ScrollList';
 import React, { useCallback, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import MyModal from '@fastgpt/web/components/v2/common/MyModal';
@@ -11,13 +12,17 @@ import SearchInput from '@fastgpt/web/components/common/Input/SearchInput';
 import MyAvatar from '@fastgpt/web/components/common/Avatar';
 import type { SelectedAgentSkillItemType } from '@fastgpt/global/core/app/formEdit/type';
 import { AgentSkillTypeEnum } from '@fastgpt/global/core/ai/skill/constants';
+import {
+  isKnownAgentSkillSource,
+  isSelectableAgentSkill
+} from '@fastgpt/global/core/ai/skill/utils';
 import FolderPath from '@/components/common/folder/Path';
 import { useSkillSelectData, type SkillSelectItemType } from './hooks/useSkillSelectData';
 import { useSkillSandboxOperationGuard } from '@/components/core/skill/useSkillSandboxOperationGuard';
 import { useUserStore } from '@/web/support/user/useUserStore';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import { getSkillDetail } from '@/web/core/skill/api';
-import { useVirtualGridList } from '@fastgpt/web/hooks/useVirtualGridList';
+import { useVirtualGridView } from '@fastgpt/web/hooks/useVirtualView';
 
 const ImportSkillModal = dynamic(() => import('@/pageComponents/dashboard/skill/ImportSkillModal'));
 const CreateSkillModal = dynamic(() => import('@/pageComponents/dashboard/skill/CreateSkillModal'));
@@ -106,12 +111,12 @@ const SkillSelectModal = ({
     paths,
     parentId,
     refreshSkillList,
-    ScrollData,
+    scrollProps,
     onEnterFolder,
     onUpdateParentId
   } = useSkillSelectData();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const { gridRef, renderVirtualGridItems } = useVirtualGridList({
+  const { gridRef, renderVirtualGridItems } = useVirtualGridView({
     list: skillList,
     listKey: `skill-select-${parentId}-${searchKey}`,
     scrollContainerRef,
@@ -161,8 +166,17 @@ const SkillSelectModal = ({
         }
 
         const detail = await getSkillDetail({ skillId });
+        if (
+          !isSelectableAgentSkill({
+            source: detail.source,
+            type: detail.type ?? AgentSkillTypeEnum.skill
+          })
+        ) {
+          return;
+        }
         onAddSkill({
           skillId: detail._id,
+          source: detail.source,
           name: detail.name,
           description: detail.description,
           avatar: detail.avatar
@@ -258,7 +272,12 @@ const SkillSelectModal = ({
               w={'full'}
               minH={0}
             >
-              <ScrollData ScrollContainerRef={scrollContainerRef} flex={1} minH={0}>
+              <ScrollList
+                {...scrollProps}
+                scrollContainerRef={scrollContainerRef}
+                flex={1}
+                minH={0}
+              >
                 <Grid
                   ref={gridRef}
                   gridTemplateColumns={['minmax(0, 1fr)', 'repeat(2, minmax(0, 1fr))']}
@@ -273,14 +292,16 @@ const SkillSelectModal = ({
                       item={item}
                       isSelected={selectedSkills.some((s) => s.skillId === item._id)}
                       isAtLimit={isAtLimit}
-                      onAdd={() =>
+                      onAdd={() => {
+                        if (!isSelectableAgentSkill(item)) return;
                         onAddSkill({
                           skillId: item._id,
+                          source: item.source,
                           name: item.name,
                           description: item.description,
                           avatar: item.avatar
-                        })
-                      }
+                        });
+                      }}
                       onRemove={() => onRemoveSkill(item._id)}
                       onOpenFolder={() => onEnterFolder(item)}
                     />
@@ -293,7 +314,7 @@ const SkillSelectModal = ({
                     }
                   />
                 )}
-              </ScrollData>
+              </ScrollList>
             </MyBox>
           </>
         )}
@@ -339,7 +360,8 @@ const SkillCard = React.memo(function SkillCard({
   onOpenFolder: () => void;
 }) {
   const { t } = useTranslation();
-  const isFolder = item.type === AgentSkillTypeEnum.folder;
+  const isFolder = isKnownAgentSkillSource(item.source) && item.type === AgentSkillTypeEnum.folder;
+  const canAddSkill = isSelectableAgentSkill(item);
 
   return (
     <MyTooltip
@@ -427,7 +449,7 @@ const SkillCard = React.memo(function SkillCard({
             icon={<MyIcon name={'delete'} w={'13px'} />}
             onClick={onRemove}
           />
-        ) : (
+        ) : canAddSkill ? (
           <MyTooltip label={isAtLimit ? t('skill:skill_select_limit_tip') : undefined}>
             <Button
               size={'sm'}
@@ -441,7 +463,7 @@ const SkillCard = React.memo(function SkillCard({
               {t('common:Add')}
             </Button>
           </MyTooltip>
-        )}
+        ) : null}
       </Grid>
     </MyTooltip>
   );

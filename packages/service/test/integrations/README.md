@@ -1,13 +1,17 @@
 # Service Integration Tests
 
 - `vectorDB/`: real vector database integration tests and local compose files
+- `thirdProvider/`: sangfor 智能分块服务调用集成测试。设置
+  `SANGFOR_CHUNK_INTEGRATION_URLS`（逗号分隔，可同时填旧 JSON 端点与 `/stream` NDJSON 端点）后运行
+  `pnpm test packages/service/test/integrations/thirdProvider/sangforChunk.integration.test.ts`；
+  可选 `SANGFOR_CHUNK_INTEGRATION_KEY` 传 Bearer Token，未设置 URL 时整套跳过。
 - `sandbox/`: FastGPT Agent Sandbox business chains against the dev infrastructure
 - `ai/sandbox/`: independent OpenSandbox resource requests integration tests. Run with
   `pnpm test packages/service/test/integrations/ai/sandbox/resourceRequests.integration.test.ts`
   or include them with `FASTGPT_TEST_MODE=integration pnpm test`. They are excluded from the default
   unit test suite. The 8 HTTP cases run locally; the 4 actual Pod cases require
-  `SANDBOX_INTEGRATION=true`, `AGENT_SANDBOX_PROVIDER=opensandbox`,
-  `AGENT_SANDBOX_OPENSANDBOX_RUNTIME=kubernetes`, and a configured provider URL, API key, and image.
+  `SANDBOX_INTEGRATION=true`, `AGENT_SANDBOX_OPENSANDBOX_BASEURL`,
+  `AGENT_SANDBOX_OPENSANDBOX_RUNTIME=kubernetes`, and a configured API key, volume manager, and image.
   Docker skips the actual Pod cases. Each Kubernetes case deletes its temporary sandbox after use.
   No persistent volumes are created, and Pod QoS is not directly verified.
 

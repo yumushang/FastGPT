@@ -1,7 +1,13 @@
 import { NextAPI } from '@/service/middleware/entry';
 import { authSkill } from '@fastgpt/service/support/permission/skill/auth';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
-import { updateSkill, updateParentFoldersUpdateTime } from '@fastgpt/service/core/ai/skill/manage';
+import { AgentSkillRepoToken } from '@fastgpt/dal/db/repos/agentSkill/repo';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import {
+  updateSkill,
+  updateParentFoldersUpdateTime,
+  type UpdateSkillData
+} from '@fastgpt/service/core/ai/skill/manage';
 import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import {
   AgentSkillCategoryEnum,
@@ -14,8 +20,10 @@ import {
 } from '@fastgpt/global/openapi/core/ai/skill/api';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { addAuditLog, getI18nSkillType } from '@fastgpt/service/support/user/audit/util';
+import { buildSkillAuditResource } from '@fastgpt/global/support/user/audit/type';
 import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
-import { isValidObjectId } from 'mongoose';
+import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import { isValidEntityId } from '@fastgpt/global/common/string/entityId';
 import type { ApiRequestProps } from '@fastgpt/next/type';
 import { getS3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
 import { moveSkill } from '@/service/core/ai/skill/move';
@@ -31,7 +39,7 @@ async function handler(req: ApiRequestProps<UpdateSkillBody>) {
     bodySchema: UpdateSkillBodySchema
   }).body;
 
-  if (!skillId || !isValidObjectId(skillId)) {
+  if (!skillId || !isValidEntityId(skillId)) {
     return Promise.reject(SkillErrEnum.invalidSkillId);
   }
 
@@ -85,25 +93,80 @@ async function handler(req: ApiRequestProps<UpdateSkillBody>) {
     }
   }
 
-  const updateData: Record<string, any> = {};
+  const updateData: UpdateSkillData = {};
   if (name !== undefined) updateData.name = name.trim();
   if (description !== undefined) updateData.description = description.trim();
   if (category !== undefined) updateData.category = category;
   if (avatar !== undefined) updateData.avatar = avatar;
 
-  await mongoSessionRun(async (session) => {
-    await updateSkill(skillId, updateData, session);
-    await getS3AvatarSource().refreshAvatar(avatar, skill.avatar, session);
-  });
+  await runInTransaction(
+    async (tx) => {
+      const previousSkill = await updateSkill({
+        skillId,
+        data: updateData,
+        tx
+      });
+      if (!previousSkill) {
+        return Promise.reject(SkillErrEnum.unExist);
+      }
+      if (avatar !== undefined) {
+        // 技能更新接口以空串表示显式清空头像，转换为 refreshAvatar 的 null 清空语义以回收旧头像；
+        // 省略 avatar（undefined）则保留增量更新语义不触发清理；旧值取事务内实际命中的文档，防并发过期读。
+        await getS3AvatarSource().refreshAvatar(
+          avatar === '' ? null : avatar,
+          previousSkill.avatar ?? undefined,
+          tx
+        );
+      }
+    },
+    { repos: [AgentSkillRepoToken, S3TtlRepoToken] }
+  );
 
   updateParentFoldersUpdateTime({ parentId: skill.parentId ?? null });
 
   (async () => {
+    const newItemNames: string[] = [];
+    const newItemValues: string[] = [];
+    if (updateData.name !== undefined && updateData.name !== skill.name) {
+      newItemNames.push(i18nT('common:name'));
+      newItemValues.push(updateData.name);
+    }
+    if (
+      updateData.description !== undefined &&
+      updateData.description !== (skill.description ?? '')
+    ) {
+      newItemNames.push(i18nT('common:Intro'));
+      newItemValues.push(updateData.description);
+    }
+    if (
+      updateData.category !== undefined &&
+      JSON.stringify(updateData.category) !== JSON.stringify(skill.category ?? [])
+    ) {
+      newItemNames.push(i18nT('common:classification'));
+      newItemValues.push(updateData.category.join(' / '));
+    }
+    if (updateData.avatar !== undefined && updateData.avatar !== (skill.avatar ?? '')) {
+      newItemNames.push(i18nT('account_team:dataset_config_item_avatar'));
+      newItemValues.push('');
+    }
+
     addAuditLog({
       tmbId,
       teamId,
       event: AuditEventEnum.UPDATE_SKILL,
-      params: { skillName: skill.name, skillType: getI18nSkillType(skill.type) }
+      resources: [
+        buildSkillAuditResource({
+          _id: skill._id,
+          name: updateData.name ?? skill.name,
+          avatar: updateData.avatar ?? skill.avatar,
+          type: skill.type
+        })
+      ],
+      params: {
+        skillName: skill.name,
+        skillType: getI18nSkillType(skill.type),
+        ...(newItemNames.length > 0 ? { newItemNames, newItemValues } : {})
+      }
     });
   })();
 }

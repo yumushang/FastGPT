@@ -1,7 +1,11 @@
+import { fallbackEnum, optionalFallbackEnum, strictEnum } from '../../../common/zod/enum';
 import z from 'zod';
 import { StandardSubLevelEnum, SubModeEnum, SubTypeEnum } from './constants';
 import { ObjectIdSchema } from '../../../common/type/mongo';
 import { BoolSchema, IntSchema, NumSchema } from '../../../common/zod';
+
+/** 发放额度使用非负安全整数，计费扣减和剩余余额可以保留小数。 */
+export const SubscriptionGrantPointsSchema = z.int().nonnegative();
 
 /**
  * Static plan config, stored in global.systemInstanceConfig.commercial.subPlans
@@ -11,13 +15,14 @@ export const TeamStandardSubPlanItemSchema = z.object({
   desc: z.string().optional(),
   price: z.number(),
 
-  totalPoints: z.int(), // 总积分
+  totalPoints: SubscriptionGrantPointsSchema,
   maxTeamMember: z.int(),
   maxAppAmount: z.int(),
   maxDatasetAmount: z.int(),
   maxDatasetSize: z.int(),
 
   requestsPerMinute: z.int().optional(), // QPM
+  teamModelRequestsPerMinute: z.int().nonnegative().optional(), // 团队模型 QPM，0 或未配置表示不支持使用团队模型
   appRegistrationCount: z.int().optional(), // 应用备案数量
   chatHistoryStoreDuration: z.int(), // 历史记录保留天数
   websiteSyncPerDataset: z.int().optional(), // 站点同步最大页面
@@ -40,13 +45,13 @@ export const TeamStandardSubPlanItemSchema = z.object({
   customDescriptions: z.array(z.string()).optional(), // 自定义描述
 
   // Active
-  annualBonusPoints: z.int().optional(), // 年度赠送积分
+  annualBonusPoints: SubscriptionGrantPointsSchema.optional(), // 年度赠送积分
 
   /** 企微设置 */
   wecom: z
     .object({
       price: z.number().describe('企微价格'),
-      points: z.number().describe('企微积分')
+      points: SubscriptionGrantPointsSchema.describe('企微积分')
     })
     .nullish(),
 
@@ -62,7 +67,7 @@ export type CustomStandardSubPlanItemType = Partial<TeamStandardSubPlanItemType>
 export type StandSubPlanLevelMapType = Partial<
   Record<StandardSubLevelEnum, TeamStandardSubPlanItemType>
 >;
-export const StandSubPlanLevelMapSchema = z.object({
+const StandSubPlanLevelMapObjectSchema = z.object({
   [StandardSubLevelEnum.free]: TeamStandardSubPlanItemSchema.optional(),
   [StandardSubLevelEnum.basic]: TeamStandardSubPlanItemSchema.optional(),
   [StandardSubLevelEnum.advanced]: TeamStandardSubPlanItemSchema.optional(),
@@ -70,13 +75,15 @@ export const StandSubPlanLevelMapSchema = z.object({
   [StandardSubLevelEnum.experience]: TeamStandardSubPlanItemSchema.optional(),
   [StandardSubLevelEnum.team]: TeamStandardSubPlanItemSchema.optional(),
   [StandardSubLevelEnum.enterprise]: TeamStandardSubPlanItemSchema.optional()
-}) as unknown as z.ZodType<StandSubPlanLevelMapType>;
+});
+export const StandSubPlanLevelMapSchema =
+  StandSubPlanLevelMapObjectSchema as z.ZodType<StandSubPlanLevelMapType>;
 
 export const PointsPackageItemSchema = z.object({
-  points: z.int(),
+  points: SubscriptionGrantPointsSchema,
   month: z.int(),
   price: z.number(),
-  activityBonusPoints: z.int().optional() // 活动赠送积分
+  activityBonusPoints: SubscriptionGrantPointsSchema.optional() // 活动赠送积分
 });
 export type PointsPackageItem = z.infer<typeof PointsPackageItemSchema>;
 
@@ -98,6 +105,7 @@ const TeamStandardSubPlanItemInputSchema = TeamStandardSubPlanItemSchema.extend(
   maxDatasetAmount: IntSchema,
   maxDatasetSize: IntSchema,
   requestsPerMinute: configOptionalIntegerInputSchema,
+  teamModelRequestsPerMinute: configOptionalIntegerInputSchema,
   appRegistrationCount: configOptionalIntegerInputSchema,
   chatHistoryStoreDuration: IntSchema,
   websiteSyncPerDataset: configOptionalIntegerInputSchema,
@@ -111,7 +119,7 @@ const TeamStandardSubPlanItemInputSchema = TeamStandardSubPlanItemSchema.extend(
   wecom: z
     .object({
       price: NumSchema.nonnegative(),
-      points: NumSchema.nonnegative()
+      points: IntSchema
     })
     .nullish()
 });
@@ -171,32 +179,60 @@ export const SubPlanSchema = z.object({
 });
 export type SubPlanType = z.infer<typeof SubPlanSchema>;
 
-/**
- * TeamSub Schema in DB.
- * Configs are optional
- */
+// 仅供持久化记录和响应读取。配置、购买、续期与写入仍只接受已知等级。
+export const StandardSubLevelReadSchema = fallbackEnum(StandardSubLevelEnum);
+export type StandardSubLevelReadType = z.infer<typeof StandardSubLevelReadSchema>;
+
+export const StandardSubLevelWriteSchema = strictEnum(StandardSubLevelEnum, {
+  reason:
+    '标准订阅套餐与账单写操作必须指定受支持的套餐等级，不得将空值或未知等级默认降级为可发放套餐'
+});
+/** 仅标准套餐或历史记录按需附带的等级读契约：未知值、空串与 null 统一回退为 `undefined`。 */
+export const OptionalStandardSubLevelReadSchema = optionalFallbackEnum(StandardSubLevelEnum);
+
+// v4.18.1 的账号页和购买页直接索引已知套餐映射。支持 unknown 的新页面显式声明。
+export const PlanLevelFormatSchema = z.literal('extended').optional().meta({
+  description: '传入 extended 支持显示未知等级，省略时仅在响应中以免费等级兼容旧页面'
+});
+export type PlanLevelFormat = z.infer<typeof PlanLevelFormatSchema>;
+
+export const SubTypeWriteSchema = strictEnum(SubTypeEnum, {
+  reason: '套餐类型决定标准套餐和额外资源的权益计算分支'
+});
+/** 套餐权益类型读契约：未知枚举值回退为 `'unknown'`，供列表与详情展示入口复用。 */
+export const SubTypeReadSchema = fallbackEnum(SubTypeEnum);
+export type SubTypeRead = z.infer<typeof SubTypeReadSchema>;
+
+export const SubModeWriteSchema = strictEnum(SubModeEnum, {
+  reason: '计费周期决定续期时长和价格，写操作不可推断未知周期'
+});
+export const SubModeReadSchema = fallbackEnum(SubModeEnum);
+export type SubModeRead = z.infer<typeof SubModeReadSchema>;
+
 export const TeamSubSchema = z.object({
   _id: ObjectIdSchema,
   teamId: ObjectIdSchema,
-  type: z.enum(SubTypeEnum),
-  startTime: z.date(),
-  expiredTime: z.date(),
+  type: SubTypeWriteSchema,
+  startTime: z.date().nullish(),
+  expiredTime: z.date().nullish(),
 
-  currentMode: z.enum(SubModeEnum).optional(),
-  nextMode: z.enum(SubModeEnum).optional(),
-  currentSubLevel: z.enum(StandardSubLevelEnum),
-  nextSubLevel: z.enum(StandardSubLevelEnum).optional(),
+  currentMode: SubModeWriteSchema.optional(),
+  nextMode: SubModeWriteSchema.optional(),
+  currentSubLevel: StandardSubLevelReadSchema,
+  nextSubLevel: StandardSubLevelReadSchema.optional(),
 
   maxTeamMember: z.int().nullish(),
   maxApp: z.int().nullish(),
   maxDataset: z.int().nullish(),
-  totalPoints: z.int(),
-  annualBonusPoints: z.int().optional(),
+  // 订阅读取兼容其他环境尚未清洗的旧值，新发放统一使用 SubscriptionGrantPointsSchema。
+  totalPoints: z.number(),
+  annualBonusPoints: SubscriptionGrantPointsSchema.optional(),
   surplusPoints: z.number(),
   currentExtraDatasetSize: z.int().optional(),
 
   // 定制版特有属性
   requestsPerMinute: z.int().nullish(),
+  teamModelRequestsPerMinute: z.int().nonnegative().nullish(),
   chatHistoryStoreDuration: z.int().nullish(),
   maxDatasetSize: z.int().nullish(),
   websiteSyncPerDataset: z.int().nullish(),
@@ -229,9 +265,9 @@ export const TeamPlanStandardSchema = z.object({
     pointPrice: true,
     price: true
   }).shape,
-  currentMode: z.enum(SubModeEnum),
-  nextMode: z.enum(SubModeEnum),
-  nextSubLevel: z.enum(StandardSubLevelEnum),
+  currentMode: SubModeWriteSchema,
+  nextMode: SubModeWriteSchema,
+  nextSubLevel: StandardSubLevelReadSchema,
   totalPoints: z.number().nullable(),
   surplusPoints: z.number().nullable(),
   currentExtraDatasetSize: z.int(),
@@ -240,7 +276,45 @@ export const TeamPlanStandardSchema = z.object({
 
 export type TeamPlanStandardType = z.infer<typeof TeamPlanStandardSchema>;
 
+export const PointReminderSchema = z
+  .union([z.literal('default'), z.literal('off'), z.int().min(1).max(100000)])
+  .meta({
+    description: '团队积分提醒，默认、关闭或自定义积分阈值',
+    example: 1500
+  });
+export type PointReminder = z.infer<typeof PointReminderSchema>;
+
 export const TeamPlanStatusSchema = z.object({
+  remainingPoints: z.number().nonnegative().nullable().optional().meta({
+    description: '各生效来源可用积分之和，单位为积分。null 表示不限制，缺省表示旧版未返回',
+    example: 2800
+  }),
+  defaultPointThreshold: z
+    .number()
+    .optional()
+    .meta({ description: '有未过期付费套餐时返回默认提醒积分数', example: 200 }),
+  pointSources: z
+    .array(
+      z.object({
+        id: z.string().meta({ description: '套餐订阅 ID', example: '507f1f77bcf86cd799439011' }),
+        standard: z
+          .boolean()
+          .meta({ description: '是否为主套餐，false 表示额外积分包', example: true }),
+        remaining: z.number().meta({ description: '该来源剩余积分数', example: 2800 }),
+        total: z
+          .number()
+          .meta({ description: '该来源总积分数，历史记录无总量时取剩余积分', example: 3000 }),
+        expiresAt: z.number().optional().meta({
+          description: '到期时间戳，单位为毫秒。历史记录无到期时间时缺省',
+          example: 1893456000000
+        })
+      })
+    )
+    .optional()
+    .meta({
+      description: '按到期时间排列的可用积分来源，无可用来源时为空数组，旧版可缺省',
+      example: []
+    }),
   [SubTypeEnum.standard]: TeamPlanStandardSchema.optional(),
   totalPoints: z.number().nullable(),
   usedPoints: z.number().nullable(),
@@ -249,6 +323,7 @@ export const TeamPlanStatusSchema = z.object({
 export type TeamPlanStatusType = z.infer<typeof TeamPlanStatusSchema>;
 
 export const ClientTeamPlanStatusSchema = TeamPlanStatusSchema.extend({
+  pointReminder: PointReminderSchema.optional(),
   usedMember: z.int(),
   usedAppAmount: z.int(),
   usedDatasetSize: z.int(),

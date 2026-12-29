@@ -1,5 +1,6 @@
+import ScrollList from '@fastgpt/web/components/common/ScrollList';
 import Path from '@/components/common/folder/Path';
-import { getTeamMembers } from '@/web/support/user/team/api';
+import { getTeamMembers, type TeamMemberReadItemType } from '@/web/support/user/team/api';
 import { getGroupList } from '@/web/support/user/team/group/api';
 import useOrg from '@/web/support/user/team/org/hooks/useOrg';
 import { useUserStore } from '@/web/support/user/useUserStore';
@@ -10,7 +11,6 @@ import {
   DEFAULT_USER_AVATAR
 } from '@fastgpt/global/common/system/constants';
 import { DefaultGroupName } from '@fastgpt/global/support/user/team/group/constant';
-import { type TeamMemberItemType } from '@fastgpt/global/support/user/team/type';
 import MyAvatar from '@fastgpt/web/components/common/Avatar';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import SearchInput from '@fastgpt/web/components/common/Input/SearchInput';
@@ -42,23 +42,26 @@ const HoverBoxStyle = {
 
 function MemberModal({
   onClose,
-  SelectedTip
+  SelectedTip,
+  confirmSuccessToast
 }: {
   onClose: () => void;
   SelectedTip?: React.ReactNode;
+  confirmSuccessToast?: string | null;
 }) {
   const { t } = useSafeTranslation();
   const { userInfo } = useUserStore();
   const collaboratorDetailList = useContextSelector(CollaboratorContext, (v) => v.collaboratorList);
   const isInheritPermission = useContextSelector(CollaboratorContext, (v) => v.isInheritPermission);
   const defaultRole = useContextSelector(CollaboratorContext, (v) => v.defaultRole);
+  const roleList = useContextSelector(CollaboratorContext, (v) => v.roleList);
   const [filterClass, setFilterClass] = useState<'member' | 'org' | 'group'>();
   const {
     paths,
     onClickOrg,
     members: orgMembers,
     isLoading: isLoadingOrgMembers,
-    MemberScrollData: OrgMemberScrollData,
+    memberScrollProps: orgMemberScrollProps,
     onPathClick,
     orgs,
     searchKey,
@@ -68,17 +71,15 @@ function MemberModal({
 
   const {
     data: members,
-    ScrollData: TeamMemberScrollData,
+    scrollProps: teamMemberScrollProps,
     isInitialLoading: isLoadingTeamMembers
   } = useScrollPagination(getTeamMembers, {
-    pageSize: 20,
     params: {
       withPermission: true,
       withOrgs: true,
-      status: 'active',
+      status: 'active' as const,
       searchKey: debouncedSearchKey
-    },
-    refreshDeps: [debouncedSearchKey]
+    }
   });
 
   const { data: groups = [], loading: loadingGroupsAndOrgs } = useRequest(
@@ -98,7 +99,7 @@ function MemberModal({
   const [editCollaborators, setCollaboratorList] = useState<CollaboratorItemDetailType[]>([]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 上游协作者列表更新时同步重置本地编辑态
     setCollaboratorList(collaboratorDetailList);
   }, [collaboratorDetailList]);
 
@@ -112,19 +113,23 @@ function MemberModal({
 
   const { runAsync: _onConfirm, loading: isUpdating } = useRequest(
     () =>
-      onUpdateCollaborators({
-        collaborators: editCollaborators.map(
-          (clb) =>
-            ({
-              tmbId: clb.tmbId,
-              groupId: clb.groupId,
-              orgId: clb.orgId,
-              permission: clb.permission.role
-            }) as CollaboratorItemType
-        )
-      }),
+      onUpdateCollaborators(
+        {
+          collaborators: editCollaborators.map(
+            (clb) =>
+              ({
+                tmbId: clb.tmbId,
+                groupId: clb.groupId,
+                orgId: clb.orgId,
+                permission: clb.permission.role
+              }) as CollaboratorItemType
+          )
+        },
+        editCollaborators
+      ),
     {
-      successToast: t('common:add_success'),
+      successToast:
+        confirmSuccessToast === null ? undefined : (confirmSuccessToast ?? t('common:add_success')),
       onSuccess() {
         onClose();
       }
@@ -321,7 +326,8 @@ function MemberModal({
                   return searchKey ? (
                     <Box px={2}>{MemberList}</Box>
                   ) : (
-                    <TeamMemberScrollData
+                    <ScrollList
+                      {...teamMemberScrollProps}
                       flexDirection={'column'}
                       gap={1}
                       userSelect={'none'}
@@ -329,7 +335,7 @@ function MemberModal({
                       px={2}
                     >
                       {MemberList}
-                    </TeamMemberScrollData>
+                    </ScrollList>
                   );
                 })()}
               {(filterClass === 'org' || searchKey) &&
@@ -381,7 +387,7 @@ function MemberModal({
                   return searchKey ? (
                     <Box px={2}>{Orgs}</Box>
                   ) : (
-                    <OrgMemberScrollData px={2}>
+                    <ScrollList {...orgMemberScrollProps} px={2}>
                       {Orgs}
                       <RenderMemberList
                         members={orgMembersWithPer}
@@ -389,7 +395,7 @@ function MemberModal({
                         editCollaborators={editCollaborators}
                         defaultRole={defaultRole}
                       />
-                    </OrgMemberScrollData>
+                    </ScrollList>
                   );
                 })()}
               {(filterClass === 'group' || searchKey) && (
@@ -438,12 +444,12 @@ function MemberModal({
             </Flex>
           </Flex>
 
-          <Flex h={'100%'} flexDirection="column" overflow={'auto'} p="2">
-            <Flex alignItems={'center'} mt={2} mb={3}>
+          <Flex h={'100%'} flexDirection="column" overflow={'hidden'} p="2">
+            <Flex alignItems={'center'} mt={2} mb={3} flexShrink={0}>
               <Box>{`${t('common:chosen')}: ${editCollaborators.length}`}</Box>
               {SelectedTip ? <Box ml={1}>{SelectedTip}</Box> : null}
             </Flex>
-            <Flex flexDirection="column" gap={1} flex={'1 0 0'} h={0}>
+            <Flex flexDirection="column" gap={1} flex={'1 0 0'} h={0} overflowY={'auto'}>
               {editCollaborators.map((clb) => {
                 const onDelete = () => {
                   setCollaboratorList((state) => {
@@ -472,8 +478,8 @@ function MemberModal({
                     avatar={clb.avatar}
                     name={clb.name ?? ''}
                     onDelete={onDelete}
-                    role={clb.permission.role}
-                    onRoleChange={onRoleChange}
+                    role={roleList ? clb.permission.role : undefined}
+                    onRoleChange={roleList ? onRoleChange : undefined}
                     disabled={
                       clb.permission.role === OwnerRoleVal ||
                       clb.tmbId === userInfo?.team.tmbId ||
@@ -499,7 +505,7 @@ const RenderMemberList = ({
   editCollaborators,
   defaultRole
 }: {
-  members: Array<Omit<TeamMemberItemType, 'permission'> & { permission: Permission }>;
+  members: Array<Omit<TeamMemberReadItemType, 'permission'> & { permission: Permission }>;
   setCollaboratorList: React.Dispatch<React.SetStateAction<CollaboratorItemDetailType[]>>;
   editCollaborators: CollaboratorItemDetailType[];
   defaultRole: RoleValueType;

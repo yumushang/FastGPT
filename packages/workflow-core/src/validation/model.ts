@@ -1,9 +1,11 @@
 import { WorkflowDiagnosticCodeEnum } from '@fastgpt/global/core/workflow/diagnostic/constants';
+import { collectAgentSelectedToolModelEntries } from '@fastgpt/global/common/workflow/model/agentTool';
 import {
   getWorkflowNodeModelInputs,
+  findWorkflowModelReference,
   isWorkflowModelExpression,
   isWorkflowSystemModelInput
-} from '@fastgpt/global/common/workflow/model';
+} from '@fastgpt/global/common/workflow/model/parse';
 import {
   getSelectedInputRenderType,
   nodeInputIsReference
@@ -27,7 +29,7 @@ import type { WorkflowDiagnostic } from '../domain/diagnostic';
 import { hasConfiguredValue } from '../template/defaultValue';
 
 /**
- * 根据调用方提供的模型状态检查节点与聊天配置，返回错误诊断，不修改文档、不查询目录或权限。
+ * 根据调用方提供的模型状态检查节点与聊天配置，返回错误或待下架告警。
  * templates 为已注入的系统节点模板，用于识别被删掉的模型槽位，不会回填模板默认值。
  * 未提供目录时只检查节点模型必填；聊天模型与静态可用性等待目录加载后校验。
  * 已配置的动态模型留到执行点校验；空引用仍检查模型必填，避免资源绑定槽位绕过缺项检查。
@@ -69,11 +71,11 @@ export const checkWorkflowModels = ({
     if (!enabled) return;
     const isReference = input && nodeInputIsReference(input);
     if (isReference && hasConfiguredValue(input.value ?? input.defaultValue)) return;
-    // 客户端已将失效引用视为空值，不能再把旧的模型名或引用模式当作有效配置。
+    // 非空引用由引用校验负责。空引用不能回退到旧模型名。
     const value = isReference ? undefined : getModelReferenceValue({ modelId, model });
     if (isWorkflowModelExpression(value)) return;
-    if (isEmptyModelValue(value)) {
-      if (defaultWhenEmpty) return;
+    const usesDefault = isEmptyModelValue(value) || (Array.isArray(value) && value.length === 0);
+    if (usesDefault && !defaultWhenEmpty) {
       diagnostics.push({
         code: WorkflowDiagnosticCodeEnum.modelRequired,
         severity: 'error',
@@ -88,22 +90,25 @@ export const checkWorkflowModels = ({
     }
 
     if (!modelData) return;
-    const available = modelData.references.some(
-      (item) =>
-        item.type === type &&
-        (!isEmptyModelValue(modelId)
-          ? item.modelId === String(modelId) ||
-            (allowLegacyModelFallback && item.legacyModel === modelId)
-          : item.legacyModel === model)
-    );
-    if (available) return;
+    const effectiveModelId = usesDefault ? modelData.defaultModelIds[type] : modelId;
+    if (usesDefault && !effectiveModelId) return;
+    const reference = findWorkflowModelReference({
+      references: modelData.references,
+      type,
+      modelId: effectiveModelId,
+      model,
+      allowLegacyModelFallback
+    });
+    if (reference ? !reference.isUpcomingDeprecation : usesDefault) return;
     diagnostics.push({
-      code: WorkflowDiagnosticCodeEnum.modelUnavailable,
-      severity: 'error',
+      code: reference
+        ? WorkflowDiagnosticCodeEnum.modelUpcomingDeprecation
+        : WorkflowDiagnosticCodeEnum.modelUnavailable,
+      severity: reference ? 'warning' : 'error',
       ...location,
       params: {
         type,
-        model: String(value),
+        model: String(reference?.modelId ?? value),
         ...(slotKey ? { slotKey } : {}),
         ...(allowLegacyModelFallback ? { customSelector: true } : {})
       }
@@ -134,6 +139,46 @@ export const checkWorkflowModels = ({
         // 历史工具选择器的默认值可能仍保存模型名称。
         allowLegacyModelFallback: true
       });
+    }
+
+    if (node.flowNodeType === FlowNodeTypeEnum.agent) {
+      const selectedToolsInputIndex = node.inputs.findIndex(
+        (input) => input.key === NodeInputKeyEnum.selectedTools
+      );
+      const selectedToolsInput =
+        selectedToolsInputIndex >= 0 ? node.inputs[selectedToolsInputIndex] : undefined;
+      if (
+        selectedToolsInput &&
+        !nodeInputIsReference(selectedToolsInput) &&
+        Array.isArray(selectedToolsInput.value)
+      ) {
+        for (const entry of collectAgentSelectedToolModelEntries({
+          selectedTools: selectedToolsInput.value
+        })) {
+          if (isEmptyModelValue(entry.value)) continue;
+          checkModel({
+            modelId: entry.value,
+            type: ModelTypeEnum.llm,
+            enabled: true,
+            input: entry.input,
+            location: {
+              nodeId: node.nodeId,
+              inputKey: NodeInputKeyEnum.selectedTools,
+              path: [
+                'nodes',
+                nodeIndex,
+                'inputs',
+                selectedToolsInputIndex,
+                'value',
+                entry.toolIndex,
+                entry.valueSource === 'config' ? 'config' : 'inputs',
+                entry.inputKey
+              ]
+            },
+            allowLegacyModelFallback: true
+          });
+        }
+      }
     }
 
     if (

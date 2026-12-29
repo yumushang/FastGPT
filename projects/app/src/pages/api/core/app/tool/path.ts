@@ -5,7 +5,8 @@ import { SystemToolRepo } from '@fastgpt/service/core/app/tool/systemTool/system
 import {
   isDebugToolSource,
   isTeamPluginSource,
-  splitCombineToolId
+  splitCombineToolId,
+  splitToolsetToolPluginId
 } from '@fastgpt/global/core/app/tool/utils';
 import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
 import {
@@ -18,6 +19,7 @@ import { selectPluginText } from '@fastgpt/global/common/i18n/utils';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { authCert } from '@fastgpt/service/support/permission/auth/common';
 import {
+  assertDebugToolSourceAccess,
   assertTeamPluginSourceAccess,
   getRawPluginIdFromSystemToolId
 } from '@fastgpt/service/core/plugin/teamPluginPolicy';
@@ -36,9 +38,14 @@ export async function handler(req: ApiRequestProps<pathBody, pathQuery>): Promis
     querySchema: GetToolPathQuerySchema
   });
   const lang = getLocale(req);
-  const { teamId } = isTeamPluginSource(source)
-    ? await authCert({ req, authToken: true })
-    : { teamId: undefined };
+  const { teamId, tmbId } =
+    isTeamPluginSource(source) || isDebugToolSource(source)
+      ? await authCert({ req, authToken: true })
+      : { teamId: undefined, tmbId: undefined };
+
+  if (isDebugToolSource(source)) {
+    await assertDebugToolSourceAccess({ tmbId, source });
+  }
 
   if (!pluginId) return GetToolPathResponseSchema.parse([]);
 
@@ -64,8 +71,8 @@ export default NextAPI(handler);
 function getParentToolId({ toolId, source }: { toolId: string; source?: string }) {
   if (isDebugToolSource(source)) {
     const { pluginId, hasIdPrefix, idSource } = parseToolIdForPath(toolId);
-    const [parentPluginId, childPluginId] = pluginId.split('/');
-    if (!parentPluginId || !childPluginId) return;
+    const { parentId: parentPluginId, toolName } = splitToolsetToolPluginId(pluginId);
+    if (!parentPluginId || !toolName) return;
     return hasIdPrefix ? `${idSource}-${parentPluginId}` : parentPluginId;
   }
 
@@ -75,8 +82,8 @@ function getParentToolId({ toolId, source }: { toolId: string; source?: string }
     return;
   }
 
-  const [parentPluginId, childPluginId] = pluginId.split('/');
-  if (!parentPluginId || !childPluginId) return;
+  const { parentId: parentPluginId, toolName } = splitToolsetToolPluginId(pluginId);
+  if (!parentPluginId || !toolName) return;
 
   return `${idSource}-${parentPluginId}`;
 }
@@ -109,6 +116,7 @@ async function getToolPathItem({
       return source;
     }
 
+    // handler 入口已统一校验整个请求共用的调试来源归属，这里直接沿用已验来源。
     if (isDebugToolSource(source)) return source;
     return idSource === AppToolSourceEnum.commercial ? AppToolSourceEnum.commercial : 'system';
   })();

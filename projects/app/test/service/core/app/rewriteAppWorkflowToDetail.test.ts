@@ -1,11 +1,12 @@
 import { serializeAgentTool } from '@fastgpt/global/core/app/formEdit/utils';
 import { getModelTestDefaults } from '@test/modelCache';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { MongoAgentSkills } from '@fastgpt/service/core/ai/skill/model/schema';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
+import { insertAgentSkillDocs } from '@test/utils/agentSkillFixture';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { AgentSkillSourceEnum, AgentSkillTypeEnum } from '@fastgpt/global/core/ai/skill/constants';
 import { DatasetTypeEnum, DatasetTypeMap } from '@fastgpt/global/core/dataset/constants';
-import { migrateWorkflowToCurrent } from '@fastgpt/global/core/workflow/migration';
+import { migrateWorkflowToCurrent } from '@fastgpt/global/common/workflow/migration';
 import {
   FlowNodeInputTypeEnum,
   FlowNodeOutputTypeEnum,
@@ -49,6 +50,54 @@ describe('rewriteAppWorkflowToDetail - current workflow tool inputs', () => {
   beforeEach(() => {
     getClientToolPreviewNodeMock.mockReset();
     authAppByTmbIdMock.mockReset();
+  });
+
+  it('loads a persisted team tool from its saved source even when a system tool shares its ID', async () => {
+    const id = 'systemTool-search';
+    const teamSource = 'teamId:team-1';
+    const teamToolConfig = {
+      systemTool: { toolId: id, source: teamSource }
+    };
+    getClientToolPreviewNodeMock.mockImplementation(async ({ appId, source }) => ({
+      pluginId: appId,
+      name: source === teamSource ? 'Team search' : 'System search',
+      inputs: [],
+      outputs: []
+    }));
+    const nodes: StoreNodeItemType[] = [
+      {
+        nodeId: 'agent',
+        name: 'Agent',
+        flowNodeType: FlowNodeTypeEnum.agent,
+        inputs: [
+          {
+            key: NodeInputKeyEnum.selectedTools,
+            label: 'Tools',
+            renderTypeList: [FlowNodeInputTypeEnum.selectTool],
+            value: [
+              { id, config: {}, toolConfig: teamToolConfig },
+              { id, config: {}, source: 'system', toolConfig: teamToolConfig }
+            ]
+          }
+        ],
+        outputs: []
+      }
+    ];
+
+    await rewriteAppWorkflowToDetail({
+      nodes,
+      teamId: 'team-1',
+      ownerTmbId: 'tmb-1',
+      isRoot: false
+    });
+
+    expect(getClientToolPreviewNodeMock).toHaveBeenCalledWith(
+      expect.objectContaining({ appId: id, source: teamSource, teamId: 'team-1' })
+    );
+    expect(nodes[0].inputs[0].value).toMatchObject([
+      { id, source: teamSource, name: 'Team search' },
+      { id, source: 'system', name: 'System search' }
+    ]);
   });
 
   it('protects historical Agent tool credentials in detail when the preview is unavailable', async () => {
@@ -252,6 +301,98 @@ describe('rewriteAppWorkflowToDetail - current workflow tool inputs', () => {
     });
   });
 
+  it('passes only viewerTmbId (never ownerTmbId) when previewing debug tools and blocks unauthorized or missing viewer', async () => {
+    const createDebugNodes = (source: string): StoreNodeItemType[] => [
+      {
+        nodeId: 'agent-debug-1',
+        name: 'Agent',
+        flowNodeType: FlowNodeTypeEnum.agent,
+        inputs: [
+          {
+            key: NodeInputKeyEnum.selectedTools,
+            label: 'Selected tools',
+            renderTypeList: [FlowNodeInputTypeEnum.selectTool],
+            value: [
+              {
+                id: 'systemTool-weather',
+                metadataLocale: 'en',
+                source,
+                config: {}
+              }
+            ]
+          }
+        ],
+        outputs: []
+      }
+    ];
+
+    // 1. 查看者与所有者不同：仅传 viewerTmbId，不回退 ownerTmbId
+    getClientToolPreviewNodeMock.mockRejectedValueOnce('plugin.debug_source_forbidden');
+    const foreignNodes = createDebugNodes('debug:tmbId:tmb-owner');
+    await rewriteAppWorkflowToDetail({
+      nodes: foreignNodes,
+      teamId: 'team-1',
+      ownerTmbId: 'tmb-owner',
+      viewerTmbId: 'tmb-viewer',
+      isRoot: false
+    });
+    expect(getClientToolPreviewNodeMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        appId: 'systemTool-weather',
+        source: 'debug:tmbId:tmb-owner',
+        teamId: 'team-1',
+        tmbId: 'tmb-viewer'
+      })
+    );
+    expect(foreignNodes[0].inputs[0].value).toMatchObject([
+      { pluginData: { error: 'plugin.debug_source_forbidden' } }
+    ]);
+
+    // 2. 查看者缺失：不传 tmbId，且绝不回退 ownerTmbId
+    getClientToolPreviewNodeMock.mockRejectedValueOnce('plugin.debug_tmb_id_required');
+    const noViewerNodes = createDebugNodes('debug:tmbId:tmb-owner');
+    await rewriteAppWorkflowToDetail({
+      nodes: noViewerNodes,
+      teamId: 'team-1',
+      ownerTmbId: 'tmb-owner',
+      isRoot: false
+    });
+    const lastCallArg = getClientToolPreviewNodeMock.mock.lastCall?.[0];
+    expect(lastCallArg).not.toHaveProperty('tmbId');
+    expect(noViewerNodes[0].inputs[0].value).toMatchObject([
+      { pluginData: { error: 'plugin.debug_tmb_id_required' } }
+    ]);
+
+    // 3. 查看者即调试工具所有者（即使与 app 所有者不同）：传 viewerTmbId 且正常加载
+    getClientToolPreviewNodeMock.mockResolvedValueOnce({
+      pluginId: 'systemTool-weather',
+      name: 'Owner Debug Tool',
+      avatar: 'tool-avatar',
+      inputs: [],
+      outputs: []
+    });
+    const ownerNodes = createDebugNodes('debug:tmbId:tmb-debug-owner');
+    await rewriteAppWorkflowToDetail({
+      nodes: ownerNodes,
+      teamId: 'team-1',
+      ownerTmbId: 'tmb-app-owner',
+      viewerTmbId: 'tmb-debug-owner',
+      isRoot: false
+    });
+    expect(getClientToolPreviewNodeMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        appId: 'systemTool-weather',
+        source: 'debug:tmbId:tmb-debug-owner',
+        teamId: 'team-1',
+        tmbId: 'tmb-debug-owner'
+      })
+    );
+    expect(ownerNodes[0].inputs[0].value).toMatchObject([{ name: 'Owner Debug Tool' }]);
+    expect(ownerNodes[0].inputs[0].value).not.toMatchObject([
+      { pluginData: { error: expect.anything() } }
+    ]);
+  });
+
   it('普通节点不投影 customVariable 输入', async () => {
     const input = {
       key: 'externalVariable',
@@ -431,6 +572,136 @@ describe('rewriteAppWorkflowToDetail - workflow tool inputs', () => {
         FlowNodeInputTypeEnum.input,
         FlowNodeInputTypeEnum.reference
       ]
+    });
+  });
+
+  it('strips legacy canEdit from saved fixed-version system/commercial workflow tools while preserving version, values, and personal dynamic inputs', async () => {
+    const systemToolId = 'systemTool-workflow-markdown';
+    const personalPluginId = '507f1f77bcf86cd799439011';
+    getClientToolPreviewNodeMock
+      .mockResolvedValueOnce({
+        id: systemToolId,
+        pluginId: systemToolId,
+        flowNodeType: FlowNodeTypeEnum.pluginModule,
+        name: 'Markdown Converter',
+        avatar: '',
+        intro: '',
+        inputs: [
+          {
+            key: 'markdown',
+            label: 'Markdown',
+            valueType: WorkflowIOValueTypeEnum.string,
+            required: true,
+            renderTypeList: [FlowNodeInputTypeEnum.input, FlowNodeInputTypeEnum.reference],
+            selectedType: FlowNodeInputTypeEnum.input
+          }
+        ],
+        outputs: [],
+        version: 'v1.0.0',
+        versionLabel: 'v1.0.0',
+        isLatestVersion: true
+      })
+      .mockResolvedValueOnce({
+        id: personalPluginId,
+        pluginId: personalPluginId,
+        flowNodeType: FlowNodeTypeEnum.pluginModule,
+        name: 'Personal Plugin',
+        avatar: '',
+        intro: '',
+        inputs: [],
+        outputs: [],
+        version: 'v1.0.0',
+        versionLabel: 'v1.0.0',
+        isLatestVersion: true
+      });
+    authAppByTmbIdMock.mockResolvedValue({});
+
+    const nodes: StoreNodeItemType[] = [
+      {
+        nodeId: 'fixed-system-workflow-tool',
+        name: 'Markdown Converter',
+        flowNodeType: FlowNodeTypeEnum.pluginModule,
+        pluginId: systemToolId,
+        version: 'v1.0.0',
+        inputs: [
+          {
+            key: 'markdown',
+            label: 'Markdown',
+            valueType: WorkflowIOValueTypeEnum.string,
+            required: true,
+            canEdit: true,
+            value: '',
+            selectedType: FlowNodeInputTypeEnum.input,
+            renderTypeList: [FlowNodeInputTypeEnum.input, FlowNodeInputTypeEnum.reference]
+          },
+          {
+            key: 'format',
+            label: 'Format',
+            valueType: WorkflowIOValueTypeEnum.string,
+            required: true,
+            canEdit: true,
+            value: 'pdf',
+            selectedType: FlowNodeInputTypeEnum.select,
+            renderTypeList: [FlowNodeInputTypeEnum.select, FlowNodeInputTypeEnum.reference]
+          }
+        ],
+        outputs: []
+      },
+      {
+        nodeId: 'fixed-personal-dynamic-plugin',
+        name: 'Personal Plugin',
+        flowNodeType: FlowNodeTypeEnum.pluginModule,
+        pluginId: personalPluginId,
+        version: 'v1.0.0',
+        inputs: [
+          {
+            key: NodeInputKeyEnum.addInputParam,
+            label: 'Custom Inputs',
+            valueType: WorkflowIOValueTypeEnum.object,
+            canEdit: false,
+            renderTypeList: [FlowNodeInputTypeEnum.addInputParam]
+          },
+          {
+            key: 'dynamicVar',
+            label: 'dynamicVar',
+            valueType: WorkflowIOValueTypeEnum.string,
+            canEdit: true,
+            value: ['start', 'userChatInput'],
+            selectedType: FlowNodeInputTypeEnum.reference,
+            renderTypeList: [FlowNodeInputTypeEnum.reference]
+          }
+        ],
+        outputs: []
+      }
+    ];
+
+    await rewriteAppWorkflowToDetail({
+      nodes,
+      teamId: 'team-1',
+      ownerTmbId: 'tmb-1',
+      isRoot: false
+    });
+
+    expect(nodes[0].version).toBe('v1.0.0');
+    expect(nodes[0].inputs[0]).toMatchObject({
+      key: 'markdown',
+      required: true,
+      selectedType: FlowNodeInputTypeEnum.input,
+      value: ''
+    });
+    expect(nodes[0].inputs[0]).not.toHaveProperty('canEdit');
+    expect(nodes[0].inputs[1]).toMatchObject({
+      key: 'format',
+      required: true,
+      selectedType: FlowNodeInputTypeEnum.select,
+      value: 'pdf'
+    });
+    expect(nodes[0].inputs[1]).not.toHaveProperty('canEdit');
+
+    expect(nodes[1].inputs[1]).toMatchObject({
+      key: 'dynamicVar',
+      canEdit: true,
+      value: ['start', 'userChatInput']
     });
   });
 
@@ -1176,7 +1447,7 @@ describe('rewriteAppWorkflowToDetail - agent skills', () => {
 
   it('在 app detail 改写阶段标记已删除 Skill，并刷新可用 Skill 的快照信息', async () => {
     const user = await getUser(`agent-skill-detail-${getNanoid(6)}`);
-    const [activeSkill, deletedSkill] = await MongoAgentSkills.create([
+    const [activeSkill, deletedSkill] = await insertAgentSkillDocs([
       {
         name: 'Current Skill Name',
         description: 'Current skill description',
@@ -1238,6 +1509,7 @@ describe('rewriteAppWorkflowToDetail - agent skills', () => {
     expect(rewrittenSkills).toEqual([
       {
         skillId: String(activeSkill._id),
+        source: activeSkill.source,
         name: 'Current Skill Name',
         description: 'Current skill description',
         avatar: 'current-avatar'
@@ -1928,11 +2200,13 @@ describe('rewriteAppWorkflowToDetail - agent skills', () => {
 
   it('保留 Agent 知识库选择输入的引用模式值，不按知识库列表重写', async () => {
     const user = await getUser(`agent-dataset-reference-${getNanoid(6)}`);
-    const dataset = await MongoDataset.create({
-      name: 'Reference Trigger Dataset',
-      vectorModel: 'text-embedding-3-small',
-      teamId: user.teamId,
-      tmbId: user.tmbId
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        name: 'Reference Trigger Dataset',
+        vectorModel: 'text-embedding-3-small',
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId)
+      }
     });
     const referenceValue = ['source-node', 'datasets'];
     const datasetSelectInput = {
@@ -1985,12 +2259,14 @@ describe('rewriteAppWorkflowToDetail - agent skills', () => {
   it('刷新 ChatAgent 的知识库参数快照信息', async () => {
     const user = await getUser(`agent-dataset-params-${getNanoid(6)}`);
     const embeddingModel = getModelTestDefaults().embedding;
-    const dataset = await MongoDataset.create({
-      name: 'Current Dataset Name',
-      avatar: '/icon/current-dataset.svg',
-      vectorModelId: embeddingModel.modelId,
-      teamId: user.teamId,
-      tmbId: user.tmbId
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        name: 'Current Dataset Name',
+        avatar: '/icon/current-dataset.svg',
+        vectorModelId: embeddingModel.modelId,
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId)
+      }
     });
     const datasetParamsInput = {
       key: NodeInputKeyEnum.datasetParams,
@@ -2050,12 +2326,14 @@ describe('rewriteAppWorkflowToDetail - agent skills', () => {
   it('兼容旧版单对象知识库选择项并补齐详情快照', async () => {
     const user = await getUser(`legacy-single-dataset-detail-${getNanoid(6)}`);
     const embeddingModel = getModelTestDefaults().embedding;
-    const dataset = await MongoDataset.create({
-      name: 'Legacy Dataset Name',
-      avatar: '/icon/legacy-dataset.svg',
-      vectorModelId: embeddingModel.modelId,
-      teamId: user.teamId,
-      tmbId: user.tmbId
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        name: 'Legacy Dataset Name',
+        avatar: '/icon/legacy-dataset.svg',
+        vectorModelId: embeddingModel.modelId,
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId)
+      }
     });
     const datasetSelectInput = {
       key: NodeInputKeyEnum.datasetSelectList,
@@ -2097,15 +2375,17 @@ describe('rewriteAppWorkflowToDetail - agent skills', () => {
 
   it('已删除知识库在 app detail 改写阶段使用通用知识库默认头像', async () => {
     const user = await getUser(`deleted-dataset-detail-${getNanoid(6)}`);
-    const deletedDataset = await MongoDataset.create({
-      teamId: user.teamId,
-      tmbId: user.tmbId,
-      type: DatasetTypeEnum.dataset,
-      name: 'Deleted Dataset',
-      avatar: '/icon/logo.svg',
-      vectorModel: 'text-embedding-3-small',
-      agentModel: 'gpt-4o-mini',
-      deleteTime: new Date()
+    const deletedDataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId),
+        type: DatasetTypeEnum.dataset,
+        name: 'Deleted Dataset',
+        avatar: '/icon/logo.svg',
+        vectorModel: 'text-embedding-3-small',
+        agentModel: 'gpt-4o-mini',
+        deleteTime: new Date()
+      }
     });
     const deletedDatasetId = String(deletedDataset._id);
     const datasetSelectInput = {
@@ -2160,13 +2440,19 @@ describe('rewriteAppWorkflowToDetail - agent skills', () => {
 
   it('缺失知识库在 app detail 改写阶段保留合法快照并标记删除态', async () => {
     const user = await getUser(`missing-dataset-detail-${getNanoid(6)}`);
-    const missingDataset = await MongoDataset.create({
-      name: 'Missing Dataset',
-      teamId: user.teamId,
-      tmbId: user.tmbId
+    const datasetRepo = injectRepo(DatasetRepoToken);
+    const missingDataset = await datasetRepo.create({
+      data: {
+        name: 'Missing Dataset',
+        teamId: String(user.teamId),
+        tmbId: String(user.tmbId)
+      }
     });
     const missingDatasetId = String(missingDataset._id);
-    await MongoDataset.deleteOne({ _id: missingDataset._id });
+    await datasetRepo.deleteByIds({
+      teamId: missingDataset.teamId,
+      datasetIds: [missingDataset._id]
+    });
     const datasetSelectInput = {
       key: NodeInputKeyEnum.datasetSelectList,
       value: [
@@ -2209,5 +2495,79 @@ describe('rewriteAppWorkflowToDetail - agent skills', () => {
         error: 'resource_missing'
       }
     ]);
+  });
+
+  it('refreshes the resolved MCP tool config without overwriting the saved child ID', async () => {
+    const appId = '507f1f77bcf86cd799439031';
+    const savedTool = serializeAgentTool({
+      tool: {
+        id: `mcp-${appId}/catalog/search`,
+        pluginId: `mcp-${appId}/catalog/search`,
+        name: 'catalog/search',
+        avatar: 'mcp.svg',
+        intro: '',
+        flowNodeType: FlowNodeTypeEnum.tool,
+        templateType: 'tools',
+        inputs: [],
+        outputs: [],
+        toolConfig: {
+          mcpTool: {
+            toolId: `mcp-${appId}/catalog/search`
+          }
+        }
+      } as any
+    });
+
+    getClientToolPreviewNodeMock.mockResolvedValueOnce({
+      id: `mcp-${appId}/catalog/search`,
+      pluginId: `mcp-${appId}/catalog/search`,
+      name: 'search',
+      avatar: 'mcp.svg',
+      intro: 'Search',
+      flowNodeType: FlowNodeTypeEnum.tool,
+      templateType: 'tools',
+      inputs: [],
+      outputs: [],
+      version: '',
+      isLatestVersion: true,
+      toolConfig: {
+        mcpTool: {
+          toolId: `mcp-${appId}/search`
+        }
+      }
+    });
+
+    const nodes: StoreNodeItemType[] = [
+      {
+        nodeId: 'agent-node',
+        name: 'Agent',
+        flowNodeType: FlowNodeTypeEnum.agent,
+        inputs: [
+          {
+            key: NodeInputKeyEnum.selectedTools,
+            valueType: WorkflowIOValueTypeEnum.arrayObject,
+            label: 'Tools',
+            renderTypeList: [FlowNodeInputTypeEnum.selectTool],
+            value: [savedTool]
+          }
+        ],
+        outputs: []
+      }
+    ];
+
+    await rewriteAppWorkflowToDetail({
+      nodes,
+      teamId: 'team-1',
+      ownerTmbId: 'tmb-1',
+      isRoot: true
+    });
+
+    const reloadedTool = nodes[0].inputs[0].value[0];
+    expect(reloadedTool.id).toBe(`mcp-${appId}/catalog/search`);
+    expect(reloadedTool.toolConfig).toEqual({
+      mcpTool: {
+        toolId: `mcp-${appId}/search`
+      }
+    });
   });
 });

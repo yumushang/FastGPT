@@ -1,32 +1,128 @@
+import { GetCollectionQuoteBodyRawSchema } from '@fastgpt/global/openapi/core/chat/record/api';
+import type { LinkedPaginationParams } from '@fastgpt/global/openapi/api';
 import type {
   DeleteChatRecordBodyType,
   GetQuoteBodyType,
   GetQuoteResponseType,
   GetCollectionQuoteBodyType,
   GetCollectionQuoteResType,
+  GetCollectionMediaTimelineBodyType,
+  GetCollectionMediaTimelineResType,
   GetRecordsV2BodyType,
   GetRecordsV2ResponseType,
-  GetResDataQueryType
+  GetResDataQueryType,
+  GetSubAgentItemsQueryType,
+  GetSubAgentItemsResponseType
 } from '@fastgpt/global/openapi/core/chat/record/api';
 import { GET, POST, DELETE } from '@/web/common/api/request';
+import {
+  assertResponseObject,
+  normalizeArrayResponse,
+  normalizeListResponse
+} from '@/web/common/api/readBoundary';
 import type { ChatHistoryItemResType } from '@fastgpt/global/core/chat/type';
-import { toChatAuthQueryInput } from '@/web/core/chat/utils';
+import {
+  normalizeChatHistoryItemRes,
+  normalizeChatRecordFileTypes,
+  toChatAuthQueryInput
+} from '@/web/core/chat/utils';
 
 /**
  * get detail responseData by dataId, chat target and chatId
  */
-export const getChatResData = (data: GetResDataQueryType) =>
-  GET<ChatHistoryItemResType[]>(`/core/chat/record/getResData`, toChatAuthQueryInput(data));
+export const getChatResData = async (
+  data: GetResDataQueryType
+): Promise<ChatHistoryItemResType[]> => {
+  const response = await GET<ChatHistoryItemResType[]>({
+    url: `/core/chat/record/getResData`,
+    params: toChatAuthQueryInput(data)
+  });
+  return normalizeArrayResponse(response, (item) =>
+    normalizeChatHistoryItemRes(assertResponseObject(item, 'chat response'))
+  );
+};
 
-export const getChatRecords = (data: GetRecordsV2BodyType) =>
-  POST<GetRecordsV2ResponseType>('/core/chat/record/getRecords_v2', data);
+/** 分页读取对话记录，并在读边界把跨版本未知用户附件类型降级为 unknown 通用附件。 */
+export const getChatRecords = async (
+  data: GetRecordsV2BodyType,
+  cancelToken?: AbortController
+): Promise<GetRecordsV2ResponseType> => {
+  const response = await POST<GetRecordsV2ResponseType>({
+    config: { cancelToken },
+    url: '/core/chat/record/getRecords_v2',
+    data
+  });
+  return normalizeListResponse(response, normalizeChatRecordFileTypes);
+};
 
 /** 删除消息使用 JSON Body，外链鉴权数据保持对象形态。 */
 export const delChatRecordById = (data: DeleteChatRecordBodyType) =>
-  DELETE(`/core/chat/record/delete`, data, { dataAsBody: true });
+  DELETE({ url: `/core/chat/record/delete`, data, config: { dataAsBody: true } });
 
 export const getQuoteDataList = (data: GetQuoteBodyType) =>
-  POST<GetQuoteResponseType>(`/core/chat/record/getQuote`, data);
+  POST<GetQuoteResponseType>({ url: `/core/chat/record/getQuote`, data });
 
-export const getCollectionQuote = (data: GetCollectionQuoteBodyType) =>
-  POST<GetCollectionQuoteResType>(`/core/chat/record/getCollectionQuote`, data);
+export const getCollectionQuote = (
+  data: GetCollectionQuoteBodyType,
+  cancelToken?: AbortController
+) =>
+  POST<GetCollectionQuoteResType>({
+    config: { cancelToken },
+    url: `/core/chat/record/getCollectionQuote`,
+    data
+  });
+
+export const getCollectionMediaTimeline = (data: GetCollectionMediaTimelineBodyType) =>
+  POST<GetCollectionMediaTimelineResType>({
+    url: `/core/chat/record/getCollectionMediaTimeline`,
+    data
+  });
+
+/** 按根会话权限懒加载指定子 Agent 单轮执行步骤。 */
+export const getSubAgentItems = (data: GetSubAgentItemsQueryType) =>
+  GET<GetSubAgentItemsResponseType>({
+    url: '/core/chat/subagent/items',
+    params: toChatAuthQueryInput(data)
+  });
+
+/** 将单一方向翻译为原有 HTTP 字段，保留 System OpenAPI 的调用协议。 */
+export function getRecordPosition({ direction, cursor, pageSize }: LinkedPaginationParams<string>) {
+  if (direction === 'prev') return { pageSize, prevId: cursor };
+  if (direction === 'next') return { pageSize, nextId: cursor };
+  return { pageSize, initialId: cursor };
+}
+
+type QuoteCursor = { id: string; anchor: number };
+export async function getCollectionQuotePage(
+  {
+    params,
+    position
+  }: {
+    params: Omit<GetCollectionQuoteBodyType, 'pageSize'>;
+    position: LinkedPaginationParams<QuoteCursor>;
+  },
+  controller: AbortController
+) {
+  const { cursor, direction, pageSize } = position;
+  if (!cursor) throw new Error('Missing quote cursor');
+  const location =
+    direction === 'initial'
+      ? { initialId: cursor.id }
+      : direction === 'prev'
+        ? { prevId: cursor.id }
+        : { nextId: cursor.id };
+  const data = GetCollectionQuoteBodyRawSchema.parse({
+    ...params,
+    ...location,
+    pageSize,
+    anchor: cursor.anchor
+  });
+  const { list, hasMorePrev, hasMoreNext } = await getCollectionQuote(data, controller);
+  const toCursor = (item?: GetCollectionQuoteResType['list'][number]) =>
+    item ? { id: item.id, anchor: item.anchor ?? item.index } : null;
+  return {
+    list,
+    prevCursor: hasMorePrev ? toCursor(list[0]) : null,
+    nextCursor: hasMoreNext ? toCursor(list.at(-1)) : null
+  };
+}

@@ -17,9 +17,9 @@ const createAdapter = () =>
 
 describe('OssStorageAdapter.constructor', () => {
   it('rejects a non-OSS vendor', () => {
-    expect(
-      () =>
-        new OssStorageAdapter({
+    expect(() =>
+      Reflect.construct(OssStorageAdapter, [
+        {
           vendor: 'cos',
           bucket: 'fastgpt-private',
           endpoint: 'http://localhost:9000',
@@ -28,7 +28,8 @@ describe('OssStorageAdapter.constructor', () => {
             accessKeyId: 'access-key',
             secretAccessKey: 'secret-key'
           }
-        } as never)
+        }
+      ])
     ).toThrow('Invalid storage vendor: expected "oss"');
   });
 });
@@ -371,4 +372,50 @@ describe('OssStorageAdapter.uploadObject', () => {
       expect.objectContaining({ contentLength: 4 })
     );
   });
+
+  it('aborts an in-flight stream upload when the caller aborts', async () => {
+    const adapter = createAdapter();
+    const body = new PassThrough();
+    const put = vi.fn(
+      (_key: string, stream: PassThrough) =>
+        new Promise((_resolve, reject) => {
+          stream.once('close', () => reject(new Error('stream closed')));
+        })
+    );
+    (adapter as any).client.put = put;
+    const controller = new AbortController();
+
+    const uploadPromise = adapter.uploadObject({
+      key: 'dataset/team/file.txt',
+      body,
+      contentLength: 4,
+      abortSignal: controller.signal
+    });
+    controller.abort();
+
+    await expect(uploadPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(body.destroyed).toBe(true);
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('advances the OSS marker past empty truncated pages without losing previous results', async () => {
+  const adapter = createAdapter();
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce({ objects: [], isTruncated: true, nextMarker: 'second' })
+    .mockResolvedValueOnce({
+      objects: [
+        { name: 'dataset/a', lastModified: new Date(123456).toISOString() },
+        { name: 'dataset/no-time', lastModified: '0' }
+      ]
+    });
+  Object.assign(adapter, { client: { list } });
+  const onPage = vi.fn();
+  expect((await adapter.listObjects({ prefix: 'dataset/', onPage })).keys).toEqual([]);
+  expect(list.mock.calls[1][0].marker).toBe('second');
+  expect(onPage).toHaveBeenLastCalledWith(
+    ['dataset/a', 'dataset/no-time'],
+    new Map([['dataset/a', 123456]])
+  );
 });

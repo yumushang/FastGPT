@@ -1,7 +1,9 @@
 /* Auth app permission */
-import { MongoApp } from '../../../core/app/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
 import { type AppWithPermissionType } from '@fastgpt/global/core/app/type';
 import {
+  AuthUserTypeEnum,
   PerResourceTypeEnum,
   ReadPermissionVal,
   ReadRoleVal
@@ -55,20 +57,23 @@ export const authAppByTmbId = async ({
   appId,
   per,
   isRoot,
-  tmbInfo
+  tmbInfo,
+  allowPendingLeave = true
 }: {
   tmbId: string;
   appId: string;
   per: PermissionValueType;
   isRoot?: boolean;
   tmbInfo?: Pick<TeamTmbItemType, 'teamId' | 'permission'>;
+  allowPendingLeave?: boolean;
 }): Promise<{
   app: AppWithPermissionType;
 }> => {
-  const { teamId, permission: tmbPer } = tmbInfo ?? (await getTmbInfoByTmbId({ tmbId }));
+  const { teamId, permission: tmbPer } =
+    tmbInfo ?? (await getTmbInfoByTmbId({ tmbId, allowPendingLeave }));
 
   const app = await (async () => {
-    const app = await MongoApp.findOne({ _id: appId, deleteTime: null }).lean();
+    const app = await injectRepo(AppRepoToken).findActiveById({ id: appId });
 
     if (!app) {
       return Promise.reject(AppErrEnum.unExist);
@@ -177,11 +182,25 @@ export const authApp = async ({
   const app = await (async () => {
     if (result.apiKeyType === ApiKeyTypeEnum.app) {
       const app = await getAppByApiKey(result);
-      // 这表示凭证可读应用基础信息，不把归属成员伪装成 owner；对话管理范围由可信 Key 类型表达。
-      return { ...app, permission: new AppPermission({ role: ReadRoleVal }) };
+      // 应用 Key 仅授予绑定应用的基础读与对话日志权限，绝不放行写/管理/所有者权限，且不伪装归属成员为 owner。
+      const permission = new AppPermission({
+        role: sumPer(ReadRoleVal, AppReadChatLogRoleVal)
+      });
+      if (!permission.checkPer(per)) {
+        return Promise.reject(AppErrEnum.unAuthApp);
+      }
+      return { ...app, permission };
     }
     if (!appId) throw AppErrEnum.unExist;
-    return (await authAppByTmbId({ tmbId, appId, per, isRoot: result.isRoot })).app;
+    return (
+      await authAppByTmbId({
+        tmbId,
+        appId,
+        per,
+        isRoot: result.isRoot,
+        allowPendingLeave: result.authType === AuthUserTypeEnum.apikey
+      })
+    ).app;
   })();
 
   return {

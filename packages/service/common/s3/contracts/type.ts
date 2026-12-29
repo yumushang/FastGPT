@@ -1,10 +1,8 @@
 import z from 'zod';
 import { Readable } from 'node:stream';
-import {
-  UploadExtensionRuleSchema,
-  UploadFileHintSchema,
-  UploadPolicySchema
-} from '../uploadPolicy/type';
+import { UploadFileHintSchema } from '@fastgpt/global/common/file/s3/type';
+import { strictEnum } from '@fastgpt/global/common/zod/enum';
+import { UploadExtensionRuleSchema, UploadPolicySchema } from '../uploadPolicy/type';
 import {
   assertStorageObjectKey,
   InvalidStorageObjectKeyError,
@@ -48,16 +46,16 @@ export type UploadConstraints = z.infer<typeof UploadConstraintsSchema>;
 export const UploadConstraintsInputSchema = z.object({
   defaultContentType: z.string().nonempty().optional(),
   allowedExtensions: z.array(z.string().nonempty()).optional(),
-  extensionRules: z.array(UploadExtensionRuleSchema).optional()
+  extensionRules: z.array(UploadExtensionRuleSchema).optional(),
+  allowAnyFileType: z.boolean().optional()
 });
 export type UploadConstraintsInput = z.infer<typeof UploadConstraintsInputSchema>;
 
-export const S3SourcesSchema = z.enum(['avatar', 'chat', 'dataset', 'temp', 'rawText']);
+export const S3SourcesSchema = strictEnum(['avatar', 'chat', 'dataset', 'temp', 'rawText'], {
+  reason: 'S3 对象存储顶层命名空间前缀枚举，决定对象路径隔离域与 S3Sources 静态映射表，不可静默降级'
+});
 export const S3Sources = S3SourcesSchema.enum;
 export type S3SourceType = z.infer<typeof S3SourcesSchema>;
-
-export const StorageDownloadUrlModeSchema = z.enum(['short-proxy', 'short-redirect']);
-export type StorageDownloadUrlMode = z.infer<typeof StorageDownloadUrlModeSchema>;
 
 export const CreatePostPresignedUrlParamsSchema = z.object({
   filename: z.string().min(1),
@@ -166,7 +164,8 @@ export const CreateGetPresignedUrlParamsSchema = z.object({
   key: StorageObjectKeySchema,
   expiredHours: z.number().positive().optional(),
   responseContentType: z.string().nonempty().optional(),
-  filename: z.string().min(1).optional()
+  filename: z.string().min(1).optional(),
+  fallbackExtension: z.string().min(1).optional()
 });
 export type createPreviewUrlParams = z.infer<typeof CreateGetPresignedUrlParamsSchema>;
 
@@ -177,7 +176,8 @@ export const UploadImage2S3BucketParamsSchema = z
     uploadKey: StorageObjectKeySchema,
     mimetype: z.string().nonempty(),
     filename: z.string().nonempty(),
-    expiredTime: z.coerce.date().optional()
+    expiredTime: z.coerce.date().optional(),
+    uploadTimeoutMs: z.number().int().positive().optional()
   })
   .refine((value) => value.base64Img || value.buffer, {
     message: 'base64Img or buffer is required'
@@ -190,6 +190,7 @@ export const UploadFileByBodySchema = z.object({
   contentLength: z.number().int().nonnegative().optional(),
   key: StorageObjectKeySchema,
   filename: z.string().nonempty(),
-  expiredTime: z.coerce.date().optional()
+  // undefined 默认写 1h TTL；Date 按值写 TTL；显式传 null 表示对象不过期（不写 s3_ttls）。
+  expiredTime: z.union([z.null(), z.coerce.date()]).optional()
 });
 export type UploadFileByBodyParams = z.infer<typeof UploadFileByBodySchema>;

@@ -13,6 +13,7 @@ import {
 import { type NameType, type ValueType } from 'recharts/types/component/DefaultTooltipContent';
 import { formatNumber } from '@fastgpt/global/common/math/tools';
 import FillRowTabs from '../Tabs/FillRowTabs';
+import QuestionTip from '../MyTooltip/QuestionTip';
 import { useTranslation } from 'next-i18next';
 import { cloneDeep } from 'lodash-es';
 
@@ -29,11 +30,14 @@ type TooltipItem = {
   color: string;
   formatter?: (value: number) => string;
   customValue?: (data: Record<string, any>) => number;
+  /** 累积模式下累计仅在提示中展示的数值。 */
+  accumulate?: boolean;
 };
 
 type AreaChartComponentProps = {
   data: Record<string, any>[];
   title: string;
+  titleTip?: string;
   HeaderLeftChildren?: React.ReactNode;
   lines: AreaConfig[];
   tooltipItems?: TooltipItem[];
@@ -80,6 +84,7 @@ const CustomTooltip = ({
 const AreaChartComponent = ({
   data,
   title,
+  titleTip,
   HeaderLeftChildren,
   lines,
   tooltipItems,
@@ -121,14 +126,19 @@ const AreaChartComponent = ({
       return data;
     }
 
-    // Cumulative mode: accumulate values for each line's dataKey
+    // 曲线和显式参与累积的提示项使用同一时间口径。
     const cloneData = cloneDeep(data);
-
-    const dataKeys = lines.map((item) => item.dataKey);
+    const dataKeys = new Set(lines.map((item) => item.dataKey));
+    tooltipItems?.forEach(({ dataKey, accumulate }) => {
+      if (accumulate) dataKeys.add(dataKey);
+    });
+    const firstLineKey = lines[0]?.dataKey;
 
     return cloneData.map((item, index) => {
       if (index === 0) {
-        item[dataKeys[0]] = startDateValue + item[dataKeys[0]];
+        if (firstLineKey !== undefined) {
+          item[firstLineKey] = startDateValue + item[firstLineKey];
+        }
         return item;
       }
 
@@ -140,7 +150,7 @@ const AreaChartComponent = ({
 
       return item;
     });
-  }, [displayMode, data, lines, startDateValue]);
+  }, [displayMode, data, lines, tooltipItems, startDateValue]);
 
   // Generate gradient definitions
   const gradientDefs = useMemo(
@@ -167,9 +177,12 @@ const AreaChartComponent = ({
   return (
     <>
       <HStack mb={4} justifyContent={'space-between'} alignItems={'flex-start'}>
-        <Box fontSize={'sm'} color={'myGray.900'} fontWeight={'medium'}>
-          {title}
-        </Box>
+        <HStack spacing={1} alignItems={'center'}>
+          <Box fontSize={'sm'} color={'myGray.900'} fontWeight={'medium'}>
+            {title}
+          </Box>
+          {titleTip && <QuestionTip label={titleTip} />}
+        </HStack>
         <HStack spacing={2}>
           {HeaderLeftChildren}
           {tabList.length > 1 && (
@@ -205,7 +218,7 @@ const AreaChartComponent = ({
           />
           <CartesianGrid strokeDasharray="3 3" horizontal={true} vertical={false} />
           {tooltipItems && <Tooltip content={<CustomTooltip tooltipItems={tooltipItems} />} />}
-          {lines.map((line, index) => (
+          {lines.map((line) => (
             <Area
               key={line.dataKey}
               type="monotone"

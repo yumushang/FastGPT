@@ -1,8 +1,17 @@
 import { GET, POST, PUT, DELETE } from '@/web/common/api/request';
+import { normalizeListResponse } from '@/web/common/api/readBoundary';
+import {
+  normalizeDatasetDataIndexResponse,
+  normalizeDatasetDataItem,
+  normalizeDatasetDataListItem,
+  normalizeQuoteDataResponse
+} from '@/web/core/dataset/readBoundary';
 import type { DatasetDataItemType } from '@fastgpt/global/core/dataset/type';
 import type {
   GetDatasetDataListBody as GetDatasetDataListProps,
   GetDatasetDataListResponse as GetDatasetDataListRes,
+  GetDatasetDataMediaTimelineBody,
+  GetDatasetDataMediaTimelineResponse,
   GetQuoteDataBody as GetQuoteDataProps,
   GetQuoteDataResponse,
   InsertDataBody,
@@ -16,39 +25,64 @@ import type {
   UpdateDatasetDataResponse
 } from '@fastgpt/global/openapi/core/dataset/data/api';
 
-export const getDatasetDataList = (data: GetDatasetDataListProps) =>
-  POST<GetDatasetDataListRes>(`/core/dataset/data/v2/list`, data);
+export const getDatasetDataList = async (
+  data: GetDatasetDataListProps,
+  cancelToken?: AbortController
+): Promise<GetDatasetDataListRes> =>
+  normalizeListResponse(
+    await POST<GetDatasetDataListRes>({
+      config: { cancelToken },
+      url: `/core/dataset/data/v2/list`,
+      data
+    }),
+    normalizeDatasetDataListItem
+  );
 
-export const getDatasetDataItemById = (id: string) =>
-  GET<DatasetDataItemType>(`/core/dataset/data/detail`, { id });
+export const getDatasetCollectionMediaTimeline = (data: GetDatasetDataMediaTimelineBody) =>
+  POST<GetDatasetDataMediaTimelineResponse>({ url: `/core/dataset/data/mediaTimeline`, data });
+
+export const getDatasetDataItemById = async (id: string): Promise<DatasetDataItemType> =>
+  normalizeDatasetDataItem(
+    await GET<DatasetDataItemType>({ url: `/core/dataset/data/detail`, params: { id } })
+  );
 
 /**
  * insert one data to dataset (immediately insert)
  */
 export const postInsertData2Dataset = (data: InsertDataBody) =>
-  POST<InsertDataResponse>(`/core/dataset/data/insertData`, data);
+  POST<InsertDataResponse>({ url: `/core/dataset/data/insertData`, data });
 
 /**
  * update one datasetData by id
  */
 export const putDatasetDataById = (data: UpdateDatasetDataBody) =>
-  PUT<UpdateDatasetDataResponse>('/core/dataset/data/update', data);
+  PUT<UpdateDatasetDataResponse>({ url: '/core/dataset/data/update', data });
 
-export const createDatasetDataIndex = (data: CreateDatasetDataIndexBody) =>
-  POST<DatasetDataIndexResponse>('/core/dataset/data/index/create', data);
+export const createDatasetDataIndex = async (
+  data: CreateDatasetDataIndexBody
+): Promise<DatasetDataIndexResponse> =>
+  normalizeDatasetDataIndexResponse(
+    await POST<DatasetDataIndexResponse>({ url: '/core/dataset/data/index/create', data })
+  );
 
-export const updateDatasetDataIndex = (data: UpdateDatasetDataIndexBody) =>
-  POST<DatasetDataIndexResponse>('/core/dataset/data/index/update', data);
+export const updateDatasetDataIndex = async (
+  data: UpdateDatasetDataIndexBody
+): Promise<DatasetDataIndexResponse> =>
+  normalizeDatasetDataIndexResponse(
+    await POST<DatasetDataIndexResponse>({ url: '/core/dataset/data/index/update', data })
+  );
 
 /**
  * 删除一条知识库数据
  */
 export const delOneDatasetDataById = (id: string) =>
-  DELETE<string>(`/core/dataset/data/delete`, { id });
+  DELETE<string>({ url: `/core/dataset/data/delete`, data: { id } });
 
 export const deleteDatasetDataIndex = (data: DeleteDatasetDataIndexBody) =>
-  POST<DeleteDatasetDataIndexResponse>('/core/dataset/data/index/delete', data);
+  POST<DeleteDatasetDataIndexResponse>({ url: '/core/dataset/data/index/delete', data });
 
 // Get quote data
-export const getQuoteData = (data: GetQuoteDataProps) =>
-  POST<GetQuoteDataResponse>(`/core/dataset/data/getQuoteData`, data);
+export const getQuoteData = async (data: GetQuoteDataProps): Promise<GetQuoteDataResponse> =>
+  normalizeQuoteDataResponse(
+    await POST<GetQuoteDataResponse>({ url: `/core/dataset/data/getQuoteData`, data })
+  );

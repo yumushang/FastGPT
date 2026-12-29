@@ -1,3 +1,4 @@
+import ScrollList, { type ScrollProps } from '../ScrollList';
 import { Box, Table, Thead, type BoxProps, type TableProps } from '@chakra-ui/react';
 import React, {
   type ReactNode,
@@ -32,9 +33,7 @@ type FixedTableLayoutProps = {
   headerProps?: BoxProps;
   bodyProps?: BoxProps;
   footerProps?: BoxProps;
-  scrollContainer?: React.ComponentType<
-    BoxProps & { children: ReactNode; ScrollContainerRef?: RefObject<HTMLDivElement> }
-  >;
+  scrollProps?: ScrollProps;
 };
 
 const useBrowserLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
@@ -74,26 +73,39 @@ const useFixedTableLayout = (externalBodyRef?: RefObject<HTMLDivElement>) => {
       headerPadding.style.paddingRight = `${Math.max(headerRight, scrollbarWidth)}px`;
       bodyPadding.style.paddingRight = `${Math.max(0, bodyRight - scrollbarWidth)}px`;
     };
-    const syncHorizontalScroll = () => {
-      header.scrollLeft = body.scrollLeft;
+    const syncHeaderFromBody = () => {
+      if (header.scrollLeft !== body.scrollLeft) {
+        header.scrollLeft = body.scrollLeft;
+      }
+    };
+    const syncBodyFromHeader = () => {
+      if (body.scrollLeft !== header.scrollLeft) {
+        body.scrollLeft = header.scrollLeft;
+        // 表体可滚动上限更小时会被浏览器夹紧，回写表头避免残留列错位。
+        if (header.scrollLeft !== body.scrollLeft) {
+          header.scrollLeft = body.scrollLeft;
+        }
+      }
     };
 
     updateScrollbarWidth();
-    syncHorizontalScroll();
+    syncHeaderFromBody();
 
     const resizeObserver = new ResizeObserver(updateScrollbarWidth);
     resizeObserver.observe(body);
     resizeObserver.observe(headerPadding);
     resizeObserver.observe(bodyPadding);
     window.addEventListener('resize', updateScrollbarWidth);
-    body.addEventListener('scroll', syncHorizontalScroll, { passive: true });
+    body.addEventListener('scroll', syncHeaderFromBody, { passive: true });
+    header.addEventListener('scroll', syncBodyFromHeader, { passive: true });
 
     return () => {
       resizeObserver.disconnect();
       window.removeEventListener('resize', updateScrollbarWidth);
       headerPadding.style.removeProperty('padding-right');
       bodyPadding.style.removeProperty('padding-right');
-      body.removeEventListener('scroll', syncHorizontalScroll);
+      body.removeEventListener('scroll', syncHeaderFromBody);
+      header.removeEventListener('scroll', syncBodyFromHeader);
     };
   }, [externalBodyRef]);
 
@@ -159,7 +171,7 @@ export const FixedTableLayout = ({
   headerProps,
   bodyProps,
   footerProps,
-  scrollContainer: ScrollContainer
+  scrollProps
 }: FixedTableLayoutProps) => {
   const { headerContainerRef, bodyContainerRef, headerTableWidth } = useFixedTableLayout(bodyRef);
   const renderContext = { bodyContainerRef, headerTableWidth };
@@ -232,17 +244,18 @@ export const FixedTableLayout = ({
           </Box>
         </Box>
       )}
-      {ScrollContainer ? (
-        <ScrollContainer
+      {scrollProps ? (
+        <ScrollList
+          {...scrollProps}
           flex={'1 1 0'}
           minH={0}
           overflow={'auto'}
           data-fixed-table-body=""
           {...bodyStyles}
-          ScrollContainerRef={bodyContainerRef}
+          scrollContainerRef={bodyContainerRef}
         >
           {bodyContent}
-        </ScrollContainer>
+        </ScrollList>
       ) : (
         <Box
           flex={'1 1 0'}
@@ -274,7 +287,7 @@ type FixedTableContainerProps = BoxProps & {
   horizontalScroll?: boolean;
   footer?: ReactNode;
   /** 复用滚动加载组件作为唯一滚动容器，避免嵌套滚动导致触底加载失效。 */
-  scrollContainer?: FixedTableLayoutProps['scrollContainer'];
+  scrollProps?: ScrollProps;
 };
 
 /**
@@ -416,7 +429,7 @@ export const FixedTableContainer = React.forwardRef<HTMLDivElement, FixedTableCo
     {
       children,
       footer,
-      scrollContainer,
+      scrollProps,
       horizontalScroll = true,
       flush = false,
       tableVariant,
@@ -476,7 +489,7 @@ export const FixedTableContainer = React.forwardRef<HTMLDivElement, FixedTableCo
             }
           }
         }}
-        scrollContainer={scrollContainer}
+        scrollProps={scrollProps}
         rootProps={{
           h: 'auto',
           maxH: '420px',

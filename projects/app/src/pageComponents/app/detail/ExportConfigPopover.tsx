@@ -1,37 +1,46 @@
 import { fileDownload } from '@/web/common/file/utils';
 import { getModelList } from '@/web/core/ai/model/modelData';
 import { addModelNamesToAppForm, filterSensitiveFormData } from '@/web/core/app/utils';
-import { filterSensitiveNodesData } from '@/web/core/workflow/utils';
-import { Box, Checkbox, Divider, Flex } from '@chakra-ui/react';
+import { filterSensitiveChatConfig } from '@/web/core/workflow/utils';
+import { Box, Button, Checkbox, Divider, Flex, useDisclosure } from '@chakra-ui/react';
 import { type RequireOnlyOne } from '@fastgpt/global/common/type/utils';
-import type { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import type { AppFormEditFormType } from '@fastgpt/global/core/app/formEdit/type';
-import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
+import { serializeAppFormForExport } from '@fastgpt/global/core/app/formEdit/utils';
+import {
+  isKnownAppType,
+  type AppChatConfigType,
+  type AppTypeRead
+} from '@fastgpt/global/core/app/type';
 import { type StoreEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import { type StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node';
-import { addModelNamesToWorkflow } from '@fastgpt/global/common/workflow/model';
+import { type WorkflowReferenceSnapshot } from '@fastgpt/global/core/workflow/type/io';
+import { addModelNamesToWorkflow } from '@fastgpt/global/common/workflow/model/export';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import MyPopover from '@fastgpt/web/components/common/MyPopover';
 import QuestionTip from '@fastgpt/web/components/common/MyTooltip/QuestionTip';
 import { useCopyData } from '@fastgpt/web/hooks/useCopyData';
-import { useToast } from '@fastgpt/web/hooks/useToast';
 import { cloneDeep } from 'lodash-es';
 import { useTranslation } from 'next-i18next';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 
 type ExportConfigPopoverProps = {
-  appType: AppTypeEnum;
+  appType: AppTypeRead;
   appName: string;
   appIntro?: string | null;
   chatConfig?: AppChatConfigType;
+  trigger?: 'hover' | 'click';
   filterSensitiveInfo?: boolean;
   onFilterSensitiveInfoChange?: (value: boolean) => void;
 } & RequireOnlyOne<{
-  getWorkflowData: () =>
+  /** 调用方按导出选项完成节点侧脱敏。 */
+  getWorkflowData: (filterSensitiveInfo: boolean) =>
     | {
         nodes: StoreNodeItemType[];
         edges: StoreEdgeItemType[];
+        chatConfig?: AppChatConfigType;
+        referenceSnapshots?: WorkflowReferenceSnapshot[];
       }
     | undefined;
   appForm: AppFormEditFormType;
@@ -44,12 +53,14 @@ const ExportConfigPopover = ({
   appType,
   appName,
   appIntro,
+  trigger = 'hover',
   filterSensitiveInfo: filterSensitiveInfoProp,
   onFilterSensitiveInfoChange
 }: ExportConfigPopoverProps) => {
   const { t } = useTranslation();
   const { copyData } = useCopyData();
-  const { toast } = useToast();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const { isOpen, onOpen, onClose } = useDisclosure();
 
   const [localFilterSensitiveInfo, setLocalFilterSensitiveInfo] = useState<boolean>(true);
   const filterSensitiveInfo = filterSensitiveInfoProp ?? localFilterSensitiveInfo;
@@ -67,6 +78,7 @@ const ExportConfigPopover = ({
 
   const onExportWorkflow = useCallback(
     async (mode: 'copy' | 'json') => {
+      if (!isKnownAppType(appType)) return;
       const modelList = await getModelList();
 
       let config = '';
@@ -75,10 +87,14 @@ const ExportConfigPopover = ({
         const appConfig = cloneDeep(
           filterSensitiveInfo ? filterSensitiveFormData(appForm) : appForm
         );
+        if (filterSensitiveInfo) {
+          appConfig.chatConfig = filterSensitiveChatConfig(appConfig.chatConfig);
+        }
         addModelNamesToAppForm({ appForm: appConfig, models: modelList });
+        const exportConfig = serializeAppFormForExport(appConfig);
         config = JSON.stringify(
           {
-            ...appConfig,
+            ...exportConfig,
             type: appType,
             name: appName,
             intro: appIntro ?? ''
@@ -87,18 +103,25 @@ const ExportConfigPopover = ({
           2
         );
       } else if (getWorkflowData) {
-        const workflowData = getWorkflowData();
+        const workflowData = getWorkflowData(filterSensitiveInfo);
         if (!workflowData) return;
-        const nodes = cloneDeep(
-          filterSensitiveInfo ? filterSensitiveNodesData(workflowData.nodes) : workflowData.nodes
+        const nodes = cloneDeep(workflowData.nodes);
+        const sourceChatConfig = workflowData.chatConfig ?? chatConfig;
+        const exportChatConfig = cloneDeep(
+          filterSensitiveInfo && sourceChatConfig
+            ? filterSensitiveChatConfig(sourceChatConfig)
+            : sourceChatConfig
         );
-        const exportChatConfig = cloneDeep(chatConfig);
         addModelNamesToWorkflow({ nodes, chatConfig: exportChatConfig, models: modelList });
         config = JSON.stringify(
           {
             nodes,
             edges: workflowData.edges,
             chatConfig: exportChatConfig,
+            // 已删除引用来源的历史展示元数据；为空时不写进 DSL，导入侧本来就容忍缺失。
+            ...(workflowData.referenceSnapshots?.length
+              ? { referenceSnapshots: workflowData.referenceSnapshots }
+              : {}),
             type: appType,
             name: appName,
             intro: appIntro ?? ''
@@ -135,10 +158,18 @@ const ExportConfigPopover = ({
       chatConfig,
       copyData,
       getWorkflowData,
-      toast,
       t,
       filterSensitiveInfo
     ]
+  );
+
+  const triggerLabel = (
+    <>
+      <MyIcon name={'export'} w={'16px'} mr={2} flexShrink={0} />
+      <Box as={'span'} flex={1} minW={0} fontSize={'sm'}>
+        {t('app:export_configs')}
+      </Box>
+    </>
   );
 
   return (
@@ -146,24 +177,49 @@ const ExportConfigPopover = ({
       placement={'right-start'}
       offset={[0, 0]}
       hasArrow={true}
-      trigger={'hover'}
-      flip={false}
+      trigger={trigger}
+      usePortal={trigger === 'hover'}
+      closeOnBlur={trigger === 'click'}
+      flip={trigger === 'click'}
       zIndex={2000}
       data-my-menu-ignore-outside-click
       w={'8.8rem'}
+      aria-label={trigger === 'click' ? t('app:export_configs') : undefined}
+      {...(trigger === 'click' ? { isOpen, onOpenFunc: onOpen, onCloseFunc: onClose } : {})}
+      onKeyDown={(event) => {
+        // 浮层内切换过焦点后，按 Escape 关闭仍应回到导出按钮。
+        if (trigger === 'click' && event.key === 'Escape') triggerRef.current?.focus();
+      }}
       Trigger={
-        <MyBox
-          display={'flex'}
-          alignItems={'center'}
-          w={'100%'}
-          cursor={'pointer'}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <MyIcon name={'export'} w={'16px'} mr={2} flexShrink={0} />
-          <Box flex={1} minW={0} fontSize={'sm'}>
-            {t('app:export_configs')}
-          </Box>
-        </MyBox>
+        trigger === 'click' ? (
+          <Button
+            ref={triggerRef}
+            variant={'ghost'}
+            size={'sm'}
+            w={'full'}
+            px={2}
+            textAlign={'left'}
+            _focusVisible={{ boxShadow: 'focus' }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || !isOpen) return;
+              event.preventDefault();
+              event.stopPropagation();
+              onClose();
+            }}
+          >
+            {triggerLabel}
+          </Button>
+        ) : (
+          <MyBox
+            display={'flex'}
+            alignItems={'center'}
+            w={'100%'}
+            cursor={'pointer'}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {triggerLabel}
+          </MyBox>
+        )
       }
     >
       {() => (
@@ -175,7 +231,10 @@ const ExportConfigPopover = ({
           onClick={(e) => e.stopPropagation()}
         >
           <Flex
+            as={'button'}
+            type={'button'}
             w={'100%'}
+            textAlign={'left'}
             py={'0.38rem'}
             px={1}
             color={'myGray.600'}
@@ -184,16 +243,20 @@ const ExportConfigPopover = ({
               color: 'primary.600',
               cursor: 'pointer'
             }}
+            _focusVisible={{ boxShadow: 'focus' }}
             borderRadius={'xs'}
             onClick={() => onExportWorkflow('copy')}
           >
             <MyIcon name={'copy'} w={'1rem'} mr={2} flexShrink={0} />
-            <Box flex={1} minW={0} fontSize={'mini'}>
+            <Box as={'span'} flex={1} minW={0} fontSize={'mini'}>
               {t('common:copy_to_clipboard')}
             </Box>
           </Flex>
           <Flex
+            as={'button'}
+            type={'button'}
             w={'100%'}
+            textAlign={'left'}
             py={'0.38rem'}
             px={1}
             color={'myGray.600'}
@@ -202,11 +265,12 @@ const ExportConfigPopover = ({
               color: 'primary.600',
               cursor: 'pointer'
             }}
+            _focusVisible={{ boxShadow: 'focus' }}
             borderRadius={'xs'}
             onClick={() => onExportWorkflow('json')}
           >
             <MyIcon name={'configmap'} w={'1rem'} mr={2} flexShrink={0} />
-            <Box flex={1} minW={0} fontSize={'mini'}>
+            <Box as={'span'} flex={1} minW={0} fontSize={'mini'}>
               {t('common:export_to_json')}
             </Box>
           </Flex>
@@ -225,29 +289,32 @@ const ExportConfigPopover = ({
               cursor: 'pointer'
             }}
             borderRadius={'xs'}
-            onClick={() => setFilterSensitiveInfo(!filterSensitiveInfo)}
           >
             <Checkbox
               flex={1}
               size="sm"
               colorScheme="primary"
               isChecked={filterSensitiveInfo}
-              pointerEvents={'none'}
+              onChange={(e) => setFilterSensitiveInfo(e.target.checked)}
+              sx={{
+                '& .chakra-checkbox__control[data-focus-visible]': {
+                  outline: '2px solid',
+                  outlineColor: 'primary.600',
+                  outlineOffset: '2px'
+                }
+              }}
             >
               <Box fontSize={'mini'}>{t('common:filter_sensitive_info')}</Box>
             </Checkbox>
-            <Box
-              display={'flex'}
-              alignItems={'center'}
-              ml={1}
-              flexShrink={0}
-              onClick={(e) => e.stopPropagation()}
-              onMouseDown={(e) => e.stopPropagation()}
-            >
+            <Box display={'flex'} alignItems={'center'} ml={1} flexShrink={0}>
               <QuestionTip
                 color={'inherit'}
                 maxW={'320px'}
-                label={t('common:filter_sensitive_info_tip')}
+                label={
+                  appType === AppTypeEnum.chatAgent
+                    ? t('app:export_agent_filter_sensitive_info_tip')
+                    : t('common:filter_sensitive_info_tip')
+                }
               />
             </Box>
           </Flex>

@@ -9,8 +9,10 @@ import {
 } from '@fastgpt/global/openapi/core/dataset/collection/api';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
-import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
+import { buildCollectionAuditResource } from '@fastgpt/global/support/user/audit/type';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { DatasetAuditEventEnum } from '@fastgpt/global/core/dataset/audit/constants/event';
 
 async function handler(req: ApiRequestProps<ResumeCollectionInheritPermissionBody>) {
   const { collectionId } = parseApiInput({
@@ -25,10 +27,14 @@ async function handler(req: ApiRequestProps<ResumeCollectionInheritPermissionBod
     per: ManagePermissionVal
   });
 
-  const parentCollection = collection.parentId
-    ? await MongoDatasetCollection.findById(collection.parentId, 'name').lean()
+  const parentName = collection.parentId
+    ? await injectRepo(DatasetCollectionRepoToken).findNameById({
+        id: String(collection.parentId)
+      })
     : undefined;
-  const parentResourceName = collection.parentId ? parentCollection?.name : collection.dataset.name;
+  const parentResourceName = collection.parentId
+    ? (parentName ?? undefined)
+    : collection.dataset.name;
 
   await resumeCollectionInheritPermission({
     collection: {
@@ -45,13 +51,9 @@ async function handler(req: ApiRequestProps<ResumeCollectionInheritPermissionBod
   addAuditLog({
     teamId,
     tmbId,
-    event: AuditEventEnum.RESUME_INHERIT_PERMISSION,
-    resources: [
-      { datasetId: String(collection.datasetId) },
-      { collectionId: String(collection._id) }
-    ],
+    event: DatasetAuditEventEnum.DATASET_COLLECTION_PERMISSION_INHERITANCE_RESUME,
+    resources: [buildCollectionAuditResource(collection)],
     params: {
-      targetResource: collection.name,
       ...(parentResourceName !== undefined ? { parentResource: parentResourceName } : {})
     }
   });

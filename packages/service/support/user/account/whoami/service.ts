@@ -1,4 +1,5 @@
-import { SESSION_TTL_SECONDS } from '@fastgpt/dal/redis/caches';
+import { SessionErrEnum } from '@fastgpt/global/common/error/code/session';
+import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
 import { ERROR_ENUM } from '@fastgpt/global/common/error/errorCode';
 import type { WhoamiResponseType } from '@fastgpt/global/openapi/support/user/account/whoami/api';
 import { ApiKeyTypeEnum } from '@fastgpt/global/support/openapi/constants';
@@ -8,17 +9,17 @@ import {
   TeamPermission,
   TeamPermissionSummarySchema
 } from '@fastgpt/global/support/permission/user/controller';
-import { UserStatusEnum } from '@fastgpt/global/support/user/constant';
+import { isUserStatusAllowedForAuth } from '@fastgpt/global/support/user/utils';
 import { TeamMemberRoleEnum } from '@fastgpt/global/support/user/team/constant';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { OpenApiRepoToken } from '@fastgpt/dal/db/repos/openApi/repo';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
 import { getAppByApiKey } from '../../../openapi/auth';
-import { MongoOpenApi } from '../../../openapi/schema';
 import { resolveApiKeyScope } from '../../../openapi/utils';
 import type { AuthResponseType } from '../../../permission/type';
-import { MongoUser } from '../../schema';
-import { authUserSession } from '../../session';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
 import { getTmbInfoByTmbId } from '../../team/controller';
-import { MongoTeamMember } from '../../team/teamMemberSchema';
-import { MongoTeam } from '../../team/teamSchema';
 
 /**
  * 根据已解析的认证凭据查询当前调用主体的完整身份、所属团队、权限摘要与限额信息。
@@ -37,7 +38,7 @@ export async function getWhoamiDetail({
   const normalizeTeamMemberRole = (role: unknown): TeamMemberRoleEnum | null =>
     role === TeamMemberRoleEnum.owner ? TeamMemberRoleEnum.owner : null;
 
-  // .lean() 查询不会触发 Mongoose getter，必须在此显式脱敏，绝不返回明文 API Key。
+  // OpenApiRepository 返回明文 apiKey，必须在此显式脱敏，绝不返回明文 API Key。
   const maskApiKey = (apiKey: string) => `******${apiKey.slice(-4)}`;
 
   const formatApiKeyLimit = (
@@ -63,43 +64,34 @@ export async function getWhoamiDetail({
     };
   };
 
-  if (certificate.authType === AuthUserTypeEnum.token) {
-    // 1. 解析会话生命周期时间；优先复用 parseHeaderCert 已读取的 createdAt，避免重复访问 Redis。
-    const createdAt = await (async () => {
-      if (certificate.sessionCreatedAt !== undefined) {
-        return certificate.sessionCreatedAt;
-      }
-      if (!certificate.sessionId) {
-        return undefined;
-      }
-      try {
-        const session = await authUserSession(certificate.sessionId);
-        return session.createdAt;
-      } catch {
-        return undefined;
-      }
-    })();
+  // 仅将成员或团队失效（unAuthTeam）视为归属无效返回 null；数据库等基础设施异常必须原样上抛，避免误转为 401。
+  const loadActiveTmbInfo = async (tmbId: string) => {
+    if (!tmbId) return null;
+    try {
+      return await getTmbInfoByTmbId({ tmbId });
+    } catch (error) {
+      if (error === TeamErrEnum.unAuthTeam) return null;
+      throw error;
+    }
+  };
 
-    if (createdAt === undefined) {
-      return Promise.reject(ERROR_ENUM.unAuthorization);
+  if (certificate.authType === AuthUserTypeEnum.token) {
+    // 1. 直接复用 parseHeaderCert 已验证并附带的会话生命周期，不重复查 Redis。
+    const lifecycle = certificate.session;
+    if (!lifecycle) {
+      throw SessionErrEnum.accessInvalid;
     }
 
-    const expiresAt = createdAt + SESSION_TTL_SECONDS * 1000;
+    const expiresAt = lifecycle.refreshExpiresAt;
 
     // 2. 严格校验当前会话绑定的用户与团队成员，不使用 getUserFallbackTeam 静默切换团队。
     const [user, tmb] = await Promise.all([
-      MongoUser.findById(certificate.userId, 'username status').lean(),
-      getTmbInfoByTmbId({ tmbId: certificate.tmbId }).catch(() => null)
+      injectRepo(UserRepoToken).findIdentityStatusById({ id: certificate.userId }),
+      loadActiveTmbInfo(certificate.tmbId)
     ]);
 
-    if (
-      !user ||
-      user.status === UserStatusEnum.forbidden ||
-      !tmb ||
-      tmb.teamId !== certificate.teamId
-    ) {
-      return Promise.reject(ERROR_ENUM.unAuthorization);
-    }
+    if (!user || !isUserStatusAllowedForAuth(user.status)) throw TeamErrEnum.userForbidden;
+    if (!tmb || tmb.teamId !== certificate.teamId) throw TeamErrEnum.unAuthTeam;
 
     // 3. Root 会话按团队所有者权限返回摘要，普通用户保留成员自身权限。
     const effectivePermission = certificate.isRoot
@@ -122,7 +114,7 @@ export async function getWhoamiDetail({
       },
       isRoot: certificate.isRoot,
       session: {
-        createdAt,
+        ...lifecycle,
         expiresAt
       }
     };
@@ -134,10 +126,9 @@ export async function getWhoamiDetail({
       return Promise.reject(ERROR_ENUM.unAuthApiKey);
     }
 
-    const apiKeyDoc = await MongoOpenApi.findById(
-      certificate.apiKeyId,
-      'name apiKey type appId authProxy usagePoints limit'
-    ).lean();
+    const apiKeyDoc = await injectRepo(OpenApiRepoToken).findById({
+      id: certificate.apiKeyId
+    });
     if (!apiKeyDoc) {
       return Promise.reject(ERROR_ENUM.unAuthApiKey);
     }
@@ -152,12 +143,12 @@ export async function getWhoamiDetail({
       });
 
       const [user, team, tmb] = await Promise.all([
-        MongoUser.findById(certificate.userId, 'username').lean(),
-        MongoTeam.findOne({ _id: certificate.teamId, deleteTime: null }, 'name').lean(),
-        MongoTeamMember.findOne(
-          { _id: certificate.tmbId, teamId: certificate.teamId },
-          'role'
-        ).lean()
+        injectRepo(UserRepoToken).findUsernameById({ id: certificate.userId }),
+        injectRepo(TeamRepoToken).findActiveNameById({ id: certificate.teamId }),
+        injectRepo(TeamMemberRepoToken).findRoleByIdAndTeam({
+          id: String(certificate.tmbId),
+          teamId: String(certificate.teamId)
+        })
       ]);
 
       if (!user || !team || !tmb) {
@@ -179,9 +170,9 @@ export async function getWhoamiDetail({
           permission: null
         },
         apiKey: {
-          id: String(apiKeyDoc._id),
-          name: apiKeyDoc.name ?? 'Api Key',
-          maskedKey: maskApiKey(apiKeyDoc.apiKey ?? ''),
+          id: apiKeyDoc._id,
+          name: apiKeyDoc.name,
+          maskedKey: maskApiKey(apiKeyDoc.apiKey),
           boundAppId: String(boundApp._id),
           boundAppName: boundApp.name,
           authProxy: false,
@@ -192,13 +183,13 @@ export async function getWhoamiDetail({
 
     // 3. 个人 API Key 依赖创建者成员在当前团队内仍处于有效状态，并继承其团队权限。
     const [user, tmb] = await Promise.all([
-      MongoUser.findById(certificate.userId, 'username status').lean(),
-      getTmbInfoByTmbId({ tmbId: certificate.tmbId }).catch(() => null)
+      injectRepo(UserRepoToken).findIdentityStatusById({ id: certificate.userId }),
+      loadActiveTmbInfo(certificate.tmbId)
     ]);
 
     if (
       !user ||
-      user.status === UserStatusEnum.forbidden ||
+      !isUserStatusAllowedForAuth(user.status) ||
       !tmb ||
       tmb.teamId !== certificate.teamId
     ) {

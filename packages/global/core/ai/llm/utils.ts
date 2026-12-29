@@ -1,12 +1,15 @@
-import type { LLMModelDataType } from '../model/schema';
-import { ChatCompletionRequestMessageRoleEnum } from '../constants';
+import { stripMediaCiteTags } from '../../dataset/mediaCitation';
+import type { DatasetCiteMode, ReasoningEffort } from './type';
+import type { LLMModelDataType, ReasoningEffortLevel } from '../model/schema';
+import { ChatCompletionRequestMessageRoleEnum, REASONING_EFFORT_LEVELS } from '../constants';
 
-export const removeDatasetCiteText = (text: string, retainDatasetCite: boolean) => {
-  return retainDatasetCite
-    ? text.replace(/[\[【]id[\]】]\(CITE\)/g, '')
-    : text
-        .replace(/[\[【]([a-f0-9]{24})[\]】](?:\([^\)]*\)?)?/g, '')
-        .replace(/[\[【]id[\]】]\(CITE\)/g, '');
+export const removeDatasetCiteText = (text: string, retainDatasetCite: DatasetCiteMode) => {
+  const content = retainDatasetCite === false ? stripMediaCiteTags(text) : text;
+  const visible =
+    retainDatasetCite === true
+      ? content
+      : content.replace(/[\[【]([a-f0-9]{24})[\]】](?:\([^\)]*\)?)?/g, '');
+  return visible.replace(/[\[【]id[\]】]\(CITE\)/g, '');
 };
 
 /**
@@ -54,8 +57,63 @@ export const createChatCompletionDeltaResponse = ({
   };
 };
 
+/** 按 AI Proxy 思考等级标准顺序去重并返回合法思考等级列表。 */
+export const normalizeReasoningEffortList = (
+  levels?: readonly string[]
+): ReasoningEffortLevel[] => {
+  if (!Array.isArray(levels) || levels.length === 0) return [];
+  const allowed = new Set(levels);
+  return REASONING_EFFORT_LEVELS.filter((level) => allowed.has(level));
+};
+
+/**
+ * 按模型支持的思考等级列表归一化当前配置；不在支持列表内时回退为默认（null）。
+ */
+export const normalizeModelReasoningEffort = (
+  effort: ReasoningEffort | undefined,
+  supportedLevels: readonly ReasoningEffortLevel[]
+): ReasoningEffort =>
+  effort && supportedLevels.includes(effort as ReasoningEffortLevel) ? effort : null;
+
+/**
+ * 解析模型实际可用的思考等级列表（按 AI Proxy 标准顺序去重）。
+ *
+ * - 未开启深度思考或显式关闭思考配置时返回空数组；
+ * - 显式配置了非空 reasoningEffortList 时以该列表为准；
+ * - 开启 reasoningEffort: true 但 reasoningEffortList 缺失或为空数组时，统一兜底为全部等级。
+ */
+export const getSupportedReasoningEfforts = (
+  llm?: Pick<LLMModelDataType, 'config'>
+): ReasoningEffortLevel[] => {
+  const config = llm?.config;
+  if (!config?.reasoning || config.reasoningEffort === false) return [];
+
+  const normalized = normalizeReasoningEffortList(config.reasoningEffortList);
+  if (normalized.length > 0) {
+    return normalized;
+  }
+
+  if (config.reasoningEffort) {
+    return [...REASONING_EFFORT_LEVELS];
+  }
+
+  return [];
+};
+
+/**
+ * 获取模型支持的最低思考等级（按 AI Proxy 强度从低到高选取：none < minimal < low < medium < high < xhigh）。
+ *
+ * 用于标题生成、问题引导、查询改写等需要最小化思考开销的辅助链路：
+ * - 不支持思考或不支持配置思考等级的模型返回 undefined，避免误传 reasoning_effort 导致报错；
+ * - 支持关闭思考的模型返回 'none'，不支持关闭思考的模型返回其支持的最低等级（如 'minimal' / 'low'）。
+ */
+export const getLowestReasoningEffort = (
+  llm?: Pick<LLMModelDataType, 'config'>
+): ReasoningEffortLevel | undefined => getSupportedReasoningEfforts(llm)[0];
+
 export const getLLMSupportParams = (llm?: Pick<LLMModelDataType, 'config'>) => {
   const config = llm?.config;
+  const reasoningEffortList = getSupportedReasoningEfforts(llm);
   return {
     vision: !!config?.vision,
     audio: !!config?.audio,
@@ -63,7 +121,8 @@ export const getLLMSupportParams = (llm?: Pick<LLMModelDataType, 'config'>) => {
     multimodal: !!(config?.vision || config?.audio || config?.video),
     temperature: typeof config?.maxTemperature === 'number',
     reasoning: !!config?.reasoning,
-    reasoningEffort: !!config?.reasoningEffort,
+    reasoningEffort: reasoningEffortList.length > 0,
+    reasoningEffortList,
     topP: !!config?.showTopP,
     stop: !!config?.showStopSign,
     responseFormat: !!(config?.responseFormatList && config.responseFormatList.length > 0),

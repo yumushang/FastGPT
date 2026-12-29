@@ -1,9 +1,14 @@
 import {
   S3_ACCESS_LINK_PURGE_GRACE_HOURS,
-  S3_DOWNLOAD_ALIAS_LEASE_REFRESH_MARGIN_MS,
   S3_DOWNLOAD_ALIAS_ID_LENGTH,
+  S3_DOWNLOAD_ALIAS_LEASE_REFRESH_MARGIN_MS,
+  S3_DOWNLOAD_ALIAS_SIGN_VERSION,
+  S3_DOWNLOAD_ALIAS_SIGN_VERSION_V1,
+  S3_DOWNLOAD_ALIAS_SIGN_VERSION_V2,
+  S3_DOWNLOAD_SIGNATURE_LENGTH,
   S3_DOWNLOAD_URL_BATCH_MAX_SIZE,
-  S3_DOWNLOAD_SIGNATURE_LENGTH
+  S3_SIGNED_DOWNLOAD_ALIAS_V1_PATTERN,
+  S3_SIGNED_DOWNLOAD_ALIAS_V2_PATTERN
 } from './constants';
 import type { S3AccessLinkCrypto } from './crypto';
 import { constantTimeEqual } from './crypto';
@@ -14,16 +19,14 @@ import {
   resolveDownloadExpiresAt
 } from './date';
 import { S3AccessLinkErrCode, S3AccessLinkError, isS3AccessLinkError } from './errors';
-import {
-  assertCreateDownloadParams,
-  assertDownloadPayload,
-  assertSignedAliasFormat
-} from './guards';
+import { normalizeS3DownloadExtension, resolveS3DownloadExtension } from './extension';
+import { assertCreateDownloadParams, assertDownloadPayload } from './guards';
 import type {
   CreateS3DownloadAccessUrlParams,
   ParsedS3SignedDownloadAlias,
   ResolvedS3AccessLinkServiceOptions,
   S3DownloadAliasRecord,
+  S3DownloadAliasSignVersion,
   S3DownloadUrlTiming,
   S3VerifiedDownloadPayload
 } from './types';
@@ -40,22 +43,61 @@ const emitDownloadUrlTiming = (
   }
 };
 
-const parseSignedS3DownloadAliasValue = (value: string): ParsedS3SignedDownloadAlias => {
-  assertSignedAliasFormat(value);
-  const [aliasId = '', expMinute36 = '', sig = ''] = value.split('.');
+/** 组装对外下载短链中的 signedAlias 片段；默认产出 v2 连字符格式并按需附带安全后缀。 */
+export const formatSignedS3DownloadAlias = ({
+  aliasId,
+  expMinute36,
+  sig,
+  extension,
+  version = S3_DOWNLOAD_ALIAS_SIGN_VERSION
+}: {
+  aliasId: string;
+  expMinute36: string;
+  sig: string;
+  extension?: string;
+  version?: S3DownloadAliasSignVersion;
+}) => {
+  if (version === S3_DOWNLOAD_ALIAS_SIGN_VERSION_V1) {
+    return `${aliasId}.${expMinute36}.${sig}`;
+  }
 
-  if (
-    aliasId.length < 12 ||
-    aliasId.length > 32 ||
-    expMinute36.length === 0 ||
-    expMinute36.length > 8 ||
-    sig.length < 16 ||
-    sig.length > 64
-  ) {
+  const normalizedExtension = normalizeS3DownloadExtension(extension);
+  return normalizedExtension
+    ? `${S3_DOWNLOAD_ALIAS_SIGN_VERSION_V2}-${aliasId}-${expMinute36}-${sig}.${normalizedExtension}`
+    : `${S3_DOWNLOAD_ALIAS_SIGN_VERSION_V2}-${aliasId}-${expMinute36}-${sig}`;
+};
+
+const parseSignedS3DownloadAliasValue = (value: string): ParsedS3SignedDownloadAlias => {
+  if (typeof value !== 'string') {
     throw new S3AccessLinkError(S3AccessLinkErrCode.invalidSignedAlias);
   }
 
-  return { aliasId, expMinute36, sig };
+  // 直接复用同一组格式正则做校验和捕获，避免协议格式与解析分支分叉。
+  const v2Match = S3_SIGNED_DOWNLOAD_ALIAS_V2_PATTERN.exec(value);
+  if (v2Match) {
+    const [, aliasId, expMinute36, sig, extension] = v2Match;
+    return {
+      version: S3_DOWNLOAD_ALIAS_SIGN_VERSION_V2,
+      aliasId: aliasId!,
+      expMinute36: expMinute36!,
+      sig: sig!,
+      ...(extension ? { extension } : {})
+    };
+  }
+
+  // 兼容存量 v1 点分格式：<aliasId>.<expMinute36>.<sig>
+  const v1Match = S3_SIGNED_DOWNLOAD_ALIAS_V1_PATTERN.exec(value);
+  if (v1Match) {
+    const [, aliasId, expMinute36, sig] = v1Match;
+    return {
+      version: S3_DOWNLOAD_ALIAS_SIGN_VERSION_V1,
+      aliasId: aliasId!,
+      expMinute36: expMinute36!,
+      sig: sig!
+    };
+  }
+
+  throw new S3AccessLinkError(S3AccessLinkErrCode.invalidSignedAlias);
 };
 
 export const createDownloadAliasSignatureAssert = ({
@@ -75,7 +117,9 @@ export const createDownloadAliasSignatureAssert = ({
 
     const expectedSig = crypto.signDownloadAlias({
       aliasId: parsed.aliasId,
-      expMinute36: parsed.expMinute36
+      expMinute36: parsed.expMinute36,
+      extension: parsed.extension,
+      version: parsed.version
     });
 
     if (!constantTimeEqual(parsed.sig, expectedSig)) {
@@ -89,11 +133,18 @@ export const createDownloadAliasSignatureAssert = ({
   };
 };
 
+type ValidatedDownloadRequest = {
+  parsed: CreateS3DownloadAccessUrlParams;
+  aliasKey: string;
+  extension: string;
+};
+
 type PreparedDownloadUrl = {
   parsed: CreateS3DownloadAccessUrlParams;
   aliasKey: string;
   expiresAt: Date;
   expMinute36: string;
+  extension: string;
   purgeAt: Date;
 };
 
@@ -104,16 +155,25 @@ type DownloadAliasGroup = {
   leaseRefreshThreshold: number;
 };
 
+const resolveRequestedExpiredAt = (
+  parsed: CreateS3DownloadAccessUrlParams,
+  referenceNow: Date
+): Date => {
+  // 沿用绝对时间单独传入时的分桶规则，不能由附带的相对时长延长租期。
+  return parsed.expiredTime ?? new Date(referenceNow.getTime() + parsed.ttlMs!);
+};
+
 /**
  * 批量创建或复用下载 alias，并按输入顺序返回签名 URL。
  *
- * 同一批次先按 aliasKey 去重，再通过 store 批量查找、创建和续租。不同输入即使共享
- * alias，也会按各自过期时间独立生成 expMinute36 和签名。
+ * 同一批次先按 aliasKey 去重，再通过 store 单次查找（同时取回权威当前时刻）、创建和续租。
+ * 不同输入即使共享 alias，也会按各自过期时间独立生成 expMinute36 和签名。
  */
 export const createDownloadUrlsHandler =
   ({
     clock,
     crypto,
+    downloadSignVersion,
     idGenerator,
     onDownloadUrlTiming,
     routes,
@@ -140,21 +200,57 @@ export const createDownloadUrlsHandler =
       }
     };
 
-    const now = clock();
     const aliasKeyHmacStartedAt = performance.now();
-    const preparedItems: PreparedDownloadUrl[] = paramsList.map((params) => {
+    const validatedRequests: ValidatedDownloadRequest[] = paramsList.map((params) => {
       const parsed = assertCreateDownloadParams(params);
-      const expiresAt = resolveDownloadExpiresAt(parsed.expiredTime, now);
-
       return {
         parsed,
         aliasKey: crypto.buildDownloadAliasKey(parsed),
-        expiresAt,
-        expMinute36: encodeExpiresAtMinute(expiresAt),
-        purgeAt: addHours(expiresAt, S3_ACCESS_LINK_PURGE_GRACE_HOURS)
+        extension: resolveS3DownloadExtension({
+          filename: parsed.filename,
+          objectKey: parsed.objectKey,
+          fallbackExtension: parsed.fallbackExtension
+        })
       };
     });
     const aliasKeyHmacDurationMs = performance.now() - aliasKeyHmacStartedAt;
+    const uniqueAliasKeys = Array.from(new Set(validatedRequests.map((item) => item.aliasKey)));
+
+    const { initialAliases, now } = await (async () => {
+      const startedAt = performance.now();
+      try {
+        if (stores.downloadAlias.findByAliasKeysWithNow) {
+          const result = await stores.downloadAlias.findByAliasKeysWithNow(uniqueAliasKeys);
+          return {
+            initialAliases: result.records,
+            now: result.now
+          };
+        }
+        const records = await stores.downloadAlias.findByAliasKeys(uniqueAliasKeys);
+        return {
+          initialAliases: records,
+          now: clock()
+        };
+      } finally {
+        storeFindDurationMs += performance.now() - startedAt;
+      }
+    })();
+
+    const preparedItems: PreparedDownloadUrl[] = validatedRequests.map(
+      ({ parsed, aliasKey, extension }) => {
+        const requestedExpiredAt = resolveRequestedExpiredAt(parsed, now);
+        const expiresAt = resolveDownloadExpiresAt(requestedExpiredAt, now);
+
+        return {
+          parsed,
+          aliasKey,
+          expiresAt,
+          expMinute36: encodeExpiresAtMinute(expiresAt),
+          extension,
+          purgeAt: addHours(expiresAt, S3_ACCESS_LINK_PURGE_GRACE_HOURS)
+        };
+      }
+    );
 
     const aliasGroups = Array.from(
       preparedItems
@@ -184,8 +280,6 @@ export const createDownloadUrlsHandler =
         }, new Map())
         .values()
     );
-    const aliasKeys = aliasGroups.map((item) => item.aliasKey);
-    const initialAliases = await findByAliasKeys(aliasKeys);
     const aliasesByKey = new Map(initialAliases.map((alias) => [alias.aliasKey, alias]));
     const aliasSourceByKey = new Map<string, 'reused' | 'created'>(
       initialAliases.map((alias) => [alias.aliasKey, 'reused'])
@@ -200,6 +294,8 @@ export const createDownloadUrlsHandler =
         objectKey: group.parsed.objectKey,
         filename: group.parsed.filename,
         responseContentType: group.parsed.responseContentType,
+        createTime: now,
+        updateTime: now,
         lastIssuedAt: now,
         purgeAt: group.purgeAt
       }));
@@ -256,10 +352,20 @@ export const createDownloadUrlsHandler =
       const alias = aliasesByKey.get(item.aliasKey)!;
       const sig = crypto.signDownloadAlias({
         aliasId: alias.aliasId,
-        expMinute36: item.expMinute36
+        expMinute36: item.expMinute36,
+        extension: item.extension,
+        version: downloadSignVersion
       });
 
-      return routes.buildDownloadUrl(`${alias.aliasId}.${item.expMinute36}.${sig}`);
+      return routes.buildDownloadUrl(
+        formatSignedS3DownloadAlias({
+          aliasId: alias.aliasId,
+          expMinute36: item.expMinute36,
+          sig,
+          extension: item.extension,
+          version: downloadSignVersion
+        })
+      );
     });
     const signatureHmacDurationMs = performance.now() - signatureHmacStartedAt;
     const hmacDurationMs = aliasKeyHmacDurationMs + signatureHmacDurationMs;

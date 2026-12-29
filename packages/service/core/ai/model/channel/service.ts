@@ -4,25 +4,36 @@ import {
   type ChannelConfig
 } from '@fastgpt/global/core/ai/model/channel';
 import { ModelErrEnum } from '@fastgpt/global/common/error/code/model';
+import { UserError } from '@fastgpt/global/common/error/utils';
 import { aiProxyClient } from '../../../../thirdProvider/aiproxy/client';
+import { isAiproxyNotImplementedError } from '../../../../thirdProvider/aiproxy/error';
 import type {
   BatchChannelBody,
+  UpdateChannelBody,
   UpdateChannelStatusBody,
   ProviderMetasResponse
 } from '@fastgpt/global/openapi/core/ai/model/channel/api';
 import type { ChannelType } from '@fastgpt/global/core/ai/model/scope';
+import type { UpdateChannelData } from '../../../../thirdProvider/aiproxy/type';
+import { getSystemInstanceConfig } from '../../../../common/system/systemInstanceConfig/runtime';
+import { checkUrlSafety } from '../../../../common/system/utils';
 import { getCachedTypeMetas } from './cache';
 import { resolveChannelForOperation, resolveChannelsForOperation } from './resolve';
 import { getAiproxyClientByScope } from './client';
+import { withChannelWriteLock, withMemberChannelCreateLock } from './lock';
 import { getChannelsAffectedModels } from './association';
+import { assertChannelCollectionCapacity } from './binding';
 import { getModelProviderMetadata } from '../provider/controller';
+import { diffChannelUpdateAudit, writeScopedModelAudit, type ModelAuditActor } from '../audit';
+
+const getCachedChannelTypeMetas = () => getCachedTypeMetas(() => aiProxyClient.getTypeMetas());
 
 /**
  * 合并上游表单配置与 Plugin 展示元数据，不返回实例渠道或密钥。
  * 展示元数据和顺序每次读取最新缓存；仅两边均存在的类型可创建，历史类型仍可展示。
  */
 export const getChannelTypeMetas = async (): Promise<ProviderMetasResponse> => {
-  const typeMetas = await getCachedTypeMetas(() => aiProxyClient.getTypeMetas());
+  const typeMetas = await getCachedChannelTypeMetas();
   const result: ProviderMetasResponse = Object.fromEntries(
     Object.entries(typeMetas).map(([id, meta]) => [
       id,
@@ -71,8 +82,19 @@ const isChannelNameConflictError = (error: unknown): boolean => {
 };
 
 /**
+ * 校验团队渠道自定义 `base_url` 安全性（合法 http/https，拒绝 loopback/metadata 及启用内网拦截时的私网地址）。
+ * 放在分布式锁外执行，避免慢 DNS 占用锁租期。
+ */
+const assertTeamChannelBaseUrlSafe = async (baseUrl?: string): Promise<void> => {
+  if (typeof baseUrl !== 'string') return;
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return;
+  await checkUrlSafety(trimmed, 'base_url');
+};
+
+/**
  * 校验渠道名称在当前分组/系统作用域内的唯一性。
- * 使用关键词搜索精准过滤候选集，避免全量拉取。
+ * 使用关键词分页全量搜索（`listAll`），避免近似名称超过单页时漏判重名。
  */
 const assertChannelNameUnique = async ({
   client,
@@ -84,7 +106,7 @@ const assertChannelNameUnique = async ({
   excludeId?: number;
 }): Promise<void> => {
   const trimmedName = name.trim();
-  const { channels = [] } = await client.list({ search: trimmedName });
+  const channels = await client.listAll({ search: trimmedName });
   if (
     channels.some(
       (c: { id: number; name: string }) =>
@@ -99,12 +121,17 @@ const assertChannelNameUnique = async ({
 export const createChannel = async ({
   channelType,
   tmbId,
-  channelData
+  channelData,
+  audit
 }: {
   channelType: ChannelType;
   tmbId: string;
   channelData: ChannelConfig;
+  audit?: ModelAuditActor;
 }) => {
+  if (channelType === 'team') {
+    await assertTeamChannelBaseUrlSafe(channelData.base_url);
+  }
   const client = getAiproxyClientByScope({ channelType, tmbId }).channels;
   const data = {
     ...channelData,
@@ -120,44 +147,210 @@ export const createChannel = async ({
       ...channelData.configs
     }
   };
-  await assertChannelNameUnique({ client, name: data.name });
-  try {
-    return await client.create(data);
-  } catch (error) {
-    if (isChannelNameConflictError(error)) {
-      return Promise.reject(ModelErrEnum.channelNameConflict);
+  const executeCreate = async (assertValid?: () => void) => {
+    if (channelType === 'team') {
+      const maxChannelsPerMember =
+        getSystemInstanceConfig().resource.teamModel.maxChannelsPerMember;
+      // perPage=1 仅获取 total，无需拉取全量渠道。
+      const { total } = await client.list({ page: 1, perPage: 1 });
+      if (total >= maxChannelsPerMember) {
+        throw new UserError(ModelErrEnum.teamChannelLimitExceeded);
+      }
     }
-    throw error;
+    await assertChannelNameUnique({ client, name: data.name });
+    assertValid?.();
+    try {
+      return await client.create(data);
+    } catch (error) {
+      if (isChannelNameConflictError(error)) {
+        return Promise.reject(ModelErrEnum.channelNameConflict);
+      }
+      throw error;
+    }
+  };
+
+  const created =
+    channelType === 'team'
+      ? await withMemberChannelCreateLock({
+          tmbId,
+          fn: ({ assertValid }) => executeCreate(assertValid)
+        })
+      : await executeCreate();
+
+  if (audit) {
+    await writeScopedModelAudit({
+      action: 'createChannel',
+      channelType,
+      audit,
+      channel: { id: created.id, name: data.name },
+      params: {
+        channelName: data.name,
+        ...(data.models.length > 0 ? { modelCount: String(data.models.length) } : {}),
+        ...(data.priority !== undefined ? { priority: String(data.priority) } : {}),
+        ...(data.status !== undefined ? { status: String(data.status) } : {})
+      }
+    });
   }
+  return created;
 };
 
-/** 更新渠道并统一处理 system/team 两种 AIProxy scope。 */
+type UpdateChannelPatch = Omit<UpdateChannelBody, 'id' | 'channelType'>;
+
+/** 更新渠道并统一处理 system/team 两种 AIProxy scope；与绑定变更共用单渠道写锁。 */
 export const updateChannel = async ({
   id,
   channelType,
   tmbId,
-  channelData
-}: ChannelScope & { id: number; channelData: Partial<ChannelConfig> }): Promise<void> => {
-  const channel = await resolveChannelForOperation({ id, channelType, tmbId });
-  const client = getAiproxyClientByScope({ channelType, tmbId }).channels;
+  channelData,
+  audit
+}: ChannelScope & {
+  id: number;
+  channelData: UpdateChannelPatch;
+  audit?: ModelAuditActor;
+}): Promise<void> => {
+  const { addModels, removeModels, setModelMapping, removeModelMappingKeys, ...baseChannelData } =
+    channelData;
+  const hasModelsDelta = addModels !== undefined || removeModels !== undefined;
+  const hasMappingDelta = setModelMapping !== undefined || removeModelMappingKeys !== undefined;
 
-  if (channelData.name) {
-    await assertChannelNameUnique({ client, name: channelData.name, excludeId: id });
+  if (
+    (baseChannelData.models !== undefined && hasModelsDelta) ||
+    (baseChannelData.model_mapping !== undefined && hasMappingDelta)
+  ) {
+    return Promise.reject(ModelErrEnum.invalidModelConfig);
   }
 
-  try {
-    await client.update(id, {
-      ...channelData,
-      // 列表仅返回可公开配置；修改协议时不能覆盖 AIProxy 中其他高级配置。
-      ...(channelData.configs !== undefined && {
-        configs: { ...channel.configs, ...channelData.configs }
-      })
-    });
-  } catch (error) {
-    if (isChannelNameConflictError(error)) {
-      return Promise.reject(ModelErrEnum.channelNameConflict);
+  // 无任何有效修改字段时只校验渠道归属，不占写锁也不下发无意义 PUT。
+  const hasAnyUpdateField = Object.values(channelData).some((value) => value !== undefined);
+  if (!hasAnyUpdateField) {
+    await resolveChannelForOperation({ id, channelType, tmbId });
+    return;
+  }
+
+  if (channelType === 'team' && baseChannelData.base_url !== undefined) {
+    await assertTeamChannelBaseUrlSafe(baseChannelData.base_url);
+  }
+
+  let auditSnapshot:
+    | {
+        channelName: string;
+        params: NonNullable<ReturnType<typeof diffChannelUpdateAudit>>;
+      }
+    | undefined;
+
+  await withChannelWriteLock({
+    channelId: id,
+    channelType,
+    tmbId,
+    fn: async ({ assertValid }) => {
+      const channel = await resolveChannelForOperation({ id, channelType, tmbId });
+      const client = getAiproxyClientByScope({ channelType, tmbId }).channels;
+
+      if (baseChannelData.name) {
+        await assertChannelNameUnique({ client, name: baseChannelData.name, excludeId: id });
+      }
+
+      const aiproxyPatch: UpdateChannelData = {
+        ...(baseChannelData.name !== undefined && { name: baseChannelData.name }),
+        ...(baseChannelData.type !== undefined && { type: baseChannelData.type }),
+        ...(baseChannelData.key !== undefined && { key: baseChannelData.key }),
+        ...(baseChannelData.base_url !== undefined && { base_url: baseChannelData.base_url }),
+        ...(baseChannelData.models !== undefined && { models: baseChannelData.models }),
+        ...(baseChannelData.model_mapping !== undefined && {
+          model_mapping: baseChannelData.model_mapping
+        }),
+        ...(baseChannelData.priority !== undefined && { priority: baseChannelData.priority }),
+        ...(baseChannelData.status !== undefined && { status: baseChannelData.status }),
+        ...(baseChannelData.sets !== undefined && { sets: baseChannelData.sets }),
+        // 列表仅返回可公开配置；修改协议时不能覆盖 AIProxy 中其他高级配置。
+        ...(baseChannelData.configs !== undefined && {
+          configs: { ...channel.configs, ...baseChannelData.configs }
+        })
+      };
+
+      // 模型列表与映射增删基于锁内最新快照合并，避免过期表单擦除并发导入或手动绑定。
+      if (hasModelsDelta) {
+        const currentModels = channel.models ?? [];
+        const addList = Array.from(new Set(addModels ?? []));
+        const addSet = new Set(addList);
+        const removeSet = new Set((removeModels ?? []).filter((model) => !addSet.has(model)));
+        const keptModels = currentModels.filter((model) => !removeSet.has(model));
+        const keptSet = new Set(keptModels);
+        const nextModels = [...keptModels, ...addList.filter((model) => !keptSet.has(model))];
+        // 阻止通过多次增量 addModels 累积突破单渠道模型上限，同时兼容存量超大渠道的缩减编辑。
+        assertChannelCollectionCapacity({
+          currentCount: currentModels.length,
+          nextCount: nextModels.length
+        });
+        const modelsChanged =
+          nextModels.length !== currentModels.length ||
+          nextModels.some((model, index) => model !== currentModels[index]);
+        if (modelsChanged) {
+          aiproxyPatch.models = nextModels;
+        }
+      }
+
+      if (hasMappingDelta) {
+        const currentMapping = channel.model_mapping ?? {};
+        const removeKeySet = new Set(removeModelMappingKeys ?? []);
+        const setEntries = Object.entries(setModelMapping ?? {});
+        const setKeySet = new Set(setEntries.map(([key]) => key));
+        const nextMapping = Object.fromEntries([
+          ...Object.entries(currentMapping).filter(
+            ([key]) => !removeKeySet.has(key) && !setKeySet.has(key)
+          ),
+          ...setEntries
+        ]);
+        const currentKeys = Object.keys(currentMapping);
+        const nextKeys = Object.keys(nextMapping);
+        // 阻止通过多次增量 setModelMapping 累积突破映射条数上限，同时兼容存量超大渠道的缩减编辑。
+        assertChannelCollectionCapacity({
+          currentCount: currentKeys.length,
+          nextCount: nextKeys.length
+        });
+        const mappingChanged =
+          currentKeys.length !== nextKeys.length ||
+          nextKeys.some(
+            (key) => !Object.hasOwn(currentMapping, key) || currentMapping[key] !== nextMapping[key]
+          );
+        if (mappingChanged) {
+          aiproxyPatch.model_mapping = nextMapping;
+        }
+      }
+
+      if (Object.keys(aiproxyPatch).length === 0) return;
+
+      assertValid();
+      try {
+        await client.update(id, aiproxyPatch);
+      } catch (error) {
+        if (isChannelNameConflictError(error)) {
+          return Promise.reject(ModelErrEnum.channelNameConflict);
+        }
+        throw error;
+      }
+
+      if (audit) {
+        const diff = diffChannelUpdateAudit({ existing: channel, patch: aiproxyPatch });
+        if (diff) {
+          const nextName = aiproxyPatch.name?.trim() || channel.name;
+          auditSnapshot = {
+            channelName: nextName,
+            params: diff
+          };
+        }
+      }
     }
-    throw error;
+  });
+
+  if (audit && auditSnapshot) {
+    await writeScopedModelAudit({
+      action: 'updateChannel',
+      channelType,
+      audit,
+      channel: { id, name: auditSnapshot.channelName },
+      params: auditSnapshot.params
+    });
   }
 };
 
@@ -166,10 +359,21 @@ export const updateChannelStatus = async ({
   id,
   status,
   channelType,
-  tmbId
-}: UpdateChannelStatusBody & Pick<ChannelScope, 'tmbId'>): Promise<void> => {
-  await resolveChannelForOperation({ id, channelType, tmbId });
+  tmbId,
+  audit
+}: UpdateChannelStatusBody &
+  Pick<ChannelScope, 'tmbId'> & { audit?: ModelAuditActor }): Promise<void> => {
+  const channel = await resolveChannelForOperation({ id, channelType, tmbId });
   await getAiproxyClientByScope({ channelType, tmbId }).channels.updateStatus(id, status);
+  if (audit && channel.status !== status) {
+    await writeScopedModelAudit({
+      action: 'updateChannelStatus',
+      channelType,
+      audit,
+      channels: [{ id: channel.id, name: channel.name }],
+      params: { status: String(status) }
+    });
+  }
 };
 
 /** 删除已校验归属的渠道，删除前按 teamId 读取模型目录并计算失去全部可用渠道的模型。 */
@@ -177,10 +381,12 @@ export const deleteChannel = async ({
   id,
   channelType,
   tmbId,
-  teamId
+  teamId,
+  audit
 }: ChannelScope & {
   id: number;
   teamId: string;
+  audit?: ModelAuditActor;
 }): Promise<{
   affectedModels: AffectedModel[];
 }> => {
@@ -192,6 +398,18 @@ export const deleteChannel = async ({
     tmbId
   });
   await getAiproxyClientByScope({ channelType, tmbId }).channels.delete(id);
+  if (audit) {
+    await writeScopedModelAudit({
+      action: 'deleteChannel',
+      channelType,
+      audit,
+      channels: [{ id: channel.id, name: channel.name }],
+      params: {
+        channelIds: [String(channel.id)],
+        ...(affectedModels.length > 0 ? { affectedModelCount: String(affectedModels.length) } : {})
+      }
+    });
+  }
   return { affectedModels };
 };
 
@@ -199,14 +417,17 @@ export const deleteChannel = async ({
 export const batchOperateChannels = async ({
   body,
   tmbId,
-  teamId
+  teamId,
+  audit
 }: {
   body: BatchChannelBody;
   tmbId: string;
   teamId: string;
+  audit?: ModelAuditActor;
 }): Promise<{ affectedModels?: AffectedModel[] }> => {
   const { channelType } = body;
-  const channels = await resolveChannelsForOperation({ ids: body.ids, channelType, tmbId });
+  const uniqueIds = Array.from(new Set(body.ids));
+  const channels = await resolveChannelsForOperation({ ids: uniqueIds, channelType, tmbId });
   const client = getAiproxyClientByScope({ channelType, tmbId }).channels;
   if (body.action === 'delete') {
     const affectedModels = await getChannelsAffectedModels({
@@ -215,10 +436,72 @@ export const batchOperateChannels = async ({
       teamId,
       tmbId
     });
-    await client.batchDelete(body.ids);
+    await client.batchDelete(uniqueIds);
+    if (audit && channels.length > 0) {
+      await writeScopedModelAudit({
+        action: 'deleteChannel',
+        channelType,
+        audit,
+        channels: channels.map((item) => ({ id: item.id, name: item.name })),
+        params: {
+          channelIds: channels.map((item) => String(item.id)),
+          ...(affectedModels.length > 0
+            ? { affectedModelCount: String(affectedModels.length) }
+            : {})
+        }
+      });
+    }
     return { affectedModels };
   }
 
-  await client.batchUpdateStatus(body.ids, body.status);
+  const { succeededIds, failures } = await client.batchUpdateStatus(uniqueIds, body.status);
+  const succeededIdSet = new Set(succeededIds);
+  const changedChannels = channels.filter(
+    (item) => succeededIdSet.has(item.id) && item.status !== body.status
+  );
+  if (audit && changedChannels.length > 0) {
+    await writeScopedModelAudit({
+      action: 'updateChannelStatus',
+      channelType,
+      audit,
+      channels: changedChannels.map((item) => ({ id: item.id, name: item.name })),
+      params: {
+        status: String(body.status),
+        ...(changedChannels.length > 1 ? { count: String(changedChannels.length) } : {})
+      }
+    });
+  }
+  if (failures.length > 0) {
+    throw failures[0].error;
+  }
   return {};
+};
+
+/**
+ * 读取导入预览所需的渠道快照、上游模型目录和渠道协议名。
+ * 501 目录不支持错误在渠道层统一归一化为业务错误；type-meta 仅用于推断 provider，失败时降级为空。
+ */
+export const getChannelCatalogForImport = async ({
+  channelId,
+  channelType,
+  tmbId
+}: ChannelScope & { channelId: number }) => {
+  const scope = { channelType, tmbId };
+  const channel = await resolveChannelForOperation({ id: channelId, ...scope });
+  const { channels } = getAiproxyClientByScope(scope);
+  const [channelModels, typeMetas] = await Promise.all([
+    channels.getModelCatalog(channelId).catch((error) => {
+      if (isAiproxyNotImplementedError(error)) {
+        throw new UserError(ModelErrEnum.channelCatalogUnsupported);
+      }
+      throw error;
+    }),
+    getCachedChannelTypeMetas().catch(() => undefined)
+  ]);
+
+  return {
+    channel,
+    channelModels,
+    channelTypeName: typeMetas?.[channel.type]?.name
+  };
 };

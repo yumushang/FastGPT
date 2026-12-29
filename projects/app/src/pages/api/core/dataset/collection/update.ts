@@ -1,4 +1,16 @@
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import {
+  cloneCollectionTagLabels,
+  resolveCollectionCreateTxRepos
+} from '@fastgpt/service/core/dataset/collection/controller';
+import {
+  bumpApiDatasetSyncScopeVersionInSession,
+  disableApiDatasetSyncAllInSession
+} from '@fastgpt/service/core/dataset/apiDataset/service';
+import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
 import {
   createOrGetCollectionTags,
   getCollectionUpdateTime
@@ -15,62 +27,71 @@ import {
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { type ApiRequestProps } from '@fastgpt/next/type';
 import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
-import { type ClientSession } from '@fastgpt/service/common/mongo';
-import { type CollectionWithDatasetType } from '@fastgpt/global/core/dataset/type';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
-import { addAuditLog } from '@fastgpt/service/support/user/audit/util';
-import { AuditEventEnum } from '@fastgpt/global/support/user/audit/constants';
-import { getI18nDatasetType } from '@fastgpt/service/support/user/audit/util';
+import { type DatasetCollectionSchemaType } from '@fastgpt/global/core/dataset/type';
+import { runInTransaction, withMongoCommitTimeout } from '@fastgpt/dal/db/transaction';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import { addAuditLogs, type AuditLogInput } from '@fastgpt/service/support/user/audit/util';
+import { buildCollectionAuditResource } from '@fastgpt/global/support/user/audit/type';
+import { diffCollectionTags } from '@fastgpt/service/core/dataset/audit/utils';
 import { UpdateDatasetCollectionBodySchema } from '@fastgpt/global/openapi/core/dataset/collection/api';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { checkMoveFolderDepth } from '@fastgpt/service/common/parentFolder/depth';
 import { moveCollectionPermission } from '@fastgpt/service/support/permission/collection/controller';
 import { authDatasetCollectionMove } from '@fastgpt/service/support/permission/collection/moveAuth';
+import {
+  buildCollectionTagAuditLogs,
+  buildCollectionUpdateAuditChanges,
+  getCollectionAuditLocation
+} from '@fastgpt/service/core/dataset/audit/collection';
 
 // Set folder collection children forbid status
 const updateFolderChildrenForbid = async ({
   collection,
   forbid,
-  session
+  tx
 }: {
-  collection: CollectionWithDatasetType;
+  collection: Pick<DatasetCollectionSchemaType, '_id' | 'teamId' | 'datasetId'>;
   forbid: boolean;
-  session: ClientSession;
+  tx: DbSession;
 }) => {
-  // 从 collection 作为 parent 进行递归查找，找到它所有 forbid 与它相同的 child
-  const find = async (parentId: string): Promise<string[]> => {
-    const children = await MongoDatasetCollection.find(
-      {
-        teamId: collection.teamId,
-        datasetId: collection.datasetId,
-        parentId
-      },
-      '_id',
-      { session }
-    );
+  // 同一事务内按层批量查询后代节点，既避免同会话并发又避免叶子文件 N+1 空查
+  const datasetCollectionRepo = injectRepo(DatasetCollectionRepoToken);
+  const normalizedTeamId = String(collection.teamId);
+  const normalizedDatasetId = String(collection.datasetId);
+  const allChildrenIdList: string[] = [];
+  const visited = new Set<string>([String(collection._id)]);
+  let pendingParentIds: string[] = [String(collection._id)];
 
-    const idList = children.map((item) => String(item._id));
+  while (pendingParentIds.length > 0) {
+    const children = await datasetCollectionRepo.listIdAndTypeByParents({
+      teamId: normalizedTeamId,
+      datasetId: normalizedDatasetId,
+      parentIds: pendingParentIds,
+      tx
+    });
 
-    const IdChildren = (await Promise.all(idList.map(find))).flat();
-
-    return [...idList, ...IdChildren];
-  };
-
-  const allChildrenIdList = await find(collection._id);
-
-  await MongoDatasetCollection.updateMany(
-    {
-      _id: { $in: allChildrenIdList }
-    },
-    {
-      $set: {
-        forbid
+    const nextParentIds: string[] = [];
+    for (const child of children) {
+      const id = String(child._id);
+      if (visited.has(id)) continue;
+      visited.add(id);
+      allChildrenIdList.push(id);
+      if (child.type === DatasetCollectionTypeEnum.folder) {
+        nextParentIds.push(id);
       }
-    },
-    {
-      session
     }
-  );
+    pendingParentIds = nextParentIds;
+  }
+
+  if (allChildrenIdList.length === 0) return;
+
+  await datasetCollectionRepo.setForbidByIds({
+    teamId: normalizedTeamId,
+    datasetId: normalizedDatasetId,
+    collectionIds: allChildrenIdList,
+    forbid,
+    tx
+  });
 };
 
 async function handler(req: ApiRequestProps) {
@@ -82,6 +103,7 @@ async function handler(req: ApiRequestProps) {
     name,
     tags,
     forbid,
+    syncChildren,
     createTime
   } = parseApiInput({ req, bodySchema: UpdateDatasetCollectionBodySchema }).body;
   let id = parsedCollectionId;
@@ -96,11 +118,14 @@ async function handler(req: ApiRequestProps) {
       per: ReadPermissionVal
     });
 
-    const collection = await MongoDatasetCollection.findOne({ datasetId, externalFileId }, '_id');
-    if (!collection) {
+    const collectionId = await injectRepo(DatasetCollectionRepoToken).findIdByExternalFileId({
+      datasetId: String(datasetId),
+      externalFileId
+    });
+    if (!collectionId) {
       return Promise.reject(CommonErrEnum.fileNotFound);
     }
-    id = String(collection._id);
+    id = collectionId;
   }
 
   if (!id) {
@@ -111,43 +136,117 @@ async function handler(req: ApiRequestProps) {
   const targetParentId = parentId || null;
   // move 只校验源父级/目标父级（根级移动校验节点自身 manage）；字段更新要求节点自身 manage。
   const hasMetaUpdate =
-    !!name || tags !== undefined || forbid !== undefined || createTime !== undefined;
+    !!name ||
+    tags !== undefined ||
+    forbid !== undefined ||
+    syncChildren !== undefined ||
+    createTime !== undefined;
   const auth = { req, authToken: true, authApiKey: true, collectionId: id };
-  const { collection, teamId, tmbId } = isMove
+  const { collection, tmbId } = isMove
     ? await authDatasetCollectionMove({ ...auth, targetParentId })
     : await authDatasetCollection({ ...auth, per: ManagePermissionVal });
+  const resourceTeamId = String(collection.teamId);
 
   // 同请求携带字段更新时仍需节点 manage，避免借 move 绕过改名/禁用等门槛
   if (isMove && hasMetaUpdate) {
     await authDatasetCollection({ ...auth, per: ManagePermissionVal });
   }
 
+  // syncChildren 仅对第三方 API 知识库同步目录生效，普通文件或用户自建目录不允许设置
+  if (
+    syncChildren !== undefined &&
+    (collection.type !== DatasetCollectionTypeEnum.folder || !collection.apiFileId)
+  ) {
+    return Promise.reject(CommonErrEnum.invalidParams);
+  }
+
   // Move collection：parentId 显式提供时在事务前校验深度/环
+  const datasetCollectionRepo = injectRepo(DatasetCollectionRepoToken);
   if (isMove) {
     await checkMoveFolderDepth({
       resourceId: id,
       targetParentId,
-      findResource: (id) =>
-        MongoDatasetCollection.findOne(
-          { _id: id, teamId: collection.teamId, datasetId: collection.datasetId },
-          '_id parentId type'
-        ).lean(),
-      findChildren: (parentId) =>
-        MongoDatasetCollection.find(
-          { parentId, teamId: collection.teamId, datasetId: collection.datasetId },
-          '_id type'
-        ).lean(),
+      findResource: (targetId) =>
+        datasetCollectionRepo.findParentLinkById({
+          id: String(targetId),
+          teamId: String(collection.teamId),
+          datasetId: String(collection.datasetId)
+        }),
+      findChildren: (targetParent) =>
+        datasetCollectionRepo.listIdAndTypeByParents({
+          parentIds: [String(targetParent)],
+          teamId: String(collection.teamId),
+          datasetId: String(collection.datasetId)
+        }),
       isFolderType: (type) => type === DatasetCollectionTypeEnum.folder
     });
   }
 
-  await mongoSessionRun(async (session) => {
-    const collectionTags = await createOrGetCollectionTags({
-      tags,
-      teamId,
-      datasetId: collection.datasetId,
-      session
+  // 快照标签入参并据此裁剪事务仓储声明：无标签更新不触发 DatasetCollectionTagV2RepoToken，
+  // 混合模式下仍可走伴生 Mongo；带非空标签时将双引擎仓储纳入 repos 并在回调前 fail-closed。
+  const requestedTags = cloneCollectionTagLabels(tags);
+  const requiresTagV2Repo = Boolean(requestedTags && requestedTags.length > 0);
+  const txRepos = resolveCollectionCreateTxRepos({
+    baseRepos: [DatasetCollectionRepoToken, DatasetRepoToken, ResourcePermissionRepoToken],
+    tagLists: [requestedTags]
+  });
+
+  const {
+    previousCollection,
+    auditChanges,
+    tagChanges
+  }: {
+    previousCollection: DatasetCollectionSchemaType;
+    auditChanges: ReturnType<typeof buildCollectionUpdateAuditChanges>;
+    tagChanges: ReturnType<typeof diffCollectionTags>;
+  } = await runInTransaction(async (tx) => {
+    // 所有变更共用事务内旧快照；重试时重新读取，避免并发操作导致漏记或沿用已回滚的差异。
+    const previousCollection = await datasetCollectionRepo.findById({
+      id: String(id),
+      teamId: resourceTeamId,
+      tx
     });
+    if (!previousCollection) {
+      return Promise.reject(CommonErrEnum.fileNotFound);
+    }
+
+    const oldParentId = previousCollection.parentId ? String(previousCollection.parentId) : null;
+    const actualMove = isMove && oldParentId !== targetParentId;
+
+    /** 路径与属性共用事务快照，在移动写入前保存，避免新位置覆盖旧位置。 */
+    const getCollectionPath = async (pathParentId: string | null, pathName: string) => {
+      const location = await getCollectionAuditLocation({
+        datasetName: collection.dataset?.name ?? '',
+        teamId: String(previousCollection.teamId),
+        datasetId: String(previousCollection.datasetId),
+        parentId: pathParentId,
+        tx
+      });
+      return [location, pathName].filter(Boolean).join('/');
+    };
+    const move = actualMove
+      ? {
+          oldPath: await getCollectionPath(oldParentId, previousCollection.name),
+          newPath: await getCollectionPath(targetParentId, name || previousCollection.name)
+        }
+      : undefined;
+    const auditChanges = buildCollectionUpdateAuditChanges({
+      collection: previousCollection,
+      update: { name, forbid },
+      move
+    });
+
+    // TOCTOU 防护：仅在入参快照已声明 DatasetCollectionTagV2RepoToken 时调用标签仓储写入。
+    const collectionTags = requiresTagV2Repo
+      ? await createOrGetCollectionTags({
+          tags: requestedTags,
+          teamId: resourceTeamId,
+          datasetId: collection.datasetId,
+          tx
+        })
+      : requestedTags !== undefined
+        ? []
+        : undefined;
 
     if (isMove) {
       // Move：不接收 inheritPermission 参数，保持 Collection 自身的继承关系不变——
@@ -155,63 +254,116 @@ async function handler(req: ApiRequestProps) {
       // parentId 由 moveCollectionPermission 更新，避免重复写入。
       await moveCollectionPermission({
         collection: {
-          _id: String(collection._id),
-          type: collection.type,
-          teamId: String(collection.teamId),
-          parentId: collection.parentId ? String(collection.parentId) : null,
-          datasetId: String(collection.datasetId),
-          tmbId: String(collection.tmbId),
-          inheritPermission: collection.inheritPermission
+          _id: String(previousCollection._id),
+          type: previousCollection.type,
+          teamId: String(previousCollection.teamId),
+          parentId: oldParentId,
+          datasetId: String(previousCollection.datasetId),
+          tmbId: String(previousCollection.tmbId),
+          inheritPermission: previousCollection.inheritPermission
         },
         targetParentId,
-        session
+        tx
       });
     }
 
-    const setFields = {
-      ...(name && { name, updateTime: getCollectionUpdateTime({ name }) }),
-      ...(collectionTags !== undefined && { tags: collectionTags }),
-      ...(forbid !== undefined && { forbid }),
-      ...(createTime !== undefined && { createTime })
-    };
+    const hasMetadataChanges =
+      Boolean(name) ||
+      collectionTags !== undefined ||
+      forbid !== undefined ||
+      syncChildren !== undefined ||
+      createTime !== undefined;
 
-    // 仅移动集合或没有元数据变更时，避免向 MongoDB 4.x 发送空 $set。
-    if (Object.keys(setFields).length > 0) {
-      await MongoDatasetCollection.updateOne(
-        {
-          _id: id
-        },
-        {
-          $set: setFields
-        },
-        {
-          session
-        }
+    // 仅移动集合或没有元数据变更时，避免向数据库发送空更新。
+    if (hasMetadataChanges) {
+      const commonFields = {
+        id: String(id),
+        ...(collectionTags !== undefined ? { tags: collectionTags } : {}),
+        ...(forbid !== undefined ? { forbid } : {}),
+        ...(syncChildren !== undefined ? { syncChildren } : {}),
+        ...(createTime !== undefined ? { createTime } : {}),
+        tx
+      };
+      await datasetCollectionRepo.updateMetadataById(
+        name
+          ? {
+              ...commonFields,
+              name,
+              nameSortKey: buildDatasetCollectionNameSortKey(name),
+              updateTime: getCollectionUpdateTime({ name })
+            }
+          : commonFields
       );
     }
 
-    // Folder update forbid
-    if (collection.type === DatasetCollectionTypeEnum.folder && forbid !== undefined) {
-      await updateFolderChildrenForbid({
-        collection,
-        forbid,
-        session
+    // 单独暂停任意目录同步新增时，统一关闭知识库全量同步总开关，
+    // 避免哨兵残留导致 syncState/detail/Pro 继续将其视作整库全量同步；
+    // 恢复目录同步时同样递增 syncScopeVersion，使所有范围变更与在途建档在同一 Dataset 文档上串行化。
+    if (syncChildren === false) {
+      await disableApiDatasetSyncAllInSession({
+        teamId: resourceTeamId,
+        datasetId: String(collection.datasetId),
+        tx
+      });
+    } else if (syncChildren === true) {
+      await bumpApiDatasetSyncScopeVersionInSession({
+        teamId: resourceTeamId,
+        datasetId: String(collection.datasetId),
+        tx
       });
     }
-  });
 
-  (async () => {
-    addAuditLog({
+    // Folder update forbid
+    if (previousCollection.type === DatasetCollectionTypeEnum.folder && forbid !== undefined) {
+      await updateFolderChildrenForbid({
+        collection: previousCollection,
+        forbid,
+        tx
+      });
+    }
+
+    // 只使用最终成功提交的事务返回值，日志在事务外写入，避免重试重复记录。
+    return {
+      previousCollection,
+      auditChanges,
+      tagChanges: diffCollectionTags({
+        currentTags: previousCollection.tags ?? [],
+        nextTags: collectionTags ?? previousCollection.tags ?? []
+      })
+    };
+  }, withMongoCommitTimeout(txRepos));
+
+  const updatedCollectionSnapshot = {
+    _id: previousCollection._id,
+    datasetId: collection.datasetId,
+    name: name ?? previousCollection.name,
+    type: previousCollection.type
+  };
+  const auditLogs: AuditLogInput[] = [
+    ...auditChanges.map((change) => ({
       tmbId,
-      teamId,
-      event: AuditEventEnum.UPDATE_COLLECTION,
-      params: {
-        collectionName: collection.name,
-        datasetName: collection.dataset?.name || '',
-        datasetType: getI18nDatasetType(collection.dataset?.type || '')
-      }
-    });
-  })();
+      teamId: resourceTeamId,
+      ...change,
+      resources: [buildCollectionAuditResource(updatedCollectionSnapshot)]
+    })),
+    ...(await buildCollectionTagAuditLogs({
+      teamId: resourceTeamId,
+      tmbId,
+      datasetId: collection.datasetId,
+      changes: [
+        {
+          collection: updatedCollectionSnapshot,
+          addedTagIds: tagChanges.addedTagIds,
+          removedTagIds: tagChanges.removedTagIds
+        }
+      ]
+    }))
+  ];
+
+  if (auditLogs.length === 0) return;
+
+  // 每个属性变更一条日志，标签按集合分别记录实际新增和移除的部分。
+  void addAuditLogs(auditLogs);
 }
 
 export default NextAPI(handler);

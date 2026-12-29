@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import type { Translations } from 'fumadocs-ui/i18n';
 import CustomSearchDialog from '@/components/CustomSearchDialog';
 import TopBanner from '@/components/docs/TopBanner';
+import { topBannerBootstrapScript } from '@/lib/top-banner-dismissal';
 import Script from 'next/script';
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
@@ -159,6 +160,7 @@ export async function generateMetadata({
           }
         },
     ...(verification !== undefined ? { verification } : {}),
+    ...(locale === 'zh-CN' ? { other: { 'applicable-device': 'pc,mobile' } } : {}),
     icons: {
       icon: [
         { url: '/favicon/favicon.ico' },
@@ -188,6 +190,11 @@ export default async function Layout({
 
   return (
     <html lang={lang} className="font-sans" suppressHydrationWarning>
+      <head>
+        {lang === 'zh-CN' && (
+          <script dangerouslySetInnerHTML={{ __html: topBannerBootstrapScript }} />
+        )}
+      </head>
       <body className="flex flex-col min-h-screen">
         {trackSrc && siteId && (
           <Script src={trackSrc} data-site-id={siteId} defer strategy="afterInteractive" />

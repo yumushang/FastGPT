@@ -99,12 +99,11 @@ system_instance_configs（按 11 个 Domain 分别保存文档）
 | 最大登录客户端数 | `MAX_LOGIN_SESSION` | `config.security` | 用户会话策略 |
 | 自定义跨域来源 | `ALLOWED_ORIGINS` | `config.security` | 需要定义空值和默认策略，不能只依赖前端配置 |
 | 多媒体转 Base64 | `MULTIPLE_DATA_TO_BASE64` | `config.feature` | 运行时能力开关 |
-| Agent 引擎 | `AGENT_ENGINE` | `config.feature` | 版本能力过滤后展示 |
 | 知识库同义词 | `DATASET_SYNONYM_ENABLED` | `config.feature` | 功能开关 |
 | 跳过文件类型检查 | `SKIP_FILE_TYPE_CHECK` | `config.security` | 建议高风险操作单独审计 |
 | 禁用缓存 | `DISABLE_CACHE` | `config.feature.disableCache` | 可配置，但要提示需要重新加载进程缓存 |
 | 新团队默认权限 | `DEFAULT_TEAM_BASIC_PERMISSIONS_ENABLED` | `config.auth` | 只影响新建团队 |
-| Agent Sandbox 免费提示 | `AGENT_SANDBOX_FREE_TIP` | `config.commercial` | 商业能力展示配置 |
+| Agent Sandbox 免费提示 | `AGENT_SANDBOX_SHOW_FREE_TIP` | **环境变量** | ENV 独占，不进入实例配置表单（旧 `AGENT_SANDBOX_FREE_TIP` 已废弃） |
 
 `TRUSTED_PROXY_ENABLE` 和 `TRUSTED_PROXY_IPS` 继续保留为部署 ENV。Cookie Secure 已按最新决策迁入 `security.authCookieSecure`，共享 HTTP 响应上限迁入 `resource.serviceAxiosMaxContentLength`；旧 ENV 仅由启动迁移读取，运行时以实例配置为准。
 
@@ -170,7 +169,7 @@ config.resource
 | Code Sandbox 开关、地址和访问 Token | `CODE_SANDBOX_URL`、`CODE_SANDBOX_TOKEN`（仅迁移读取） | `config.subservice.codeSandbox.enabled/url/token` | Token 是敏感字段 | 无旧配置时默认关闭；启用且地址、Token 完整时才提供相关业务入口，管理页可测试连通性。Sandbox 进程自身的监听认证仍由进程 ENV 配置 |
 | MCP SSE 服务开关和代理地址 | `SSE_MCP_SERVER_PROXY_ENDPOINT`（仅迁移读取） | `config.subservice.mcp.enabled/sseProxyUrl` | 否 | 无旧配置时默认关闭；关闭或地址缺失时隐藏 SSE 发布入口 |
 | AI Proxy 地址和 Token | `AIPROXY_API_ENDPOINT`、`AIPROXY_API_TOKEN` | **环境变量** | Token 是敏感字段 | 两项均有效才使用代理；缺一时不使用代理，无管理页或实例配置开关 |
-| Agent Sandbox Provider 与参数 | `AGENT_SANDBOX_PROVIDER`、各 `AGENT_SANDBOX_*` | `config.subservice.agentSandbox` | 多个 Token/Key | 主站调用侧的 Provider、地址、CPU、内存、存储、镜像、超时和代理地址均属于实例配置；独立 Sandbox 进程自身的启动参数见第 5 节 |
+| Agent Sandbox 开关与参数 | `AGENT_SANDBOX_*`、`AGENT_SANDBOX_OPENSANDBOX_*` | `config.subservice.agentSandbox` | 多个 Token/Key | 主站调用侧的启用开关、地址、CPU、内存、存储、镜像、超时、代理地址及出网代理（`httpProxy`/`httpsProxy`/`noProxy`/`enableUpstreamProxy`，纯 DB 配置无 ENV seed）均属于实例配置；旧 `AGENT_SANDBOX_PROVIDER` 仅在 `20261116_migrate_system_configs` 首次迁移时读取一次，用于区分 `opensandbox` 与 `none`/`sealosdevbox`/空值的禁用语义，运行期不再读取；独立 Sandbox 进程自身的启动参数见第 5 节 |
 | Agent Sandbox 代理配置 | `AGENT_SANDBOX_PROXY_SECRET/URL/PREVIEW_PROXY_URL`（仅一次性迁移） | `config.subservice.agentSandbox.proxy` | 密钥为 secret 字段 | 主站页面统一维护三项；独立 Rust Proxy 的部署密钥须与页面一致 |
 | PDF 增强解析服务 | `CUSTOM_PDF_PARSE_*`、`SOMARK_API_KEY`、`DOC2X_KEY`、`TEXTIN_*` | `config.providers.documentParse` | Key 是敏感字段 | 加密存储，UI/API 仅显示已配置状态 |
 | Sangfor 文档解析和智能分块 | `DOCUMENT_PARSE_PROVIDER`、`SANGFOR_*`、`CUSTOM_PDF_PARSE_URL/KEY` | `config.providers.documentParse` / `config.providers.chunk` | Key 是敏感字段 | 当前 Sangfor 复用 `CUSTOM_PDF_PARSE_URL/KEY` 作为服务地址和 Bearer Token，迁移时需要兼容复制，详见第 10 章 |
@@ -226,7 +225,7 @@ STORAGE_SECRET_ACCESS_KEY
 
 ## 3.6 配置校验与加载边界
 
-推荐采用三层校验，而不是把 MongoDB 文档直接作为 `createEnv({ runtimeEnv })` 的输入：
+启动 ENV、配置读取和管理保存采用不同边界，不把 MongoDB 文档直接作为 `createEnv({ runtimeEnv })` 的输入：
 
 ```text
 bootstrapEnvSchema.parse(process.env)
@@ -235,16 +234,16 @@ bootstrapEnvSchema.parse(process.env)
 连接 MongoDB，读取 system_instance_configs
         |
         v
-resolveSystemInstanceConfig(overridesByDomain)
+resolveSystemInstanceConfig(overridesByDomain, { strict: false })
         |
         v
 合并 bootstrapEnv + systemInstanceConfig
         |
         v
-RuntimeConfigSchema.parse(runtimeConfig)
+发布运行时快照（启动/读取不做 Schema 校验，仅剥离未知字段并合并默认值）
 ```
 
-原因是两类配置的生命周期和错误处理不同：环境变量负责进程启动和基础设施，数据库配置负责 Admin 可编辑的实例行为；直接复用 `createEnv` 会把数据库缺失、首次初始化、动态刷新和环境变量兼容导入混在一起。配置注册表仍可以复用同一组 Zod 字段 schema，但应由独立的 `SystemInstanceConfigSchema` 负责数据库文档校验。
+原因是两类配置的生命周期和错误处理不同：环境变量负责进程启动和基础设施，数据库配置负责 Admin 可编辑的实例行为；直接复用 `createEnv` 会把数据库缺失、首次初始化、动态刷新和环境变量兼容导入混在一起。启动、轮询与管理读取只按 Schema 已知字段树剥离未知/废弃字段并深度合并默认值，不做业务规则校验、保留历史原值；数据库、事务和转换错误继续失败。管理保存使用同一组 Zod Schema 严格校验合并后的完整域，返回字段错误并保留表单草稿，不能绕过权限、revision 或密钥输入约束。
 
 首次启动或迁移时，旧环境变量只作为一次性 seed：
 
@@ -329,7 +328,7 @@ TRACING_OTEL_SAMPLE_RATIO
 Admin config.subservice
 ├── 记录 FastGPT 调用子服务所需的地址、业务参数和可轮换凭据
 ├── 由主站读取并生成运行时配置快照
-└── 通过配置版本或 change stream 通知主站刷新客户端配置
+└── 通过配置版本轮询触发主站刷新客户端配置
 
 子服务环境变量
 ├── 自身监听端口
@@ -434,7 +433,7 @@ MONGODB_URI 环境变量
         +--> 初始化 subservice 客户端
         |
         v
-运行时配置快照 + revision/change stream 刷新
+运行时配置快照 + revision 轮询刷新
 ```
 
 建议顺序：
@@ -467,7 +466,7 @@ MONGODB_URI 环境变量
 - `packages/service/worker/env.ts`：文件解析 Worker 配置；
 - `projects/code-sandbox/src/env.ts`：独立 Code Sandbox 进程配置；
 - `projects/mcp_server/src/env.ts`：独立 MCP Server 进程配置；
-- `projects/agent-sandbox-proxy` 和 `projects/fastgpt-ide-agent`：Rust 独立子服务直接读取的环境变量。
+- `pro/agent-sandbox-proxy` 和 `pro/fastgpt-ide-agent`：Rust 独立子服务直接读取的环境变量。
 
 变量分为四类：
 
@@ -514,7 +513,6 @@ BUILD    -> 构建、测试、脚本或操作系统继承变量，不属于运�
 | `SKIP_FILE_TYPE_CHECK` | `config.security.skipFileTypeCheck` | 高风险开关，必须审计 |
 | `MULTIPLE_DATA_TO_BASE64` | `config.feature.multipleDataToBase64` | 多媒体传输策略 |
 | `DATASET_SYNONYM_ENABLED` | `config.feature.datasetSynonymEnabled` | 知识库同义词开关 |
-| `AGENT_ENGINE` | `config.feature.agentEngine` | `fastAgent` 或 `piAgent` |
 | `DISABLE_CACHE` | `config.feature.disableCache` | 生效时需要清理或重建进程缓存 |
 
 #### 并发、超时与资源限制
@@ -609,7 +607,7 @@ config.performance.workflow.parallelMaxConcurrency
 | `TEXTIN_SECRET_CODE` | `config.providers.documentParse.customPdf.textinSecretCode` | `secret: true` |
 | `DOCUMENT_PARSE_PROVIDER` | `config.providers.documentParse.provider` | 当前空字符串转换为 `none` |
 | `SANGFOR_PARSE_EXTENSIONS` | `config.providers.documentParse.sangfor.extensions` | 逗号分隔扩展名仍保持字符串或后续规范化为数组 |
-| `SANGFOR_PARSE_TIMEOUT_SECONDS` | `config.providers.documentParse.sangfor.timeoutSeconds` | 请求超时 |
+| `SANGFOR_PARSE_TIMEOUT_SECONDS` | `config.providers.documentParse.customPdf.timeoutSeconds`（仅 `> 600` 回填） | 与通用 PDF 增强解析共用请求超时 |
 | `SANGFOR_CHUNK_URL` | `config.providers.chunk.url` | 非空时 seed `config.providers.chunk.enabled=true` |
 | `SANGFOR_CHUNK_KEY` | `config.providers.chunk.key` | `secret: true` |
 | `SANGFOR_CHUNK_TIMEOUT_MINUTES` | `config.providers.chunk.timeoutMinutes` | 智能分块超时 |
@@ -627,19 +625,16 @@ config.performance.workflow.parallelMaxConcurrency
 | `CODE_SANDBOX_URL` | `config.subservice.codeSandbox.url` | 仅一次性迁移读取；缺省值为空，不再作为运行时来源 |
 | `CODE_SANDBOX_TOKEN` | `config.subservice.codeSandbox.token` | 仅一次性迁移读取；`secret: true` |
 | `SSE_MCP_SERVER_PROXY_ENDPOINT` | `config.subservice.mcp.sseProxyUrl` | 仅旧配置兼容迁移读取；主站运行时只读实例配置 |
-| `AGENT_SANDBOX_PROVIDER` | `config.subservice.agentSandbox.provider` | 空值转换为 `none` |
-| `AGENT_SANDBOX_SEALOS_BASEURL` | `config.subservice.agentSandbox.sealosdevbox.baseUrl` | Provider 依赖字段 |
-| `AGENT_SANDBOX_SEALOS_TOKEN` | `config.subservice.agentSandbox.sealosdevbox.token` | `secret: true` |
-| `AGENT_SANDBOX_SEALOS_WORK_DIRECTORY` | `config.subservice.agentSandbox.sealosdevbox.workDirectory` | 工作目录 |
-| `AGENT_SANDBOX_SEALOS_IMAGE` | `config.subservice.agentSandbox.sealosdevbox.image` | 镜像 |
-| `AGENT_SANDBOX_OPENSANDBOX_BASEURL` | `config.subservice.agentSandbox.opensandbox.baseUrl` | Provider 依赖字段 |
+| `AGENT_SANDBOX_OPENSANDBOX_BASEURL` | `config.subservice.agentSandbox.opensandbox.baseUrl` | 非空且代理配置完整时迁移启用 `agentSandbox.enabled = true` |
 | `AGENT_SANDBOX_OPENSANDBOX_API_KEY` | `config.subservice.agentSandbox.opensandbox.apiKey` | `secret: true` |
 | `AGENT_SANDBOX_OPENSANDBOX_RUNTIME` | `config.subservice.agentSandbox.opensandbox.runtime` | `docker` 或 `kubernetes` |
 | `AGENT_SANDBOX_OPENSANDBOX_IMAGE` | `config.subservice.agentSandbox.opensandbox.image` | 镜像 |
-| `AGENT_SANDBOX_OPENSANDBOX_USE_SERVER_PROXY` | `config.subservice.agentSandbox.opensandbox.useServerProxy` | OpenSandbox 网络策略 |
-| `AGENT_SANDBOX_OPENSANDBOX_VOLUME_MANAGER_URL` | `config.subservice.agentSandbox.opensandbox.volumeManagerUrl` | Provider 依赖字段 |
+| `AGENT_SANDBOX_OPENSANDBOX_USE_SERVER_PROXY` | `config.subservice.agentSandbox.opensandbox.useServerProxy` | OpenSandbox 服务端数据面代理模式 |
+| `AGENT_SANDBOX_OPENSANDBOX_VOLUME_MANAGER_URL` | `config.subservice.agentSandbox.opensandbox.volumeManagerUrl` | 持久卷管理器服务地址 |
 | `AGENT_SANDBOX_OPENSANDBOX_VOLUME_MANAGER_TOKEN` | `config.subservice.agentSandbox.opensandbox.volumeManagerToken` | `secret: true` |
 | `AGENT_SANDBOX_OPENSANDBOX_VOLUME_NAME_PREFIX` | `config.subservice.agentSandbox.opensandbox.volumeNamePrefix` | 持久卷名称前缀 |
+| `AGENT_SANDBOX_CPU_OVERCOMMIT_FACTOR` | `config.subservice.agentSandbox.opensandbox.cpuOvercommitFactor` | 仅 Kubernetes 生效，CPU 超卖倍数（仅迁移读取 App ENV） |
+| `AGENT_SANDBOX_MEMORY_OVERCOMMIT_FACTOR` | `config.subservice.agentSandbox.opensandbox.memoryOvercommitFactor` | 仅 Kubernetes 生效，内存超卖倍数（仅迁移读取 App ENV） |
 | `AGENT_SANDBOX_CPU_COUNT` | `config.subservice.agentSandbox.common.cpuCount` | 公共资源参数 |
 | `AGENT_SANDBOX_MEMORY_MIB` | `config.subservice.agentSandbox.common.memoryMiB` | 公共资源参数 |
 | `AGENT_SANDBOX_STORAGE_SIZE_GI` | `config.subservice.agentSandbox.common.storageSizeGi` | 公共资源参数 |
@@ -837,12 +832,36 @@ RUST_LOG
 
 ```text
 FASTGPT_WORKDIR
+FASTGPT_RUNTIME_DIR
+FASTGPT_DISK_SOFT_LIMIT_BYTES
 FASTGPT_IDE_MAX_FILE_BYTES
 FASTGPT_IDE_WS_MAX_MESSAGE_BYTES
 FASTGPT_IDE_WS_MAX_FRAME_BYTES
+HOME
+SHELL
 ```
 
-这些变量决定独立 IDE Agent 的工作目录、文件上限和 WebSocket 限制，暂不纳入主站配置中心。
+这些变量决定独立 IDE Agent 的工作目录、`$HOME` 根路径、默认终端 Shell、运行时口令/状态目录、Docker 磁盘配额软限制、文件上限和 WebSocket 限制，暂不纳入主站配置中心。
+
+#### Volume Manager
+
+```text
+PORT
+VM_AUTH_TOKEN
+VM_RUNTIME
+VM_DOCKER_SOCKET
+VM_DOCKER_API_VERSION
+VM_K8S_NAMESPACE
+VM_K8S_PVC_STORAGE_CLASS
+LOG_ENABLE_CONSOLE
+LOG_CONSOLE_LEVEL
+LOG_ENABLE_OTEL
+LOG_OTEL_LEVEL
+LOG_OTEL_SERVICE_NAME
+LOG_OTEL_URL
+```
+
+这些变量控制持久卷管理微服务自身的监听端口、鉴权 Token（须与主站页面 `volumeManagerToken` 一致）、Docker / Kubernetes 驱动参数及 `@fastgpt-sdk/otel/logger` 日志输出，暂不纳入主站配置中心。
 
 ### 10.4 Worker 迁移注意事项
 
@@ -914,7 +933,6 @@ system_instance_configs 不存在
 
 - URL 类空值写成 `''`；
 - `DOCUMENT_PARSE_PROVIDER` 空值写成 `none`；
-- `AGENT_SANDBOX_PROVIDER` 空值写成 `none`；
 - `PASSWORD_EXPIRED_MONTH`、`CHAT_LOG_INTERVAL` 未配置写成 `null`；
 - `ALLOWED_ORIGINS` 未配置写成 `[]`，配置后按逗号和空白拆分；
 - `SANGFOR_CHUNK_URL`、`CRM_API_URL` 有效时才启用对应 Provider；AI Proxy 独立读取 ENV，地址与 Token 均有效时才使用代理；
@@ -1072,11 +1090,11 @@ Server、Agent Sandbox Proxy 和 IDE Agent 的运行时变量。为了避免“�
 
 ### 13.6 逐字段版本、表单与页面映射
 
-本表逐项覆盖注册表的 **204 个配置叶子**，不使用通配符或虚构的聚合字段。字段定义与默认值以 `schemas/*.ts` 为准，版本、敏感项和 SaaS 显示条件以 `registry.ts` 为准；页面归属与 `pageFields.ts`、实际表单保持一致。支付宝仅使用 V2 gateway，未被支付、查询和退款调用的 V3 endpoint 已移除；旧版商业内置文本审查（`security.censor.*`）已由内容审核插件策略体系（`/admin/moderation/policy`）取代，历史覆盖项由可重入清理迁移删除。
+本表逐项覆盖注册表的 **206 个配置叶子**，不使用通配符或虚构的聚合字段。字段定义与默认值以 `schemas/*.ts` 为准，版本、敏感项和 SaaS 显示条件以 `registry.ts` 为准；页面归属与 `pageFields.ts`、实际表单保持一致。支付宝仅使用 V2 gateway，未被支付、查询和退款调用的 V3 endpoint 已移除；旧版商业内置文本审查（`security.censor.*`）已由内容审核插件策略体系（`/admin/moderation/policy`）取代，历史覆盖项由可重入清理迁移删除。
 
 - 社区版／商业版的勾选表示配置 API 的读写权限；商业版按是否配置 `PRO_URL` 判定，不依赖 License 是否激活。
 - “仅 SaaS 显示”表示 `ENABLE_SAAS_ADMIN_CONFIG=true` 才显示对应控件，**不收紧商业版 API 权限**。标为“仅 API”的字段当前没有新表单，开启显示开关也不会产生控件。
-- 页面路径指当前实例配置表单；“只读”仅展示根据地址生成的健康检查链接，不能编辑地址。旧 `basic/user` 页面仍写旧 `system_configs`，不算本表的有效编辑入口。
+- 页面路径指当前实例配置表单；“只读”仅展示根据地址生成的健康检查链接，不能编辑地址。旧 `basic`/`user` 路由已重定向至当前实例配置页，不再写旧 `system_configs`。
 - 全部字段属于数据库实例配置；“仅 API”不表示回落 ENV。保留在 ENV 的连接、密钥根及部署参数不混入本表。
 - “业务未接入”表示注册／表单存在但当前消费者未使用；版本勾选不代表热更新已生效，也不代表该字段应继续保留。
 
@@ -1171,7 +1189,6 @@ Server、Agent Sandbox Proxy 和 IDE Agent 的运行时变量。为了避免“�
 | `security.fileUrlWhitelist` | 聊天及工作流输入文件域名白名单（开关开启时显示） | ✅ | ✅ | — | — | 可编辑：`/admin/settings/security` |
 | `feature.hideChatCopyrightSetting` | 分享链接版权配置 | — | ✅ | — | — | 可编辑：`/admin/settings/feature`；社区版固定 false（版权配置开启） |
 | `feature.multipleDataToBase64` | 发送给模型的多模态内容转换为 base64 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
-| `feature.agentEngine` | Agent 执行引擎 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
 | `feature.enableTeamPluginUpload` | 允许团队上传插件 | — | ✅ | — | — | 可编辑：`/admin/settings/feature`；社区版固定 false |
 | `feature.showOpenaiAccount` | 用户可配置 OpenAI 账号（已弃用） | — | ✅ | — | — | 可编辑：`/admin/settings/feature`；社区版固定 false；商业版仅为已有 true 显示关闭入口，保存 false 后隐藏，API 禁止重新开启 |
 | `feature.enableTeamModel` | 启用团队模型 | — | ✅ | — | — | 可编辑：`/admin/settings/feature`；社区版固定 false |
@@ -1208,6 +1225,7 @@ Server、Agent Sandbox Proxy 和 IDE Agent 的运行时变量。为了避免“�
 | `commercial.payment.alipay.publicCertContent` | 支付宝公钥证书 | — | ✅ | — | ✅ | 可编辑：`/admin/settings/pay` |
 | `resource.serviceRequestMaxContentLength` | 工作流 HTTP 节点响应体上限 (MB) | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
 | `resource.maxFolderDepth` | 最大目录层级深度 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
+| `resource.outLinkMaxCount` | 每发布渠道数量上限（每个应用按渠道类型独立计数，默认 100，必填正整数） | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
 | `resource.appFolderMaxAmount` | 应用文件夹数量上限 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
 | `resource.datasetFolderMaxAmount` | 知识库文件夹数量上限 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
 | `resource.uploadFileMaxSize` | 单文件上传体积上限 (MB) | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
@@ -1230,10 +1248,12 @@ Server、Agent Sandbox Proxy 和 IDE Agent 的运行时变量。为了避免“�
 | `performance.parse.xlsxMaxCells` | XLSX 最大单元格数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
 | `performance.parse.xlsxMaxMergedCells` | XLSX 最大合并单元格数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
 | `performance.parse.maxHtmlTransformChars` | HTML 转换最大字符数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
-| `performance.dataset.parseMaxProcess` | 文档解析并发数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
-| `performance.dataset.vectorMaxProcess` | 向量化处理并发数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
-| `performance.dataset.qaMaxProcess` | QA 自动生成并发数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
-| `performance.dataset.vlmMaxProcess` | 多模态理解并发数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
+| `performance.dataset.documentMaxProcess` | 集群同时训练的文档数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
+| `performance.dataset.documentChunkMaxProcess` | 单篇文档同时处理的 QA 原文或索引分块数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
+| `performance.dataset.parseMaxProcess` | 旧文档解析并发数 | ✅ | ✅ | — | — | 仅 API（旧配置兼容） |
+| `performance.dataset.vectorMaxProcess` | 旧向量化处理并发数 | ✅ | ✅ | — | — | 仅 API（旧配置兼容） |
+| `performance.dataset.qaMaxProcess` | 旧 QA 自动生成并发数 | ✅ | ✅ | — | — | 仅 API（旧配置兼容） |
+| `performance.dataset.vlmMaxProcess` | 旧多模态理解并发数 | ✅ | ✅ | — | — | 仅 API（旧配置兼容） |
 | `performance.chat.maxQpm` | 对话 QPM 上限 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
 | `performance.tracking.retentionHours` | LLM 追踪保留时长 (小时) | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
 | `performance.task.evalConcurrency` | 评估任务并发上限 | — | ✅ | — | — | 可编辑：`/admin/settings/limits` |
@@ -1246,10 +1266,11 @@ Server、Agent Sandbox Proxy 和 IDE Agent 的运行时变量。为了避免“�
 | `vector.vectorRecallConcurrency` | 向量检索最大并发数 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/limits` |
 | `providers.documentParse.provider` | 解析服务提供方 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
 | `providers.documentParse.customPdf.url` | 自建 PDF 解析服务地址 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
+| `providers.documentParse.customPdf.somarkBaseUrl` | Somark 服务基础地址（默认国际站） | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
+| `providers.documentParse.customPdf.timeoutSeconds` | PDF 增强解析超时时间 (秒) | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
 | `providers.documentParse.customPdf.price` | PDF 计费（积分 / 页） | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
 | `providers.documentParse.sangfor.url` | 深信服解析接口地址 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
 | `providers.documentParse.sangfor.extensions` | 支持的格式扩展名 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
-| `providers.documentParse.sangfor.timeoutSeconds` | 请求超时时间 (秒) | ✅ | ✅ | — | — | 可编辑：`/admin/settings/core` |
 | `providers.externalProviderWorkflowVariables` | 外部工作流变量提供方 | ✅ | ✅ | — | — | 可编辑：`/admin/settings/providers` |
 | `subservice.codeSandbox.enabled` | 启用 Code Sandbox，默认关闭 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/code-sandbox` |
 | `subservice.codeSandbox.url` | Code Sandbox 服务地址 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/code-sandbox` |
@@ -1261,27 +1282,28 @@ Server、Agent Sandbox Proxy 和 IDE Agent 的运行时变量。为了避免“�
 | `subservice.agentSandbox.proxy.wsUrl` | 浏览器 WebSocket 代理地址 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.proxy.previewUrl` | 文件预览代理地址 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.proxy.secret` | 代理共享密钥（掩码） | ✅ | ✅ | — | ✅ | 可编辑：`/admin/subservice/agent-sandbox` |
-| `subservice.agentSandbox.provider` | 当前沙箱 Provider | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
+| `subservice.agentSandbox.enabled` | 启用 Agent Sandbox，默认关闭 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.common.cpuCount` | CPU 核心数 (Core) | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.common.memoryMiB` | 内存规格 (MiB) | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.common.storageSizeGi` | 存储卷大小 (Gi) | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.common.suspendMinutes` | 无操作自动挂起 (分钟) | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.common.archiveInactiveDays` | 不活跃自动归档 (天) | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
-| `subservice.agentSandbox.common.maxEditDebug` | 编辑调试实例上限 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
+| `subservice.agentSandbox.common.maxEditDebug` | 系统 Sandbox 活跃实例总上限（`app`/`workflowBuilder`/`skillEdit` 共享池） | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.common.maxPerTeam` | 单团队 Sandbox 活跃实例配额 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
+| `subservice.agentSandbox.common.lifecycleConcurrency` | 后台生命周期任务并发数（1–100，默认 10，热生效） | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.common.npmRegistry` | npm Registry 源 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.common.pypiIndexUrl` | PyPI 镜像源地址 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.common.aptMirror` | APT 镜像源地址 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
-| `subservice.agentSandbox.sealosdevbox.baseUrl` | Sealos Devbox 服务地址 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
-| `subservice.agentSandbox.sealosdevbox.workDirectory` | 工作空间工作目录 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
-| `subservice.agentSandbox.sealosdevbox.image` | 默认开发镜像 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
+| `subservice.agentSandbox.common.httpProxy` | 虚拟机 HTTP 出网代理地址（仅 Kubernetes 展示与生效） | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
+| `subservice.agentSandbox.common.httpsProxy` | 虚拟机 HTTPS 出网代理地址（仅 Kubernetes 展示与生效） | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
+| `subservice.agentSandbox.common.noProxy` | 虚拟机出网代理排除列表 (NO_PROXY，仅 Kubernetes 展示与生效) | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.opensandbox.baseUrl` | OpenSandbox 服务地址 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.opensandbox.runtime` | 底层容器运行时 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.opensandbox.image` | 默认容器镜像 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.opensandbox.useServerProxy` | 使用主站反向代理模式 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
+| `subservice.agentSandbox.opensandbox.enableUpstreamProxy` | 启用 OpenSandbox Egress 代理（仅 Docker 展示与生效） | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.opensandbox.volumeManagerUrl` | 持久卷管理器地址 (Volume Manager) | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.opensandbox.volumeNamePrefix` | 存储卷名前缀 | ✅ | ✅ | — | — | 可编辑：`/admin/subservice/agent-sandbox` |
-| `subservice.agentSandbox.sealosdevbox.token` | Sealos 访问 Token | ✅ | ✅ | — | ✅ | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.opensandbox.apiKey` | OpenSandbox API Key | ✅ | ✅ | — | ✅ | 可编辑：`/admin/subservice/agent-sandbox` |
 | `subservice.agentSandbox.opensandbox.volumeManagerToken` | 卷管理器 Token | ✅ | ✅ | — | ✅ | 可编辑：`/admin/subservice/agent-sandbox` |
 | `providers.documentParse.customPdf.key` | 自建服务认证 Key | ✅ | ✅ | — | ✅ | 可编辑：`/admin/settings/core` |
@@ -1310,7 +1332,7 @@ Pro ENV 派生能力存放在`system_instance_configs` 内独立 `domain=proEnv`
 
 ### Pro ENV 派生配置发布
 
-Pro 可以先使用 Schema 默认配置完整启动，并独立发布 Pro ENV scope，不加载迁移中的业务配置。App 与 Pro 启动时各注册一条常驻配置轮询：每轮从主库批量读取各 scope 的 `domain/revision/_id` 元数据，识别新增、修改、删除及同 revision 重建；版本变化时整体刷新，成功后才确认版本，每轮完成后等待 1 秒。Pro 在统一任务 `20261116_migrate_system_configs` 成功前维持默认配置，成功后由同一循环加载真实配置。失败保留未确认版本并继续重试；成功后轮询仍持续，配置刷新不再依赖 Mongo watch。训练和模板等非配置监听保持原行为。默认配置期间已执行的业务动作不会被刷新回滚。
+Pro 启动时先按数据库已有 scope 与 Schema 默认值合成真实配置，再独立发布 Pro ENV scope；读取和消费者启动不等待 App 配置迁移成功，不以全默认快照替代已有套餐、并发和授权配置。App 与 Pro 启动时各注册一条常驻配置轮询：每轮从主库批量读取各 scope 的 `domain/revision/_id` 元数据，识别新增、修改、删除及同 revision 重建；版本变化时整体刷新，成功后才确认版本，每轮完成后等待 1 秒。迁移写入同样由版本变化触发刷新。启动与轮询读取不做配置业务约束校验，原样保留历史值；数据库等操作失败保留未确认版本并继续重试。授权重验及实例 ID 首建仍保留必要的迁移写入屏障，配置刷新不再依赖 Mongo watch。
 
 Pro ENV 派生配置统一由 `getProEnvConfig` 归一化，每次启动由 `syncProEnvConfig` 在主库事务内读取 Pro 独占 scope 并按叶子 diff 写入；有差异才递增 revision，常驻轮询据此刷新配置与缓存，无差异不写库。
 
@@ -1319,12 +1341,12 @@ Pro ENV 派生配置统一由 `getProEnvConfig` 归一化，每次启动由 `syn
 旧 `fastgptPro` 文档不再参与 Pro 启动配置读取，也不维护 `fastgptPro.teamMode` 镜像；团队模式只从 ENV 派生后发布到 App 快照。
 
 
-文件服务域名由统一任务 `20261116_migrate_system_configs` 的 backfill 阶段迁入 `storage.fileDomain`，保留已有值和显式默认，校验通过后用 revision CAS 更新，幂等全量重跑不删除源配置。旧 ENV 运行时读取移除；FILE_DOWNLOAD_PUBLIC_URL_PREFIX 的下载优先级保持，空文件域名回落到 site.publicUrl；两者都为空则生成相对路径。
+文件服务域名由统一任务 `20261116_migrate_system_configs` 的 backfill 阶段迁入 `storage.fileDomain`，保留已有值和显式默认，诊断保存约束后用 revision CAS 更新，非法历史值仅告警，幂等全量重跑不删除源配置。旧 ENV 运行时读取移除；FILE_DOWNLOAD_PUBLIC_URL_PREFIX 的下载优先级保持，空文件域名回落到 site.publicUrl；两者都为空则生成相对路径。
 
 
 ### HTTP 与 Cookie 策略补充迁移
 
-统一任务 `20261116_migrate_system_configs` 的 backfill 阶段在实例配置导入与废弃字段清理后执行；任务整体采用幂等全量重跑，不使用 checkpoint。旧 `AUTH_COOKIE_SECURE` 与 `SERVICE_AXIOS_MAX_CONTENT_LENGTH` 只在目标字段缺失且无显式默认标记时导入；无旧值也持久化默认 `false` / `20`，已有管理员值优先。两域先完成格式校验，再用同一事务与 revision CAS 写入，冲突重读，失败不发布部分结果。运行时按当前实例快照签发 Cookie、按后续 HTTP 请求读取响应上限；不改变已有 Cookie 或在途请求。
+统一任务 `20261116_migrate_system_configs` 的 backfill 阶段在实例配置导入与废弃字段清理后执行；任务整体采用幂等全量重跑，不使用 checkpoint。旧 `AUTH_COOKIE_SECURE` 与 `SERVICE_AXIOS_MAX_CONTENT_LENGTH` 只在目标字段缺失且无显式默认标记时导入；无旧值也持久化默认 `false` / `20`，已有管理员值优先。两域诊断保存约束，非法历史值保留并告警；随后用同一事务与 revision CAS 写入，冲突重读，失败不发布部分结果。运行时按当前实例快照签发 Cookie、按后续 HTTP 请求读取响应上限；不改变已有 Cookie 或在途请求。
 
 
 ### 迁移来源补充约定
@@ -1337,7 +1359,7 @@ Pro ENV 是独占系统 scope，沿用 domain 唯一索引与 revision；仅 Pro
 
 全部系统配置统一存储于 `system_instance_configs`，共 17 个 scope：11 个管理表单业务域与 proEnv、license、instanceId、modelStatusProbe、moderationPolicy、operations 六个辅助 scope。套餐合入 `commercial.subPlans`，license 保持独立；operations 下包含 systemMsgModal、operationalAd、activityAd，写入单个子对象时仅更新对应路径并递增共享 revision。
 
-辅助 scope 不参与业务域 defaultConfig 初始化；旧 systemconfigs 仅由统一迁移读取，保留原数据但不再是运行期数据源。迁移在业务域初始化及废弃字段清理后，在同一事务内导入缺失配置，优先保留新目标，其次承接开发期旧实例 scope，最后回退旧 systemconfigs；完整校验后删除四个开发期旧实例 scope，失败整体回滚。License 原文/缓存与已有实例 ID 不重新生成；Pro 只有迁移成功后才能创建身份或写入授权。
+辅助 scope 不参与业务域 defaultConfig 初始化；旧 systemconfigs 仅由统一迁移读取，保留原数据但不再是运行期数据源。迁移在业务域初始化及废弃字段清理后，在同一事务内导入缺失配置，优先保留新目标，其次承接开发期旧实例 scope，最后回退旧 systemconfigs；配置约束只告警，承接结果复验完成后删除四个开发期旧实例 scope，数据库或迁移完整性错误整体回滚。License 原文/缓存与已有实例 ID 不重新生成；Pro 只有迁移成功后才能创建身份或写入授权。
 
 
 ### 统一运行时快照与管理入口

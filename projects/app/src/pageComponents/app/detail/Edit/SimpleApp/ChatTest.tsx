@@ -1,6 +1,9 @@
 import { Box, Flex, IconButton } from '@chakra-ui/react';
 import { useTranslation } from 'next-i18next';
 import React, { useEffect, useMemo } from 'react';
+import FullscreenButton from '@/components/common/FullscreenButton';
+import { useDebugFullscreen } from '../hooks/useDebugFullscreen';
+import DebugFullscreenContainer from '../components/DebugFullscreenContainer';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 
@@ -27,6 +30,8 @@ type Props = {
 };
 const ChatTest = ({ appForm, setRenderEdit, form2WorkflowFn }: Props) => {
   const { t } = useTranslation();
+  const fullscreen = useDebugFullscreen();
+  const { isFullscreen, toggle } = fullscreen;
   const { chatId } = useChatStore();
 
   const { appDetail } = useContextSelector(AppContext, (v) => v);
@@ -41,7 +46,8 @@ const ChatTest = ({ appForm, setRenderEdit, form2WorkflowFn }: Props) => {
   // Sandbox: Status Hook 负责网络同步，UI Hook 负责弹窗渲染
   const { SandboxEntryIcon, setSandboxExists } = useSandboxStatus({
     appId: appDetail._id,
-    chatId
+    chatId,
+    enabled: Boolean(appForm.aiSettings.useAgentSandbox)
   });
   const { SandboxEditorModal, onOpenSandboxModal } = useSandboxEditor({
     appId: appDetail._id,
@@ -64,7 +70,7 @@ const ChatTest = ({ appForm, setRenderEdit, form2WorkflowFn }: Props) => {
   });
 
   return (
-    <Flex h={'full'} gap={2}>
+    <DebugFullscreenContainer fullscreen={fullscreen}>
       <MyBox
         flex={'1 0 0'}
         w={0}
@@ -75,7 +81,8 @@ const ChatTest = ({ appForm, setRenderEdit, form2WorkflowFn }: Props) => {
         pt={4}
         pb={0}
         {...cardStyles}
-        boxShadow={'3'}
+        bg={isFullscreen ? 'myGray.25' : cardStyles.bg}
+        boxShadow={isFullscreen ? 'none' : '3'}
       >
         <Flex px={[2, 5]} pb={2} alignItems={'center'}>
           <Box fontSize={['md', 'lg']} fontWeight={'bold'} color={'myGray.900'} mr={3}>
@@ -101,6 +108,7 @@ const ChatTest = ({ appForm, setRenderEdit, form2WorkflowFn }: Props) => {
                 }}
               />
             </MyTooltip>
+            <FullscreenButton isFullscreen={isFullscreen} onClick={toggle} />
           </Flex>
         </Flex>
         <Box flex={1}>
@@ -119,7 +127,7 @@ const ChatTest = ({ appForm, setRenderEdit, form2WorkflowFn }: Props) => {
       )}
 
       <SandboxEditorModal />
-    </Flex>
+    </DebugFullscreenContainer>
   );
 };
 

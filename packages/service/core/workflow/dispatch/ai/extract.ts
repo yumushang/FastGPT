@@ -23,7 +23,8 @@ import { formatModelChars2Points } from '../../../../support/wallet/usage/utils'
 import { createLLMResponse } from '../../../ai/llm/request';
 import type { DispatchNodeResultType, ModuleDispatchProps } from '../../types/runtime';
 import { loadWorkflowModelResource } from '../../resource/service';
-import { getWorkflowNodeMemoryKey, readWorkflowNodeMemory } from '../../memory/state';
+import { getWorkflowNodeMemoryKey, readWorkflowNodeMemory } from '../context/memory';
+import { getWorkflowContext, isWorkflowStopping } from '../context';
 
 const logger = getLogger(LogCategories.MODULE.WORKFLOW.AI);
 
@@ -33,7 +34,6 @@ type Props = ModuleDispatchProps<{
   [NodeInputKeyEnum.extractKeys]: ContextExtractAgentItemType[];
   [NodeInputKeyEnum.description]: string;
   [NodeInputKeyEnum.aiModelId]?: string;
-  [NodeInputKeyEnum.aiModel]?: string;
 }>;
 type Response = DispatchNodeResultType<{
   [NodeOutputKeyEnum.success]: boolean;
@@ -52,7 +52,7 @@ export async function dispatchContentExtract(props: Props): Promise<Response> {
     runningUserInfo,
     node: { nodeId, name },
     histories,
-    params: { content, history = 6, modelId, model, description, extractKeys }
+    params: { content, history = 6, modelId, description, extractKeys }
   } = props;
 
   if (!content) {
@@ -61,17 +61,16 @@ export async function dispatchContentExtract(props: Props): Promise<Response> {
   const extractModel = await loadWorkflowModelResource({
     appTeamId: runningAppInfo.teamId,
     userInfo: runningUserInfo,
-    modelId,
-    model
+    modelId
   });
   const chatHistories = getHistories(history, histories);
   const memoryKey = getWorkflowNodeMemoryKey({
-    memoryState: props.memoryState,
+    memoryContext: getWorkflowContext().memoryContext,
     runningAppInfo,
     nodeId
   });
   const lastMemory = readWorkflowNodeMemory<Record<string, any>>({
-    memoryState: props.memoryState,
+    memoryContext: getWorkflowContext().memoryContext,
     runningAppInfo,
     nodeId,
     history,
@@ -79,12 +78,41 @@ export async function dispatchContentExtract(props: Props): Promise<Response> {
   });
 
   try {
-    const { arg, inputTokens, outputTokens, usedUserOpenAIKey } = await completions({
+    const {
+      arg,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
+      usedUserOpenAIKey
+    } = await completions({
       ...props,
       histories: chatHistories,
       extractModel,
       lastMemory
     });
+    const { totalPoints } = formatModelChars2Points({
+      model: extractModel,
+      inputTokens: inputTokens,
+      outputTokens: outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens
+    });
+    const usage = {
+      moduleName: name,
+      totalPoints: usedUserOpenAIKey ? 0 : totalPoints,
+      modelId: extractModel.modelId,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens
+    };
+    if (isWorkflowStopping()) {
+      if (inputTokens > 0 || outputTokens > 0) {
+        props.usagePush([usage]);
+      }
+      return {};
+    }
     // remove invalid key
     for (const key in arg) {
       const item = extractKeys.find((item) => item.key === key);
@@ -116,20 +144,7 @@ export async function dispatchContentExtract(props: Props): Promise<Response> {
       }
     }
 
-    const { totalPoints } = formatModelChars2Points({
-      model: extractModel,
-      inputTokens: inputTokens,
-      outputTokens: outputTokens
-    });
-    props.usagePush([
-      {
-        moduleName: name,
-        totalPoints: usedUserOpenAIKey ? 0 : totalPoints,
-        modelId: extractModel.modelId,
-        inputTokens,
-        outputTokens
-      }
-    ]);
+    props.usagePush([usage]);
 
     return {
       data: {
@@ -146,6 +161,8 @@ export async function dispatchContentExtract(props: Props): Promise<Response> {
         query: content,
         inputTokens,
         outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
         extractDescription: description,
         extractResult: arg,
         contextTotalLen: chatHistories.length + 2
@@ -210,11 +227,12 @@ const completions = async (props: ActionProps) => {
     }
   ];
 
+  const { checkIsStopping, stopSignal } = getWorkflowContext();
   const {
     requestId,
     finish_reason: finishReason,
     answerText: answer,
-    usage: { inputTokens, outputTokens, usedUserOpenAIKey }
+    usage: { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, usedUserOpenAIKey }
   } = await createLLMResponse({
     body: {
       model: extractModel,
@@ -222,7 +240,9 @@ const completions = async (props: ActionProps) => {
       stream: true
     },
     userKey: externalProvider.openaiAccount,
-    teamId: props.runningUserInfo.teamId
+    teamId: props.runningUserInfo.teamId,
+    isAborted: checkIsStopping,
+    signal: stopSignal
   });
 
   // parse response
@@ -235,7 +255,9 @@ const completions = async (props: ActionProps) => {
     answerLength: answer.length,
     jsonLength: jsonStr.length,
     inputTokens,
-    outputTokens
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens
   });
 
   if (!jsonStr) {
@@ -245,13 +267,17 @@ const completions = async (props: ActionProps) => {
       finishReason,
       answerLength: answer.length,
       inputTokens,
-      outputTokens
+      outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens
     });
 
     return {
       rawResponse: answer,
       inputTokens,
       outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
       usedUserOpenAIKey,
       arg: {}
     };
@@ -273,6 +299,8 @@ const completions = async (props: ActionProps) => {
         rawResponse: answer,
         inputTokens,
         outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
         usedUserOpenAIKey,
         arg: {}
       };
@@ -282,6 +310,8 @@ const completions = async (props: ActionProps) => {
       rawResponse: answer,
       inputTokens,
       outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
       usedUserOpenAIKey,
       arg: arg as Record<string, any>
     };
@@ -298,6 +328,8 @@ const completions = async (props: ActionProps) => {
       rawResponse: answer,
       inputTokens,
       outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
       usedUserOpenAIKey,
       arg: {}
     };

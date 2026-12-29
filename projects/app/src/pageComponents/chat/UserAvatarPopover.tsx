@@ -34,7 +34,7 @@ const UserAvatarPopover = ({
 
   const handleLogout = useCallback(() => {
     setUserInfo(null);
-    clearToken();
+    void clearToken({ revoke: true });
   }, [setUserInfo]);
 
   const onLogout = useCallback(
@@ -47,7 +47,7 @@ const UserAvatarPopover = ({
 
   const logoutContent = (
     <>
-      <MyIcon name="core/chat/sidebar/logout" w="18px" />
+      <MyIcon name="core/chat/sidebar/logout" w="18px" color="myGray.500" />
       <Text fontSize="14px">{t('common:logout')}</Text>
     </>
   );

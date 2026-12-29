@@ -106,6 +106,16 @@ export type UploadObjectParams = {
    * - 元数据大小、字符集限制由厂商决定；尽量保持 key 简洁并控制总体大小。
    */
   metadata?: StorageObjectMetadata;
+
+  /**
+   * 取消已发起的上传，可选。
+   *
+   * 说明：
+   * - 触发后 adapter 必须尽快终止底层请求，并以取消错误拒绝当前 Promise
+   *   （优先透传 `Error` 类型的 `abortSignal.reason`，否则构造 `name: 'AbortError'` 的错误）。
+   * - 流式 body 会被销毁；调用方不要再复用该流。
+   */
+  abortSignal?: AbortSignal;
 };
 
 /**
@@ -398,8 +408,6 @@ export type GeneratePublicGetUrlResult = {
 /**
  * 列表查询入参（按前缀过滤）。
  *
- * 注意：
- * - 当前类型未包含分页参数；当对象数量很多时，adapter 可能需要自行分页并在内部合并结果（或未来扩展此类型）。
  */
 export type ListObjectsParams = {
   /**
@@ -408,6 +416,12 @@ export type ListObjectsParams = {
    * 示例：`team/123/` 会列出该前缀下的所有对象 key。
    */
   prefix?: string;
+  /** 按页串行消费，提供时不在内存累积，返回结果的 keys 为空。
+   * 第二个参数为当前页对象的最后修改时间（毫秒）。缺失或无效的时间不写入 Map。 */
+  onPage?: (
+    keys: StorageObjectKey[],
+    modifiedAt?: ReadonlyMap<StorageObjectKey, number>
+  ) => Promise<void>;
 };
 
 /**

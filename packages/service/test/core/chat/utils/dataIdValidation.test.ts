@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
 import { ChatRoleEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
-import { MongoChatItem } from '@fastgpt/service/core/chat/chatItemSchema';
+import { insertChatItemDoc } from '@test/utils/chatItemFixture';
 import {
   CHAT_DATA_ID_DUPLICATE_ERROR_MESSAGE,
   assertNoExistingChatDataIds,
@@ -9,7 +9,7 @@ import {
   getChatMessagesDataIds,
   validateChatRoundDataIds
 } from '@fastgpt/service/core/chat/utils/dataIdValidation';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
+import { insertAppDoc } from '@test/utils/appFixture';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { getUser } from '@test/datas/users';
 
@@ -22,7 +22,7 @@ describe('chat dataId validation', () => {
     testUser = await getUser('test-user');
     chatId = getNanoid(24);
 
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       name: 'Test App',
       type: AppTypeEnum.simple,
       teamId: testUser.teamId,
@@ -84,7 +84,7 @@ describe('chat dataId validation', () => {
   });
 
   it('should allow current round AI dataId when only an existing human item has the same dataId', async () => {
-    await MongoChatItem.create({
+    await insertChatItemDoc({
       teamId: testUser.teamId,
       tmbId: testUser.tmbId,
       sourceType: ChatSourceTypeEnum.app,
@@ -110,7 +110,7 @@ describe('chat dataId validation', () => {
   });
 
   it('should reject dataIds that already exist in chat items', async () => {
-    await MongoChatItem.create({
+    await insertChatItemDoc({
       teamId: testUser.teamId,
       tmbId: testUser.tmbId,
       sourceType: ChatSourceTypeEnum.app,
@@ -165,7 +165,7 @@ describe('chat dataId validation', () => {
   });
 
   it('should reject existing chat dataIds in generic history validation', async () => {
-    await MongoChatItem.create({
+    await insertChatItemDoc({
       teamId: testUser.teamId,
       tmbId: testUser.tmbId,
       sourceType: ChatSourceTypeEnum.app,
@@ -196,7 +196,7 @@ describe('chat dataId validation', () => {
   });
 
   it('should allow validating only the current human dataId for interactive submit', async () => {
-    await MongoChatItem.create({
+    await insertChatItemDoc({
       teamId: testUser.teamId,
       tmbId: testUser.tmbId,
       sourceType: ChatSourceTypeEnum.app,

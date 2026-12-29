@@ -11,9 +11,9 @@ export class SsoConfigurationUnavailableError extends Error {
 }
 
 /**
- * 获取 Pro 部署环境中的 SSO 接入状态。Pro 进程使用本地注入的 resolver，主服务通过
- * 内部接口读取；未接入 Pro 的社区版返回 false。服务不可用或响应非法时拒绝降级，
- * 由调用方分别决定展示降级与密码安全策略，且不传播可能包含服务间令牌的错误。
+ * 获取 Pro 部署环境中的 SSO 接入状态。Pro 进程使用本地注入的 resolver（同步读取快照），
+ * 主服务通过内部接口读取 `{ enabled }`；未接入 Pro 的社区版返回 false。
+ * 服务不可用或响应非法时拒绝降级，由调用方分别决定展示降级与密码安全策略。
  */
 export const getSsoConfigured = async (): Promise<boolean> => {
   try {
@@ -21,9 +21,15 @@ export const getSsoConfigured = async (): Promise<boolean> => {
       const enabled = await global.getSsoConfiguredHandler();
       return ProSsoConfigResponseSchema.parse({ enabled }).enabled;
     }
-    if (!FastGPTProUrl) return false;
+    if (!FastGPTProUrl) {
+      return false;
+    }
 
-    const result = await GET('/common/system/sso/config', {}, { timeout: 1500 });
+    const result = await GET({
+      url: '/common/system/sso/config',
+      params: {},
+      config: { timeout: 1500 }
+    });
     return ProSsoConfigResponseSchema.parse(result).enabled;
   } catch {
     throw new SsoConfigurationUnavailableError();

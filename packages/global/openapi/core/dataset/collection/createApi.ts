@@ -10,6 +10,8 @@ import { ParentIdSchema } from '../../../../common/parentFolder/type';
 import { ObjectIdSchema } from '../../../../common/type/mongo';
 import { APIFileItemSchema } from '../../../../core/dataset/apiDataset/type';
 import { BoolSchema } from '../../../../common/zod';
+import { strictEnum } from '../../../../common/zod/enum';
+import { EntityIdStringSchema } from '../../../../common/string/entityId';
 
 /* ============================================================================
  * 公共基础 Schema
@@ -64,6 +66,12 @@ export type CreateCollectionWithResultResponseType = z.infer<
   typeof CreateCollectionWithResultResponseSchema
 >;
 
+// 异步创建集合 Response Schema（仅返回集合 ID，不返回同步写入长度）
+export const CreateAsyncCollectionResponseSchema = z.object({
+  collectionId: ObjectIdSchema.meta({ description: '新创建的集合 ID' })
+});
+export type CreateAsyncCollectionResponseType = z.infer<typeof CreateAsyncCollectionResponseSchema>;
+
 /* ============================================================================
  * API: 创建集合（通用）
  * Route: POST /core/dataset/collection/create
@@ -72,9 +80,9 @@ export const CreateCollectionBodySchema = z.object({
   datasetId: z.string().meta({ description: '数据集 ID' }),
   parentId: ParentIdSchema.optional().meta({ description: '父级目录 ID' }),
   name: z.string().meta({ description: '集合名称' }),
-  type: z
-    .enum([DatasetCollectionTypeEnum.folder, DatasetCollectionTypeEnum.virtual])
-    .meta({ description: '集合类型（folder: 文件夹，virtual: 手动集合）' }),
+  type: strictEnum([DatasetCollectionTypeEnum.folder, DatasetCollectionTypeEnum.virtual] as const, {
+    reason: '通用集合创建接口仅允许创建文件夹或手动集合，非法类型须返回 400'
+  }).meta({ description: '集合类型（folder: 文件夹，virtual: 手动集合）' }),
   tags: CollectionTagsInputSchema,
   inheritPermission: CreateCollectionInheritPermissionSchema
 });
@@ -91,7 +99,7 @@ export type CreateCollectionResponseType = z.infer<typeof CreateCollectionRespon
  * API: 重新训练集合
  * Route: POST /core/dataset/collection/create/reTrainingCollection
  * ============================================================================ */
-// 重训沿用原集合的 inheritPermission（handler 里 `{ ...collection, ...data }`），不由请求覆盖。
+// 重训保留原集合及其权限，不接受客户端变更继承关系。
 export const ReTrainingCollectionBodySchema = DatasetCollectionStoreDataSchema.omit({
   inheritPermission: true
 }).extend({
@@ -100,7 +108,7 @@ export const ReTrainingCollectionBodySchema = DatasetCollectionStoreDataSchema.o
 export type ReTrainingCollectionBodyType = z.infer<typeof ReTrainingCollectionBodySchema>;
 
 export const ReTrainingCollectionResponseSchema = z.object({
-  collectionId: ObjectIdSchema.meta({ description: '新集合 ID' })
+  collectionId: ObjectIdSchema.meta({ description: '原集合 ID' })
 });
 export type ReTrainingCollectionResponseType = z.infer<typeof ReTrainingCollectionResponseSchema>;
 
@@ -113,6 +121,35 @@ export const CreateCollectionByFileIdBodySchema = ApiCreateCollectionRequestBase
   customPdfParse: z.boolean().optional().meta({ description: '自定义 PDF 解析' })
 });
 export type CreateCollectionByFileIdBodyType = z.infer<typeof CreateCollectionByFileIdBodySchema>;
+
+/* ============================================================================
+ * API: 通过音视频文件 ID 创建媒体集合
+ * Route: POST /core/dataset/collection/create/media
+ * ============================================================================ */
+export const CreateMediaCollectionByFileIdBodySchema = z.object({
+  datasetId: ObjectIdSchema.meta({
+    example: '68ad85a7463006c963799a01',
+    description: '数据集 ID'
+  }),
+  parentId: ParentIdSchema.optional().meta({
+    example: '68ad85a7463006c963799a02',
+    description: '父级目录 ID'
+  }),
+  fileId: z.string().min(1).meta({
+    example: 'dataset/68ad85a7463006c963799a01/product-demo.mp4',
+    description: 'S3 音视频对象键（由同知识库预签名接口返回，须位于 dataset/<datasetId>/ 路径下）'
+  }),
+  type: strictEnum([DatasetCollectionTypeEnum.audio, DatasetCollectionTypeEnum.video], {
+    reason: '创建媒体集合写路径严格限定 audio/video'
+  }).meta({
+    example: DatasetCollectionTypeEnum.video,
+    description: '媒体集合类型（audio: 音频数据集，video: 视频数据集）'
+  }),
+  tags: CollectionTagsInputSchema
+});
+export type CreateMediaCollectionByFileIdBodyType = z.infer<
+  typeof CreateMediaCollectionByFileIdBodySchema
+>;
 
 /* ============================================================================
  * API: 上传本地文件创建集合
@@ -173,7 +210,22 @@ export const CreateApiCollectionV2BodySchema = ApiCreateCollectionRequestBaseSch
     deprecated: true,
     description: '已忽略：api 文件库的层级以 server 文件树为准，导入时所处目录不影响落位'
   }),
-  apiFiles: z.array(APIFileItemSchema).meta({ description: 'API 文件列表（支持文件夹递归导入）' })
+  syncAll: BoolSchema.optional().meta({
+    description:
+      '是否开启整库全量同步（导入远端全部文件及后续新增内容，并恢复库内已暂停同步的子目录）'
+  }),
+  apiFiles: z
+    .array(APIFileItemSchema)
+    .optional()
+    .default([])
+    .meta({ description: 'API 文件列表（支持文件夹递归导入）；syncAll=true 时可为空数组' }),
+  ancestorPaths: z
+    .record(z.string(), z.array(z.string().min(1)))
+    .optional()
+    .meta({
+      description:
+        '深层选中节点的远端祖先目录 ID 链（按根到直接父级排序），key 为选中节点 id；服务端会自顶向下通过 listFiles 校验后自动补建 syncChildren=false 的祖先目录'
+    })
 });
 export type CreateApiCollectionV2BodyType = z.infer<typeof CreateApiCollectionV2BodySchema>;
 
@@ -190,15 +242,16 @@ export type CreateApiCollectionV2ResponseType = z.infer<typeof CreateApiCollecti
  * Content-Type: multipart/form-data
  * ============================================================================ */
 export const CreateImageCollectionBodySchema = ApiCreateCollectionRequestBaseSchema.extend({
-  collectionName: z.string().meta({ description: '集合名称' })
+  datasetId: EntityIdStringSchema.meta({ description: '数据集 ID' }),
+  collectionName: z.string().trim().min(1).meta({ description: '集合名称' })
 });
 export type ImageCreateDatasetCollectionParams = z.infer<typeof CreateImageCollectionBodySchema>;
 
 // OpenAPI 文档专用：实际 data 字段的内容结构
 export const CreateImageCollectionDataSchema = z.object({
-  datasetId: z.string().meta({ description: '数据集 ID' }),
+  datasetId: EntityIdStringSchema.meta({ description: '数据集 ID' }),
   parentId: ParentIdSchema.optional().meta({ description: '父级目录 ID' }),
-  collectionName: z.string().meta({ description: '集合名称' }),
+  collectionName: z.string().trim().min(1).meta({ description: '集合名称' }),
   tags: CollectionTagsInputSchema
 });
 export type CreateImageCollectionDataType = z.infer<typeof CreateImageCollectionDataSchema>;
@@ -217,8 +270,9 @@ export const CreateImageCollectionMultipartSchema = z.object({
 });
 
 /* ============================================================================
- * API: 导入备份 CSV 或 Excel 文件创建集合
+ * API: 导入备份 CSV 或 Excel 文件创建集合（V1 同步，已弃用；V2 异步）
  * Route: POST /core/dataset/collection/create/backup
+ * Route: POST /core/dataset/collection/create/backupV2
  * Content-Type: multipart/form-data
  * ============================================================================ */
 // handler 内 parse 用
@@ -240,8 +294,9 @@ export const CreateBackupCollectionMultipartSchema = z.object({
 });
 
 /* ============================================================================
- * API: 导入模板 CSV 或 Excel 文件创建集合
+ * API: 导入模板 CSV 或 Excel 文件创建集合（V1 同步，已弃用；V2 异步）
  * Route: POST /core/dataset/collection/create/template
+ * Route: POST /core/dataset/collection/create/templateV2
  * Content-Type: multipart/form-data
  * ============================================================================ */
 // handler 内 parse 用
@@ -260,7 +315,7 @@ export const CreateTemplateCollectionMultipartSchema = z.object({
   file: z.string().meta({
     format: 'binary',
     description:
-      '模板 CSV 或 Excel 文件（表头由 q、a、index、metadata 组成，q/a/metadata 各一列，index 可多列且顺序任意，metadata 单元格为 JSON object；Excel 仅支持单工作表且不能包含合并单元格；兼容旧版 q、a、indexes 表头）'
+      '模板 CSV 或 Excel 文件，multipart filename 使用原始 UTF-8 文件名（表头由 q、a、index、metadata 组成，q/a/metadata 各一列，index 可多列且顺序任意，metadata 单元格为 JSON object；Excel 仅支持单工作表且不能包含合并单元格；兼容旧版 q、a、indexes 表头）'
   }),
   data: CreateTemplateCollectionFormSchema.meta({ description: '集合参数（JSON 序列化后传入）' })
 });

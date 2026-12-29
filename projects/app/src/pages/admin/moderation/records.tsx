@@ -1,4 +1,5 @@
 'use client';
+import Pagination from '@fastgpt/web/components/common/Pagination';
 
 import React, { useState } from 'react';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
@@ -23,6 +24,7 @@ import EmptyTip from '@fastgpt/web/components/common/EmptyTip';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import { usePagination } from '@fastgpt/web/hooks/usePagination';
 import { postAdminGetModerationRecords } from '@/web/core/plugin/admin/moderation/api';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import {
   formatModerationLabel,
   ModerationActionEnum,
@@ -44,30 +46,24 @@ const ModerationRecords = () => {
   const {
     data: records,
     isLoading,
-    Pagination,
+    paginationProps,
     total,
     getData
-  } = usePagination<Record<string, never>, ModerationRecordType>(
-    async ({ pageNum = 1, pageSize }) => {
-      const res = await postAdminGetModerationRecords({
-        stage: stageFilter === 'all' ? undefined : (stageFilter as ModerationStageEnum),
-        verdict: verdictFilter === 'all' ? undefined : verdictFilter,
-        offset: (pageNum - 1) * pageSize,
-        limit: pageSize
-      });
-
-      return {
-        total: res.total,
-        list: res.list
-      };
+  } = usePagination(postAdminGetModerationRecords, {
+    params: {
+      stage: stageFilter === 'all' ? undefined : (stageFilter as ModerationStageEnum),
+      verdict: verdictFilter === 'all' ? undefined : verdictFilter
     },
-    {
-      defaultPageSize: 20,
-      refreshDeps: [stageFilter, verdictFilter]
-    }
+    pageSizeOptions: [20, 50, 100]
+  });
+
+  const renderUnknownBadge = () => (
+    <Badge colorScheme="gray" variant="subtle" px={2} py={0.5} borderRadius={'md'} fontSize={'xs'}>
+      {t('common:UnKnow')}
+    </Badge>
   );
 
-  const renderStageTag = (stage: string) => {
+  const renderStageTag = (stage: ModerationRecordType['stage']) => {
     switch (stage) {
       case ModerationStageEnum.entry:
         return (
@@ -108,12 +104,13 @@ const ModerationRecords = () => {
             {t('admin:moderation.hook_final_output')}
           </Badge>
         );
+      case UNKNOWN_ENUM_VALUE:
       default:
-        return <Badge fontSize={'xs'}>{stage}</Badge>;
+        return renderUnknownBadge();
     }
   };
 
-  const renderVerdictBadge = (verdict: string) => {
+  const renderVerdictBadge = (verdict: ModerationRecordType['verdict']) => {
     switch (verdict) {
       case 'pass':
         return (
@@ -139,12 +136,13 @@ const ModerationRecords = () => {
             {t('admin:moderation.verdict_badge_error')}
           </Badge>
         );
+      case UNKNOWN_ENUM_VALUE:
       default:
-        return null;
+        return renderUnknownBadge();
     }
   };
 
-  const renderActionBadge = (action: string) => {
+  const renderActionBadge = (action: ModerationRecordType['actionTaken']) => {
     switch (action) {
       case ModerationActionEnum.pass:
         return (
@@ -164,8 +162,9 @@ const ModerationRecords = () => {
             {t('admin:moderation.action_replace')}
           </Text>
         );
+      case UNKNOWN_ENUM_VALUE:
       default:
-        return <Text fontSize={'xs'}>{action}</Text>;
+        return renderUnknownBadge();
     }
   };
 
@@ -351,7 +350,7 @@ const ModerationRecords = () => {
 
           {/* 分页组件 */}
           <Box mt={4}>
-            <Pagination />
+            <Pagination {...paginationProps} />
           </Box>
         </Box>
       </Flex>

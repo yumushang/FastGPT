@@ -114,6 +114,8 @@ const createInteractiveUserSelectResponseExample = (includeLegacyType: boolean) 
             ...(includeLegacyType && { type: 'interactive' }),
             interactive: {
               type: 'userSelect',
+              interruptId: 'int_user_select_1',
+              status: 'pending',
               params: {
                 description: '测试',
                 userSelectOptions: [
@@ -145,6 +147,8 @@ const createInteractiveUserInputResponseExample = (includeLegacyType: boolean) =
             ...(includeLegacyType && { type: 'interactive' }),
             interactive: {
               type: 'userInput',
+              interruptId: 'int_user_input_1',
+              status: 'pending',
               params: {
                 description: '测试',
                 inputForm: [
@@ -155,7 +159,6 @@ const createInteractiveUserInputResponseExample = (includeLegacyType: boolean) =
                     description: '',
                     value: '',
                     defaultValue: '',
-                    valueType: 'string',
                     required: false,
                     list: [{ label: '', value: '' }]
                   },
@@ -166,7 +169,6 @@ const createInteractiveUserInputResponseExample = (includeLegacyType: boolean) =
                     description: '',
                     value: '',
                     defaultValue: '',
-                    valueType: 'number',
                     required: false,
                     list: [{ label: '', value: '' }]
                   }
@@ -211,6 +213,16 @@ export const getChatCompletionResponseExamples = (version: CompletionExampleVers
   };
   const userSelectInteractive = userSelect.choices[0].message.content[0].interactive;
   const userInputInteractive = userInput.choices[0].message.content[0].interactive;
+  const userSelectSseInteractive = {
+    ...userSelectInteractive,
+    interruptId: 'interrupt-select-1',
+    status: 'pending' as const
+  };
+  const userInputSseInteractive = {
+    ...userInputInteractive,
+    interruptId: 'interrupt-input-1',
+    status: 'pending' as const
+  };
   const sandboxPhases = [
     'checkExisting',
     'connecting',
@@ -362,12 +374,12 @@ export const getChatCompletionResponseExamples = (version: CompletionExampleVers
       name: 'interactive',
       label: '交互配置',
       description:
-        '分别展示用户选择、表单、Agent 追问、欠费暂停及子流程包装。包装类型通过 params.childrenResponse 取内层交互；示例省略工作流运行态字段，各分支不会在同一轮依次出现。',
-      data: { interactive: userSelectInteractive },
+        '以下示例分别展示用户选择、表单输入、Agent 追问和欠费暂停。嵌套流程也返回扁平卡片。同一轮可收到多张卡片。续跑时保持同一 `chatId`，在 `interruptAnswers` 中用各卡的 `interruptId` 对应各自的答卷。',
+      data: { interactive: userSelectSseInteractive },
       // Workflow Builder 的 preview 是专用入口载荷，不作为 completions 的交互分支展示。
       variants: [
-        { label: '用户选择：userSelect', data: { interactive: userSelectInteractive } },
-        { label: '表单输入：userInput', data: { interactive: userInputInteractive } },
+        { label: '用户选择：userSelect', data: { interactive: userSelectSseInteractive } },
+        { label: '表单输入：userInput', data: { interactive: userInputSseInteractive } },
         {
           label: 'Agent 追问：agentAsk',
           data: {
@@ -388,7 +400,9 @@ export const getChatCompletionResponseExamples = (version: CompletionExampleVers
                     }
                   ]
                 })
-              }
+              },
+              interruptId: 'interrupt-ask-1',
+              status: 'pending'
             }
           }
         },
@@ -397,59 +411,12 @@ export const getChatCompletionResponseExamples = (version: CompletionExampleVers
           data: {
             interactive: {
               type: 'paymentPause',
-              params: { description: '积分不足，请充值后继续。' }
-            }
-          }
-        },
-        {
-          label: '子工作流包装：childrenInteractive',
-          data: {
-            interactive: {
-              type: 'childrenInteractive',
-              params: { childrenResponse: userSelectInteractive }
-            }
-          }
-        },
-        {
-          label: '工具子流程包装：toolChildrenInteractive',
-          data: {
-            interactive: {
-              type: 'toolChildrenInteractive',
-              params: {
-                childrenResponse: userInputInteractive,
-                toolCallId: tool.id
-              }
-            }
-          }
-        },
-        {
-          label: '循环子流程包装：loopInteractive',
-          data: {
-            interactive: {
-              type: 'loopInteractive',
-              params: { childrenResponse: userSelectInteractive, currentIndex: 0, loopResult: [] }
-            }
-          }
-        },
-        {
-          label: '循环运行包装：loopRunInteractive',
-          data: {
-            interactive: {
-              type: 'loopRunInteractive',
-              params: { childrenResponse: userInputInteractive, iteration: 1, loopHistory: [] }
+              params: { description: '积分不足，请充值后继续。' },
+              interruptId: 'interrupt-payment-1',
+              status: 'pending'
             }
           }
         }
-      ]
-    },
-    {
-      name: 'planStatus',
-      label: '计划生成状态',
-      description: '仅相关能力启用时发送；分别展示 generating 生成中和 updating 更新中。',
-      data: { planStatus: { status: 'generating' } },
-      variants: [
-        { label: '生成计划', data: { planStatus: { status: 'generating' } } },
-        { label: '更新计划', data: { planStatus: { status: 'updating' } } }
       ]
     },
     {
@@ -485,6 +452,52 @@ export const getChatCompletionResponseExamples = (version: CompletionExampleVers
       }
     },
     {
+      name: 'subAgentEvent',
+      label: '子 Agent 事件',
+      description:
+        '仅 detail=true 且开启运行状态时发送，按 toolCallPath 标识嵌套工具调用路径，透传 answer / fastAnswer / toolCall / toolParams / toolResponse / plan / skillCall 七类子事件。',
+      data: {
+        toolCallPath: ['call-subagent-1'],
+        event: 'answer',
+        responseValueId: 'sub-answer-1',
+        data: answerDelta('已检索到导演为新海诚。')
+      },
+      variants: [
+        {
+          label: '子 Agent 回答增量：answer',
+          data: {
+            toolCallPath: ['call-subagent-1'],
+            event: 'answer',
+            responseValueId: 'sub-answer-1',
+            data: answerDelta('已检索到导演为新海诚。')
+          }
+        },
+        {
+          label: '子 Agent 工具调用：toolCall',
+          data: {
+            toolCallPath: ['call-subagent-1'],
+            event: 'toolCall',
+            responseValueId: tool.id,
+            data: { tool }
+          }
+        },
+        {
+          label: '多层嵌套子 Agent 计划：plan',
+          data: {
+            toolCallPath: ['call-subagent-1', 'call-nested-2'],
+            event: 'plan',
+            data: {
+              plan: {
+                planId: 'sub-plan-1',
+                name: '核对演职员表',
+                steps: [{ id: 'step-1', name: '检索导演信息', status: 'in_progress' }]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
       name: 'sandboxStatus',
       label: '沙箱状态',
       description:
@@ -517,9 +530,9 @@ export const getChatCompletionResponseExamples = (version: CompletionExampleVers
         {
           label: '业务错误',
           data: {
-            code: 510003,
-            statusText: 'runtimeUpgradeInProgress',
-            message: '沙箱正在升级，请稍后重试',
+            code: 511001,
+            statusText: 'agentSandboxInitializing',
+            message: '沙箱正在初始化，请稍后重试',
             data: null,
             httpStatus: 409
           }
@@ -601,7 +614,7 @@ export const getChatCompletionResponseExamples = (version: CompletionExampleVers
       description: 'detail=true；收到 interactive 后展示表单，提交表单 JSON 字符串继续执行。',
       value:
         createSseFrame('interactive', {
-          interactive: userInput.choices[0].message.content[0].interactive
+          interactive: userInputSseInteractive
         }) + done
     }
   };

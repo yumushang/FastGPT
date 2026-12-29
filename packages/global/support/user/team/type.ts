@@ -1,10 +1,30 @@
-import type { TeamMetaType, UserModelSchema } from '../type';
+import type { TeamMetaType } from '../type';
 import { ObjectIdSchema } from '../../../common/type/mongo';
+import { fallbackEnum, optionalFallbackEnum, strictEnum } from '../../../common/zod/enum';
 import { TeamMemberRoleEnum, TeamMemberStatusEnum } from './constant';
 import type { GroupMemberRole } from '../../permission/memberGroup/constant';
 import { TeamPermission } from '../../permission/user/controller';
 import { z } from 'zod';
-import { TeamAccountCancellationStatusSchema } from '../account/cancellation/type';
+import { AccountCancellationSummarySchema } from '../account/cancellation/type';
+
+/** 团队成员状态写契约：用于写路径变更与查询筛选入参，非法值必须返回 400。 */
+export const TeamMemberStatusWriteSchema = strictEnum(TeamMemberStatusEnum, {
+  reason: '团队成员状态写路径与查询筛选强校验，禁止静默降级为活跃状态或放宽筛选'
+});
+
+/** 团队成员状态读契约：保留历史 `'waiting'`（已弃用），其余显式未知状态统一回退为 `'unknown'`，绝不可误判为活跃成员。 */
+export const TeamMemberStatusReadSchema = fallbackEnum({
+  ...TeamMemberStatusEnum,
+  waiting: 'waiting'
+} as const);
+export type TeamMemberStatusReadType = z.infer<typeof TeamMemberStatusReadSchema>;
+
+/** 团队成员角色读契约：保留 `owner` 与历史 `null`/`undefined`，其余未知角色 fail-closed 降级为 `undefined`。 */
+export const TeamMemberRoleReadSchema = z.union([
+  z.null(),
+  optionalFallbackEnum(TeamMemberRoleEnum)
+]);
+export type TeamMemberRoleReadType = z.infer<typeof TeamMemberRoleReadSchema>;
 
 export const OpenaiAccountSchema = z.object({
   key: z.string(),
@@ -40,17 +60,19 @@ export type TeamMemberSchema = {
   userId: string;
   createTime: Date;
   updateTime?: Date;
+  lastSwitchTime?: Date;
   name: string;
+  /**
+   * 基于成员名生成的规范化拼音排序键（0:字母/拼音、1:数字、2:其他），供索引排序分页使用。
+   */
+  nameSortKey?: string;
   /** 成员名是否由显式来源设置；false 表示 name 是待确认的 username 回落值。存量文档迁移前可能缺失该字段。 */
   isSetMemberName?: boolean;
   role: TeamMemberRoleEnum;
   status: TeamMemberStatusEnum;
+  /** 进入 `pendingLeave` 前是否已由管理员显式停用（`forbidden`）；为 true 时暂存期间不放行个人 API Key 与 MCP，同步复出后恢复为 `forbidden`。 */
+  forbiddenBeforePendingLeave?: boolean;
   avatar: string;
-};
-
-export type TeamMemberWithTeamAndUserSchema = TeamMemberSchema & {
-  team: TeamSchema;
-  user: UserModelSchema;
 };
 
 export const TeamTmbItemSchema = ThidPartyAccountSchema.extend({
@@ -66,17 +88,13 @@ export const TeamTmbItemSchema = ThidPartyAccountSchema.extend({
   avatar: z.string().nullish(),
   balance: z.number().optional(),
   tmbId: ObjectIdSchema,
-  role: z.enum(TeamMemberRoleEnum).nullish(),
-  status: z.enum(TeamMemberStatusEnum),
+  role: TeamMemberRoleReadSchema,
+  status: TeamMemberStatusReadSchema,
   notificationAccount: z.string().nullish(),
   permission: z.instanceof(TeamPermission),
   isWecomTeam: z.boolean().optional(),
-  accountCancellation: z
-    .object({
-      status: TeamAccountCancellationStatusSchema,
-      scheduledCancelAt: z.union([z.date(), z.iso.datetime({ offset: true })]).optional()
-    })
-    .optional()
+  lastSwitchTime: z.union([z.date(), z.iso.datetime({ offset: true })]).optional(),
+  accountCancellation: AccountCancellationSummarySchema.optional()
 });
 export type TeamTmbItemType = z.infer<typeof TeamTmbItemSchema>;
 
@@ -97,7 +115,7 @@ export type TeamMemberItemType<
   isSetMemberName: boolean;
   avatar: string;
   role: `${TeamMemberRoleEnum}`;
-  status: `${TeamMemberStatusEnum}`;
+  status: TeamMemberStatusReadType;
   contact?: string | null;
   createTime: Date;
   updateTime?: Date;
@@ -132,4 +150,21 @@ export type TeamInvoiceHeaderType = {
 export type TeamInvoiceHeaderInfoSchemaType = TeamInvoiceHeaderType & {
   _id: string;
   teamId: string;
+};
+
+export type TransferredResourceKind =
+  | 'agent'
+  | 'workflow'
+  | 'appFolder'
+  | 'plugin'
+  | 'toolFolder'
+  | 'dataset'
+  | 'datasetFolder'
+  | 'skill'
+  | 'skillFolder'
+  | 'group';
+
+export type TransferredResourceItem = {
+  kind: TransferredResourceKind;
+  name: string;
 };

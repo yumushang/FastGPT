@@ -15,14 +15,19 @@ import { serviceSideProps } from '@/web/common/i18n/utils';
 import { LANG_KEY, SHARE_LANG_KEY } from '@fastgpt/web/i18n/utils';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import { getInitOutLinkChatInfo } from '@/web/core/chat/api';
-import { MongoOutLink } from '@fastgpt/service/support/outLink/schema';
-import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { OutLinkRepoToken } from '@fastgpt/dal/db/repos/outLink/repo';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 
 import NextHead from '@/components/common/NextHead';
 import { useContextSelector } from 'use-context-selector';
 import ChatContextProvider, { ChatContext } from '@/web/core/chat/context/chatContext';
-import { ChatSourceTypeEnum, GetChatTypeEnum } from '@fastgpt/global/core/chat/constants';
+import {
+  ChatSourceTypeEnum,
+  GetChatTypeEnum,
+  ChatSourceEnum
+} from '@fastgpt/global/core/chat/constants';
 import { useMount } from 'ahooks';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
@@ -36,9 +41,6 @@ import ChatRecordContextProvider, {
 } from '@/web/core/chat/context/chatRecordContext';
 import { getDisplayHistoryTitle } from '@/web/core/chat/context/historyTitleUtils';
 import { useChatStore } from '@/web/core/chat/context/useChatStore';
-import { ChatSourceEnum } from '@fastgpt/global/core/chat/constants';
-import { type AppSchemaType } from '@fastgpt/global/core/app/type';
-import ChatQuoteList from '@/pageComponents/chat/ChatQuoteList';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import { ChatTypeEnum } from '@/components/core/chat/ChatContainer/ChatBox/constants';
 import ChatHistorySidebar from '@/pageComponents/chat/slider/ChatSliderSidebar';
@@ -56,11 +58,17 @@ import { postMarkChatRead } from '@/web/core/chat/history/api';
 import { useSandboxEditor, useSandboxStatus } from '@/pageComponents/chat/SandboxEditor/hook';
 import type { GetHistoriesBodyType } from '@fastgpt/global/openapi/core/chat/history/api';
 import type { OutLinkBrandingType } from '@fastgpt/global/support/outLink/branding';
+import type { FileUploadLimitsType } from '@fastgpt/global/common/file/limit';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
+import { UserError } from '@fastgpt/global/common/error/utils';
+import { isKnownAppType } from '@fastgpt/global/core/app/type';
 
 const logger = getLogger(LogCategories.MODULE.CHAT.ITEM);
 
 const CustomPluginRunBox = dynamic(() => import('@/pageComponents/chat/CustomPluginRunBox'));
+const ChatQuoteList = dynamic(() => import('@/pageComponents/chat/ChatQuoteList'), {
+  ssr: false
+});
 
 type Props = {
   appId: string;
@@ -82,6 +90,35 @@ type BrandingPageProps = {
   onDismissBrand: () => void;
   brandSession: React.MutableRefObject<ShareBrandSession>;
 };
+
+/**
+ * 过滤分享链接 URL query 中的空值，避免 `?var=` 覆盖应用变量默认值或污染上下文。
+ */
+export const formatShareCustomVariables = (
+  customVariables: Record<string, string | string[] | undefined>
+) =>
+  Object.fromEntries(
+    Object.entries(customVariables).filter(([_, value]) => {
+      if (value === undefined || value === '') return false;
+      if (Array.isArray(value)) return value.some((item) => item !== '');
+      return true;
+    })
+  );
+
+/**
+ * 合并分享链接外部变量与规范化后的表单变量：
+ * 表单变量（含用户编辑、默认值回退和类型转换）优先，未声明的非空 URL 参数继续透传。
+ */
+export const mergeShareChatVariables = ({
+  customVariables,
+  formVariables
+}: {
+  customVariables: Record<string, string | string[] | undefined>;
+  formVariables?: Record<string, any>;
+}) => ({
+  ...formatShareCustomVariables(customVariables),
+  ...formVariables
+});
 
 const OutLink = (props: Props & BrandingPageProps) => {
   const { t } = useSafeTranslation();
@@ -108,8 +145,8 @@ const OutLink = (props: Props & BrandingPageProps) => {
   const { outLinkAuthData, appId, chatId } = useChatStore();
 
   // Remove empty value field
-  const formatedCustomVariables = useMemo(() => {
-    return Object.fromEntries(Object.entries(customVariables).filter(([_, value]) => value !== ''));
+  const formatedCustomVariables = useMemoEnhance(() => {
+    return formatShareCustomVariables(customVariables);
   }, [customVariables]);
 
   const forbidLoadChatRef = useContextSelector(ChatContext, (v) => v.forbidLoadChat);
@@ -121,6 +158,7 @@ const OutLink = (props: Props & BrandingPageProps) => {
   const clearChatRecords = useContextSelector(ChatItemContext, (v) => v.clearChatRecords);
   const isPlugin = useContextSelector(ChatItemContext, (v) => v.isPlugin);
   const chatBoxData = useContextSelector(ChatItemContext, (v) => v.chatBoxData);
+  const isSupportedAppType = isKnownAppType(chatBoxData.app.type);
   const setChatBoxData = useContextSelector(ChatItemContext, (v) => v.setChatBoxData);
   const datasetCiteData = useContextSelector(ChatItemContext, (v) => v.datasetCiteData);
   const setCiteModalData = useContextSelector(ChatItemContext, (v) => v.setCiteModalData);
@@ -140,6 +178,7 @@ const OutLink = (props: Props & BrandingPageProps) => {
 
   const initSign = useRef(false);
   const [branding, setBranding] = useState<OutLinkBrandingType>();
+  const [uploadLimits, setUploadLimits] = useState<FileUploadLimitsType>();
   const { data, loading } = useRequest(
     async () => {
       const shareId = outLinkAuthData?.shareId;
@@ -174,8 +213,11 @@ const OutLink = (props: Props & BrandingPageProps) => {
       manual: false,
       refreshDeps: [shareId, outLinkAuthData, chatId],
       onSuccess(res) {
-        // 补写 chatId 时会跳过初始化；只用有效响应更新品牌，避免 undefined 清空展示状态。
-        if (res) setBranding(res.branding);
+        // 补写 chatId 时会跳过初始化；只用有效响应更新品牌和上传限制，避免 undefined 清空展示状态。
+        if (res) {
+          setBranding(res.branding);
+          setUploadLimits(res.uploadLimits);
+        }
       },
       onFinally() {
         forbidLoadChatRef.current = false;
@@ -228,8 +270,12 @@ const OutLink = (props: Props & BrandingPageProps) => {
       controller,
       generatingMessage,
       variables,
-      responseChatItemId
+      responseChatItemId,
+      interruptId
     }: StartChatFnProps) => {
+      if (!isKnownAppType(chatBoxData.app.type)) {
+        return Promise.reject(new UserError(t('app:unknown_app_type_tip')));
+      }
       const completionChatId = chatId || getNanoid();
       const histories = messages.slice(-1);
 
@@ -247,11 +293,12 @@ const OutLink = (props: Props & BrandingPageProps) => {
       const { responseText } = await streamFetch({
         data: {
           messages: histories,
-          variables: {
-            ...variables,
-            ...customVariables
-          },
+          variables: mergeShareChatVariables({
+            customVariables: formatedCustomVariables,
+            formVariables: variables
+          }),
           responseChatItemId,
+          ...(interruptId ? { interruptId } : {}),
           chatId: completionChatId,
           outLinkAuthData,
           retainDatasetCite: isShowCite,
@@ -261,33 +308,38 @@ const OutLink = (props: Props & BrandingPageProps) => {
         abortCtrl: controller
       });
 
-      // new chat
-      if (completionChatId !== chatId) {
-        onChangeChatId(completionChatId, true);
-      }
+      // 离开中断本地订阅时不回写旧 chatId，也不通知宿主已完成。
+      if (!controller.signal.aborted) {
+        // new chat
+        if (completionChatId !== chatId) {
+          onChangeChatId(completionChatId, true);
+        }
 
-      // hook message
-      window.top?.postMessage(
-        {
-          type: 'shareChatFinish',
-          data: {
-            question: histories[0]?.content,
-            answer: responseText
-          }
-        },
-        '*'
-      );
+        // hook message
+        window.top?.postMessage(
+          {
+            type: 'shareChatFinish',
+            data: {
+              question: histories[0]?.content,
+              answer: responseText
+            }
+          },
+          '*'
+        );
+      }
 
       return { responseText, isNewChat: forbidLoadChatRef.current };
     },
     [
+      chatBoxData.app.type,
       chatId,
-      customVariables,
+      formatedCustomVariables,
       outLinkAuthData,
       isShowCite,
       props.showSkillReferences,
       forbidLoadChatRef,
-      onChangeChatId
+      onChangeChatId,
+      t
     ]
   );
 
@@ -298,9 +350,9 @@ const OutLink = (props: Props & BrandingPageProps) => {
   });
 
   const RenderHistoryList = useMemo(() => {
-    // 语言入口跟随历史侧栏挂载：PC 放侧栏底部，移动端放抽屉底部且选择后关闭抽屉。
+    // 语言入口跟随历史侧栏挂载：PC 放侧栏底部，移动端抽屉外层已有内边距，避免重复留白。
     const footerSlot = (
-      <Box flexShrink={0} p={3} mt="auto">
+      <Box flexShrink={0} p={isPc ? 3 : 0} mt="auto">
         <ChatLanguageSelector mode="share" onSelected={isPc ? undefined : onCloseSlider} />
       </Box>
     );
@@ -338,7 +390,7 @@ const OutLink = (props: Props & BrandingPageProps) => {
         minH={0}
         minW={0}
         gap={datasetCiteData ? 0 : 4}
-        {...(isEmbed ? { p: '0 !important', borderRadius: '0', boxShadow: 'none' } : { p: [0, 5] })}
+        {...(isEmbed ? { p: '0 !important' } : { p: [0, 5] })}
       >
         {showChatContainer && (
           <PageContainer
@@ -348,11 +400,17 @@ const OutLink = (props: Props & BrandingPageProps) => {
             minW={0}
             p={'0 !important'}
             insertProps={
-              datasetCiteData
+              isEmbed
                 ? {
-                    borderRadius: [0, '16px 0 0 16px']
+                    borderWidth: 0,
+                    borderRadius: 0,
+                    boxShadow: 'none'
                   }
-                : undefined
+                : datasetCiteData
+                  ? {
+                      borderRadius: [0, '16px 0 0 16px']
+                    }
+                  : undefined
             }
           >
             <Flex h={'100%'} minH={0} minW={0} flexDirection={['column', 'row']}>
@@ -379,7 +437,16 @@ const OutLink = (props: Props & BrandingPageProps) => {
                         history={chatRecords}
                         chatType={ChatTypeEnum.share}
                         rightActions={<SandboxEntryIcon onOpen={onOpenSandboxModal} />}
-                        endActions={headerBrand}
+                        endActions={
+                          showHistory !== '1' ? (
+                            <>
+                              <ChatLanguageSelector mode="share" placement="bottom-end" />
+                              {headerBrand}
+                            </>
+                          ) : (
+                            headerBrand
+                          )
+                        }
                       />
                     ) : (
                       <Flex
@@ -452,17 +519,20 @@ const OutLink = (props: Props & BrandingPageProps) => {
                           {narrowBrand && <ComplianceTip type="chat" pt={0} pb={0} />}
                         </Flex>
 
-                        {hideMenu === '1' ? (
-                          <Box minW="36px" />
-                        ) : (
-                          <Box minW="36px">
-                            <ToolMenu
-                              history={chatRecords}
-                              reserveSpace={showWorkorder !== undefined}
-                              chatType={ChatTypeEnum.share}
-                            />
-                          </Box>
-                        )}
+                        <Flex
+                          minW="36px"
+                          flexShrink={0}
+                          alignItems="center"
+                          justifyContent="flex-end"
+                          gap={1}
+                          // 工单宿主右上角关闭按钮由操作组容器在布局中统一让位，避免仅位移按钮时标题挤入图标区。
+                          pr={showWorkorder !== undefined ? '32px' : 0}
+                        >
+                          {showHistory !== '1' && <ChatLanguageSelector mode="share" isCollapsed />}
+                          {hideMenu !== '1' && (
+                            <ToolMenu history={chatRecords} chatType={ChatTypeEnum.share} />
+                          )}
+                        </Flex>
                       </Flex>
                     ))}
                   {/* 无常规页头时仍保留品牌所在的 header 行，避免覆盖聊天内容。 */}
@@ -488,19 +558,38 @@ const OutLink = (props: Props & BrandingPageProps) => {
                     </Flex>
                   )}
                 </Box>
+                {!loading && !isSupportedAppType && (
+                  <Box
+                    px={4}
+                    py={2}
+                    bg={'myGray.50'}
+                    borderBottom={'1px solid'}
+                    borderColor={'myGray.200'}
+                    fontSize={'xs'}
+                    color={'myGray.600'}
+                    textAlign={'center'}
+                  >
+                    {t('app:unknown_app_type_tip')}
+                  </Box>
+                )}
                 {/* chat box */}
                 <Box flex={1} minH={0} minW={0} overflow={'hidden'} bg={'white'}>
                   {isPlugin ? (
                     <CustomPluginRunBox
                       complianceTipPlacement={complianceTipPlacement}
+                      isReady={!loading}
                       appId={appId}
                       chatId={chatId}
                       outLinkAuthData={outLinkAuthData}
+                      fileUploadLimits={uploadLimits}
+                      initialVariables={formatedCustomVariables}
                       onNewChat={() => {
                         clearChatRecords();
                         onChangeChatId(getNanoid());
                       }}
                       onStartChat={startChat}
+                      onMarkChatRead={postMarkChatRead}
+                      onChatGenerateStatusChange={onChatGenerateStatusChange}
                     />
                   ) : (
                     <ChatBox
@@ -509,6 +598,7 @@ const OutLink = (props: Props & BrandingPageProps) => {
                       sourceTarget={{ sourceType: ChatSourceTypeEnum.app, sourceId: appId }}
                       chatId={chatId}
                       outLinkAuthData={outLinkAuthData}
+                      fileUploadLimits={uploadLimits}
                       features={{
                         autoResume: true,
                         fbTypes: ['user'],
@@ -519,7 +609,7 @@ const OutLink = (props: Props & BrandingPageProps) => {
                         tts: true,
                         sandbox: true
                       }}
-                      onStartChat={startChat}
+                      onStartChat={isSupportedAppType ? startChat : undefined}
                       onMarkChatRead={postMarkChatRead}
                       onChatGenerateStatusChange={onChatGenerateStatusChange}
                       chatType={ChatTypeEnum.share}
@@ -546,11 +636,22 @@ const OutLink = (props: Props & BrandingPageProps) => {
             w={0}
             maxW={'560px'}
             p={'0 !important'}
-            insertProps={{
-              borderLeft: '1px solid',
-              borderLeftColor: 'myGray.200',
-              borderRadius: [0, '0 16px 16px 0']
-            }}
+            insertProps={
+              isEmbed
+                ? {
+                    borderWidth: 0,
+                    borderLeftWidth: '1px',
+                    borderLeftStyle: 'solid',
+                    borderLeftColor: 'myGray.200',
+                    borderRadius: 0,
+                    boxShadow: 'none'
+                  }
+                : {
+                    borderLeft: '1px solid',
+                    borderLeftColor: 'myGray.200',
+                    borderRadius: [0, '0 16px 16px 0']
+                  }
+            }
           >
             <ChatQuoteList
               rawSearch={datasetCiteData.rawSearch}
@@ -691,18 +792,21 @@ export async function getServerSideProps(context: any) {
   const authToken = context?.query?.authToken || '';
   const customUid = context?.query?.customUid || '';
 
-  const app = await (async () => {
+  const shareMeta = await (async () => {
     try {
-      return MongoOutLink.findOne(
-        {
-          shareId,
-          // 分享页只公开分享渠道，不能用其他渠道的 ID 读取应用信息。
-          type: PublishChannelEnum.share
-        },
-        'appId canDownloadSource showCite showFullText showRunningStatus showSkillReferences'
-      )
-        .populate<{ associatedApp: AppSchemaType }>('associatedApp', 'name avatar intro')
-        .lean();
+      // 分享页只公开分享渠道，不能用其他渠道的 ID 读取应用信息。
+      const outLink = await injectRepo(OutLinkRepoToken).findPublicShareMetaByShareId({ shareId });
+      if (!outLink) return undefined;
+
+      // 应用层按 appId 显式回表窄摘要，1:1 保持原 `.populate('associatedApp')` 展示语义并隔离无关历史脏字段。
+      const associatedApp = await injectRepo(AppRepoToken).findFavouriteSummaryById({
+        id: outLink.appId
+      });
+
+      return {
+        outLink,
+        associatedApp
+      };
     } catch (error) {
       logger.error('getServerSideProps failed', {
         error,
@@ -714,22 +818,26 @@ export async function getServerSideProps(context: any) {
 
   return {
     props: {
-      appId: app?.appId ? String(app?.appId) : '',
-      appName: app?.associatedApp?.name ?? 'AI',
-      appAvatar: app?.associatedApp?.avatar ?? '',
-      appIntro: app?.associatedApp?.intro ?? 'AI',
-      canDownloadSource: app?.canDownloadSource ?? false,
-      isShowCite: app?.showCite ?? false,
-      isShowFullText: app?.showFullText ?? false,
-      showRunningStatus: app?.showRunningStatus ?? false,
-      showSkillReferences: app?.showSkillReferences ?? false,
+      appId: shareMeta?.outLink.appId ?? '',
+      appName: shareMeta?.associatedApp?.name ?? 'AI',
+      appAvatar: shareMeta?.associatedApp?.avatar ?? '',
+      appIntro: shareMeta?.associatedApp?.intro ?? 'AI',
+      canDownloadSource: shareMeta?.outLink.canDownloadSource ?? false,
+      isShowCite: shareMeta?.outLink.showCite ?? false,
+      isShowFullText: shareMeta?.outLink.showFullText ?? false,
+      showRunningStatus: shareMeta?.outLink.showRunningStatus ?? false,
+      showSkillReferences: shareMeta?.outLink.showSkillReferences ?? false,
       shareId: shareId ?? '',
       authToken: authToken ?? '',
       customUid,
       // 分享页同样挂载全局 Layout，预加载强制成员名弹窗所需的 namespace。
-      ...(await serviceSideProps(context, ['file', 'app', 'chat', 'workflow', 'account_team'], {
-        langCookieKey: SHARE_LANG_KEY,
-        fallbackLangCookieKey: LANG_KEY
+      ...(await serviceSideProps({
+        content: context,
+        ns: ['file', 'app', 'chat', 'workflow', 'account_team'],
+        options: {
+          langCookieKey: SHARE_LANG_KEY,
+          fallbackLangCookieKey: LANG_KEY
+        }
       }))
     }
   };

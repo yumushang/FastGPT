@@ -795,15 +795,20 @@ async function routeMatrix(w, context, { userScope = false, proxyScope = false }
       } else rejected(wrong);
       assert.deepEqual(await w.snapshot(w.W, ids), before);
       if (route.route.endsWith('/closeCustom')) {
-        // 个人密钥同样支持 customUid，不能在会话鉴权后又退回只接受 Cookie 的旧入口。
-        await w.acl('A', w.W, 4);
+        // 具备日志权限的个人密钥可以关闭反馈，但不能指定 customUid。
+        await w.acl('A', w.W, 8);
         try {
-          const result = await f.call(
-            route.route,
-            { ...payload, appId: w.W, customUid },
-            route.method,
-            w.personal()
+          const personalInput = { ...payload, appId: w.W };
+          rejected(
+            await f.request(
+              route.route,
+              { ...personalInput, customUid },
+              route.method,
+              w.personal()
+            )
           );
+          assert.deepEqual(await w.snapshot(w.W, ids), before);
+          const result = await f.call(route.route, personalInput, route.method, w.personal());
           await route.check(result, payload);
         } finally {
           await w.acl('A', w.W, 0);

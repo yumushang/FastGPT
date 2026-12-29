@@ -28,7 +28,11 @@ function createMockContainer(isInteractive = false): CliContainer {
         config: { schemaVersion: 1, currentProfile: 'default', profiles: {} },
         warnings: []
       }),
-      write: async () => '/tmp/config.json'
+      write: async () => '/tmp/config.json',
+      setCurrentProfile: async () => '/tmp/config.json',
+      patchProfile: async () => '/tmp/config.json',
+      replaceProfile: async () => '/tmp/config.json',
+      deleteProfile: async () => '/tmp/config.json'
     },
     secretStore: {
       getBackendName: async () => 'file',
@@ -47,8 +51,18 @@ function createMockContainer(isInteractive = false): CliContainer {
     datasetService: {} as any,
     datasetCollectionService: {} as any,
     datasetDataService: {} as any,
+    fileService: {} as any,
+    agentService: {} as any,
+    agentVersionService: {} as any,
+    agentLogsService: {} as any,
     chatService: {} as any,
     modelService: createModelService(),
+    platformSkillService: {} as any,
+    toolFolderService: {} as any,
+    mcpToolService: {} as any,
+    httpToolService: {} as any,
+    workflowLocalService: {} as any,
+    workflowSyncService: {} as any,
     readJsonInput: async () => ({}),
     stdout: () => {},
     stderr: () => {}

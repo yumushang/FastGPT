@@ -1,13 +1,19 @@
 import { ChatCompletionRequestMessageRoleEnum } from '@fastgpt/global/core/ai/constants';
 import type {
   ChatCompletionMessageParam,
-  ChatCompletionMessageToolCall
+  ChatCompletionMessageToolCall,
+  ChatCompletionTool
 } from '@fastgpt/global/core/ai/llm/type';
+import type {
+  BlockedToolCallReason,
+  LLMAttachedMediaMap
+} from '@fastgpt/service/core/ai/llm/request/types';
 import type { Mock } from 'vitest';
 
 type CreateLLMResponseArgs = {
   body: {
     messages: ChatCompletionMessageParam[];
+    tools?: ChatCompletionTool[];
   };
   onStreaming?: (e: { text: string }) => void;
   onReasoning?: (e: { text: string }) => void;
@@ -19,12 +25,14 @@ type LLMQueueItem = {
   answerText?: string;
   reasoningText?: string;
   toolCalls?: ChatCompletionMessageToolCall[];
+  blockedToolCalls?: Record<string, BlockedToolCallReason>;
   finishReason?: 'stop' | 'tool_calls' | 'error' | 'length';
   responseEmptyTip?: string;
   error?: unknown;
   inputTokens?: number;
   outputTokens?: number;
   usedUserOpenAIKey?: boolean;
+  attachedMediaUrls?: LLMAttachedMediaMap;
 };
 
 type LLMQueueEntry = LLMQueueItem | ((args: CreateLLMResponseArgs) => LLMQueueItem);
@@ -116,6 +124,7 @@ export const mockCreateLLMResponseQueue = (createLLMResponseMock: Mock, queue: L
       answerText: item.answerText || '',
       reasoningText: item.reasoningText || '',
       toolCalls: item.toolCalls,
+      ...(item.blockedToolCalls ? { blockedToolCalls: item.blockedToolCalls } : {}),
       finish_reason: item.finishReason || 'stop',
       usage: {
         inputTokens: item.inputTokens ?? 0,
@@ -123,6 +132,7 @@ export const mockCreateLLMResponseQueue = (createLLMResponseMock: Mock, queue: L
         usedUserOpenAIKey: item.usedUserOpenAIKey ?? false
       },
       requestMessages: args.body.messages,
+      ...(item.attachedMediaUrls ? { attachedMediaUrls: item.attachedMediaUrls } : {}),
       assistantMessage,
       completeMessages: [...args.body.messages, assistantMessage]
     };

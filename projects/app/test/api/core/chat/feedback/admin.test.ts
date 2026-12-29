@@ -1,8 +1,17 @@
 import handler from '@/pages/api/core/chat/feedback/adminUpdate';
+import getRecordsV2Handler from '@/pages/api/core/chat/record/getRecords_v2';
+import getPaginationRecordsHandler from '@/pages/api/core/chat/record/getPaginationRecords';
 import {
   type AdminUpdateFeedbackBodyType,
   type AdminUpdateFeedbackResponseType
 } from '@fastgpt/global/openapi/core/chat/feedback/api';
+import type {
+  GetPaginationRecordsBodyType,
+  GetPaginationRecordsResponseType,
+  GetRecordsV2BodyType,
+  GetRecordsV2ResponseType
+} from '@fastgpt/global/openapi/core/chat/record/api';
+import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import {
   ChatRoleEnum,
@@ -10,12 +19,30 @@ import {
   ChatSourceTypeEnum
 } from '@fastgpt/global/core/chat/constants';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoChatItem } from '@fastgpt/service/core/chat/chatItemSchema';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { getZodParseErrorInputSource } from '@fastgpt/service/common/zod/requestParseError';
+import { insertAppDoc } from '@test/utils/appFixture';
+import {
+  clearChatItemCollection,
+  findChatItemDocById,
+  findOneChatItemDoc,
+  insertChatItemDoc,
+  updateOneChatItemDoc
+} from '@test/utils/chatItemFixture';
+import { insertChatDoc, updateOneChatDoc } from '@test/utils/chatFixture';
+import { insertResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
 import { getUser } from '@test/datas/users';
 import { Call } from '@test/utils/request';
 import { describe, expect, it, beforeEach } from 'vitest';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { OutLinkRepoToken } from '@fastgpt/dal/db/repos/outLink/repo';
+import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
+import {
+  PerResourceTypeEnum,
+  ReadRoleVal,
+  WriteRoleVal
+} from '@fastgpt/global/support/permission/constant';
+import { AppReadChatLogRoleVal } from '@fastgpt/global/support/permission/app/constant';
 
 type EmptyQuery = Record<string, never>;
 
@@ -29,7 +56,7 @@ describe('adminUpdate api test', () => {
     testUser = await getUser('test-user-admin-feedback');
 
     // Create test app
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       name: 'Test App',
       type: AppTypeEnum.simple,
       teamId: testUser.teamId,
@@ -41,7 +68,7 @@ describe('adminUpdate api test', () => {
     dataId = getNanoid();
 
     // Create chat
-    await MongoChat.create({
+    await insertChatDoc({
       teamId: testUser.teamId,
       tmbId: testUser.tmbId,
       sourceType: ChatSourceTypeEnum.app,
@@ -51,7 +78,7 @@ describe('adminUpdate api test', () => {
     });
 
     // Create chat item
-    await MongoChatItem.create({
+    await insertChatItemDoc({
       teamId: testUser.teamId,
       tmbId: testUser.tmbId,
       userId: testUser.userId,
@@ -71,9 +98,10 @@ describe('adminUpdate api test', () => {
     });
   });
 
-  it('should update admin feedback successfully', async () => {
-    const datasetId = getNanoid();
-    const feedbackDataId = getNanoid();
+  it('should update admin feedback and remain readable by record endpoints', async () => {
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+    const feedbackDataId = createEntityId();
     const q = 'What is AI?';
     const a = 'AI stands for Artificial Intelligence';
 
@@ -88,6 +116,7 @@ describe('adminUpdate api test', () => {
         chatId,
         dataId,
         datasetId,
+        collectionId,
         feedbackDataId,
         q,
         a
@@ -97,18 +126,115 @@ describe('adminUpdate api test', () => {
     expect(res.code).toBe(200);
     expect(res.error).toBeUndefined();
 
-    // Verify that adminFeedback was updated
-    const updatedChatItem = await MongoChatItem.findOne({
+    const updatedChatItem = await findOneChatItemDoc({
       appId,
       chatId,
       dataId
     });
 
-    expect(updatedChatItem?.adminFeedback).toBeDefined();
-    expect(updatedChatItem?.adminFeedback?.datasetId).toBe(datasetId);
-    expect(updatedChatItem?.adminFeedback?.dataId).toBe(feedbackDataId);
-    expect(updatedChatItem?.adminFeedback?.q).toBe(q);
-    expect(updatedChatItem?.adminFeedback?.a).toBe(a);
+    expect(updatedChatItem?.adminFeedback).toMatchObject({
+      datasetId,
+      collectionId,
+      feedbackDataId,
+      q,
+      a
+    });
+
+    const recordsV2Res = await Call<GetRecordsV2BodyType, EmptyQuery, GetRecordsV2ResponseType>(
+      getRecordsV2Handler,
+      {
+        auth: testUser,
+        body: { appId, chatId, pageSize: 10 }
+      }
+    );
+    expect(recordsV2Res.code).toBe(200);
+    expect(recordsV2Res.data?.list[0]).toMatchObject({
+      obj: ChatRoleEnum.AI,
+      adminFeedback: {
+        datasetId,
+        collectionId,
+        feedbackDataId,
+        q,
+        a
+      }
+    });
+
+    const paginationRes = await Call<
+      GetPaginationRecordsBodyType,
+      EmptyQuery,
+      GetPaginationRecordsResponseType
+    >(getPaginationRecordsHandler, {
+      auth: testUser,
+      body: { appId, chatId, offset: 0, pageSize: 10 }
+    });
+    expect(paginationRes.code).toBe(200);
+    expect(paginationRes.data?.list[0]).toMatchObject({
+      obj: ChatRoleEnum.AI,
+      adminFeedback: {
+        datasetId,
+        collectionId,
+        feedbackDataId,
+        q,
+        a
+      }
+    });
+  });
+
+  it('normalizes legacy persisted adminFeedback records without failing record queries', async () => {
+    await updateOneChatItemDoc(
+      { chatId, dataId, obj: ChatRoleEnum.AI },
+      {
+        $set: {
+          adminFeedback: {
+            datasetId: 'legacy-dataset',
+            dataId: 'legacy-feedback-data-id',
+            q: 'legacy question',
+            a: 'legacy answer'
+          }
+        }
+      }
+    );
+
+    const recordsV2Res = await Call<GetRecordsV2BodyType, EmptyQuery, GetRecordsV2ResponseType>(
+      getRecordsV2Handler,
+      {
+        auth: testUser,
+        body: { appId, chatId, pageSize: 10 }
+      }
+    );
+
+    expect(recordsV2Res.code).toBe(200);
+    expect(recordsV2Res.data?.list[0]).toMatchObject({
+      obj: ChatRoleEnum.AI,
+      adminFeedback: {
+        datasetId: 'legacy-dataset',
+        collectionId: '',
+        feedbackDataId: 'legacy-feedback-data-id',
+        q: 'legacy question',
+        a: 'legacy answer'
+      }
+    });
+  });
+
+  it('rejects invalid collectionId when provided', async () => {
+    const res = await Call<
+      AdminUpdateFeedbackBodyType,
+      EmptyQuery,
+      AdminUpdateFeedbackResponseType
+    >(handler, {
+      auth: testUser,
+      body: {
+        appId,
+        chatId,
+        dataId,
+        datasetId: createEntityId(),
+        collectionId: 'collection123',
+        feedbackDataId: createEntityId(),
+        q: 'invalid collection test'
+      }
+    });
+
+    expect(getZodParseErrorInputSource(res.error)).toEqual({ inputSource: 'body' });
   });
 
   it('should fail when user does not have permission', async () => {
@@ -135,21 +261,21 @@ describe('adminUpdate api test', () => {
     expect(res.error).toBeDefined();
   });
   it('only updates AI when Human and AI share the round dataId', async () => {
-    const original = await MongoChatItem.findOne({
+    const original = await findOneChatItemDoc({
       appId,
       chatId,
       dataId,
       obj: ChatRoleEnum.AI
-    }).lean();
-    await MongoChatItem.deleteOne({ _id: original!._id });
-    const human = await MongoChatItem.create({
-      ...original,
+    });
+    await clearChatItemCollection({ _id: original!._id });
+    const human = await insertChatItemDoc({
+      ...original!,
       _id: undefined,
       obj: ChatRoleEnum.Human,
       adminFeedback: undefined,
       customFeedbacks: ['human-keep']
     });
-    const ai = await MongoChatItem.create({ ...original, _id: undefined });
+    const ai = await insertChatItemDoc({ ...original!, _id: undefined });
     const res = await Call(handler, {
       auth: testUser,
       body: {
@@ -163,11 +289,217 @@ describe('adminUpdate api test', () => {
       }
     });
     expect(res.code).toBe(200);
-    const afterHuman = await MongoChatItem.findById(human._id).lean();
+    const afterHuman = await findChatItemDocById(human._id);
     expect(afterHuman?.adminFeedback).toBeUndefined();
     expect(afterHuman?.customFeedbacks).toEqual(['human-keep']);
-    expect((await MongoChatItem.findById(ai._id).lean())?.adminFeedback?.dataId).toBe(
+    expect((await findChatItemDocById(ai._id))?.adminFeedback?.feedbackDataId).toBe(
       'fixture-reference'
     );
+  });
+
+  it('rejects outLink share visitors and read-only collaborators even on their own chats', async () => {
+    const shareId = getNanoid();
+    const outLinkUid = 'visitor-1';
+    const visitorChatId = getNanoid();
+    const visitorDataId = getNanoid();
+    const link = await injectRepo(OutLinkRepoToken).create({
+      data: {
+        shareId,
+        appId,
+        teamId: String(testUser.teamId),
+        tmbId: String(testUser.tmbId),
+        type: PublishChannelEnum.share,
+        name: 'Feedback OutLink',
+        allowAnonymous: true
+      }
+    });
+    await insertChatDoc({
+      teamId: testUser.teamId,
+      tmbId: testUser.tmbId,
+      sourceType: ChatSourceTypeEnum.app,
+      appId,
+      chatId: visitorChatId,
+      source: ChatSourceEnum.share,
+      outLinkUid
+    });
+    await updateOneChatDoc(
+      { appId, chatId: visitorChatId },
+      { $set: { publishSource: { type: 'share', id: link._id }, outLinkUid } }
+    );
+    const visitorAi = await insertChatItemDoc({
+      teamId: testUser.teamId,
+      tmbId: testUser.tmbId,
+      userId: testUser.userId,
+      sourceType: ChatSourceTypeEnum.app,
+      appId,
+      chatId: visitorChatId,
+      dataId: visitorDataId,
+      obj: ChatRoleEnum.AI,
+      value: [{ type: 'text', text: { content: 'Share response' } }]
+    });
+
+    const outLinkRes = await Call(handler, {
+      body: {
+        appId,
+        chatId: visitorChatId,
+        dataId: visitorDataId,
+        datasetId: 'fixture-dataset',
+        feedbackDataId: 'outlink-tamper',
+        q: 'q',
+        a: 'a',
+        outLinkAuthData: { shareId, outLinkUid }
+      }
+    });
+    expect(outLinkRes.code).toBe(500);
+    expect(outLinkRes.error).toBe(ChatErrEnum.unAuthChat);
+    expect((await findChatItemDocById(visitorAi._id))?.adminFeedback).toBeUndefined();
+
+    const readMember = await getUser(`read-member-${Math.random()}`, String(testUser.teamId));
+    await insertResourcePermissionDoc({
+      teamId: testUser.teamId,
+      resourceType: PerResourceTypeEnum.app,
+      resourceId: appId,
+      tmbId: readMember.tmbId,
+      permission: ReadRoleVal
+    });
+    const memberChatId = getNanoid();
+    const memberDataId = getNanoid();
+    await insertChatDoc({
+      teamId: testUser.teamId,
+      tmbId: readMember.tmbId,
+      sourceType: ChatSourceTypeEnum.app,
+      appId,
+      chatId: memberChatId,
+      source: ChatSourceEnum.online
+    });
+    const memberAi = await insertChatItemDoc({
+      teamId: testUser.teamId,
+      tmbId: readMember.tmbId,
+      userId: readMember.userId,
+      sourceType: ChatSourceTypeEnum.app,
+      appId,
+      chatId: memberChatId,
+      dataId: memberDataId,
+      obj: ChatRoleEnum.AI,
+      value: [{ type: 'text', text: { content: 'Member response' } }]
+    });
+
+    const readMemberRes = await Call(handler, {
+      auth: readMember,
+      body: {
+        appId,
+        chatId: memberChatId,
+        dataId: memberDataId,
+        datasetId: 'fixture-dataset',
+        feedbackDataId: 'member-tamper',
+        q: 'q',
+        a: 'a'
+      }
+    });
+    expect(readMemberRes.code).toBe(500);
+    expect(readMemberRes.error).toBe(ChatErrEnum.unAuthChat);
+    expect((await findChatItemDocById(memberAi._id))?.adminFeedback).toBeUndefined();
+  });
+
+  it('allows collaborators with write permission on own chat and readChatLog permission on app chats', async () => {
+    const writeMember = await getUser(`write-member-${Math.random()}`, String(testUser.teamId));
+    await insertResourcePermissionDoc({
+      teamId: testUser.teamId,
+      resourceType: PerResourceTypeEnum.app,
+      resourceId: appId,
+      tmbId: writeMember.tmbId,
+      permission: WriteRoleVal
+    });
+    const writerChatId = getNanoid();
+    const writerDataId = getNanoid();
+    await insertChatDoc({
+      teamId: testUser.teamId,
+      tmbId: writeMember.tmbId,
+      sourceType: ChatSourceTypeEnum.app,
+      appId,
+      chatId: writerChatId,
+      source: ChatSourceEnum.test
+    });
+    const writerAi = await insertChatItemDoc({
+      teamId: testUser.teamId,
+      tmbId: writeMember.tmbId,
+      userId: writeMember.userId,
+      sourceType: ChatSourceTypeEnum.app,
+      appId,
+      chatId: writerChatId,
+      dataId: writerDataId,
+      obj: ChatRoleEnum.AI,
+      value: [{ type: 'text', text: { content: 'Writer test response' } }]
+    });
+
+    const writeRes = await Call<
+      AdminUpdateFeedbackBodyType,
+      EmptyQuery,
+      AdminUpdateFeedbackResponseType
+    >(handler, {
+      auth: writeMember,
+      body: {
+        appId,
+        chatId: writerChatId,
+        dataId: writerDataId,
+        datasetId: 'writer-dataset',
+        feedbackDataId: 'writer-feedback',
+        q: 'q',
+        a: 'a'
+      }
+    });
+    expect(writeRes.code).toBe(200);
+    expect((await findChatItemDocById(writerAi._id))?.adminFeedback?.feedbackDataId).toBe(
+      'writer-feedback'
+    );
+
+    const writeOtherChatRes = await Call<
+      AdminUpdateFeedbackBodyType,
+      EmptyQuery,
+      AdminUpdateFeedbackResponseType
+    >(handler, {
+      auth: writeMember,
+      body: {
+        appId,
+        chatId,
+        dataId,
+        datasetId: 'writer-dataset',
+        feedbackDataId: 'writer-other-tamper',
+        q: 'q',
+        a: 'a'
+      }
+    });
+    expect(writeOtherChatRes.code).toBe(500);
+    expect(writeOtherChatRes.error).toBe(ChatErrEnum.unAuthChat);
+    expect((await findOneChatItemDoc({ appId, chatId, dataId }))?.adminFeedback).toBeUndefined();
+
+    const logViewer = await getUser(`log-viewer-${Math.random()}`, String(testUser.teamId));
+    await insertResourcePermissionDoc({
+      teamId: testUser.teamId,
+      resourceType: PerResourceTypeEnum.app,
+      resourceId: appId,
+      tmbId: logViewer.tmbId,
+      permission: AppReadChatLogRoleVal
+    });
+
+    const logViewerRes = await Call<
+      AdminUpdateFeedbackBodyType,
+      EmptyQuery,
+      AdminUpdateFeedbackResponseType
+    >(handler, {
+      auth: logViewer,
+      body: {
+        appId,
+        chatId,
+        dataId,
+        datasetId: 'log-dataset',
+        feedbackDataId: 'log-feedback',
+        q: 'q',
+        a: 'a'
+      }
+    });
+    expect(logViewerRes.code).toBe(200);
+    const updatedOwnerAi = await findOneChatItemDoc({ appId, chatId, dataId });
+    expect(updatedOwnerAi?.adminFeedback?.feedbackDataId).toBe('log-feedback');
   });
 });

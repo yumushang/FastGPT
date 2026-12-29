@@ -1,8 +1,13 @@
 import { UserErrEnum } from '@fastgpt/global/common/error/code/user';
 import { UserError } from '@fastgpt/global/common/error/utils';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
-import { verification, VerificationMaterialError } from '../../../../tmpData/verification';
-import { MongoUser } from '../../../schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
+import {
+  verification,
+  VerificationMaterialError,
+  type VerificationConsumeOptions
+} from '../../../../tmpData/verification';
 import { getPasswordLoginMinuteLimitCount } from '../../../../../common/system/constants';
 import {
   assertPasswordVerificationConsumeRateLimit,
@@ -38,11 +43,12 @@ const defaultDependencies: PasswordVerificationDependencies = {
       data: { preLoginCode: code },
       ttlPreset
     }),
-  findUserByCredentials: ({ username, password, session }) => {
-    const query = MongoUser.findOne({ username, password });
-    if (session) query.session(session);
-    return query;
-  },
+  findUserByCredentials: ({ username, password, tx }) =>
+    injectRepo(UserRepoToken).findLoginByCredentials({
+      username,
+      password,
+      tx
+    }),
   consumeInTransaction: verification.consumeInTransaction
 };
 
@@ -81,13 +87,16 @@ export class PasswordVerificationService {
   /** 在同一事务内完成凭据校验、业务回调和预登录材料消费。 */
   async withVerifiedCredentials<T>(
     params: VerifyPasswordCredentialsParams,
-    handler: PasswordVerificationHandler<T>
+    handler: PasswordVerificationHandler<T>,
+    options?: VerificationConsumeOptions
   ) {
     await this.dependencies.assertConsumeFrequency({
       account: params.username,
       scene: params.purpose
     });
 
+    // findUserByCredentials 恒定访问 UserRepoToken；合并调用方额外声明的仓储以便混合模式在回调前拒绝。
+    const repos = Array.from(new Set([UserRepoToken, ...(options?.repos ?? [])]));
     try {
       return await this.dependencies.consumeInTransaction(
         {
@@ -96,23 +105,27 @@ export class PasswordVerificationService {
           key: params.username,
           match: { preLoginCode: params.code }
         },
-        async ({ session }) => {
+        async ({ tx }) => {
+          if (!tx) {
+            throw new Error('Verification transaction missing DbSession');
+          }
           await params.beforeFindUserByCredentials?.({
             username: params.username,
-            session
+            tx
           });
 
           const user = await this.dependencies.findUserByCredentials({
             username: params.username,
             password: params.password,
-            session
+            tx
           });
           if (!user) {
             return Promise.reject(UserErrEnum.account_psw_error);
           }
 
-          return handler({ user, session });
-        }
+          return handler({ user, tx });
+        },
+        { repos }
       );
     } catch (error) {
       if (error instanceof VerificationMaterialError) {

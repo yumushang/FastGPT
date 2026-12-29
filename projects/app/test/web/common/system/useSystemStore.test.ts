@@ -103,19 +103,21 @@ describe('initStaticData through the real initialization pipeline', () => {
     };
 
     // 只替换 HTTP 传输，接口过滤、响应校验和 Store 更新均运行真实逻辑。
-    mocks.GET.mockImplementation(async (_url: string, query: { bufferId?: string }) => {
-      const response = await Call(handler, {
-        headers: { referer: mocks.referer },
-        query,
-        ...(mocks.authenticated
-          ? {
-              auth
-            }
-          : {})
-      });
-      if (response.code !== 200) throw response.error;
-      return response.data;
-    });
+    mocks.GET.mockImplementation(
+      async ({ params: query }: { url: string; params: { bufferId?: string } }) => {
+        const response = await Call(handler, {
+          headers: { referer: mocks.referer },
+          query,
+          ...(mocks.authenticated
+            ? {
+                auth
+              }
+            : {})
+        });
+        if (response.code !== 200) throw response.error;
+        return response.data;
+      }
+    );
   });
 
   afterAll(() => {
@@ -136,7 +138,7 @@ describe('initStaticData through the real initialization pipeline', () => {
     expect(publicConfig.limit).toEqual({ uploadFileMaxAmount: 7, uploadFileMaxSize: 32 });
     expect(publicConfig.limit?.uploadFileMaxSize).toBe(32);
     expect(useSystemStore.getState().feConfigs).toEqual(publicConfig);
-    expect(useSystemStore.getState().initDataBufferId).toBe(`unAuth_v11_sso_0_${configVersion}`);
+    expect(useSystemStore.getState().initDataBufferId).toBe(`unAuth_v13_sso_0_${configVersion}`);
     expect(JSON.parse(storage.get('globalStore')!).state.feConfigs).toEqual(publicConfig);
 
     const cached = await clientInitData();
@@ -169,18 +171,18 @@ describe('initStaticData through the real initialization pipeline', () => {
     const anonymous = await clientInitData();
     expect(anonymous.feConfigs).toEqual(publicConfig);
     expect(useSystemStore.getState().feConfigs).toEqual(publicConfig);
-    expect(useSystemStore.getState().initDataBufferId).toBe(`unAuth_v11_sso_0_${configVersion}`);
+    expect(useSystemStore.getState().initDataBufferId).toBe(`unAuth_v13_sso_0_${configVersion}`);
     expect(useSystemStore.getState().systemVersion).toBe('4.17.3');
     expect(JSON.parse(storage.get('globalStore')!).state.feConfigs).toEqual(publicConfig);
 
     expect(mocks.GET.mock.calls).toEqual(
       [
         'unAuth_config-1',
-        `unAuth_v11_sso_0_${configVersion}`,
-        `unAuth_v11_sso_0_${configVersion}`,
+        `unAuth_v13_sso_0_${configVersion}`,
+        `unAuth_v13_sso_0_${configVersion}`,
         configVersion,
         configVersion
-      ].map((bufferId) => ['/common/system/getInitData', { bufferId }])
+      ].map((bufferId) => [{ url: '/common/system/getInitData', params: { bufferId } }])
     );
   });
 
@@ -221,9 +223,12 @@ describe('initStaticData through the real initialization pipeline', () => {
   it('keeps public plans and documentation consumers available across cache hits', async () => {
     mocks.referer = 'https://app.example.com/price';
     await clientInitData({ includeSubPlans: true });
-    expect(mocks.GET).toHaveBeenLastCalledWith('/common/system/getInitData', {
-      bufferId: undefined,
-      includeSubPlans: true
+    expect(mocks.GET).toHaveBeenLastCalledWith({
+      url: '/common/system/getInitData',
+      params: {
+        bufferId: undefined,
+        includeSubPlans: true
+      }
     });
     const { subPlans } = useSystemStore.getState();
     expect(subPlans).toEqual(getSystemInstanceConfig().commercial.subPlans);

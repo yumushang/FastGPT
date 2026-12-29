@@ -8,13 +8,17 @@ import {
   postUpdateDatasetCollaborators
 } from '@/web/core/dataset/api/collaborator';
 import { postRebuildEmbedding } from '@/web/core/dataset/api/training';
-import { postDisableCollectionPermission } from '@/web/core/dataset/api';
+import { postDisableCollectionPermission, putDatasetById } from '@/web/core/dataset/api';
 import { DatasetPageContext } from '@/web/core/dataset/context/datasetPageContext';
 import { Box, Flex, Input, Switch, Skeleton, SkeletonText } from '@chakra-ui/react';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
-import { DatasetTypeEnum, DatasetTypeMap } from '@fastgpt/global/core/dataset/constants';
+import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { isApiDatasetType } from '@fastgpt/global/core/dataset/utils';
 import type { DatasetItemType } from '@fastgpt/global/core/dataset/type';
-import type { MyEmbeddingModelItemType } from '@fastgpt/global/openapi/core/ai/model/api';
+import type {
+  MyEmbeddingModelItemType,
+  MyLLMModelItemType
+} from '@fastgpt/global/openapi/core/ai/model/api';
 import { ReadRoleVal } from '@fastgpt/global/support/permission/constant';
 import { DatasetRoleList } from '@fastgpt/global/support/permission/dataset/constant';
 import Avatar from '@fastgpt/web/components/common/Avatar';
@@ -25,6 +29,7 @@ import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 import QuestionTip from '@fastgpt/web/components/common/MyTooltip/QuestionTip';
 import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
+import { useToast } from '@fastgpt/web/hooks/useToast';
 import { useTranslation } from 'next-i18next';
 import dynamic from 'next/dynamic';
 import React, { useEffect, useState } from 'react';
@@ -36,16 +41,33 @@ import type { EditAPIDatasetInfoFormType } from './components/EditApiServiceModa
 const EditResourceModal = dynamic(() => import('@/components/common/Modal/EditResourceModal'));
 const EditAPIDatasetInfoModal = dynamic(() => import('./components/EditApiServiceModal'));
 
+/** 表单同时承接接口返回的初始模型对象与目录选择器新选中的 `MyModelItemType`，提交时仅提取稳定 `modelId`。 */
+type DatasetInfoFormType = Omit<
+  DatasetItemType,
+  'vectorModel' | 'agentModel' | 'vlmModel' | 'audioModel' | 'videoModel'
+> & {
+  vectorModel?: DatasetItemType['vectorModel'] | MyEmbeddingModelItemType;
+  agentModel?: DatasetItemType['agentModel'] | MyLLMModelItemType;
+  vlmModel?: DatasetItemType['vlmModel'] | MyLLMModelItemType;
+  audioModel?: DatasetItemType['audioModel'] | MyLLMModelItemType;
+  videoModel?: DatasetItemType['videoModel'] | MyLLMModelItemType;
+};
+
 const Info = ({ datasetId }: { datasetId: string }) => {
   const { t } = useTranslation();
+  const { toast } = useToast();
   const {
     datasetDetail,
+    permissionSwitch,
+    runPermissionSwitch,
     loadDatasetDetail,
     updateDataset,
     hasTrainingTask,
+    rebuild,
     refreshCollectionList
   } = useContextSelector(DatasetPageContext, (v) => v);
   const { feConfigs } = useSystemStore();
+  const isApiDataset = isApiDatasetType(datasetDetail.type);
 
   const [editedDataset, setEditedDataset] = useState<EditResourceInfoFormType>();
   const [editedAPIDataset, setEditedAPIDataset] = useState<EditAPIDatasetInfoFormType>();
@@ -53,7 +75,7 @@ const Info = ({ datasetId }: { datasetId: string }) => {
     DatasetPageContext,
     (v) => v.refetchDatasetTraining
   );
-  const { setValue, register, handleSubmit, watch, reset } = useForm<DatasetItemType>({
+  const { setValue, register, handleSubmit, watch, reset } = useForm<DatasetInfoFormType>({
     defaultValues: datasetDetail
   });
 
@@ -61,6 +83,8 @@ const Info = ({ datasetId }: { datasetId: string }) => {
   const agentModel = watch('agentModel');
 
   const vlmModel = watch('vlmModel');
+  const audioModel = watch('audioModel');
+  const videoModel = watch('videoModel');
 
   const { openConfirm: onOpenConfirmRebuild, ConfirmModal: ConfirmRebuildModal } = useConfirm({
     title: t('common:action_confirm'),
@@ -68,6 +92,10 @@ const Info = ({ datasetId }: { datasetId: string }) => {
     type: 'delete'
   });
   const { openConfirm: onOpenConfirmSyncSchedule, ConfirmModal: ConfirmSyncScheduleModal } =
+    useConfirm({
+      title: t('common:action_confirm')
+    });
+  const { openConfirm: onOpenConfirmPermissionSync, ConfirmModal: ConfirmPermissionSyncModal } =
     useConfirm({
       title: t('common:action_confirm')
     });
@@ -81,18 +109,59 @@ const Info = ({ datasetId }: { datasetId: string }) => {
   });
 
   /**
-   * 关闭数据集权限：清理全部 collection 协作者配置后刷新知识库详情。
-   * 该流程独立于确认框执行，失败由请求层提示且开关保持原值。
+   * 确认后先切回知识库权限，清理阶段中断由后台继续。
    */
   const { runAsync: disableCollectionPer, loading: isDisablingCollectionPer } = useRequest(
     async () => {
-      await postDisableCollectionPermission({ datasetId });
-      await loadDatasetDetail(datasetId);
+      await runPermissionSwitch('disable', () => postDisableCollectionPermission({ datasetId }));
+    }
+  );
+
+  const { runAsync: onToggleSyncAll, loading: isUpdatingSyncAll } = useRequest(
+    async (syncAll: boolean) => {
+      await updateDataset({
+        id: datasetId,
+        syncAll
+      });
+      return syncAll;
+    },
+    {
+      onSuccess(syncAll) {
+        toast({
+          status: 'success',
+          title: syncAll
+            ? t('dataset:sync_root_enabled_next_sync_tip')
+            : t('dataset:sync_root_paused_tip')
+        });
+      }
+    }
+  );
+
+  const { runAsync: onTogglePermissionSync, loading: isUpdatingPermissionSync } = useRequest(
+    async (permissionSync: boolean) => {
+      const data = { id: datasetId, apiDatasetServer: { permissionSync } };
+      if (permissionSync && !datasetDetail.collectionPermissionEnabled) {
+        await runPermissionSwitch('sync', () => putDatasetById(data));
+      } else {
+        await updateDataset(data);
+        refreshCollectionList();
+      }
+      return permissionSync;
+    },
+    {
+      onSuccess(permissionSync) {
+        toast({
+          status: 'success',
+          title: permissionSync
+            ? t('dataset:permission_sync_enabled_tip')
+            : t('dataset:permission_sync_disabled_tip')
+        });
+      }
     }
   );
 
   const { runAsync: onSave } = useRequest(
-    (data: DatasetItemType, clearVlmModel = false) => {
+    (data: DatasetInfoFormType, clearVlmModel = false) => {
       if (clearVlmModel) return updateDataset({ id: datasetId, vlmModelId: null });
       return updateDataset({
         id: datasetId,
@@ -107,6 +176,40 @@ const Info = ({ datasetId }: { datasetId: string }) => {
     }
   );
 
+  const { runAsync: onSaveMediaModel } = useRequest(
+    (payload: { audioModelId?: string | null; videoModelId?: string | null }) =>
+      updateDataset({ id: datasetId, ...payload }),
+    {
+      successToast: t('common:update_success'),
+      errorToast: t('common:update_failed')
+    }
+  );
+
+  const handleChangeMediaModel = async (slot: 'audio' | 'video', modelId: string) => {
+    const isAudio = slot === 'audio';
+    const modelField = isAudio ? 'audioModel' : 'videoModel';
+    const idField = isAudio ? 'audioModelId' : 'videoModelId';
+
+    if (modelId === '') {
+      await onSaveMediaModel(isAudio ? { audioModelId: null } : { videoModelId: null });
+      setValue(modelField, undefined);
+      setValue(idField, undefined);
+      return;
+    }
+
+    const nextModel = await getModelDetail({
+      modelId,
+      modelType: ModelTypeEnum.llm,
+      ...(isAudio ? { audio: true } : { video: true })
+    });
+    if (!nextModel) return;
+    await onSaveMediaModel(
+      isAudio ? { audioModelId: nextModel.modelId } : { videoModelId: nextModel.modelId }
+    );
+    setValue(modelField, nextModel);
+    setValue(idField, nextModel.modelId);
+  };
+
   const { runAsync: onRebuilding } = useRequest(
     (vectorModel: MyEmbeddingModelItemType) => {
       return postRebuildEmbedding({
@@ -119,6 +222,9 @@ const Info = ({ datasetId }: { datasetId: string }) => {
         refreshCollectionList();
         refetchDatasetTraining();
         loadDatasetDetail(datasetId);
+      },
+      onError() {
+        refetchDatasetTraining();
       },
       successToast: t('dataset:rebuild_embedding_start_tip'),
       errorToast: t('common:update_failed')
@@ -177,7 +283,7 @@ const Info = ({ datasetId }: { datasetId: string }) => {
             }
           />
         </Flex>
-        {DatasetTypeMap[datasetDetail.type] && (
+        {datasetDetail.type && (
           <Flex alignItems={'center'} justifyContent={'space-between'}>
             <DatasetTypeTag type={datasetDetail.type} />
           </Flex>
@@ -215,6 +321,13 @@ const Info = ({ datasetId }: { datasetId: string }) => {
               {t('common:core.ai.model.Vector Model')}
             </FormLabel>
           </Flex>
+          {rebuild && (
+            <Box role="status" fontSize="xs" color="myGray.600" mt={1}>
+              {Date.now() - new Date(rebuild.updatedAt).getTime() >= 600000
+                ? t('dataset:rebuild_waiting')
+                : t('dataset:rebuild_preparing', { amount: rebuild.affectedDataCount })}
+            </Box>
+          )}
           <Box pt={2} minW={0} maxW={'100%'} overflow={'hidden'}>
             <AIModelSelector
               modelType={ModelTypeEnum.embedding}
@@ -298,6 +411,46 @@ const Info = ({ datasetId }: { datasetId: string }) => {
           </Box>
         </Box>
 
+        {feConfigs?.isPlus && datasetDetail.type === DatasetTypeEnum.dataset && (
+          <>
+            <Box pt={5}>
+              <FormLabel fontSize={'mini'} fontWeight={'500'}>
+                {t('dataset:audio_model')}
+              </FormLabel>
+              <Box pt={2} minW={0} maxW={'100%'} overflow={'hidden'}>
+                <AIModelSelector
+                  modelType={ModelTypeEnum.llm}
+                  w={'100%'}
+                  value={audioModel?.modelId ?? datasetDetail.audioModelId ?? ''}
+                  canBeUnset
+                  unsetLabel={t('common:not_set')}
+                  audio
+                  fontSize={'mini'}
+                  onChange={(e) => handleChangeMediaModel('audio', e)}
+                />
+              </Box>
+            </Box>
+
+            <Box pt={5}>
+              <FormLabel fontSize={'mini'} fontWeight={'500'}>
+                {t('dataset:video_model')}
+              </FormLabel>
+              <Box pt={2} minW={0} maxW={'100%'} overflow={'hidden'}>
+                <AIModelSelector
+                  modelType={ModelTypeEnum.llm}
+                  w={'100%'}
+                  value={videoModel?.modelId ?? datasetDetail.videoModelId ?? ''}
+                  canBeUnset
+                  unsetLabel={t('common:not_set')}
+                  video
+                  fontSize={'mini'}
+                  onChange={(e) => handleChangeMediaModel('video', e)}
+                />
+              </Box>
+            </Box>
+          </>
+        )}
+
         {feConfigs?.isPlus && (
           <Flex alignItems={'center'} pt={5}>
             <FormLabel fontSize={'mini'} fontWeight={'500'}>
@@ -320,6 +473,49 @@ const Info = ({ datasetId }: { datasetId: string }) => {
                     });
                   },
                   customContent: text
+                })();
+              }}
+            />
+          </Flex>
+        )}
+
+        {isApiDataset && (
+          <Flex alignItems={'center'} pt={5}>
+            <FormLabel fontSize={'mini'} fontWeight={'500'}>
+              {t('dataset:sync_root_new_items')}
+            </FormLabel>
+            <QuestionTip ml={1} label={t('dataset:sync_root_new_items_tip')} />
+            <Box flex={1} />
+            <Switch
+              isChecked={!!datasetDetail.syncAll}
+              isDisabled={!datasetDetail.permission.hasManagePer || isUpdatingSyncAll}
+              onChange={(e) => onToggleSyncAll(e.target.checked)}
+            />
+          </Flex>
+        )}
+
+        {datasetDetail.type === DatasetTypeEnum.apiDataset && (
+          <Flex alignItems={'center'} pt={5}>
+            <FormLabel fontSize={'mini'} fontWeight={'500'}>
+              {t('dataset:permission_sync')}
+            </FormLabel>
+            <QuestionTip ml={1} label={t('dataset:permission_sync_tip')} />
+            <Box flex={1} />
+            <Switch
+              isChecked={Boolean(datasetDetail.apiDatasetServer?.permissionSync)}
+              isDisabled={
+                !datasetDetail.permission.hasManagePer ||
+                isUpdatingPermissionSync ||
+                !!permissionSwitch
+              }
+              onChange={(e) => {
+                e.preventDefault();
+                const permissionSync = e.target.checked;
+                onOpenConfirmPermissionSync({
+                  onConfirm: () => onTogglePermissionSync(permissionSync),
+                  customContent: permissionSync
+                    ? t('dataset:open_permission_sync_confirm')
+                    : t('dataset:close_permission_sync_confirm')
                 })();
               }}
             />
@@ -454,30 +650,37 @@ const Info = ({ datasetId }: { datasetId: string }) => {
       </Box>
 
       {datasetDetail.permission.hasManagePer &&
+        !permissionSwitch &&
         datasetDetail.collectionPermissionEnabled === true && (
           <>
             <MyDivider my={4} h={'2px'} maxW={'500px'} />
-            <Box fontSize={'mini'} color={'myGray.500'}>
-              {t('common:permission.collection_permission_enabled_tip')}
-              <Box
-                as={'span'}
-                ml={1}
-                textDecoration={'underline'}
-                cursor={'pointer'}
-                _hover={{ color: 'primary.600' }}
-                onClick={() =>
-                  !isDisablingCollectionPer &&
-                  openConfirmDisableCollectionPer({
-                    onConfirm: () => {
-                      // 确认框先关闭，清理流程独立执行，避免弹窗退出期间的状态刷新打断关闭动画。
-                      disableCollectionPer().catch(() => undefined);
-                    }
-                  })()
-                }
-              >
-                {t('common:permission.collection_permission_disable_action')}
+            {datasetDetail.apiDatasetServer?.permissionSync === true ? (
+              <Box fontSize={'mini'} color={'myGray.500'}>
+                {t('dataset:permission_sync_managed_tip')}
               </Box>
-            </Box>
+            ) : (
+              <Box fontSize={'mini'} color={'myGray.500'}>
+                {t('common:permission.collection_permission_enabled_tip')}
+                <Box
+                  as={'span'}
+                  ml={1}
+                  textDecoration={'underline'}
+                  cursor={'pointer'}
+                  _hover={{ color: 'primary.600' }}
+                  onClick={() =>
+                    !isDisablingCollectionPer &&
+                    openConfirmDisableCollectionPer({
+                      onConfirm: () => {
+                        // 确认框先关闭，清理流程独立执行，避免弹窗退出期间的状态刷新打断关闭动画。
+                        disableCollectionPer().catch(() => undefined);
+                      }
+                    })()
+                  }
+                >
+                  {t('common:permission.collection_permission_disable_action')}
+                </Box>
+              </Box>
+            )}
           </>
         )}
 
@@ -486,6 +689,7 @@ const Info = ({ datasetId }: { datasetId: string }) => {
           <MyDivider my={4} h={'2px'} maxW={'500px'} />
           <Box>
             <MemberManager
+              disabled={!!permissionSwitch}
               managePer={{
                 defaultRole: ReadRoleVal,
                 permission: datasetDetail.permission,
@@ -504,6 +708,7 @@ const Info = ({ datasetId }: { datasetId: string }) => {
 
       <ConfirmRebuildModal countDown={10} />
       <ConfirmSyncScheduleModal />
+      <ConfirmPermissionSyncModal />
       <ConfirmDisableCollectionPerModal />
       {editedDataset && (
         <EditResourceModal

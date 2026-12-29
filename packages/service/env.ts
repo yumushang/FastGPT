@@ -2,8 +2,18 @@ import { createEnv } from '@t3-oss/env-core';
 import z from 'zod';
 import { isPhaseProductionBuild } from '@fastgpt/global/common/system/constants';
 import { BoolSchema, IntSchema, NumSchema, UrlSchema } from '@fastgpt/global/common/zod';
-import { getRuntimeEnv, validateS3Env, validateAgentUsersEnv } from './env.util';
-import { LogLevelSchema, StorageVendorSchema, StorageCosProtocolSchema } from './env.const';
+import { strictEnum } from '@fastgpt/global/common/zod/enum';
+import { StorageVendorSchema } from '@fastgpt/global/common/system/config/schemas/storage';
+import { LogLevelSchema, StorageCosProtocolSchema } from '@fastgpt/global/common/system/env';
+import { getRuntimeEnv, validateS3Env, validateAgentUsersEnv, validateDbEnv } from './env.util';
+
+const OptionalTrimmedStringSchema = z
+  .string()
+  .transform((value) => {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  })
+  .optional();
 
 export const serviceEnv = createEnv({
   skipValidation: isPhaseProductionBuild,
@@ -28,6 +38,9 @@ export const serviceEnv = createEnv({
     // ==================== 管理端展示控制 ====================
     ENABLE_SAAS_ADMIN_CONFIG: BoolSchema.default(false).meta({
       description: '是否在管理端展示 SaaS 专用配置项，默认为 false（私有化部署隐藏）'
+    }),
+    ENABLE_SANGFOR_ADMIN_CONFIG: BoolSchema.default(false).meta({
+      description: '是否在管理端展示深信服专用配置项，默认为 false（默认隐藏）'
     }),
 
     // ==================== 密钥 ====================
@@ -102,6 +115,23 @@ export const serviceEnv = createEnv({
     // ==================== 数据库与缓存 ====================
     // Redisg
     REDIS_URL: z.string().default('redis://default:mypassword@localhost:6379'),
+    STREAM_REDIS_URL: OptionalTrimmedStringSchema.meta({
+      description:
+        '可选独立流式通道 Redis 连接串，专供工作流实时流传输（Stream/PubSub）；未配置或与 REDIS_URL 相同时自动复用默认 Redis'
+    }),
+    STREAM_REDIS_UNBOUNDED_MAX_BYTES: IntSchema.min(0).optional().meta({
+      description:
+        '当流式 Redis 未配置 maxmemory（返回 0）时的绝对内存字节拒新阈值；设为 0 可关闭无上限 Redis 的固定字节拦截，未配置时独立流式 Redis 默认 1GiB、共享 Redis 默认 4GiB'
+    }),
+
+    // 主业务数据库方言及连接配置（与下方 VectorDB 严格物理隔离）
+    DB_DIALECT: strictEnum(['mongo', 'oceanbase'], {
+      reason: '启动期主业务数据库方言环境变量强校验，严禁静默降级错误方言'
+    })
+      .default('mongo')
+      .meta({
+        description: '主业务数据库方言：mongo（默认）或 oceanbase'
+      }),
 
     // Mongo
     MONGODB_URI: z
@@ -110,8 +140,27 @@ export const serviceEnv = createEnv({
         'mongodb://myusername:mypassword@localhost:27017/fastgpt?authSource=admin&directConnection=true'
       ),
     MONGODB_LOG_URI: z.string().optional(),
+    MONGO_DEPRECATE_INDEX: BoolSchema.default(true).meta({
+      description: '是否在 Mongo 索引清理迁移任务中执行废弃索引删除（默认开启）'
+    }),
+
+    // OceanBase 主业务库（严禁回退复用向量库 OCEANBASE_URL / SEEKDB_URL）
+    OCEANBASE_DB_URI: OptionalTrimmedStringSchema.meta({
+      description: 'OceanBase 主业务库连接串（DB_DIALECT=oceanbase 时必填）'
+    }),
+    OCEANBASE_LOG_DB_URI: OptionalTrimmedStringSchema.meta({
+      description: 'OceanBase 独立日志库连接串（可选，未配置或与主库同串时进入 shared 模式）'
+    }),
+    OCEANBASE_DB_READ_URI: OptionalTrimmedStringSchema.meta({
+      description: 'OceanBase 主业务只读副本连接串（可选，仅非事务只读查询生效）'
+    }),
 
     // VectorDB
+    SEARCH_MONGO_URL: z.string().optional().meta({
+      description:
+        '独立 MongoDB 8.3+ 检索库连接参数（需 mongot），默认库名 fastgpt_search；仅适用于新建存储（不含存量迁移），配置后优先启用且不复用业务主库连接',
+      example: 'mongodb://localhost:27017/fastgpt_search'
+    }),
     VECTOR_VQ_LEVEL: IntSchema.default(32).meta({
       description: '向量量化等级'
     }),
@@ -121,9 +170,13 @@ export const serviceEnv = createEnv({
     MILVUS_ADDRESS: z.string().optional().meta({ description: 'Milvus 向量库连接参数' }),
     MILVUS_TOKEN: z.string().optional().meta({ description: 'Milvus 向量库Token' }),
     // ==================== 全文检索 ====================
-    MILVUS_LANGUAGE_IDENTIFIER: z.enum(['lingua', 'whatlang']).default('lingua').meta({
-      description: 'Milvus 语言识别引擎(BM25 analyzer): lingua(默认) | whatlang'
-    }),
+    MILVUS_LANGUAGE_IDENTIFIER: strictEnum(['lingua', 'whatlang'], {
+      reason: '启动期 Milvus 语言识别引擎环境变量强校验，非法配置必须快速失败'
+    })
+      .default('lingua')
+      .meta({
+        description: 'Milvus 语言识别引擎(BM25 analyzer): lingua(默认) | whatlang'
+      }),
     OPENGAUSS_URL: z.string().optional().meta({ description: 'openGauss 向量库连接参数' }),
 
     // 对象存储
@@ -179,7 +232,6 @@ export const serviceEnv = createEnv({
     NEXT_PUBLIC_BASE_URL: z.string().default(''),
 
     //==================== 安全配置 ====================
-
     TRUSTED_PROXY_ENABLE: BoolSchema.default(false).meta({
       description:
         '是否启用可信反向代理客户端 IP 校验；关闭时兼容旧逻辑，直接信任 X-Forwarded-For/X-Real-IP'
@@ -192,6 +244,10 @@ export const serviceEnv = createEnv({
     //==================== Beta features ====================
     DATASET_SYNONYM_ENABLED: BoolSchema.default(false).meta({
       description: '是否启用知识库同义词能力；关闭时不读取同义词配置或执行查询扩展'
+    }),
+    DISABLE_APIDATASET_SUPER_ADMIN: BoolSchema.default(false).meta({
+      description:
+        '是否要求 root / 团队 owner 在 API 文件库（配置了 apiDatasetServer 的知识库）管理侧遵守文件 ACL；不影响普通知识库与检索'
     }),
 
     // ==================== 并发控制与限制 ====================
@@ -226,6 +282,7 @@ export const serviceEnv = createEnv({
 if (!isPhaseProductionBuild) {
   validateAgentUsersEnv(serviceEnv);
   validateS3Env(serviceEnv);
+  validateDbEnv(serviceEnv);
   if (serviceEnv.PRO_URL && !serviceEnv.PRO_TOKEN) {
     throw new Error(
       'Invalid environment configuration: PRO_TOKEN is required when PRO_URL is configured.'

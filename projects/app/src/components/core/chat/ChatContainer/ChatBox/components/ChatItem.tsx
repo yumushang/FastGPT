@@ -14,6 +14,7 @@ import {
   type OnOpenCiteModalProps
 } from '@/web/core/chat/context/chatItemContext';
 import { addStatisticalDataToHistoryItem } from '@/global/core/chat/utils';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import { useMemoizedFn } from 'ahooks';
 import { useMemoEnhance } from '@fastgpt/web/hooks/useMemoEnhance';
 import { useSystem } from '@fastgpt/web/hooks/useSystem';
@@ -26,6 +27,7 @@ import { getAIChatDisplayGroups } from '../utils/agentAsk';
 import ChatErrorCard from './ChatErrorCard';
 import { shouldShowChatItemInlineError } from '../utils/error';
 import { toChatAuthApiTarget } from '@/web/core/chat/utils';
+import { buildMediaQuoteMap } from '@fastgpt/global/core/dataset/mediaCitation';
 import { ChatBoxContentMaxWidth } from '../constants';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
 
@@ -84,6 +86,7 @@ const ChatItem = (props: Props) => {
   const boxBodyProps = useContextSelector(ChatBoxContext, (v) => v.boxBodyProps);
   const chatType = useContextSelector(ChatBoxContext, (v) => v.chatType);
   const showRunningStatus = useContextSelector(ChatItemContext, (v) => v.showRunningStatus);
+  const showSkillReferences = useContextSelector(ChatItemContext, (v) => v.showSkillReferences);
   const isHumanMessage = chat.obj === ChatRoleEnum.Human;
   const { isPc } = useSystem();
 
@@ -102,8 +105,14 @@ const ChatItem = (props: Props) => {
     const sourceQuoteList = statisticalChatItem.totalQuoteList;
     if (!sourceQuoteList) return;
 
-    return new Set(sourceQuoteList.map((item) => item.id).filter((id): id is string => !!id));
+    return new Set(
+      sourceQuoteList.map((item) => (item.id ? normalizeEntityId(item.id) : '')).filter(Boolean)
+    );
   }, [statisticalChatItem.totalQuoteList]);
+  const mediaQuoteMap = useMemoEnhance(
+    () => buildMediaQuoteMap(statisticalChatItem.totalQuoteList),
+    [statisticalChatItem.totalQuoteList]
+  );
   const { errorText } = statisticalChatItem;
   const inlineErrorInfo = useMemo(() => {
     if (!chat.errorMsg && !errorText) return;
@@ -137,7 +146,9 @@ const ChatItem = (props: Props) => {
       const groups = getAIChatDisplayGroups({
         chatValue: chat.value,
         isLastChild,
-        isChatting
+        isChatting,
+        showRunningStatus,
+        showSkillReferences
       });
       // 仅有提问交互时，也要保留 AI 的错误和反馈位置。
       if (hasFooterContent && groups.length === 0) {
@@ -147,18 +158,28 @@ const ChatItem = (props: Props) => {
     }
 
     return [];
-  }, [chat.obj, chat.value, hasFooterContent, isChatting, isLastChild]);
+  }, [
+    chat.obj,
+    chat.value,
+    hasFooterContent,
+    isChatting,
+    isLastChild,
+    showRunningStatus,
+    showSkillReferences
+  ]);
   const lastAiGroupIndex = displayGroups.findLastIndex((group) => group.type === 'ai');
   const hasValidAiContent = useMemo(() => {
     if (chat.obj !== ChatRoleEnum.AI) return false;
 
-    return chat.value.some((item) => !shouldFilterAiValue(item));
-  }, [chat.obj, chat.value]);
+    const visibility = { showRunningStatus, showSkillReferences };
+    return chat.value.some((item) => !shouldFilterAiValue(item, visibility));
+  }, [chat.obj, chat.value, showRunningStatus, showSkillReferences]);
 
   const setCiteModalData = useContextSelector(ChatItemContext, (v) => v.setCiteModalData);
   const onOpenCiteModal = useMemoizedFn((item?: OnOpenCiteModalProps) => {
-    const selectedQuote = item?.quoteId
-      ? quoteList.find((quote) => quote.id === item.quoteId)
+    const normalizedQuoteId = item?.quoteId ? normalizeEntityId(item.quoteId) : undefined;
+    const selectedQuote = normalizedQuoteId
+      ? quoteList.find((quote) => normalizeEntityId(quote.id) === normalizedQuoteId)
       : undefined;
     const isSingleQuote = item?.singleQuote === true && !!selectedQuote;
 
@@ -185,7 +206,7 @@ const ChatItem = (props: Props) => {
               sourceId: item?.sourceId ?? selectedQuote?.sourceId ?? '',
               sourceName: item?.sourceName ?? selectedQuote?.sourceName ?? '',
               datasetId: item?.datasetId ?? selectedQuote?.datasetId ?? '',
-              quoteId: item?.quoteId
+              quoteId: normalizedQuoteId
             }
           : {
               ...chatAuthTarget,
@@ -246,8 +267,7 @@ const ChatItem = (props: Props) => {
 
       {/* content */}
       {displayGroups.map((group, i) => {
-        const isPlanCard =
-          group.type === 'ai' && group.values.some((item) => item.plan || item.planStatus);
+        const isPlanCard = group.type === 'ai' && group.values.some((item) => Boolean(item.plan));
 
         const renderCommonFooter = () =>
           i === (isHumanMessage ? displayGroups.length - 1 : lastAiGroupIndex) ? (
@@ -308,11 +328,13 @@ const ChatItem = (props: Props) => {
               isLastChild={isLastChild && i === displayGroups.length - 1}
               isLastValueGroup={i === lastAiGroupIndex}
               isChatting={isChatting}
+              hasError={Boolean(inlineErrorInfo)}
               hasValidContent={hasValidAiContent}
               loadingText={showRunningStatus ? statusBoxData?.name : undefined}
               questionGuides={questionGuides}
               enableSandbox={enableSandbox}
               allowedCitationIds={allowedCitationIds}
+              mediaQuoteMap={mediaQuoteMap}
               onOpenCiteModal={onOpenCiteModal}
               chatControllerProps={{
                 ...props,

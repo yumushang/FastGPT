@@ -1,0 +1,26 @@
+---
+title: V4.17.6
+description: FastGPT V4.17.6 更新说明，涵盖国内镜像源调整、MCP 环境代理 SSRF 防护、企微自动跳转修复、API 知识库同步及插件输入重置修复。
+releaseTime: '2026-11-26'
+---
+
+## 升级指南
+
+### 镜像更新
+
+- 更新 fastgpt-app（FastGPT 主服务）镜像 tag: v4.17.6
+- 更新 fastgpt-pro（FastGPT 商业版）镜像 tag: v4.17.6
+- **国内镜像源**：自 V4.17.6 起，FastGPT 不再提供阿里云镜像（已停止向阿里云发布镜像）。国内 Docker Compose 模板改用 `ghcr.dockerproxy.net/labring/` 获取 FastGPT（含商业版）、Plugin、Code Sandbox 与 Agent Sandbox 系列服务镜像（全球镜像源为 `ghcr.io/labring/`），`install.sh` 同步调整为「国内镜像源 / 全球镜像源」。仍使用旧阿里云镜像地址的现有部署，升级时需将对应服务的完整镜像地址（含仓库地址和标签）替换为新源，完整镜像列表见 [升级指南](/self-host/upgrading/upgrade-instruction)。
+
+### 配置说明
+
+使用 `HTTP_PROXY` / `HTTPS_PROXY` 访问 MCP 服务时，FastGPT 所在容器必须能通过本地 DNS 解析目标域名，代理必须支持向目标端口建立 CONNECT 隧道，包含明文 HTTP 的 80 端口或自定义端口。
+
+需要直连的受控主机可通过 `NO_PROXY` 配置；直连请求仍执行 DNS 地址固定和 SSRF 校验。本次更新无需新增环境变量或执行应用升级脚本。
+
+## 🐛 修复
+
+1. 修复配置环境代理时 MCP 服务无法连接的问题，固定代理隧道连接的已校验 IP，防止代理侧重新解析域名绕过 SSRF 防护，并完善连接超时、取消与资源清理。
+2. 修复插件重新运行后清空输入时，部分字段仍保留上一次的值或无法恢复默认值的问题。
+3. 修复企业微信客户端在未开启 `sso.autoLogin` 时误跳转非企业微信 SSO 的问题；同时通过 `sso.autoLogin` 与 `WECOM_LOGIN_AUTO_REDIRECT` 两个开关组合控制企业微信终端内的自动跳转行为，无需更新 SSO 镜像。原仅依赖 `WECOM_LOGIN_AUTO_REDIRECT=true` 自动跳转的自建企业微信 SSO，升级后需开启全局 `sso.autoLogin` 才能继续在企业微信内自动跳转（开启后普通浏览器访问登录页也会自动跳转至 SSO）。
+4. 修复 API 知识库同步部分目录时，如果接入方不支持查询目录详情，已导入的目录或文件可能被误删的问题。

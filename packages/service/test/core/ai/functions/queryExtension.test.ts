@@ -23,11 +23,12 @@ vi.mock('@fastgpt/service/core/ai/hooks/useTextCosine', () => ({
 }));
 
 import { queryExtension } from '../../../../core/ai/functions/queryExtension';
+import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 import type {
   EmbeddingModelDataType,
   LLMModelDataType
 } from '@fastgpt/global/core/ai/model/schema';
-import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
+import { ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 
 const llmModel = {
   modelId: '507f1f77bcf86cd799439014',
@@ -35,13 +36,14 @@ const llmModel = {
   model: 'gpt-query',
   name: 'GPT Query',
   type: ModelTypeEnum.llm,
-  scope: 'system' as const,
+  scope: ModelScopeEnum.system,
   isActive: true,
   config: {
     maxContext: 4000,
     maxResponse: 1000,
     quoteMaxToken: 2000,
-    reasoning: true
+    reasoning: true,
+    reasoningEffort: true
   }
 } satisfies LLMModelDataType;
 const embeddingModel = {
@@ -50,7 +52,7 @@ const embeddingModel = {
   model: 'embedding-query',
   name: 'Embedding Query',
   type: ModelTypeEnum.embedding,
-  scope: 'system' as const,
+  scope: ModelScopeEnum.system,
   isActive: true,
   config: {
     defaultToken: 512,
@@ -69,7 +71,7 @@ describe('queryExtension', () => {
     });
   });
 
-  it('disables reasoning when the query extension model supports it', async () => {
+  it('uses the lowest supported reasoning effort when the query extension model supports it', async () => {
     createLLMResponseMock.mockResolvedValue({
       answerText: '[]',
       requestId: 'req_query_extension_reasoning',
@@ -89,9 +91,25 @@ describe('queryExtension', () => {
     });
 
     expect(createLLMResponseMock.mock.calls[0][0].body.reasoning_effort).toBe('none');
+
+    await queryExtension({
+      query: 'original query',
+      histories: [],
+      llmModel: {
+        ...llmModel,
+        config: {
+          ...llmModel.config,
+          reasoningEffortList: ['low', 'high']
+        }
+      },
+      embeddingModel,
+      teamId: 'team_1'
+    });
+
+    expect(createLLMResponseMock.mock.calls[1][0].body.reasoning_effort).toBe('low');
   });
 
-  it('does not send reasoning effort when the query extension model does not support it', async () => {
+  it('does not send reasoning effort when reasoning or reasoningEffort is unsupported', async () => {
     createLLMResponseMock.mockResolvedValue({
       answerText: '[]',
       requestId: 'req_query_extension_without_reasoning',
@@ -102,15 +120,21 @@ describe('queryExtension', () => {
       }
     });
 
-    await queryExtension({
-      query: 'original query',
-      histories: [],
-      llmModel: { ...llmModel, config: { ...llmModel.config, reasoning: false } },
-      embeddingModel,
-      teamId: 'team_1'
-    });
+    for (const configOverride of [
+      { reasoning: false },
+      { reasoning: true, reasoningEffort: false }
+    ]) {
+      createLLMResponseMock.mockClear();
+      await queryExtension({
+        query: 'original query',
+        histories: [],
+        llmModel: { ...llmModel, config: { ...llmModel.config, ...configOverride } },
+        embeddingModel,
+        teamId: 'team_1'
+      });
 
-    expect(createLLMResponseMock.mock.calls[0][0].body).not.toHaveProperty('reasoning_effort');
+      expect(createLLMResponseMock.mock.calls[0][0].body).not.toHaveProperty('reasoning_effort');
+    }
   });
 
   it('returns LLM request id for node response tracing', async () => {
@@ -173,6 +197,49 @@ describe('queryExtension', () => {
     });
   });
 
+  it.each([
+    {
+      name: 'keeps escaped quotes in valid JSON',
+      answerText: '["What does \\"top-k\\" mean in RAG", "RAG top-k parameter"]',
+      candidates: ['What does "top-k" mean in RAG', 'RAG top-k parameter']
+    },
+    {
+      name: 'keeps backslashes and inner spaces in valid JSON',
+      answerText: '["C:\\\\Users  path", "Windows  path  separators"]',
+      candidates: ['C:\\Users  path', 'Windows  path  separators']
+    },
+    {
+      name: 'still parses an array whose quotes are escaped as a whole',
+      answerText: '[\\"expanded query\\", \\"another query\\"]',
+      candidates: ['expanded query', 'another query']
+    }
+  ])('$name', async ({ answerText, candidates }) => {
+    createLLMResponseMock.mockResolvedValue({
+      answerText,
+      requestId: 'req_query_extension_json',
+      usage: {
+        inputTokens: 11,
+        outputTokens: 3,
+        usedUserOpenAIKey: false
+      }
+    });
+
+    await queryExtension({
+      query: 'original query',
+      histories: [],
+      llmModel,
+      embeddingModel,
+      teamId: 'team_1'
+    });
+
+    expect(lazyGreedyQuerySelectionMock).toHaveBeenCalledWith({
+      originalText: 'original query',
+      candidates,
+      k: candidates.length,
+      alpha: 0.3
+    });
+  });
+
   it('does not run cosine selection when generated queries are all blank', async () => {
     createLLMResponseMock.mockResolvedValue({
       answerText: '["  ", ""]',
@@ -195,6 +262,52 @@ describe('queryExtension', () => {
     expect(lazyGreedyQuerySelectionMock).not.toHaveBeenCalled();
     expect(result.extensionQueries).toEqual([]);
     expect(result.embeddingTokens).toBe(0);
+  });
+
+  it.each([
+    {
+      name: 'omits raw model output from warning log when JSON array is missing',
+      answerText: '隐私查询内容 secret_user@example.com',
+      expectedMsg: 'Query extension returned invalid JSON',
+      expectedMeta: { stage: 'missing_array' }
+    },
+    {
+      name: 'omits raw model output from warning log when JSON parsing fails',
+      answerText: '["隐私查询内容 secret_user@example.com]',
+      expectedMsg: 'Query extension failed to parse JSON',
+      expectedMeta: { stage: 'parse_json', error: expect.any(Error) }
+    }
+  ])('$name', async ({ answerText, expectedMsg, expectedMeta }) => {
+    const warnSpy = vi.spyOn(getLogger(LogCategories.MODULE.AI.FUNCTIONS), 'warn');
+    try {
+      createLLMResponseMock.mockResolvedValue({
+        answerText,
+        requestId: 'req_query_extension_invalid',
+        usage: {
+          inputTokens: 11,
+          outputTokens: 3,
+          usedUserOpenAIKey: false
+        }
+      });
+
+      const result = await queryExtension({
+        query: 'original query',
+        histories: [],
+        llmModel,
+        embeddingModel,
+        teamId: 'team_1'
+      });
+
+      expect(result.extensionQueries).toEqual([]);
+      expect(lazyGreedyQuerySelectionMock).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(expectedMsg, expectedMeta);
+      const loggedArgs: unknown[] = warnSpy.mock.calls[0] ?? [];
+      expect(loggedArgs[1]).not.toHaveProperty('answer');
+      expect(loggedArgs[1]).not.toHaveProperty('raw');
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('secret_user@example.com');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('splits fixed system prompt and dynamic user prompt', async () => {

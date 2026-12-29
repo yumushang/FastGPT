@@ -1,10 +1,23 @@
+import { browserSession } from '@fastgpt/web/common/auth/session';
 import { GET, POST, PUT } from '@/web/common/api/request';
+import { assertResponseObject, normalizeArrayResponse } from '@/web/common/api/readBoundary';
+import { normalizeTeamTmbRead } from './team/readBoundary';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import type { UserUpdateParams } from '@/types/user';
-import type { UserType } from '@fastgpt/global/support/user/type';
-import type { SearchMembersOrgsGroupsResponseType } from '@fastgpt/global/openapi/support/user/team/api';
+import { normalizeAccountCancellationSummary } from '@/web/support/user/account/cancellation/readBoundary';
+import {
+  UserStatusReadSchema,
+  UserTagsReadSchema,
+  type UserType
+} from '@fastgpt/global/support/user/type';
+import {
+  SearchMemberStatusReadSchema,
+  type SearchMembersOrgsGroupsResponseType
+} from '@fastgpt/global/openapi/support/user/team/api';
+import { TeamMemberRoleReadSchema } from '@fastgpt/global/support/user/team/type';
 import type {
   PreLoginResponseType,
+  LoginByCodeRequestBodyType,
   LoginByPasswordBodyType,
   OauthLoginBodyType,
   SsoGetAuthorizationURLBodyType,
@@ -24,10 +37,12 @@ import type {
 } from '@fastgpt/global/openapi/support/user/inform/api';
 import type { UpdatePasswordByCodeBodyType } from '@fastgpt/global/openapi/support/user/account/password/api';
 import type { UpdateContactBodyType } from '@fastgpt/global/openapi/support/user/account/update/api';
-import type { AccountRegisterBodyType } from '@fastgpt/global/openapi/support/user/account/register/api';
-import type { CaptchaVerificationPurpose } from '@fastgpt/global/support/user/account/verification/type';
-import type { GetImgCaptchaResponse } from '@fastgpt/global/openapi/support/user/account/captcha/api';
+import {
+  AccountContactChannelReadSchema,
+  type CaptchaVerificationPurpose
+} from '@fastgpt/global/support/user/account/verification/type';
 import type {
+  GetImgCaptchaResponse,
   VerifyPuzzleCaptchaBody,
   VerifyPuzzleCaptchaResponse
 } from '@fastgpt/global/openapi/support/user/account/captcha/api';
@@ -36,118 +51,241 @@ export type UserVerificationPurpose = CaptchaVerificationPurpose;
 
 /* ===== Auth code ===== */
 export const sendAuthCode = (data: SendAuthCodeBodyType) =>
-  POST<SendAuthCodeResponseType>('/proApi/support/user/inform/sendAuthCode', data);
+  POST<SendAuthCodeResponseType>({ url: '/proApi/support/user/inform/sendAuthCode', data });
 /** 为服务端最长 60 秒排队及生成/传输留出余量，保留接口返回的具体超时原因。 */
 export const getCaptchaPic = (username: string, purpose: UserVerificationPurpose) =>
-  GET<GetImgCaptchaResponse>(
-    '/support/user/account/captcha/getImgCaptcha',
-    { username, purpose },
-    { timeout: 90_000 }
-  );
+  GET<GetImgCaptchaResponse>({
+    url: '/support/user/account/captcha/getImgCaptcha',
+    params: { username, purpose },
+    config: { timeout: 90_000 }
+  });
 export const verifyPuzzleCaptcha = (data: VerifyPuzzleCaptchaBody) =>
-  POST<VerifyPuzzleCaptchaResponse>('/support/user/account/captcha/verify', data);
+  POST<VerifyPuzzleCaptchaResponse>({ url: '/support/user/account/captcha/verify', data });
+
+/** 归一化登录/会话接口返回的用户读模型，兼容跨版本 status、tags、账号注销状态与 team 读字段。 */
+const normalizeUserRead = <
+  T extends {
+    status: unknown;
+    tags?: unknown;
+    accountCancellation?: { status: unknown } | undefined;
+    team: UserType['team'];
+  }
+>(
+  user: T,
+  label: string
+): T => {
+  const validUser = assertResponseObject(user, label);
+
+  return {
+    ...validUser,
+    status: UserStatusReadSchema.parse(validUser.status),
+    ...(validUser.tags !== undefined ? { tags: UserTagsReadSchema.parse(validUser.tags) } : {}),
+    ...(validUser.accountCancellation !== undefined
+      ? {
+          accountCancellation: normalizeAccountCancellationSummary(
+            validUser.accountCancellation,
+            `${label}.accountCancellation`
+          )
+        }
+      : {}),
+    team: normalizeTeamTmbRead(validUser.team, `${label}.team`)
+  };
+};
+
+const normalizeLoginSuccessRead = (
+  response: LoginSuccessResponseType,
+  label: string
+): LoginSuccessResponseType => {
+  const validResponse = assertResponseObject(response, label);
+  return {
+    ...validResponse,
+    user: normalizeUserRead(validResponse.user, `${label}.user`)
+  };
+};
 
 /* ===== login ===== */
 export const getPreLogin = (username: string) =>
-  GET<PreLoginResponseType>('/support/user/account/preLogin', { username });
-
-export const getTokenLogin = () =>
-  GET<UserType>('/support/user/account/tokenLogin', {}, { maxQuantity: 1 });
-export const oauthLogin = (params: OauthLoginBodyType) =>
-  POST<LoginSuccessResponseType>('/proApi/support/user/account/login/oauth', params);
-export const getSsoAuthURL = (params: SsoGetAuthorizationURLBodyType) =>
-  POST<string>('/proApi/support/user/account/login/getAuthURL', params);
-export const getWecomRedirectURL = (params: WecomGetRedirectURLBodyType) =>
-  POST<string>('/proApi/support/user/account/login/wecom/getRedirectUrl', params);
-export const postFastLogin = (params: FastLoginBodyType) =>
-  POST<LoginSuccessResponseType>('/proApi/support/user/account/login/fastLogin', params);
-export const postLogin = ({ password, ...props }: LoginByPasswordBodyType) =>
-  POST<LoginByPasswordResponseType>('/support/user/account/loginByPassword', {
-    ...props,
-    password: hashStr(password)
+  GET<PreLoginResponseType>({
+    url: '/support/user/account/session/preLogin',
+    params: { username }
   });
+
+export const getTokenLogin = async (): Promise<UserType> =>
+  normalizeUserRead(
+    await GET<UserType>({
+      url: '/support/user/account/tokenLogin',
+      params: {},
+      config: { maxQuantity: 1 }
+    }),
+    'tokenLogin'
+  );
+export const oauthLogin = async (params: OauthLoginBodyType): Promise<LoginSuccessResponseType> =>
+  normalizeLoginSuccessRead(
+    await POST<LoginSuccessResponseType>({
+      url: '/proApi/support/user/account/session/login/oauth',
+      data: params
+    }),
+    'oauthLogin'
+  );
+export const getSsoAuthURL = (params: SsoGetAuthorizationURLBodyType) =>
+  POST<string>({ url: '/proApi/support/user/account/session/login/getAuthURL', data: params });
+export const getWecomRedirectURL = (params: WecomGetRedirectURLBodyType) =>
+  POST<string>({
+    url: '/proApi/support/user/account/session/login/wecom/getRedirectUrl',
+    data: params
+  });
+export const postFastLogin = async (params: FastLoginBodyType): Promise<LoginSuccessResponseType> =>
+  normalizeLoginSuccessRead(
+    await POST<LoginSuccessResponseType>({
+      url: '/proApi/support/user/account/session/login/fastLogin',
+      data: params
+    }),
+    'fastLogin'
+  );
+export const postLogin = async ({
+  password,
+  ...props
+}: LoginByPasswordBodyType): Promise<LoginByPasswordResponseType> => {
+  const response = assertResponseObject(
+    await POST<LoginByPasswordResponseType>({
+      url: '/support/user/account/session/loginByPassword',
+      data: {
+        ...props,
+        password: hashStr(password)
+      }
+    }),
+    'loginByPassword'
+  );
+  if ('status' in response) {
+    return {
+      ...response,
+      channel: AccountContactChannelReadSchema.parse(response.channel)
+    };
+  }
+  return normalizeLoginSuccessRead(response, 'loginByPassword');
+};
+export const postLoginByCode = async (
+  params: LoginByCodeRequestBodyType
+): Promise<LoginSuccessResponseType> =>
+  normalizeLoginSuccessRead(
+    await POST<LoginSuccessResponseType>({
+      url: '/proApi/support/user/account/session/login/code',
+      data: params
+    }),
+    'loginByCode'
+  );
 export const getLoginVerificationCaptcha = (challenge: string) =>
-  POST<LoginVerificationCaptchaResponseType>('/support/user/account/login/verification/captcha', {
-    challenge
+  POST<LoginVerificationCaptchaResponseType>({
+    url: '/support/user/account/session/login/verification/captcha',
+    data: {
+      challenge
+    }
   });
 export const sendLoginVerificationCode = (params: { challenge: string; captcha: string }) =>
-  POST<LoginVerificationSendCodeResponseType>(
-    '/support/user/account/login/verification/sendCode',
-    params
+  POST<LoginVerificationSendCodeResponseType>({
+    url: '/support/user/account/session/login/verification/sendCode',
+    data: params
+  });
+export const verifyLoginVerificationCode = async (params: {
+  challenge: string;
+  code: string;
+}): Promise<LoginSuccessResponseType> =>
+  normalizeLoginSuccessRead(
+    await POST<LoginSuccessResponseType>({
+      url: '/support/user/account/session/login/verification/verify',
+      data: params
+    }),
+    'verifyLoginVerificationCode'
   );
-export const verifyLoginVerificationCode = (params: { challenge: string; code: string }) =>
-  POST<LoginSuccessResponseType>('/support/user/account/login/verification/verify', params);
 // wx login
 export const getWXLoginQR = () =>
-  GET<GetWXLoginQRResponseType>('/proApi/support/user/account/login/wx/getQR');
+  GET<GetWXLoginQRResponseType>({ url: '/proApi/support/user/account/session/login/wx/getQR' });
 
-export const getWXLoginResult = (params: WxLoginBodyType) =>
-  POST<WxLoginResultResponseType>(`/proApi/support/user/account/login/wx/getResult`, params, {
-    maxQuantity: 1
+export const getWXLoginResult = async (
+  params: WxLoginBodyType
+): Promise<WxLoginResultResponseType> => {
+  const response = await POST<WxLoginResultResponseType>({
+    url: `/proApi/support/user/account/session/login/wx/getResult`,
+    data: params,
+    config: {
+      maxQuantity: 1
+    }
   });
-export const loginOut = () => GET('/support/user/account/loginout');
-
-/* ===== register ===== */
-export const postRegister = ({
-  username,
-  password,
-  code,
-  bd_vid,
-  msclkid,
-  fastgpt_sem,
-  language
-}: AccountRegisterBodyType) =>
-  POST<LoginSuccessResponseType>(`/proApi/support/user/account/register/emailAndPhone`, {
-    username,
-    code,
-    bd_vid,
-    msclkid,
-    fastgpt_sem,
-    language,
-    password: hashStr(password)
+  if (response === null) return null;
+  const valid = assertResponseObject(response, 'wxLoginResult');
+  if ('expired' in valid) return valid;
+  return normalizeLoginSuccessRead(valid, 'wxLoginResult');
+};
+export const loginOut = async () => {
+  await browserSession.waitForRefresh();
+  return POST({
+    url: '/support/user/account/session/logout',
+    data: {}
   });
+};
 
 /* =====  password ===== */
-export const postFindPassword = ({
+export const postFindPassword = async ({
   username,
   code,
   password,
   ...props
-}: UpdatePasswordByCodeBodyType) =>
-  POST<LoginSuccessResponseType>(`/proApi/support/user/account/password/updateByCode`, {
-    username,
-    code,
-    ...props,
-    password: hashStr(password)
-  });
+}: UpdatePasswordByCodeBodyType): Promise<LoginSuccessResponseType> =>
+  normalizeLoginSuccessRead(
+    await POST<LoginSuccessResponseType>({
+      url: `/proApi/support/user/account/password/updateByCode`,
+      data: {
+        username,
+        code,
+        ...props,
+        password: hashStr(password)
+      }
+    }),
+    'findPassword'
+  );
 // Check the whether password has expired
 export const getCheckPswExpired = () =>
-  GET<boolean>('/support/user/account/password/checkPswExpired');
+  GET<boolean>({ url: '/support/user/account/password/checkPswExpired' });
 
 /* ===== notification account ===== */
 export const updateNotificationAccount = (data: { account: string; verifyCode: string }) =>
-  PUT('/proApi/support/user/team/updateNotificationAccount', data);
+  PUT({ url: '/proApi/support/user/team/updateNotificationAccount', data });
 export const updateContact = (data: UpdateContactBodyType) => {
-  return PUT('/proApi/support/user/account/updateContact', data);
+  return PUT({ url: '/proApi/support/user/account/updateContact', data });
 };
 
 /* ===== user info ===== */
-export const putUserInfo = (data: UserUpdateParams) => PUT('/support/user/account/update', data);
+export const putUserInfo = (data: UserUpdateParams) =>
+  PUT({ url: '/support/user/account/update', data });
 
-export const postSyncMembers = () => POST('/proApi/support/user/team/sync');
+export const postSyncMembers = () => POST({ url: '/proApi/support/user/team/sync' });
 
-export const getSearchMembersOrgsGroups = (
+export const getSearchMembersOrgsGroups = async (
   searchKey: string,
   options?: {
     members?: boolean;
     orgs?: boolean;
     groups?: boolean;
   }
-) =>
-  GET<SearchMembersOrgsGroupsResponseType>(
-    '/proApi/support/user/team/searchMembersOrgsGroups',
-    { searchKey, ...options },
-    { maxQuantity: 1 }
+): Promise<SearchMembersOrgsGroupsResponseType> => {
+  const response = assertResponseObject(
+    await GET<SearchMembersOrgsGroupsResponseType>({
+      url: '/proApi/support/user/team/searchMembersOrgsGroups',
+      params: { searchKey, ...options },
+      config: { maxQuantity: 1 }
+    }),
+    'searchMembersOrgsGroups'
   );
-
-export const ExportMembers = () => GET<{ csv: string }>('/proApi/support/user/team/member/export');
+  return {
+    ...response,
+    ...(response.members !== undefined
+      ? {
+          members: normalizeArrayResponse(response.members, (member) => ({
+            ...member,
+            role: TeamMemberRoleReadSchema.parse(member.role),
+            status: SearchMemberStatusReadSchema.parse(member.status)
+          }))
+        }
+      : {})
+  };
+};

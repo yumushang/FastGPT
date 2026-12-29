@@ -4,9 +4,9 @@ import { authApp } from '@fastgpt/service/support/permission/app/auth';
 import { OwnerPermissionVal } from '@fastgpt/global/support/permission/constant';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { onCreateApp, onUpdateAppWorkflow } from './create';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
-import { copyAvatarImage } from '@fastgpt/service/common/file/image/controller';
-import { getS3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { AppVersionRepoToken } from '@fastgpt/dal/db/repos/appVersion/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import {
   TransitionWorkflowBodySchema,
@@ -15,6 +15,8 @@ import {
   type TransitionWorkflowResponseType
 } from '@fastgpt/global/openapi/core/app/common/api';
 import { getAppDraftWorkflow } from '@fastgpt/service/core/app/version/controller';
+import { assertWorkflowDocumentStructure } from '@fastgpt/global/common/workflow/connection';
+import { stripUnauthorizedTeamSecretsFromNodes } from '@fastgpt/service/core/plugin/secret/nodeGuard';
 
 async function handler(
   req: ApiRequestProps<TransitionWorkflowBodyType>
@@ -35,52 +37,49 @@ async function handler(
   // 当前前端只从 Simple App 表单调用；不在 API 层限制应用类型转换。
 
   const draftWorkflow = await getAppDraftWorkflow(app._id, app);
+  assertWorkflowDocumentStructure(draftWorkflow);
   if (createNew) {
-    const { appId } = await mongoSessionRun(async (session) => {
-      // Copy avatar
-      const avatar = await copyAvatarImage({
-        teamId,
-        imageUrl: app.avatar,
-        temporary: true,
-        session
-      });
-
-      const appId = await onCreateApp({
-        parentId: app.parentId,
-        name: app.name + ' Copy',
-        avatar,
-        type: AppTypeEnum.workflow,
-        nodes: draftWorkflow.nodes,
-        edges: draftWorkflow.edges,
-        chatConfig: draftWorkflow.chatConfig,
-        teamId,
-        tmbId,
-        isRoot,
-        session
-      });
-      await getS3AvatarSource().refreshAvatar(avatar, undefined, session);
-
-      return {
-        appId
-      };
+    await stripUnauthorizedTeamSecretsFromNodes({
+      nodes: draftWorkflow.nodes,
+      teamId,
+      tmbId
     });
-
-    return TransitionWorkflowResponseSchema.parse({ id: appId });
-  }
-
-  await mongoSessionRun(async (session) => {
-    await onUpdateAppWorkflow({
-      appId,
+    const newAppId = await onCreateApp({
+      parentId: app.parentId,
+      name: app.name + ' Copy',
+      avatar: app.avatar,
+      copyAvatar: true,
+      type: AppTypeEnum.workflow,
       nodes: draftWorkflow.nodes,
       edges: draftWorkflow.edges,
       chatConfig: draftWorkflow.chatConfig,
-      resources: draftWorkflow.resources,
+      referenceSnapshots: draftWorkflow.referenceSnapshots,
       teamId,
       tmbId,
-      isRoot,
-      session
+      isRoot
     });
-  });
+
+    return TransitionWorkflowResponseSchema.parse({ id: newAppId });
+  }
+
+  await runInTransaction(
+    async (tx) => {
+      await onUpdateAppWorkflow({
+        appId,
+        nodes: draftWorkflow.nodes,
+        previousNodes: draftWorkflow.nodes,
+        edges: draftWorkflow.edges,
+        chatConfig: draftWorkflow.chatConfig,
+        referenceSnapshots: draftWorkflow.referenceSnapshots,
+        resources: draftWorkflow.resources,
+        teamId,
+        tmbId,
+        isRoot,
+        tx
+      });
+    },
+    { repos: [AppRepoToken, AppVersionRepoToken] }
+  );
 
   return TransitionWorkflowResponseSchema.parse(undefined);
 }

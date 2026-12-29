@@ -48,15 +48,14 @@ const createMockInput = (
 });
 
 // Helper to create mock tool template
-const createMockToolTemplate = (inputs: FlowNodeInputItemType[] = []): FlowNodeTemplateType =>
-  ({
-    id: 'test-tool',
-    name: 'Test Tool',
-    flowNodeType: 'tool',
-    templateType: 'test',
-    inputs,
-    outputs: []
-  }) as unknown as FlowNodeTemplateType;
+const createMockToolTemplate = (inputs: FlowNodeInputItemType[] = []): FlowNodeTemplateType => ({
+  id: 'test-tool',
+  name: 'Test Tool',
+  flowNodeType: FlowNodeTypeEnum.tool,
+  templateType: 'test',
+  inputs,
+  outputs: []
+});
 
 describe('parseJsonEditorValue', () => {
   it.each([
@@ -178,11 +177,9 @@ describe('validateToolConfiguration', () => {
 
     it.each([
       FlowNodeInputTypeEnum.fileSelect,
-      FlowNodeInputTypeEnum.selectDataset,
       FlowNodeInputTypeEnum.selectDatasetParamsModal,
       FlowNodeInputTypeEnum.settingDatasetQuotePrompt,
       FlowNodeInputTypeEnum.addInputParam,
-      FlowNodeInputTypeEnum.selectLLMModel,
       FlowNodeInputTypeEnum.settingLLMModel,
       FlowNodeInputTypeEnum.customVariable
     ])('should return false for unsupported input type %s', (renderType) => {
@@ -193,6 +190,60 @@ describe('validateToolConfiguration', () => {
       expect(
         validateToolConfiguration({ toolTemplate, canUploadFile: true, isAppTool: true })
       ).toBe(false);
+    });
+
+    it('should allow selectDataset in app tools while rejecting agent-generated selectDataset', () => {
+      const validTemplate = createMockToolTemplate([
+        createMockInput({
+          key: 'datasetIds',
+          renderTypeList: [FlowNodeInputTypeEnum.selectDataset, FlowNodeInputTypeEnum.reference],
+          selectedType: FlowNodeInputTypeEnum.selectDataset
+        })
+      ]);
+      expect(validateToolConfiguration({ toolTemplate: validTemplate, isAppTool: true })).toBe(
+        true
+      );
+
+      const tamperedTemplate = createMockToolTemplate([
+        createMockInput({
+          key: 'datasetIds',
+          renderTypeList: [
+            FlowNodeInputTypeEnum.agentGenerated,
+            FlowNodeInputTypeEnum.selectDataset
+          ],
+          selectedType: FlowNodeInputTypeEnum.agentGenerated
+        })
+      ]);
+      expect(validateToolConfiguration({ toolTemplate: tamperedTemplate, isAppTool: true })).toBe(
+        false
+      );
+    });
+
+    it('should allow selectLLMModel in app tools while rejecting agent-generated selectLLMModel', () => {
+      const validTemplate = createMockToolTemplate([
+        createMockInput({
+          key: 'model',
+          renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+          selectedType: FlowNodeInputTypeEnum.selectLLMModel
+        })
+      ]);
+      expect(validateToolConfiguration({ toolTemplate: validTemplate, isAppTool: true })).toBe(
+        true
+      );
+
+      const tamperedTemplate = createMockToolTemplate([
+        createMockInput({
+          key: 'model',
+          renderTypeList: [
+            FlowNodeInputTypeEnum.agentGenerated,
+            FlowNodeInputTypeEnum.selectLLMModel
+          ],
+          selectedType: FlowNodeInputTypeEnum.agentGenerated
+        })
+      ]);
+      expect(validateToolConfiguration({ toolTemplate: tamperedTemplate, isAppTool: true })).toBe(
+        false
+      );
     });
 
     it('should return false when an agent-generated input uses a special render type', () => {
@@ -230,7 +281,7 @@ describe('validateToolConfiguration', () => {
       const toolTemplate = createMockToolTemplate([
         createMockInput({
           key: 'dataset',
-          renderTypeList: [FlowNodeInputTypeEnum.selectDataset],
+          renderTypeList: [FlowNodeInputTypeEnum.selectDatasetParamsModal],
           defaultValue: []
         })
       ]);
@@ -264,7 +315,7 @@ describe('validateToolConfiguration', () => {
     it('should return false when any input is invalid among multiple inputs', () => {
       const toolTemplate = createMockToolTemplate([
         createMockInput({ renderTypeList: [FlowNodeInputTypeEnum.input] }),
-        createMockInput({ renderTypeList: [FlowNodeInputTypeEnum.selectDataset] }),
+        createMockInput({ renderTypeList: [FlowNodeInputTypeEnum.selectDatasetParamsModal] }),
         createMockInput({ renderTypeList: [FlowNodeInputTypeEnum.textarea] })
       ]);
       const result = validateToolConfiguration({ toolTemplate, isAppTool: true });
@@ -318,9 +369,9 @@ describe('checkNeedsUserConfiguration', () => {
             renderTypeList: undefined
           }
         ]
-      } as unknown as { inputs: FlowNodeInputItemType[] };
+      };
 
-      expect(checkNeedsUserConfiguration(tool)).toBe(false);
+      expect(Reflect.apply(checkNeedsUserConfiguration, undefined, [tool])).toBe(false);
     });
   });
 
@@ -346,6 +397,7 @@ describe('checkNeedsUserConfiguration', () => {
       FlowNodeInputTypeEnum.select,
       FlowNodeInputTypeEnum.multipleSelect,
       FlowNodeInputTypeEnum.JSONEditor,
+      FlowNodeInputTypeEnum.selectLLMModel,
       FlowNodeInputTypeEnum.timePointSelect,
       FlowNodeInputTypeEnum.timeRangeSelect
     ])('should return true for %s render type without toolDescription', (renderType) => {
@@ -494,6 +546,34 @@ describe('isToolInputValueConfigured', () => {
         inputList: [{ key: 'required', label: 'Required', inputType: 'input', required: true }]
       },
       true
+    ],
+    [
+      {
+        value: { type: 'team', secretId: '68ad85a7463006c963799a10' },
+        inputList: [{ key: 'required', label: 'Required', inputType: 'secret', required: true }]
+      },
+      true
+    ],
+    [
+      {
+        value: { type: 'team', secretId: '   ' },
+        inputList: [{ key: 'required', label: 'Required', inputType: 'secret', required: true }]
+      },
+      false
+    ],
+    [
+      {
+        value: { type: 'manual', value: {} },
+        inputList: [{ key: 'optional', label: 'Optional', inputType: 'secret', required: false }]
+      },
+      false
+    ],
+    [
+      {
+        value: { type: 'unconfigured' },
+        inputList: [{ key: 'optional', label: 'Optional', inputType: 'secret', required: false }]
+      },
+      false
     ]
   ])('checks required system input entries: %j', ({ value, inputList }, expected) => {
     expect(
@@ -506,6 +586,22 @@ describe('isToolInputValueConfigured', () => {
         }
       })
     ).toBe(expected);
+  });
+
+  it('keeps optional-only unconfigured secret as waitingForConfig on cards while allowing runtime registration', () => {
+    const optionalTool = createMockToolTemplate([
+      {
+        key: NodeInputKeyEnum.systemInputConfig,
+        label: 'Secret',
+        renderTypeList: [FlowNodeInputTypeEnum.hidden],
+        inputList: [{ key: 'optional', label: 'Optional', inputType: 'secret', required: false }],
+        value: { type: 'manual', value: {} }
+      }
+    ]);
+    expect(getAgentToolRuntimeStatus(optionalTool)).toBe('waitingForConfig');
+    expect(getAgentToolRuntimeStatus(optionalTool, { allowOptionalUnconfiguredSecret: true })).toBe(
+      'configured'
+    );
   });
 
   it('checks the selected mode when password inputs also support references', () => {
@@ -609,7 +705,7 @@ describe('getToolConfigStatus', () => {
             }),
             createMockInput({
               key: 'dataset',
-              renderTypeList: [FlowNodeInputTypeEnum.selectDataset],
+              renderTypeList: [FlowNodeInputTypeEnum.selectDatasetParamsModal],
               required: true,
               defaultValue: []
             })
@@ -634,6 +730,12 @@ describe('getToolConfigStatus', () => {
       },
       { renderTypeList: [FlowNodeInputTypeEnum.multipleSelect], value: ['option1', 'option2'] },
       { renderTypeList: [FlowNodeInputTypeEnum.JSONEditor], value: { key: 'value' } },
+      { renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel], value: 'model-id-1' },
+      {
+        renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+        value: undefined,
+        defaultValue: 'default-model-id'
+      },
       { renderTypeList: [FlowNodeInputTypeEnum.switch], value: false },
       { renderTypeList: [FlowNodeInputTypeEnum.numberInput], value: 0 }
     ])('should return configured for valid required input %j', (overrides) => {
@@ -681,6 +783,8 @@ describe('getToolConfigStatus', () => {
       { renderTypeList: [FlowNodeInputTypeEnum.input], value: undefined },
       { renderTypeList: [FlowNodeInputTypeEnum.input], value: null },
       { renderTypeList: [FlowNodeInputTypeEnum.input], value: '' },
+      { renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel], value: undefined },
+      { renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel], value: '' },
       { renderTypeList: [FlowNodeInputTypeEnum.multipleSelect], value: [] },
       {
         renderTypeList: [FlowNodeInputTypeEnum.timeRangeSelect],
@@ -761,14 +865,62 @@ describe('agent generated tool input helpers', () => {
 
   it.each([
     FlowNodeInputTypeEnum.hidden,
-    FlowNodeInputTypeEnum.selectDataset,
-    FlowNodeInputTypeEnum.selectLLMModel,
+    FlowNodeInputTypeEnum.selectDatasetParamsModal,
+    FlowNodeInputTypeEnum.settingLLMModel,
     FlowNodeInputTypeEnum.customVariable,
     FlowNodeInputTypeEnum.datasetTagFilter
   ])('should hide unsupported parent tool configuration type %s', (renderType) => {
     expect(canInputBeConfiguredAsToolParam(createMockInput({ renderTypeList: [renderType] }))).toBe(
       false
     );
+  });
+
+  it('allows selectDataset as a manual-only tool parameter and never allows agent generation', () => {
+    const datasetInput = createMockInput({
+      key: 'datasetIds',
+      renderTypeList: [FlowNodeInputTypeEnum.selectDataset, FlowNodeInputTypeEnum.reference],
+      selectedType: FlowNodeInputTypeEnum.selectDataset
+    });
+
+    expect(canInputBeAgentGenerated(datasetInput)).toBe(false);
+    expect(canInputBeManuallyConfigured(datasetInput)).toBe(true);
+    expect(canInputBeConfiguredAsToolParam(datasetInput)).toBe(true);
+    expect(getToolInputManualRenderType(datasetInput)).toBe(FlowNodeInputTypeEnum.selectDataset);
+
+    expect(
+      initAgentToolInputType({
+        input: datasetInput,
+        mode: AgentToolInputModeEnum.agentGenerated,
+        legacyDefaultMode: 'allAgentGenerated'
+      })
+    ).toMatchObject({
+      renderTypeList: [FlowNodeInputTypeEnum.selectDataset, FlowNodeInputTypeEnum.reference],
+      selectedType: FlowNodeInputTypeEnum.selectDataset
+    });
+  });
+
+  it('allows selectLLMModel as a manual-only tool parameter and never allows agent generation', () => {
+    const modelInput = createMockInput({
+      key: 'model',
+      renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+      selectedType: FlowNodeInputTypeEnum.selectLLMModel
+    });
+
+    expect(canInputBeAgentGenerated(modelInput)).toBe(false);
+    expect(canInputBeManuallyConfigured(modelInput)).toBe(true);
+    expect(canInputBeConfiguredAsToolParam(modelInput)).toBe(true);
+    expect(getToolInputManualRenderType(modelInput)).toBe(FlowNodeInputTypeEnum.selectLLMModel);
+
+    expect(
+      initAgentToolInputType({
+        input: modelInput,
+        mode: AgentToolInputModeEnum.agentGenerated,
+        legacyDefaultMode: 'allAgentGenerated'
+      })
+    ).toMatchObject({
+      renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+      selectedType: FlowNodeInputTypeEnum.selectLLMModel
+    });
   });
 
   it('should retain the canonical selectedType when normalizing an input', () => {
@@ -1511,6 +1663,62 @@ describe('getAgentToolRuntimeStatus & serializeAgentTool', () => {
     expect(serializeWithNodeType(FlowNodeTypeEnum.appModule)).toEqual({});
     expect(serializeWithNodeType(FlowNodeTypeEnum.pluginModule)).toEqual({
       [NodeInputKeyEnum.history]: 'order audit history'
+    });
+  });
+
+  it('persists selectLLMModel values in config while excluding them from agent-generated inputs and preserving across migration', () => {
+    const modelInput = createMockInput({
+      key: 'model',
+      valueType: WorkflowIOValueTypeEnum.string,
+      renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+      selectedType: FlowNodeInputTypeEnum.selectLLMModel,
+      required: true,
+      value: 'model-id-abc'
+    });
+    const queryInput = createMockInput({
+      key: 'query',
+      valueType: WorkflowIOValueTypeEnum.string,
+      renderTypeList: [FlowNodeInputTypeEnum.agentGenerated, FlowNodeInputTypeEnum.input],
+      selectedType: FlowNodeInputTypeEnum.agentGenerated,
+      required: true,
+      value: 'stale-query'
+    });
+
+    const serialized = serializeAgentTool({
+      tool: {
+        id: 'plugin-tool',
+        pluginId: 'plugin-tool',
+        name: 'Plugin Tool',
+        avatar: '',
+        version: '1.0.0',
+        templateType: 'tools',
+        flowNodeType: FlowNodeTypeEnum.tool,
+        intro: '',
+        inputs: [modelInput, queryInput],
+        outputs: []
+      }
+    });
+
+    expect(serialized.inputs).toEqual([
+      { key: 'query', mode: AgentToolInputModeEnum.agentGenerated }
+    ]);
+    expect(serialized.config).toEqual({
+      model: 'model-id-abc'
+    });
+
+    const migrated = migrateToolInputConfig({
+      input: createMockInput({
+        key: 'model',
+        label: 'New Label',
+        renderTypeList: [FlowNodeInputTypeEnum.selectLLMModel],
+        selectedType: FlowNodeInputTypeEnum.selectLLMModel
+      }),
+      sourceInput: modelInput
+    });
+    expect(migrated).toMatchObject({
+      key: 'model',
+      selectedType: FlowNodeInputTypeEnum.selectLLMModel,
+      value: 'model-id-abc'
     });
   });
 });

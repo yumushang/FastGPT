@@ -1,15 +1,22 @@
+import { createAgentLogsService, type AgentLogsService } from '../domain/agent/agent-logs-service';
+import { createAgentService, type AgentService } from '../domain/agent/agent-service';
 import {
-  createAuthService,
-  type AuthService,
-  type HttpClientFactory
-} from '../domain/auth/auth-service';
+  createAgentVersionService,
+  type AgentVersionService
+} from '../domain/agent/agent-version-service';
+import { resolveEffectiveAuth } from '../domain/auth/auth-resolver';
+import { createAuthService, type AuthService } from '../domain/auth/auth-service';
+import { buildCapabilitySummary } from '../domain/auth/capability';
 import { createDatasetProbeHandler } from '../domain/auth/probe/dataset-probe';
 import { createOpenApiHealthProbeHandler } from '../domain/auth/probe/openapi-health-probe';
+import { runWhoamiProbeChain } from '../domain/auth/probe/probe-chain';
 import { createTokenLoginProbeHandler } from '../domain/auth/probe/token-login-probe';
 import { createWhoamiProbeHandler } from '../domain/auth/probe/whoami-probe';
 import { createApiKeyLoginStrategy } from '../domain/auth/strategies/api-key-login';
+import { createOAuthLoginStrategy } from '../domain/auth/strategies/oauth-login';
 import { createPasswordLoginStrategy } from '../domain/auth/strategies/password-login';
 import { createTokenLoginStrategy } from '../domain/auth/strategies/token-login';
+import { createSessionAwareClient } from '../domain/auth/session-client';
 import {
   createAuthResolutionCheck,
   createConfigCheck,
@@ -25,20 +32,42 @@ import {
 } from '../domain/dataset/collection-service';
 import { createDatasetDataService, type DatasetDataService } from '../domain/dataset/data-service';
 import { createDatasetService, type DatasetService } from '../domain/dataset/dataset-service';
+import { createFileService, type FileService } from '../domain/file/file-service';
 import { createChatService, type ChatService } from '../domain/chat/chat-service';
 import { createModelService, type ModelService } from '../domain/model/model-service';
 import { createProfileService, type ProfileService } from '../domain/profile/profile-service';
+import {
+  createPlatformSkillService,
+  type PlatformSkillService
+} from '../domain/skill/platform-skill-service';
+import { createHttpToolService, type HttpToolService } from '../domain/tool/http-tool-service';
+import { createMcpToolService, type McpToolService } from '../domain/tool/mcp-tool-service';
+import {
+  createToolFolderService,
+  type ToolFolderService
+} from '../domain/tool/tool-folder-service';
+import {
+  createWorkflowLocalService,
+  type WorkflowLocalService
+} from '../domain/workflow/workflow-local-service';
+import {
+  createWorkflowSyncService,
+  type WorkflowSyncService
+} from '../domain/workflow/workflow-sync-service';
+import { createWorkflowTemplateLoader } from '../infra/workflow/template-loader';
 import {
   createFileConfigRepository,
   resolveConfigDir,
   type ConfigRepository
 } from '../infra/config/config-repository';
 import { createNodeFileIoAdapter, type FileIoAdapter } from '../infra/fs/file-io';
-import { createFastGptHttpClient } from '../infra/http/fastgpt-http-client';
+import { createFastGptHttpClient, type HttpClientFactory } from '../infra/http/fastgpt-http-client';
 import { readJsonInput } from '../infra/input/json-input';
-import { createDefaultSecretStore, type SecretStore } from '../infra/secrets/secret-store';
+import { createDefaultSecretStore } from '../infra/secrets/secret-store';
+import type { SecretStore } from '../infra/secrets/types';
 import { createTempFileCaptchaPreviewer } from '../infra/ui/captcha-preview';
-import { openExternalFile } from '../infra/ui/external-opener';
+import { startOAuthLoopbackServer } from '../infra/oauth/loopback-server';
+import { openExternalFile, openExternalUrl } from '../infra/ui/external-opener';
 import { createClackPrompter, createNonTtyPrompter, type Prompter } from '../infra/ui/prompter';
 import { getCliVersion, type CliFetchFn, type CliFormat } from '../shared/types';
 
@@ -55,6 +84,10 @@ export type CliRuntimeDeps = {
   prompter?: Prompter;
   readStdin: () => Promise<string>;
   openExternal?: (targetPath: string) => Promise<boolean>;
+  openExternalUrl?: (
+    targetUrl: string,
+    options?: { allowInsecureHttp?: boolean }
+  ) => Promise<boolean>;
   stdout: (value: string) => void;
   stderr: (value: string) => void;
 };
@@ -74,8 +107,18 @@ export type CliContainer = {
   readonly datasetService: DatasetService;
   readonly datasetCollectionService: DatasetCollectionService;
   readonly datasetDataService: DatasetDataService;
+  readonly fileService: FileService;
+  readonly agentService: AgentService;
+  readonly agentVersionService: AgentVersionService;
+  readonly agentLogsService: AgentLogsService;
   readonly chatService: ChatService;
   readonly modelService: ModelService;
+  readonly platformSkillService: PlatformSkillService;
+  readonly toolFolderService: ToolFolderService;
+  readonly mcpToolService: McpToolService;
+  readonly httpToolService: HttpToolService;
+  readonly workflowLocalService: WorkflowLocalService;
+  readonly workflowSyncService: WorkflowSyncService;
   readonly readJsonInput: (params: { file?: string; stdin?: boolean }) => Promise<unknown>;
   readonly stdout: (value: string) => void;
   readonly stderr: (value: string) => void;
@@ -111,14 +154,24 @@ export function createCliContainer(deps: CliRuntimeDeps): CliContainer {
             : undefined
         ));
 
-  const createHttpClient: HttpClientFactory = ({ baseUrl, insecure, caCertPath }) =>
-    createFastGptHttpClient({
+  const createHttpClient: HttpClientFactory = ({
+    baseUrl,
+    insecure,
+    caCertPath,
+    profileName,
+    profileBaseUrl
+  }) => {
+    const client = createFastGptHttpClient({
       baseUrl,
       cliVersion,
       fetchFn: deps.fetchFn,
       insecure,
       caCertPath
     });
+    return profileName
+      ? createSessionAwareClient({ client, profileName, profileBaseUrl, configRepo, secretStore })
+      : client;
+  };
 
   const probeHandlers = [
     createWhoamiProbeHandler(),
@@ -127,7 +180,13 @@ export function createCliContainer(deps: CliRuntimeDeps): CliContainer {
     createDatasetProbeHandler()
   ];
 
+  const effectiveOpenExternalUrl = deps.openExternalUrl ?? openExternalUrl;
+
   const loginStrategies = [
+    createOAuthLoginStrategy({
+      startLoopbackServer: startOAuthLoopbackServer,
+      openExternalUrl: effectiveOpenExternalUrl
+    }),
     createPasswordLoginStrategy(),
     createApiKeyLoginStrategy(),
     createTokenLoginStrategy()
@@ -146,7 +205,9 @@ export function createCliContainer(deps: CliRuntimeDeps): CliContainer {
     env: deps.env,
     prompter,
     readStdin: deps.readStdin,
-    captchaPreviewer
+    captchaPreviewer,
+    openExternalUrl: effectiveOpenExternalUrl,
+    stderr: deps.stderr
   });
 
   const profileService = createProfileService({
@@ -163,11 +224,41 @@ export function createCliContainer(deps: CliRuntimeDeps): CliContainer {
       createServerConnectivityCheck(),
       createIdentityProbeCheck()
     ],
-    env: deps.env,
     configRepo,
     secretStore,
     createHttpClient,
-    probeHandlers
+    authPort: {
+      resolveAuth: ({ global, existingConfig }) =>
+        resolveEffectiveAuth({
+          options: global,
+          env: deps.env,
+          configRepo,
+          secretStore,
+          existingConfig
+        }),
+      probeIdentity: async ({ client, auth }) => {
+        const probe = await runWhoamiProbeChain({
+          handlers: probeHandlers,
+          client,
+          auth
+        });
+        return {
+          source: probe.source,
+          authType: probe.authType,
+          apiKeyType: probe.apiKeyType,
+          sessionExpiresAt:
+            probe.detail?.authType === 'token' ? probe.detail.session.expiresAt : undefined,
+          apiKeyRemainingPoints:
+            probe.detail?.authType === 'apikey'
+              ? probe.detail.apiKey.limit.remainingPoints
+              : undefined,
+          apiKeyExpiredTime:
+            probe.detail?.authType === 'apikey' ? probe.detail.apiKey.limit.expiredTime : undefined,
+          warnings: probe.warnings
+        };
+      },
+      summarizeCapabilities: ({ probe, resolved }) => buildCapabilitySummary({ probe, resolved })
+    }
   });
 
   const fileIo = createNodeFileIoAdapter({ cwd: deps.cwd });
@@ -175,6 +266,18 @@ export function createCliContainer(deps: CliRuntimeDeps): CliContainer {
   const datasetService = createDatasetService();
   const datasetCollectionService = createDatasetCollectionService();
   const datasetDataService = createDatasetDataService();
+  const workflowTemplateLoader = createWorkflowTemplateLoader({ fileIo });
+  const workflowLocalService = createWorkflowLocalService({
+    fileIo,
+    templateLoader: workflowTemplateLoader,
+    env: deps.env,
+    prompter,
+    readStdin: deps.readStdin
+  });
+  const workflowSyncService = createWorkflowSyncService({
+    fileIo,
+    readStdin: deps.readStdin
+  });
 
   return {
     env: deps.env,
@@ -191,8 +294,18 @@ export function createCliContainer(deps: CliRuntimeDeps): CliContainer {
     datasetService,
     datasetCollectionService,
     datasetDataService,
+    fileService: createFileService(),
+    agentService: createAgentService(),
+    agentVersionService: createAgentVersionService(),
+    agentLogsService: createAgentLogsService(),
     chatService: createChatService(),
     modelService: createModelService(),
+    platformSkillService: createPlatformSkillService(),
+    toolFolderService: createToolFolderService(),
+    mcpToolService: createMcpToolService(),
+    httpToolService: createHttpToolService(),
+    workflowLocalService,
+    workflowSyncService,
     readJsonInput: (params) =>
       readJsonInput({ ...params, cwd: deps.cwd, readStdin: deps.readStdin }),
     stdout: deps.stdout,

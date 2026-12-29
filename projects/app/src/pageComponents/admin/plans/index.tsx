@@ -1,30 +1,27 @@
 'use client';
+import PaginationFooter from '@fastgpt/web/components/common/Pagination/Footer';
+import { getStandardPlanLabel } from '@fastgpt/global/support/wallet/sub/utils';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
-import React, { useRef, useState } from 'react';
-import {
-  Table,
-  Thead,
-  Tbody,
-  Tr,
-  Th,
-  Td,
-  Flex,
-  Box,
-  InputGroup,
-  Input,
-  InputLeftElement
-} from '@chakra-ui/react';
+import React, { useRef } from 'react';
+import { Table, Thead, Tbody, Tr, Th, Td, Flex, Box } from '@chakra-ui/react';
 import dayjs from 'dayjs';
 import MyIcon from '@fastgpt/web/components/common/Icon';
+import AdminCompositeSearch, {
+  useAdminCompositeSearch,
+  useAdminTeamSearchOptions
+} from '@/components/admin/CompositeSearch';
 import { usePagination } from '@fastgpt/web/hooks/usePagination';
 import { getPlans } from '@/web/admin/wallet/plan/api';
-import { SubTypeEnum } from '@fastgpt/global/support/wallet/sub/constants';
+import {
+  SubTypeEnum,
+  type StandardSubLevelEnum
+} from '@fastgpt/global/support/wallet/sub/constants';
 import PlanAddModal from './components/PlanAddModal';
 import PlanEditModal from './components/PlanEditModal';
 import BoxPageRoot from '@/components/admin/BoxContainer/PageRoot';
 import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
 import { accountTitleTextStyles } from '@/pageComponents/account/styles';
-import { StandardSubLevelEnum } from '@fastgpt/global/support/wallet/sub/constants';
 
 export type PlanType = {
   id: string;
@@ -46,6 +43,7 @@ export type PlanType = {
 
   maxDatasetSize?: number;
   requestsPerMinute?: number;
+  teamModelRequestsPerMinute?: number;
   websiteSyncPerDataset?: number;
   chatHistoryStoreDuration?: number;
   appRegistrationCount?: number;
@@ -59,48 +57,19 @@ export type PlanType = {
 
 const PlanTable = () => {
   const { t } = useSafeTranslation();
-  const [search, setSearch] = useState<string>();
+  const planSearchOptions = useAdminTeamSearchOptions();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const standardSubLevelMap = {
-    [StandardSubLevelEnum.free]: {
-      label: t('admin:free_short')
-    },
-    [StandardSubLevelEnum.custom]: {
-      label: t('admin:custom_short')
-    },
-    [StandardSubLevelEnum.basic]: {
-      label: t('admin:basic_short')
-    },
-    [StandardSubLevelEnum.advanced]: {
-      label: t('admin:advanced_short')
-    },
-
-    // deprecated
-    [StandardSubLevelEnum.experience]: {
-      label: t('admin:experience_short')
-    },
-    [StandardSubLevelEnum.team]: {
-      label: t('admin:team')
-    },
-    [StandardSubLevelEnum.enterprise]: {
-      label: t('admin:enterprise_short')
-    }
-  };
+  const { searchField, inputValue, isInvalid, searchParams, onFieldChange, onInputChange } =
+    useAdminCompositeSearch({ options: planSearchOptions });
 
   const {
     data: plans,
     isLoading,
-    Pagination,
-    total,
-    pageSize,
+    paginationProps,
     getData
   } = usePagination(getPlans, {
-    defaultPageSize: 20,
     pageSizeCacheKey: 'users-plans-list',
-    params: {
-      search
-    },
-    refreshDeps: [search],
+    params: searchParams,
     scrollContainerRef
   });
 
@@ -119,16 +88,14 @@ const PlanTable = () => {
           {t('admin:plan_management')}
         </Box>
         <Box flexGrow={1}></Box>
-        <InputGroup w={['100%', '250px']} h={'36px'}>
-          <InputLeftElement h={'full'}>
-            <MyIcon name="common/searchLight" w={4} color={'myGray.400'} />
-          </InputLeftElement>
-          <Input
-            placeholder={t('admin:search_by_username')}
-            h={'36px'}
-            onChange={(e) => setSearch(e.target.value)}
-          ></Input>
-        </InputGroup>
+        <AdminCompositeSearch
+          options={planSearchOptions}
+          field={searchField}
+          value={inputValue}
+          isInvalid={isInvalid}
+          onFieldChange={onFieldChange}
+          onValueChange={onInputChange}
+        />
         <PlanAddModal
           updateData={() => {
             getData(1);
@@ -143,13 +110,7 @@ const PlanTable = () => {
         maxH={'none'}
         px={[4, 6]}
         py={6}
-        footer={
-          total > pageSize ? (
-            <Flex mt={3} justifyContent={'center'}>
-              <Pagination />
-            </Flex>
-          ) : undefined
-        }
+        footer={<PaginationFooter paginationProps={paginationProps} />}
       >
         <Table>
           <Thead>
@@ -171,9 +132,9 @@ const PlanTable = () => {
                 <Td>{item.userName}</Td>
                 <Td>
                   {item.type === SubTypeEnum.standard
-                    ? `${standardSubLevelMap[item.level]?.label}版`
+                    ? t(getStandardPlanLabel(item.level))
                     : item.type === SubTypeEnum.extraDatasetSize
-                      ? '额外知识库'
+                      ? t('common:support.wallet.subscription.Extra dataset size')
                       : t('admin:ai_points_package')}
                 </Td>
                 <Td>
@@ -190,13 +151,20 @@ const PlanTable = () => {
                   </Box>
                 </Td>
                 <Td>
-                  <PlanEditModal
-                    data={item}
-                    subType={item.type}
-                    getData={() => {
-                      getData(1);
-                    }}
-                  />
+                  {item.level !== UNKNOWN_ENUM_VALUE && (
+                    <PlanEditModal
+                      data={{
+                        ...item,
+                        level: item.level,
+                        startTime: item.startTime ?? '',
+                        expiredTime: item.expiredTime ?? ''
+                      }}
+                      subType={item.type}
+                      getData={() => {
+                        getData(1);
+                      }}
+                    />
+                  )}
                 </Td>
               </Tr>
             ))}

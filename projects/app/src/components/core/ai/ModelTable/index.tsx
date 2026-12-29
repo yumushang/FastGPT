@@ -2,12 +2,10 @@ import { getPublicModelCatalog, getUserModelCatalog } from '@/web/core/ai/model/
 import { useModelQuery } from '@/web/core/ai/model/useModelQuery';
 import { useUserStore } from '@/web/support/user/useUserStore';
 import {
-  Button,
   Flex,
   HStack,
   ModalBody,
   Table,
-  Tbody,
   Td,
   Th,
   Thead,
@@ -27,7 +25,8 @@ import CopyBox from '@fastgpt/web/components/common/String/CopyBox';
 import MyTag from '@fastgpt/web/components/common/Tag/index';
 import UserBox from '@fastgpt/web/components/common/UserBox';
 import { FixedTableLayout } from '@fastgpt/web/components/common/FixedTable';
-import { useStaticVirtualList } from '@fastgpt/web/hooks/useVirtualList';
+import { useVirtualListView } from '@fastgpt/web/hooks/useVirtualView';
+import VirtualTableBody from '@fastgpt/web/components/common/VirtualList/VirtualTableBody';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import type {
@@ -50,12 +49,12 @@ const ModelTable = ({
   permissionConfig = false,
   contentPx,
   Tab,
-  onReplaceInvalidModels
+  actions
 }: {
   permissionConfig?: boolean;
   contentPx?: FlexProps['px'];
   Tab?: React.ReactNode;
-  onReplaceInvalidModels?: () => void;
+  actions?: React.ReactNode;
 }) => {
   const { t, i18n } = useSafeTranslation();
   // 可用模型页独立读取展示目录；复用身份生命周期，切换团队时立即隐藏旧结果并忽略过期响应。
@@ -120,7 +119,7 @@ const ModelTable = ({
     topPlaceholderHeight,
     bottomPlaceholderHeight,
     scrollToTop
-  } = useStaticVirtualList({ data: modelList, itemHeight: modelRowHeight, overscan: 10 });
+  } = useVirtualListView({ data: modelList, itemHeight: modelRowHeight, overscan: 10 });
   useEffect(() => {
     scrollToTop();
   }, [modelType, provider, search, scrollToTop]);
@@ -148,18 +147,7 @@ const ModelTable = ({
         onModelTypeChange={setModelType}
         search={search}
         onSearchChange={setSearch}
-        actions={
-          onReplaceInvalidModels && (
-            <Button
-              variant="whiteBase"
-              h="36px"
-              whiteSpace="nowrap"
-              onClick={onReplaceInvalidModels}
-            >
-              {t('config_model:replace_invalid_title')}
-            </Button>
-          )
-        }
+        actions={actions}
       />
       <FixedTableLayout
         scrollMode="virtual"
@@ -198,12 +186,11 @@ const ModelTable = ({
         renderBody={() => (
           <Table w={'100%'} minW={tableMinW} sx={{ tableLayout: 'fixed' }}>
             {columnGroup}
-            <Tbody>
-              {topPlaceholderHeight > 0 && (
-                <Tr aria-hidden>
-                  <Td colSpan={tableColumnCount} h={`${topPlaceholderHeight}px`} p={0} border={0} />
-                </Tr>
-              )}
+            <VirtualTableBody
+              colSpan={tableColumnCount}
+              topPlaceholderHeight={topPlaceholderHeight}
+              bottomPlaceholderHeight={bottomPlaceholderHeight}
+            >
               {virtualDataList.map(({ data: item }) => (
                 <Tr
                   key={
@@ -281,17 +268,7 @@ const ModelTable = ({
                   <Td fontSize={'sm'}>{item.priceLabel}</Td>
                 </Tr>
               ))}
-              {bottomPlaceholderHeight > 0 && (
-                <Tr aria-hidden>
-                  <Td
-                    colSpan={tableColumnCount}
-                    h={`${bottomPlaceholderHeight}px`}
-                    p={0}
-                    border={0}
-                  />
-                </Tr>
-              )}
-            </Tbody>
+            </VirtualTableBody>
           </Table>
         )}
       />

@@ -2,21 +2,27 @@ import handler, {
   type deleteTrainingDataBody,
   type deleteTrainingDataResponse
 } from '@/pages/api/core/dataset/training/deleteTrainingData';
-import {
-  DatasetCollectionTypeEnum,
-  TrainingModeEnum
-} from '@fastgpt/global/core/dataset/constants';
-import { MongoDatasetCollection } from '@fastgpt/service/core/dataset/collection/schema';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
-import { MongoDatasetTraining } from '@fastgpt/service/core/dataset/training/schema';
-import { MongoDatasetDataText } from '@fastgpt/service/core/dataset/data/dataTextSchema';
+import { DatasetCollectionTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
 import { mockVectorDelete, resetVectorMocks } from '@test/mocks/common/vector';
-import { MongoDatasetData } from '@fastgpt/service/core/dataset/data/schema';
-import { MongoTeamAudit } from '@fastgpt/service/support/user/audit/schema';
 import {
+  findDatasetDataDocById,
+  findOneDatasetDataDoc,
+  insertDatasetDataDoc
+} from '@test/utils/datasetDataFixture';
+import * as auditUtil from '@fastgpt/service/support/user/audit/util';
+import { findTeamAuditDocs } from '@test/utils/teamAuditFixture';
+import {
+  DatasetDataIndexStageEnum,
   DatasetDataIndexStatusEnum,
   DatasetDataIndexTypeEnum
 } from '@fastgpt/global/core/dataset/data/constants';
+import { retryDocumentTrainingWork } from '@/service/core/dataset/training/documentActions';
+import getErrorHandler from '@/pages/api/core/dataset/training/getTrainingError';
 import { serviceEnv } from '@fastgpt/service/env';
 import { getRootUser } from '@test/datas/users';
 import { createDatasetCollectionFixture } from '@test/datas/dataset';
@@ -27,6 +33,15 @@ vi.unmock(import('@fastgpt/service/common/mongo/sessionRun'));
 vi.unmock('@fastgpt/service/support/user/audit/util');
 
 const originalDatasetSynonymEnabled = serviceEnv.DATASET_SYNONYM_ENABLED;
+
+const activeRound = () => ({
+  status: 'active' as const,
+  usageId: String(new Types.ObjectId()),
+  revision: 1
+});
+
+const getDatasetCollectionsRaw = () =>
+  connectionMongo.connection.db!.collection('dataset_collections');
 
 describe('delete training data test', () => {
   beforeEach(() => {
@@ -39,13 +54,16 @@ describe('delete training data test', () => {
 
   it('should delete training data', async () => {
     const { root, dataset, collection } = await createDatasetCollectionFixture();
-    const trainingData = await MongoDatasetTraining.create({
+    await getDatasetCollectionsRaw().updateOne(
+      { _id: new Types.ObjectId(collection._id) },
+      { $set: { training: activeRound() } }
+    );
+    const trainingData = await insertDatasetDataDoc({
       teamId: root.teamId,
       tmbId: root.tmbId,
       datasetId: dataset._id,
       collectionId: collection._id,
-      billId: 'test',
-      mode: TrainingModeEnum.rebuildIndex
+      indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending
     });
 
     const res = await Call<
@@ -56,11 +74,11 @@ describe('delete training data test', () => {
       auth: root,
       body: {
         collectionId: collection._id,
-        dataId: trainingData._id
+        dataId: String(trainingData._id)
       }
     });
 
-    const deletedTrainingData = await MongoDatasetTraining.findOne({
+    const deletedTrainingData = await findOneDatasetDataDoc({
       teamId: root.teamId,
       datasetId: dataset._id,
       _id: trainingData._id
@@ -72,11 +90,20 @@ describe('delete training data test', () => {
     // 清理训练记录审计详细到集合，便于从日志反查到具体集合。
     await vi.waitFor(
       async () => {
-        const logs = await MongoTeamAudit.find({
+        const logs = await findTeamAuditDocs({
           teamId: root.teamId,
           event: 'dataset.training.record.delete'
-        }).lean();
+        });
         expect(logs).toHaveLength(1);
+        expect(logs[0].resources).toEqual([
+          {
+            type: 'collection',
+            id: String(collection._id),
+            name: collection.name,
+            datasetId: new Types.ObjectId(dataset._id),
+            collectionType: collection.type
+          }
+        ]);
         expect(logs[0].metadata).toEqual(
           expect.objectContaining({
             datasetName: dataset.name,
@@ -91,44 +118,53 @@ describe('delete training data test', () => {
   it('should ignore legacy datasetId and only delete data from the authorized collection', async () => {
     const root = await getRootUser();
     const [dataset, foreignDataset] = await Promise.all([
-      MongoDataset.create({
-        name: 'test',
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        vectorModel: 'test',
-        agentModel: 'test'
+      injectRepo(DatasetRepoToken).create({
+        data: {
+          name: 'test',
+          teamId: String(root.teamId),
+          tmbId: String(root.tmbId),
+          vectorModel: 'test',
+          agentModel: 'test'
+        }
       }),
-      MongoDataset.create({
-        name: 'foreign',
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        vectorModel: 'test',
-        agentModel: 'test'
+      injectRepo(DatasetRepoToken).create({
+        data: {
+          name: 'foreign',
+          teamId: String(root.teamId),
+          tmbId: String(root.tmbId),
+          vectorModel: 'test',
+          agentModel: 'test'
+        }
       })
     ]);
-    const [collection, foreignCollection] = await Promise.all([
-      MongoDatasetCollection.create({
-        name: 'test',
-        type: DatasetCollectionTypeEnum.file,
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id
-      }),
-      MongoDatasetCollection.create({
-        name: 'foreign',
-        type: DatasetCollectionTypeEnum.file,
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: foreignDataset._id
-      })
-    ]);
-    const foreignTrainingData = await MongoDatasetTraining.create({
+    const [collection, foreignCollection] = await injectRepo(DatasetCollectionRepoToken).createMany(
+      {
+        items: [
+          {
+            name: 'test',
+            nameSortKey: buildDatasetCollectionNameSortKey('test'),
+            type: DatasetCollectionTypeEnum.file,
+            teamId: String(root.teamId),
+            tmbId: String(root.tmbId),
+            datasetId: String(dataset._id)
+          },
+          {
+            name: 'foreign',
+            nameSortKey: buildDatasetCollectionNameSortKey('foreign'),
+            type: DatasetCollectionTypeEnum.file,
+            teamId: String(root.teamId),
+            tmbId: String(root.tmbId),
+            datasetId: String(foreignDataset._id)
+          }
+        ]
+      }
+    );
+    const foreignTrainingData = await insertDatasetDataDoc({
       teamId: root.teamId,
       tmbId: root.tmbId,
       datasetId: foreignDataset._id,
       collectionId: foreignCollection._id,
-      billId: 'test',
-      mode: TrainingModeEnum.rebuildIndex
+      indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending
     });
 
     const res = await Call<
@@ -144,185 +180,208 @@ describe('delete training data test', () => {
       } as any
     });
 
-    const existingTrainingData = await MongoDatasetTraining.findById(foreignTrainingData._id);
+    const existingTrainingData = await findDatasetDataDocById(foreignTrainingData._id);
 
     expect(res.code).toBe(200);
     expect(existingTrainingData).toBeTruthy();
   });
 
   it.each([
-    DatasetDataIndexStatusEnum.rebuildIndexRunning,
-    DatasetDataIndexStatusEnum.rebuildIndexFailed,
-    DatasetDataIndexStatusEnum.rebuildSynonymRunning,
-    DatasetDataIndexStatusEnum.rebuildSynonymFailed
+    { indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending, indexError: false },
+    { indexStatus: DatasetDataIndexStageEnum.rebuildIndexRunning, indexError: true },
+    { indexStatus: DatasetDataIndexStageEnum.rebuildSynonymRunning, indexError: false },
+    { indexStatus: DatasetDataIndexStageEnum.rebuildSynonymRunning, indexError: true }
   ])(
-    'deletes original data and indexes when deleting a rebuild task with data status %s',
-    async (indexStatus) => {
+    'deletes original data and indexes when deleting a rebuild task with data status $indexStatus (failed: $indexError)',
+    async ({ indexStatus, indexError }) => {
       Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: true });
       const { root, dataset, collection } = await createDatasetCollectionFixture();
-      const data = await MongoDatasetData.create({
+      const data = await insertDatasetDataDoc({
         teamId: root.teamId,
         tmbId: root.tmbId,
         datasetId: dataset._id,
         collectionId: collection._id,
         q: 'rebuild',
         indexStatus,
+        indexError,
         indexes: [
           { type: DatasetDataIndexTypeEnum.default, text: 'saved index', dataId: 'old-vector' }
         ],
         synonymRebuildingVersion: 2
       });
-      const training = await MongoDatasetTraining.create({
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id,
-        collectionId: collection._id,
-        billId: 'test',
-        mode: [
-          DatasetDataIndexStatusEnum.rebuildSynonymRunning,
-          DatasetDataIndexStatusEnum.rebuildSynonymFailed
-        ].includes(indexStatus)
-          ? TrainingModeEnum.rebuildSynonym
-          : TrainingModeEnum.rebuildIndex,
-        dataId: data._id
-      });
+      await getDatasetCollectionsRaw().updateOne(
+        { _id: new Types.ObjectId(collection._id) },
+        { $set: { training: activeRound() } }
+      );
 
-      await MongoDatasetDataText.create({
-        teamId: root.teamId,
-        datasetId: dataset._id,
-        collectionId: collection._id,
-        dataId: data._id,
-        fullTextToken: 'saved index'
-      });
-      // 清理失败时 Mongo 事务回滚，保留任务和数据供用户再次处理。
-      mockVectorDelete.mockRejectedValue(new Error('vector cleanup failed'));
-      const failed = await Call(handler, {
+      // 外部向量暂不可用时，已提交的业务删除依靠持久化任务重试。
+      mockVectorDelete.mockRejectedValueOnce(new Error('vector cleanup failed'));
+      const res = await Call(handler, {
         auth: root,
-        body: { collectionId: collection._id, dataId: training._id }
+        body: { collectionId: collection._id, dataId: String(data._id) }
       });
-      expect(failed.code).not.toBe(200);
-      expect(await MongoDatasetTraining.findById(training._id)).not.toBeNull();
-      expect(await MongoDatasetData.findById(data._id)).not.toBeNull();
-      expect(await MongoDatasetDataText.findOne({ dataId: data._id })).not.toBeNull();
-      expect(mockVectorDelete).toHaveBeenCalled();
-      mockVectorDelete.mockResolvedValue(undefined);
-      resetVectorMocks();
-
-      const res = await Call<
-        deleteTrainingDataBody,
-        Record<string, never>,
-        deleteTrainingDataResponse
-      >(handler, {
-        auth: root,
-        body: { collectionId: collection._id, dataId: training._id }
-      });
-
       expect(res.code).toBe(200);
-      await expect(MongoDatasetTraining.findById(training._id)).resolves.toBeNull();
-      await expect(MongoDatasetData.findById(data._id)).resolves.toBeNull();
-      await expect(MongoDatasetDataText.findOne({ dataId: data._id })).resolves.toBeNull();
-      expect(mockVectorDelete).toHaveBeenCalledWith({
+      expect(await findDatasetDataDocById(data._id)).toBeNull();
+      expect(mockVectorDelete).toHaveBeenCalledExactlyOnceWith({
         teamId: String(root.teamId),
+        datasetId: String(collection.datasetId),
+        collectionId: String(collection._id),
         idList: ['old-vector']
       });
 
+      const tasks = connectionMongo.connection.collection('vector_tasks');
+      expect(await tasks.findOne({ collectionId: String(collection._id) })).toMatchObject({
+        type: 'deleting',
+        vectorIds: ['old-vector']
+      });
       // 重复删除同一个任务幂等，不再次清理向量。
       const repeated = await Call(handler, {
         auth: root,
-        body: { collectionId: collection._id, dataId: training._id }
+        body: { collectionId: collection._id, dataId: String(data._id) }
       });
       expect(repeated.code).toBe(200);
+      expect(await tasks.countDocuments({ collectionId: String(collection._id) })).toBe(1);
       expect(mockVectorDelete).toHaveBeenCalledTimes(1);
     }
   );
-  it.each([TrainingModeEnum.rebuildIndex, TrainingModeEnum.rebuildSynonym, TrainingModeEnum.index])(
-    'preserves foreign data referenced by a %s training task',
-    async (mode) => {
-      const root = await getRootUser();
-      const dataset = await MongoDataset.create({
-        name: 'scope',
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        vectorModel: 'test',
-        agentModel: 'test'
-      });
-      const [collection, foreignCollection] = await MongoDatasetCollection.create(
-        ['scope', 'foreign'].map((name) => ({
-          name,
-          type: DatasetCollectionTypeEnum.file,
-          teamId: root.teamId,
-          tmbId: root.tmbId,
-          datasetId: dataset._id
-        }))
-      );
-      const data = await MongoDatasetData.create({
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id,
-        collectionId: foreignCollection._id,
-        q: 'foreign data',
-        indexes: [],
-        indexStatus: DatasetDataIndexStatusEnum.rebuildIndexRunning,
-        synonymRebuildingVersion: 2
-      });
-      const training = await MongoDatasetTraining.create({
-        teamId: root.teamId,
-        tmbId: root.tmbId,
-        datasetId: dataset._id,
-        collectionId: collection._id,
-        billId: 'test',
-        mode,
-        dataId: data._id
-      });
-      const res = await Call(handler, {
-        auth: root,
-        body: { collectionId: collection._id, dataId: training._id }
-      });
-      expect(res.code).toBe(200);
-      await expect(MongoDatasetTraining.findById(training._id)).resolves.toBeNull();
-      expect(await MongoDatasetData.findById(data._id).lean()).toMatchObject({
-        q: 'foreign data',
-        indexStatus: DatasetDataIndexStatusEnum.rebuildIndexRunning,
-        synonymRebuildingVersion: 2
-      });
-      expect(mockVectorDelete).not.toHaveBeenCalled();
-    }
-  );
-
-  it('keeps initial-training data when cancelling an index task', async () => {
+  it('keeps initial-training data as terminal error, settles the round, and blocks batch retry', async () => {
     const { root, dataset, collection } = await createDatasetCollectionFixture();
-    const data = await MongoDatasetData.create({
+    const data = await insertDatasetDataDoc({
       teamId: root.teamId,
       tmbId: root.tmbId,
       datasetId: dataset._id,
       collectionId: collection._id,
       q: 'initial data',
       indexes: [],
-      indexStatus: DatasetDataIndexStatusEnum.indexing,
+      indexStatus: DatasetDataIndexStageEnum.index,
+      indexError: true,
+      indexErrorMsg: 'temporary failure',
       synonymRebuildingVersion: 2
     });
-    const training = await MongoDatasetTraining.create({
+    const sibling = await insertDatasetDataDoc({
       teamId: root.teamId,
       tmbId: root.tmbId,
       datasetId: dataset._id,
       collectionId: collection._id,
-      billId: 'test',
-      mode: TrainingModeEnum.index,
-      dataId: data._id
+      q: 'sibling data',
+      indexes: [],
+      indexStatus: DatasetDataIndexStageEnum.index
     });
-    const res = await Call(handler, {
-      auth: root,
-      body: { collectionId: collection._id, dataId: training._id }
-    });
-    expect(res.code).toBe(200);
-    expect(await MongoDatasetData.findById(data._id).lean()).toMatchObject({
-      q: 'initial data',
-      indexStatus: DatasetDataIndexStatusEnum.error
-    });
-    expect(await MongoDatasetData.findById(data._id).lean()).toHaveProperty(
-      'synonymRebuildingVersion',
-      2
+    const round = activeRound();
+    await getDatasetCollectionsRaw().updateOne(
+      { _id: new Types.ObjectId(collection._id) },
+      { $set: { training: { ...round, runId: 'first-run' } } }
     );
+    const cancel = (dataId: string) =>
+      Call(handler, { auth: root, body: { collectionId: collection._id, dataId } });
+
+    expect(await cancel(String(data._id))).toMatchObject({ code: 200 });
+    const cancelledData = await findDatasetDataDocById(data._id);
+    expect(cancelledData).toMatchObject({
+      q: 'initial data',
+      indexStatus: DatasetDataIndexStatusEnum.error,
+      indexErrorMsg: 'Training task deleted',
+      synonymRebuildingVersion: 2
+    });
+    expect(cancelledData?.indexError).toBeUndefined();
     expect(mockVectorDelete).not.toHaveBeenCalled();
+
+    // 仍有兄弟待处理分块时，本轮保持活跃并清除旧 runId。
+    const withSibling = await injectRepo(DatasetCollectionRepoToken).findById({
+      id: collection._id
+    });
+    expect(withSibling?.training).toMatchObject({ ...round, revision: 2 });
+    expect(withSibling?.training).not.toHaveProperty('runId');
+
+    // 已取消分块不再出现在训练错误列表，也不会被集合批量重试复活。
+    const errorList = await Call(getErrorHandler, {
+      auth: root,
+      body: { collectionId: collection._id, pageNum: 1, pageSize: 20 }
+    });
+    expect(errorList.code).toBe(200);
+    expect((errorList.data as any)?.list).toHaveLength(0);
+
+    await retryDocumentTrainingWork({
+      scope: {
+        teamId: String(root.teamId),
+        datasetId: String(dataset._id),
+        collectionId: String(collection._id)
+      }
+    });
+    expect(await findDatasetDataDocById(data._id)).toMatchObject({
+      indexStatus: DatasetDataIndexStatusEnum.error,
+      indexErrorMsg: 'Training task deleted'
+    });
+
+    // 另一轮 Worker 已领取同一文档中的其他分块，重复取消保持幂等且不干扰 runId。
+    await getDatasetCollectionsRaw().updateOne(
+      { _id: new Types.ObjectId(collection._id) },
+      {
+        $set: { 'training.runId': 'next-run', updateTime: new Date(0) },
+        $inc: { 'training.revision': 1 }
+      }
+    );
+    const beforeRepeat = await injectRepo(DatasetCollectionRepoToken).findById({
+      id: collection._id
+    });
+    const writeAudit = vi.spyOn(auditUtil, 'addAuditLog');
+    try {
+      expect(await cancel(String(data._id))).toMatchObject({ code: 200 });
+      expect(
+        await injectRepo(DatasetCollectionRepoToken).findById({ id: collection._id })
+      ).toMatchObject({
+        updateTime: beforeRepeat?.updateTime,
+        training: {
+          ...round,
+          runId: 'next-run',
+          revision: beforeRepeat?.training?.revision
+        }
+      });
+      expect(writeAudit).not.toHaveBeenCalled();
+    } finally {
+      writeAudit.mockRestore();
+    }
+
+    // 取消最后一个待处理分块后，本轮训练状态关账清空。
+    expect(await cancel(String(sibling._id))).toMatchObject({ code: 200 });
+    expect(
+      (await injectRepo(DatasetCollectionRepoToken).findById({ id: collection._id }))?.training
+    ).toBeUndefined();
+  });
+
+  it('preserves audio/video chunks when cancelling a rebuild failure training record', async () => {
+    const { root, dataset, collection } = await createDatasetCollectionFixture();
+    await getDatasetCollectionsRaw().updateOne(
+      { _id: new Types.ObjectId(collection._id) },
+      { $set: { type: DatasetCollectionTypeEnum.video, training: activeRound() } }
+    );
+    const mediaChunk = await insertDatasetDataDoc({
+      teamId: root.teamId,
+      tmbId: root.tmbId,
+      datasetId: dataset._id,
+      collectionId: collection._id,
+      indexStatus: DatasetDataIndexStatusEnum.rebuildIndexFailed,
+      indexErrorMsg: 'vector rebuild failed'
+    });
+
+    const res = await Call<
+      deleteTrainingDataBody,
+      Record<string, never>,
+      deleteTrainingDataResponse
+    >(handler, {
+      auth: root,
+      body: {
+        collectionId: collection._id,
+        dataId: String(mediaChunk._id)
+      }
+    });
+
+    expect(res.code).toBe(200);
+    // 音视频分块禁止物理删除，即使在重建索引失败记录上取消也必须保留分块数据。
+    const persisted = await findDatasetDataDocById(mediaChunk._id);
+    expect(persisted).toMatchObject({
+      indexStatus: DatasetDataIndexStatusEnum.error,
+      indexErrorMsg: 'Training task deleted'
+    });
   });
 });

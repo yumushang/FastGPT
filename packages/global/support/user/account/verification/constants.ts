@@ -3,6 +3,7 @@ import type { OAuthAccountVerificationMethod } from './type';
 
 /** 邮件和短信验证码的业务模板类型。 */
 export enum VerificationCodeTypeEnum {
+  /** @deprecated 旧自助注册已收敛至验证码登录（login），仅保留用于兼容历史迁移数据。 */
   register = 'register',
   findPassword = 'findPassword',
   passwordChange = 'passwordChange',
@@ -28,16 +29,33 @@ export const oauthAccountVerificationMethods = [
   'oauth/sso'
 ] as const;
 
-type OAuthVerificationSchemaTuple<Schema extends z.ZodType> = {
-  [Key in keyof typeof oauthAccountVerificationMethods]: Schema;
-} & Schema[];
+type OAuthVerificationSchemaTuple<Schema extends z.ZodType> = [
+  Schema,
+  Schema,
+  Schema,
+  Schema,
+  Schema
+];
 
 export const createOAuthVerificationSchemaTuple = <Schema extends z.ZodType>(
   createSchema: (method: OAuthAccountVerificationMethod) => Schema
-) =>
-  oauthAccountVerificationMethods.map(
-    createSchema
-  ) as unknown as OAuthVerificationSchemaTuple<Schema>;
+): OAuthVerificationSchemaTuple<Schema> => {
+  const [github, google, microsoft, wecom, sso]: readonly [
+    OAuthAccountVerificationMethod,
+    OAuthAccountVerificationMethod,
+    OAuthAccountVerificationMethod,
+    OAuthAccountVerificationMethod,
+    OAuthAccountVerificationMethod
+  ] = oauthAccountVerificationMethods;
+
+  return [
+    createSchema(github),
+    createSchema(google),
+    createSchema(microsoft),
+    createSchema(wecom),
+    createSchema(sso)
+  ];
+};
 
 export const accountExternalVerificationMethods = [
   'code',

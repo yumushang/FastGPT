@@ -1,25 +1,29 @@
 import React from 'react';
-import type { NodeProps } from 'reactflow';
+import type { CanvasNodeProps } from '@/web/core/workflow/editor/canvas/canvasTypes';
 import NodeCard from './render/NodeCard';
 import type { FlowNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 import Container from '../components/Container';
 import RenderOutput from './render/RenderOutput';
 import IOTitle from '../components/IOTitle';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
-import { useContextSelector } from 'use-context-selector';
 import type { FlowNodeOutputItemType } from '@fastgpt/global/core/workflow/type/io';
-import { FlowNodeOutputTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import { useContextSelector } from 'use-context-selector';
+import {
+  FlowNodeOutputTypeEnum,
+  workflowSystemVariables
+} from '@fastgpt/global/core/workflow/node/constant';
 import { WorkflowIOValueTypeEnum } from '@fastgpt/global/core/workflow/constants';
 import { AppContext } from '@/pageComponents/app/detail/context';
-import { workflowSystemVariables } from '@fastgpt/global/core/workflow/node/constant';
 import { formatEditorVariablePickerIcon } from '@fastgpt/web/core/workflow/utils';
 import { getAppChatConfig } from '@fastgpt/global/common/app/chat';
 import MyDivider from '@fastgpt/web/components/common/MyDivider';
 import { useMemoEnhance } from '@fastgpt/web/hooks/useMemoEnhance';
+import { useNode } from '@/web/core/workflow/editor/react/useNode';
 
-const NodeStart = ({ data, selected }: NodeProps<FlowNodeItemType>) => {
+const NodeStart = ({ data, selected }: CanvasNodeProps) => {
   const { t } = useSafeTranslation();
-  const { nodeId, outputs } = data;
+  const { nodeId } = data;
+  const outputs = useNode<FlowNodeItemType['outputs']>(nodeId, (node) => node?.data.outputs) ?? [];
   const appDetail = useContextSelector(AppContext, (v) => v.appDetail);
   const customGlobalVariables = useMemoEnhance(() => {
     const globalVariables = formatEditorVariablePickerIcon(
@@ -36,7 +40,7 @@ const NodeStart = ({ data, selected }: NodeProps<FlowNodeItemType>) => {
         key: item.key,
         required: item.required,
         valueType: item.valueType || WorkflowIOValueTypeEnum.any,
-        label: t(item.label as any),
+        label: t(item.label),
         valueDesc: item.valueDesc
       };
     });
@@ -50,7 +54,7 @@ const NodeStart = ({ data, selected }: NodeProps<FlowNodeItemType>) => {
         key: item.key,
         required: item.required,
         valueType: item.valueType || WorkflowIOValueTypeEnum.any,
-        label: t(item.label as any),
+        label: t(item.label),
         valueDesc: item.valueDesc
       })),
     [t]

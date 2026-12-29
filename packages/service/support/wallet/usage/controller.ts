@@ -1,4 +1,11 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
+import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
+import type { IncrementUsageItemWriteInput } from '@fastgpt/dal/db/repos/usageItem/repo.type';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
+import { normalizeEntityId } from '@fastgpt/global/common/string/entityId';
 import type { AIModelDataType, STTModelDataType } from '@fastgpt/global/core/ai/model/schema';
 import {
   STTBillableUsageSchema,
@@ -6,43 +13,12 @@ import {
 } from '@fastgpt/global/core/ai/audio/type';
 import { calculateModelPrice, resolveSTTPricing } from '@fastgpt/global/core/ai/model/pricing';
 import { type ChatNodeUsageType } from '@fastgpt/global/support/wallet/bill/type';
-import type {
-  ConcatUsageProps,
-  CreateUsageProps,
-  PushUsageItemsProps
-} from '@fastgpt/global/support/wallet/usage/api';
+import type { ConcatUsageProps } from '@fastgpt/global/support/wallet/usage/api';
 import { UsageItemTypeEnum, UsageSourceEnum } from '@fastgpt/global/support/wallet/usage/constants';
-import { getLogger, LogCategories } from '../../../common/logger';
-import { type ClientSession } from '../../../common/mongo';
-import { mongoSessionRun } from '../../../common/mongo/sessionRun';
+import { getUsedCacheTokens } from '@fastgpt/global/support/wallet/usage/tools';
+import { newUsageEvent, submitUsage, submitNewUsage } from './submit';
 import { getSystemInstanceConfig } from '../../../common/system/systemInstanceConfig/runtime';
-import { MongoUsage } from './schema';
-import { MongoUsageItem } from './usageItemSchema';
 import { formatModelChars2Points } from './utils';
-
-const logger = getLogger(LogCategories.MODULE.WALLET.USAGE);
-
-export async function createUsage(data: CreateUsageProps) {
-  try {
-    return await global.createUsageHandler(data);
-  } catch (error) {
-    logger.error('Failed to create usage', { error });
-  }
-}
-export async function concatUsage(data: ConcatUsageProps) {
-  try {
-    await global.concatUsageHandler(data);
-  } catch (error) {
-    logger.error('Failed to concat usage', { error });
-  }
-}
-export async function pushUsageItems(data: PushUsageItemsProps) {
-  try {
-    await global.pushUsageItemsHandler(data);
-  } catch (error) {
-    logger.error('Failed to push usage items', { error });
-  }
-}
 
 export const createPdfParseUsage = async ({
   teamId,
@@ -59,13 +35,15 @@ export const createPdfParseUsage = async ({
   const totalPoints = pages * unitPrice;
 
   if (usageId) {
-    pushUsageItems({
+    await submitUsage({
+      ...newUsageEvent(),
+      detailMode: 'append',
       teamId,
       usageId,
-      list: [{ moduleName: i18nT('account_usage:pdf_enhanced_parse'), amount: totalPoints, pages }]
+      items: [{ moduleName: i18nT('account_usage:pdf_enhanced_parse'), amount: totalPoints, pages }]
     });
   } else {
-    createUsage({
+    await submitNewUsage({
       teamId,
       tmbId,
       appName: i18nT('account_usage:pdf_enhanced_parse'),
@@ -81,36 +59,62 @@ export const createPdfParseUsage = async ({
     });
   }
 };
-export const pushLLMTrainingUsage = async ({
-  teamId,
-  model,
-  inputTokens,
-  outputTokens,
-  usageId,
-  type
-}: {
-  teamId: string;
-  model: AIModelDataType;
-  inputTokens: number;
-  outputTokens: number;
-  usageId: string;
-  type: UsageItemTypeEnum;
-}) => {
-  // Compute points
-  const { totalPoints } = formatModelChars2Points({
+export const pushLLMTrainingUsage = async (
+  {
+    teamId,
     model,
     inputTokens,
-    outputTokens
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    usageId,
+    type
+  }: {
+    teamId: string;
+    model: AIModelDataType;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
+    usageId: string;
+    type: UsageItemTypeEnum;
+  },
+  { event, tx }: { event: ReturnType<typeof newUsageEvent>; tx: DbSession }
+) => {
+  // Compute points
+  const { modelId, totalPoints } = formatModelChars2Points({
+    model,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens
   });
 
-  concatUsage({
-    usageId,
-    teamId,
-    itemType: type,
-    totalPoints,
-    inputTokens,
-    outputTokens
-  });
+  if (
+    type === UsageItemTypeEnum.evaluation_answerAccuracy ||
+    type === UsageItemTypeEnum.evaluation_generateAnswer
+  )
+    throw new Error('Expected training item');
+  await submitUsage(
+    {
+      ...event,
+      teamId,
+      usageId,
+      detailMode: 'aggregate',
+      items: [
+        {
+          itemType: type,
+          modelId,
+          amount: totalPoints,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens
+        }
+      ]
+    },
+    { tx }
+  );
 
   return { totalPoints };
 };
@@ -121,7 +125,7 @@ export const createChatUsageRecord = async ({
   appName,
   appId,
   skillId,
-  pluginId,
+  pluginId: _pluginId,
   teamId,
   tmbId,
   source
@@ -134,24 +138,20 @@ export const createChatUsageRecord = async ({
   tmbId: string;
   source: UsageSourceEnum;
 }) => {
-  const [{ _id: usageId }] = await MongoUsage.create(
-    [
-      {
-        teamId,
-        tmbId,
-        appId,
-        skillId,
-        pluginId,
-        appName,
-        source,
-        totalPoints: 0
-      }
-    ],
-    { ordered: true }
-  );
-  return String(usageId);
+  const created = await injectRepo(UsageRepoToken).create({
+    data: {
+      teamId: String(teamId),
+      tmbId: String(tmbId),
+      ...(appId ? { appId: String(appId) } : {}),
+      ...(skillId ? { skillId: String(skillId) } : {}),
+      appName,
+      source,
+      totalPoints: 0
+    }
+  });
+  return created._id;
 };
-export const pushChatItemUsage = ({
+export const pushChatItemUsage = async ({
   teamId,
   usageId,
   nodeUsages
@@ -160,18 +160,44 @@ export const pushChatItemUsage = ({
   usageId: string;
   nodeUsages: ChatNodeUsageType[];
 }) => {
-  pushUsageItems({
-    teamId,
-    usageId,
-    list: nodeUsages.map((item) => ({
-      moduleName: item.moduleName,
-      amount: item.totalPoints,
-      modelId: item.modelId,
-      inputTokens: item.inputTokens,
-      outputTokens: item.outputTokens,
-      pages: item.pages
-    }))
-  });
+  const items = nodeUsages.map((item) => ({
+    moduleName: item.moduleName,
+    amount: item.totalPoints,
+    modelId: item.modelId,
+    inputTokens: item.inputTokens,
+    outputTokens: item.outputTokens,
+    cacheReadTokens: item.cacheReadTokens,
+    cacheCreationTokens: item.cacheCreationTokens,
+    pages: item.pages
+  }));
+  const [first, ...rest] = items;
+  if (first)
+    await submitUsage({
+      ...newUsageEvent(),
+      detailMode: 'append',
+      teamId,
+      usageId,
+      items: [first, ...rest]
+    });
+};
+
+/** 同步回调立即启动登记，在所属运行结束前统一等待并向上抛出登记错误。 */
+export const createUsageSink = (teamId: string, usageId: string) => {
+  const pending: Promise<void>[] = [];
+  let failure: unknown;
+  return {
+    push: (nodeUsages: ChatNodeUsageType[]) => {
+      pending.push(
+        pushChatItemUsage({ teamId, usageId, nodeUsages }).catch((error) => {
+          failure = error;
+        })
+      );
+    },
+    flush: async () => {
+      await Promise.all(pending);
+      if (failure) throw failure;
+    }
+  };
 };
 
 /**
@@ -200,7 +226,7 @@ export const pushSTTUsage = async ({
 
   const name = i18nT('common:support.wallet.usage.Whisper');
 
-  await createUsage({
+  await submitNewUsage({
     teamId,
     tmbId,
     appName: name,
@@ -219,120 +245,312 @@ export const pushSTTUsage = async ({
   });
 };
 
-// Dataset training
+type TrainingUsageModelIds = {
+  vectorModelId: string;
+  agentModelId?: string;
+  vllmModelId?: string;
+};
+
+const trainingUsageItemNames = {
+  [UsageItemTypeEnum.training_vector]: i18nT('account_usage:embedding_index'),
+  [UsageItemTypeEnum.training_paragraph]: i18nT('account_usage:llm_paragraph'),
+  [UsageItemTypeEnum.training_qa]: i18nT('account_usage:qa'),
+  [UsageItemTypeEnum.training_autoIndex]: i18nT('account_usage:auto_index'),
+  [UsageItemTypeEnum.training_imageIndex]: i18nT('account_usage:image_index'),
+  [UsageItemTypeEnum.training_imageParse]: i18nT('account_usage:image_parse'),
+  [UsageItemTypeEnum.training_audioParse]: i18nT('account_usage:audio_parse'),
+  [UsageItemTypeEnum.training_videoParse]: i18nT('account_usage:video_parse')
+};
+
+/** 构造 DB 无关的训练用量累加输入；模型可以在建单后变更，因此按实际模型按需补建明细。 */
+export const buildUsageItemIncrementInput = ({
+  teamId,
+  usageId,
+  itemType,
+  modelId,
+  totalPoints,
+  inputTokens,
+  outputTokens,
+  cacheReadTokens,
+  cacheCreationTokens,
+  charsLength,
+  duration,
+  pages,
+  count
+}: ConcatUsageProps): IncrementUsageItemWriteInput => {
+  const names: Partial<Record<UsageItemTypeEnum, string>> = trainingUsageItemNames;
+  const upsertName = modelId ? names[itemType] : undefined;
+  const usedCacheReadTokens = getUsedCacheTokens(cacheReadTokens);
+  const usedCacheCreationTokens = getUsedCacheTokens(cacheCreationTokens);
+
+  return {
+    teamId: String(teamId),
+    usageId: String(usageId),
+    itemType,
+    ...(upsertName !== undefined ? { modelId: String(modelId), upsertName } : {}),
+    amountDelta: totalPoints,
+    ...(inputTokens !== undefined ? { inputTokensDelta: inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokensDelta: outputTokens } : {}),
+    ...(usedCacheReadTokens !== undefined ? { cacheReadTokensDelta: usedCacheReadTokens } : {}),
+    ...(usedCacheCreationTokens !== undefined
+      ? { cacheCreationTokensDelta: usedCacheCreationTokens }
+      : {}),
+    ...(charsLength ? { charsLengthDelta: charsLength } : {}),
+    ...(duration ? { durationDelta: duration } : {}),
+    ...(pages ? { pagesDelta: pages } : {}),
+    ...(count ? { countDelta: count } : {})
+  };
+};
+
+export type TrainingUsageModelRef = { modelId: string } | { model: string };
+
+/** 统一业务建单、补齐明细与历史迁移的六类训练计费项定义，按调用方传入的模型引用形态保留字段类型。 */
+export const buildTrainingUsageItems = <T extends TrainingUsageModelRef>({
+  teamId,
+  usageId,
+  vector,
+  agent,
+  vlm
+}: {
+  teamId: string;
+  usageId: string;
+  vector: T;
+  agent?: T;
+  vlm?: T;
+}) => [
+  {
+    teamId,
+    usageId,
+    itemType: UsageItemTypeEnum.training_vector,
+    name: trainingUsageItemNames[UsageItemTypeEnum.training_vector],
+    ...vector,
+    amount: 0,
+    inputTokens: 0
+  },
+  ...(agent
+    ? [
+        {
+          teamId,
+          usageId,
+          itemType: UsageItemTypeEnum.training_paragraph,
+          name: trainingUsageItemNames[UsageItemTypeEnum.training_paragraph],
+          ...agent,
+          amount: 0,
+          inputTokens: 0,
+          outputTokens: 0
+        },
+        {
+          teamId,
+          usageId,
+          itemType: UsageItemTypeEnum.training_qa,
+          name: trainingUsageItemNames[UsageItemTypeEnum.training_qa],
+          ...agent,
+          amount: 0,
+          inputTokens: 0,
+          outputTokens: 0
+        },
+        {
+          teamId,
+          usageId,
+          itemType: UsageItemTypeEnum.training_autoIndex,
+          name: trainingUsageItemNames[UsageItemTypeEnum.training_autoIndex],
+          ...agent,
+          amount: 0,
+          inputTokens: 0,
+          outputTokens: 0
+        }
+      ]
+    : []),
+  ...(vlm
+    ? [
+        {
+          teamId,
+          usageId,
+          itemType: UsageItemTypeEnum.training_imageIndex,
+          name: trainingUsageItemNames[UsageItemTypeEnum.training_imageIndex],
+          ...vlm,
+          amount: 0,
+          inputTokens: 0,
+          outputTokens: 0
+        },
+        {
+          teamId,
+          usageId,
+          itemType: UsageItemTypeEnum.training_imageParse,
+          name: trainingUsageItemNames[UsageItemTypeEnum.training_imageParse],
+          ...vlm,
+          amount: 0,
+          inputTokens: 0,
+          outputTokens: 0
+        }
+      ]
+    : [])
+];
+
+/** 统一业务建单与补齐明细的训练计费项（运行时严格使用模型 ID）。 */
+export const getTrainingUsageItems = ({
+  teamId,
+  usageId,
+  vectorModelId,
+  agentModelId,
+  vllmModelId
+}: TrainingUsageModelIds & { teamId: string; usageId: string }) =>
+  buildTrainingUsageItems({
+    teamId,
+    usageId,
+    vector: { modelId: vectorModelId },
+    ...(agentModelId ? { agent: { modelId: agentModelId } } : {}),
+    ...(vllmModelId ? { vlm: { modelId: vllmModelId } } : {})
+  });
+
+/** 文档账单绑定或追加工作时，在同一事务内按阶段和模型补齐预建明细。 */
+export const ensureTrainingUsageItems = async (
+  input: TrainingUsageModelIds & { teamId: string } & (
+      | { usageId: string }
+      | { usageIds: readonly string[] }
+    ),
+  tx?: DbSession
+): Promise<void> => {
+  if (!tx) {
+    return runInTransaction((tx) => ensureTrainingUsageItems(input, tx), {
+      repos: [UsageRepoToken, UsageItemRepoToken]
+    });
+  }
+  const teamId = String(input.teamId);
+  const ids = 'usageIds' in input ? input.usageIds : [input.usageId];
+  const usageIds = [...new Set(ids.map((id) => normalizeEntityId(String(id))))];
+  if (!usageIds.length) return;
+
+  const usageItemRepo = injectRepo(UsageItemRepoToken);
+  const keys = await usageItemRepo.listTrainingKeysByUsageIds({ teamId, usageIds, tx });
+  const existingByUsage = Map.groupBy(keys, (key) => key.usageId);
+
+  const missing = usageIds.flatMap((usageId) => {
+    const existing = existingByUsage.get(usageId) ?? [];
+    return getTrainingUsageItems({ ...input, teamId, usageId }).filter(
+      ({ itemType, modelId }) =>
+        !existing.some(
+          (item) => item.itemType === itemType && item.modelId === normalizeEntityId(modelId)
+        )
+    );
+  });
+  if (!missing.length) return;
+
+  // 仅锁有缺项的父账单，每张一次。并发结算若已创建明细，写冲突会让本批事务重读。
+  const parents = [...new Set(missing.map(({ usageId }) => usageId))];
+  const matched = await injectRepo(UsageRepoToken).bulkIncrementPoints({
+    items: parents.map((usageId) => ({
+      teamId,
+      usageId,
+      totalPointsDelta: 0,
+      bumpVersion: true,
+      touchTime: false
+    })),
+    tx
+  });
+  if (matched !== parents.length) throw new Error('Document training usage no longer exists');
+  await usageItemRepo.createMany({ items: missing, tx });
+};
+
 export const createTrainingUsage = async ({
   teamId,
   tmbId,
   appName,
   billSource,
+  trainingCollectionId,
   vectorModelId,
   agentModelId,
   vllmModelId,
-  session
+  tx
 }: {
   teamId: string;
   tmbId: string;
   appName: string;
   billSource: UsageSourceEnum;
+  trainingCollectionId?: string;
 
   vectorModelId: string;
   agentModelId?: string;
   vllmModelId?: string;
-  session?: ClientSession;
-}) => {
-  const create = async (session: ClientSession) => {
-    const [result] = await MongoUsage.create(
-      [
-        {
-          teamId,
-          tmbId,
-          source: billSource,
-          appName,
-          totalPoints: 0
-        }
-      ],
-      { session, ordered: true }
-    );
-    await MongoUsageItem.create(
-      [
-        {
-          teamId,
-          usageId: result._id,
-          itemType: UsageItemTypeEnum.training_vector,
-          name: i18nT('account_usage:embedding_index'),
-          modelId: vectorModelId,
-          amount: 0,
-          inputTokens: 0
-        },
-        ...(agentModelId
-          ? [
-              {
-                teamId,
-                usageId: result._id,
-                itemType: UsageItemTypeEnum.training_paragraph,
-                name: i18nT('account_usage:llm_paragraph'),
-                modelId: agentModelId,
-                amount: 0,
-                inputTokens: 0,
-                outputTokens: 0
-              },
-              {
-                teamId,
-                usageId: result._id,
-                itemType: UsageItemTypeEnum.training_qa,
-                name: i18nT('account_usage:qa'),
-                modelId: agentModelId,
-                amount: 0,
-                inputTokens: 0,
-                outputTokens: 0
-              },
-              {
-                teamId,
-                usageId: result._id,
-                itemType: UsageItemTypeEnum.training_autoIndex,
-                name: i18nT('account_usage:auto_index'),
-                modelId: agentModelId,
-                amount: 0,
-                inputTokens: 0,
-                outputTokens: 0
-              }
-            ]
-          : []),
-        ...(vllmModelId
-          ? [
-              {
-                teamId,
-                usageId: result._id,
-                itemType: UsageItemTypeEnum.training_imageIndex,
-                name: i18nT('account_usage:image_index'),
-                modelId: vllmModelId,
-                amount: 0,
-                inputTokens: 0,
-                outputTokens: 0
-              },
-              {
-                teamId,
-                usageId: result._id,
-                itemType: UsageItemTypeEnum.training_imageParse,
-                name: i18nT('account_usage:image_parse'),
-                modelId: vllmModelId,
-                amount: 0,
-                inputTokens: 0,
-                outputTokens: 0
-              }
-            ]
-          : [])
-      ],
-      {
-        session,
-        ordered: true
-      }
-    );
+  tx?: DbSession;
+}): Promise<{ usageId: string }> => {
+  const create = async (tx: DbSession) => {
+    const created = await injectRepo(UsageRepoToken).create({
+      data: {
+        teamId: String(teamId),
+        tmbId: String(tmbId),
+        source: billSource,
+        appName,
+        ...(trainingCollectionId ? { trainingCollectionId: String(trainingCollectionId) } : {}),
+        totalPoints: 0
+      },
+      tx
+    });
+    await injectRepo(UsageItemRepoToken).createMany({
+      items: getTrainingUsageItems({
+        teamId: String(teamId),
+        usageId: created._id,
+        vectorModelId,
+        agentModelId,
+        vllmModelId
+      }),
+      tx
+    });
 
-    return { usageId: String(result._id) };
+    return { usageId: created._id };
   };
-  if (session) return create(session);
-  return mongoSessionRun(create);
+  return tx
+    ? create(tx)
+    : runInTransaction(create, { repos: [UsageRepoToken, UsageItemRepoToken] });
+};
+
+/** 批量建立文档训练账单，明细和账户由调用方事务一起提交。 */
+export const createTrainingUsages = async (
+  {
+    teamId,
+    tmbId,
+    bills,
+    ...models
+  }: TrainingUsageModelIds & {
+    teamId: string;
+    tmbId: string;
+    bills: { appName: string; trainingCollectionId: string }[];
+  },
+  tx?: DbSession
+): Promise<string[]> => {
+  if (bills.length === 0) return [];
+  if (!tx) {
+    return runInTransaction((tx) => createTrainingUsages({ teamId, tmbId, bills, ...models }, tx), {
+      repos: [UsageRepoToken, UsageItemRepoToken]
+    });
+  }
+  const usageRepo = injectRepo(UsageRepoToken);
+  const usageItemRepo = injectRepo(UsageItemRepoToken);
+  const ids: string[] = [];
+  const batchSize = 1000;
+
+  for (let offset = 0; offset < bills.length; offset += batchSize) {
+    const usageIds = await usageRepo.createMany({
+      items: bills.slice(offset, offset + batchSize).map((bill) => ({
+        appName: bill.appName,
+        trainingCollectionId: String(bill.trainingCollectionId),
+        teamId: String(teamId),
+        tmbId: String(tmbId),
+        source: UsageSourceEnum.training,
+        totalPoints: 0
+      })),
+      tx
+    });
+    await usageItemRepo.createMany({
+      items: usageIds.flatMap((usageId) =>
+        getTrainingUsageItems({ teamId: String(teamId), usageId, ...models })
+      ),
+      tx
+    });
+    ids.push(...usageIds);
+  }
+
+  return ids;
 };
 
 // Evaluation
@@ -347,48 +565,46 @@ export const createEvaluationUsage = async ({
   appName: string;
   modelId: string;
 }) => {
-  const { usageId } = await mongoSessionRun(async (session) => {
-    const [{ _id: usageId }] = await MongoUsage.create(
-      [
-        {
-          teamId,
-          tmbId,
+  const { usageId } = await runInTransaction(
+    async (tx) => {
+      const created = await injectRepo(UsageRepoToken).create({
+        data: {
+          teamId: String(teamId),
+          tmbId: String(tmbId),
           appName,
           source: UsageSourceEnum.evaluation,
           totalPoints: 0
-        }
-      ],
-      { session, ordered: true }
-    );
-    await MongoUsageItem.create(
-      [
-        {
-          teamId,
-          usageId,
-          itemType: UsageItemTypeEnum.evaluation_generateAnswer,
-          name: i18nT('account_usage:generate_answer'),
-          amount: 0,
-          count: 0
         },
-        {
-          teamId,
-          usageId,
-          itemType: UsageItemTypeEnum.evaluation_answerAccuracy,
-          name: i18nT('account_usage:answer_accuracy'),
-          amount: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          modelId
-        }
-      ],
-      {
-        session,
-        ordered: true
-      }
-    );
+        tx
+      });
+      await injectRepo(UsageItemRepoToken).createMany({
+        items: [
+          {
+            teamId: String(teamId),
+            usageId: created._id,
+            itemType: UsageItemTypeEnum.evaluation_generateAnswer,
+            name: i18nT('account_usage:generate_answer'),
+            amount: 0,
+            count: 0
+          },
+          {
+            teamId: String(teamId),
+            usageId: created._id,
+            itemType: UsageItemTypeEnum.evaluation_answerAccuracy,
+            name: i18nT('account_usage:answer_accuracy'),
+            amount: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            modelId: String(modelId)
+          }
+        ],
+        tx
+      });
 
-    return { usageId: String(usageId) };
-  });
+      return { usageId: created._id };
+    },
+    { repos: [UsageRepoToken, UsageItemRepoToken] }
+  );
 
   return { usageId };
 };

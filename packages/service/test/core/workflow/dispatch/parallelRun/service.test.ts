@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
 import {
   clampParallelConcurrency,
   clampParallelRetryTimes,
@@ -9,7 +10,11 @@ import {
   type ParallelTaskResult
 } from '@fastgpt/service/core/workflow/dispatch/parallelRun/service';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
-import { NodeInputKeyEnum, ParallelRunStatusEnum } from '@fastgpt/global/core/workflow/constants';
+import {
+  NodeInputKeyEnum,
+  ParallelRunStatusEnum,
+  WorkflowIOValueTypeEnum
+} from '@fastgpt/global/core/workflow/constants';
 import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
 import type { RuntimeEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
@@ -34,7 +39,7 @@ const makeNode = (
   inputs: inputs.map((i) => ({
     key: i.key,
     renderTypeList: [],
-    valueType: 'any',
+    valueType: WorkflowIOValueTypeEnum.any,
     label: '',
     value: i.value
   })),
@@ -311,15 +316,48 @@ describe('parallelRun/service', () => {
       }
     });
 
-    it('有 workflowInteractiveResponse → success=false（静默忽略）', () => {
-      const response = makeDispatchFlowResponse({
-        workflowInteractiveResponse: { type: 'formInput', params: {} } as any
-      });
+    it.each([
+      {
+        name: 'paymentPause → aiPointsNotEnough',
+        prompt: { type: 'paymentPause' as const, params: { description: 'Insufficient balance' } },
+        priority: 0 as const,
+        expectedError: TeamErrEnum.aiPointsNotEnough
+      },
+      {
+        name: 'userSelect → parallel_task_interactive_not_supported',
+        prompt: {
+          type: 'userSelect' as const,
+          params: { description: 'Choose', userSelectOptions: [] }
+        },
+        priority: 1 as const,
+        expectedError: 'workflow:parallel_task_interactive_not_supported'
+      }
+    ])(
+      '有 workflowSuspendResult ($name) → success=false',
+      ({ prompt, priority, expectedError }) => {
+        const response = makeDispatchFlowResponse({
+          workflowSuspendResult: {
+            scopes: {},
+            pendingInterrupts: [
+              {
+                interruptId: 'int_1',
+                scopePath: 'root',
+                rootEntryNodeId: 'n1',
+                priority,
+                prompt
+              }
+            ]
+          } as any
+        });
 
-      const result = parseTaskResponse({ index: 1, response });
-      expect(result.success).toBe(false);
-      expect(result.index).toBe(1);
-    });
+        const result = parseTaskResponse({ index: 1, response });
+        expect(result.success).toBe(false);
+        expect(result.index).toBe(1);
+        if (!result.success) {
+          expect(result.error).toBe(expectedError);
+        }
+      }
+    );
 
     it('无 nestedEnd 响应 → success=false（子工作流未到达终点）', () => {
       const response = makeDispatchFlowResponse({
@@ -460,9 +498,10 @@ describe('parallelRun/service', () => {
         moduleName: 'workflow:parallel_task',
         moduleNameArgs: { index: 1 },
         loopInputValue: 'input-0',
-        loopOutputValue: 'data-0',
-        error: undefined
+        loopOutputValue: 'data-0'
       });
+      expect(responseDetails[0].errorText).toBeUndefined();
+      expect(responseDetails[0].error).toBeUndefined();
       expect(responseDetails[0].childrenResponses).toBeUndefined();
       expect(responseDetails[0].childResponseCount).toBe(1);
       expect(responseDetails[1]).toMatchObject({
@@ -476,17 +515,44 @@ describe('parallelRun/service', () => {
       expect(assistantResponses).toHaveLength(1); // only index 0 has assistant response
     });
 
-    it('失败任务 → wrapper 带 error、无 loopOutputValue', () => {
+    it('失败任务 → wrapper 带 errorText、无 loopOutputValue', () => {
       const { responseDetails } = agg([failResult1]);
 
       expect(responseDetails).toHaveLength(1);
       expect(responseDetails[0]).toMatchObject({
         id: 'parent_task_1',
         moduleNameArgs: { index: 2 },
-        error: 'task failed',
+        errorText: 'task failed',
         loopOutputValue: undefined
       });
       expect(responseDetails[0].childrenResponses).toBeUndefined();
+    });
+
+    it('仅标记最终成功任务的失败重试，不隐藏其他任务的最终失败', () => {
+      const recovered = { ...successResult0, taskResponseId: 'task-0-attempt-2' };
+      const failed = { ...failResult1, taskResponseId: 'task-1-attempt-0' };
+      const { attemptResponseDetails, responseDetails } = aggregateParallelResults(
+        [recovered, failed],
+        {
+          taskInputs: ['a', 'b'],
+          parentNodeId: 'parent',
+          attemptResults: [
+            { ...failResult1, index: 0, taskResponseId: 'task-0-attempt-0' },
+            { ...failResult1, index: 0, taskResponseId: 'task-0-attempt-1' },
+            recovered,
+            failed
+          ]
+        }
+      );
+
+      expect(attemptResponseDetails).toMatchObject([
+        { id: 'task-0-attempt-0', errorText: 'task failed', errorCaptured: true },
+        { id: 'task-0-attempt-1', errorText: 'task failed', errorCaptured: true },
+        { id: 'task-0-attempt-2', loopOutputValue: 'data-0' },
+        { id: 'task-1-attempt-0', errorText: 'task failed' }
+      ]);
+      expect(attemptResponseDetails[3].errorCaptured).toBeUndefined();
+      expect(responseDetails[1].errorCaptured).toBeUndefined();
     });
 
     it('wrapper.runningTime 使用任务自身耗时，不累加子节点耗时', () => {

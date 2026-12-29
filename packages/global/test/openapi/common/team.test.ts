@@ -90,8 +90,10 @@ describe('common and team OpenAPI contracts', () => {
   });
 
   it('matches documented methods to current callers', () => {
-    expect(openAPIDocument.paths?.['/support/user/account/loginout']?.get).toBeDefined();
-    expect(openAPIDocument.paths?.['/support/user/account/loginout']?.post).toBeDefined();
+    expect(openAPIDocument.paths?.['/support/user/account/loginout']).toBeUndefined();
+    expect(openAPIDocument.paths?.['/support/user/account/session/logout']?.post).toBeDefined();
+    expect(openAPIDocument.paths?.['/support/user/account/session/refresh']?.post).toBeDefined();
+    expect(openAPIDocument.paths?.['/support/user/account/session/status']?.get).toBeDefined();
     expect(
       openAPIDocument.paths?.['/proApi/support/user/account/updateContact']?.put
     ).toBeDefined();
@@ -153,6 +155,14 @@ describe('common and team OpenAPI contracts', () => {
         usedRegistrationCount: 5
       })
     ).toMatchObject({ standard: normalizedStandardPlan, usedPoints: 900.5 });
+  });
+
+  it('preserves fractional points when reading stored team subscriptions', () => {
+    const points = { totalPoints: 1000.25, surplusPoints: 999.5 };
+
+    expect(
+      GetTeamPlansResponseSchema.parse([{ ...normalizedStandardPlan, ...points }])[0]
+    ).toMatchObject(points);
   });
 
   it('uses null for unlimited plan values in the client response', () => {
@@ -243,6 +253,35 @@ describe('common and team OpenAPI contracts', () => {
         }
       ],
       total: 1
+    });
+  });
+
+  it('includes OpenAPI 200 response examples for getInitData allowMemberEditName and team create permission', () => {
+    const getSchema = (route: string, method: 'get' | 'post') => {
+      const resp = openAPIDocument.paths?.[route]?.[method]?.responses?.['200'];
+      if (!resp || !('content' in resp)) return undefined;
+      const schema = resp.content?.['application/json']?.schema;
+      return schema && 'properties' in schema ? schema.properties : undefined;
+    };
+
+    const feConfigsProp = getSchema('/common/system/getInitData', 'get')?.feConfigs;
+    const allowEditProp =
+      feConfigsProp && 'properties' in feConfigsProp
+        ? feConfigsProp.properties?.allowMemberEditName
+        : undefined;
+    expect(allowEditProp && 'example' in allowEditProp ? allowEditProp.example : undefined).toBe(
+      true
+    );
+
+    const createPermProp = getSchema('/proApi/support/user/team/create', 'post')?.permission;
+    expect(
+      createPermProp && 'example' in createPermProp ? createPermProp.example : undefined
+    ).toMatchObject({
+      role: 4294967295,
+      isOwner: true,
+      hasManagePer: true,
+      hasWritePer: true,
+      hasReadPer: true
     });
   });
 });

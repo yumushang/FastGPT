@@ -20,7 +20,8 @@ export {
 
 export {
   buildAgentLoopCoreFinalAssistantOutput,
-  getAgentLoopCorePersistedTextOutput
+  getAgentLoopCorePersistedTextOutput,
+  resolvePausedToolOwnershipFromValues
 } from '../application/output/assistantResponses';
 
 export {
@@ -42,18 +43,7 @@ export {
   type CreateAgentLoopCoreWorkflowToolRunnerParams
 } from '../application/runtime/workflowToolRunner';
 
-export { createAgentLoopCoreChildInteractiveParams } from '../adapter/interactive/child';
-export {
-  buildAgentLoopCoreDoneMemories,
-  buildAgentLoopCorePausedMemories,
-  prepareAgentLoopCoreProviderRunState,
-  readAgentLoopCoreProviderStateMemory
-} from '../adapter/memory/providerState';
 export { createAgentLoopCoreToolCallNodeResponse } from '../adapter/nodeResponse/toolCallNodeResponse';
-export {
-  summarizeAgentLoopCoreToolRunFlowResponses,
-  type AgentLoopCoreToolRunFlowResponse
-} from '../adapter/nodeResponse/toolRunCollector';
 export { getAgentLoopCoreSystemToolInfo } from '../adapter/toolInfo/getSystemToolInfo';
 
 export { AgentNodeResponseDisplay } from '../domain/constants';

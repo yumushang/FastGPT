@@ -1,65 +1,33 @@
-import { assertChatPublishSource } from '@fastgpt/service/core/chat/publishSource/utils';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { sseErrRes, jsonRes } from '@fastgpt/service/common/response';
-import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 import {
-  ChatRoleEnum,
   ChatSourceEnum,
-  ChatSourceTypeEnum
+  ChatSourceTypeEnum,
+  NO_RECORD_CHAT_ID
 } from '@fastgpt/global/core/chat/constants';
-import { SseResponseEventEnum } from '@fastgpt/global/core/workflow/runtime/constants';
-import { dispatchWorkFlow } from '@fastgpt/service/core/workflow/dispatch';
 import {
   getWorkflowFileLimits,
   prepareWorkflowFileQuery
 } from '@fastgpt/service/core/workflow/utils/fileLimits';
-import {
-  getWorkflowEntryNodeIds,
-  getMaxHistoryLimitFromNodes,
-  storeEdges2RuntimeEdges,
-  storeNodes2RuntimeNodes,
-  getLastInteractiveValue,
-  rewriteNodeOutputByHistories
-} from '@fastgpt/global/core/workflow/runtime/utils';
-import { workflowSseEvent } from '@fastgpt/global/core/workflow/runtime/sse';
+import { getMaxHistoryLimitFromNodes } from '@fastgpt/global/core/workflow/runtime/utils';
 import { GPTMessages2Chats } from '@fastgpt/global/core/chat/adapt';
 import { getChatItems } from '@fastgpt/service/core/chat/controller';
-import {
-  type Props as SaveChatProps,
-  failChatRound,
-  finalizeChatRound,
-  updateInteractiveChat
-} from '@fastgpt/service/core/chat/saveChat';
 import { preChatRound, type PreChatRoundResult } from '@fastgpt/service/core/chat/utils/prepare';
-import { createGeneratedChatTitleSender } from '@fastgpt/service/core/chat/title';
-import { authOutLinkChatStart } from '@fastgpt/service/support/permission/publish/authChat';
-import { recordAppUsage } from '@fastgpt/service/core/app/record/utils';
-import { pushResult2Remote, addOutLinkUsage } from '@fastgpt/service/support/outLink/tools';
-import { getUsageSourceByAuthType } from '@fastgpt/global/support/wallet/usage/tools';
 import {
-  concatHistories,
-  removeAIResponseCite,
-  removeEmptyUserInput,
-  stripModerationRecordsFromNodeResponses
-} from '@fastgpt/global/core/chat/utils';
-import { updateApiKeyUsage } from '@fastgpt/service/support/openapi/tools';
-import { getRunningUserInfoByTmbId } from '@fastgpt/service/support/user/team/utils';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { type AuthOutLinkChatProps } from '@fastgpt/global/support/outLink/api';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
+  createGenerationLeaseReleaser,
+  finalizeChatStreamResponse
+} from '@fastgpt/service/core/chat/generationLease';
+import { concatHistories } from '@fastgpt/global/core/chat/utils';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { ChatRepoToken } from '@fastgpt/dal/db/repos/chat/repo';
 import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
-import { type AIChatItemType, type UserChatItemType } from '@fastgpt/global/core/chat/type';
+import type { UserChatItemType } from '@fastgpt/global/core/chat/type';
 import { NextAPI } from '@/service/middleware/entry';
 import { markProfileError } from '@fastgpt/service/common/profiling';
 import { getAppLatestVersion } from '@fastgpt/service/core/app/version/controller';
-import { createWorkflowResourceContext } from '@fastgpt/service/core/workflow/resource/context';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
-import {
-  serverGetWorkflowToolRunUserQuery,
-  updateWorkflowToolInputByVariables
-} from '@fastgpt/service/core/app/tool/workflowTool/utils';
+import { serverGetWorkflowToolRunUserQuery } from '@fastgpt/service/core/app/tool/workflowTool/utils';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
-import { getWorkflowMaxRunTimes } from '@fastgpt/service/core/workflow/constants';
 import { getWorkflowToolInputsFromStoreNodes } from '@fastgpt/global/core/app/tool/workflowTool/utils';
 import { UserError } from '@fastgpt/global/common/error/utils';
 import { getLocale } from '@fastgpt/service/common/middle/i18n';
@@ -67,34 +35,36 @@ import { formatTime2YMDHM } from '@fastgpt/global/common/string/time';
 import { LimitTypeEnum, teamFrequencyLimit } from '@fastgpt/service/common/api/frequencyLimit';
 import { getIpFromRequest } from '@fastgpt/service/common/geo';
 import { pushTrack } from '@fastgpt/service/common/middle/tracks/utils';
-import {
-  type AuthResponseType,
-  CompletionsPropsSchema
-} from '@fastgpt/global/openapi/core/chat/completion/api';
+import { CompletionsPropsSchema } from '@fastgpt/global/openapi/core/chat/completion/api';
 
 import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
+import { getWorkflowRunTransport } from '@fastgpt/service/core/workflow/transport';
+import { isWorkflowServiceUnavailableError } from '@fastgpt/service/core/workflow/transport/errors';
 import {
-  filterWorkflowFinalResponseData,
-  getWorkflowDatasetCiteRetention,
-  getWorkflowFinalResponseData,
-  getWorkflowFinalResponseError,
-  shouldRetainWorkflowNodeResponses
-} from '@/service/core/workflow/nodeResponse';
-import { formatCompletionResponseContent } from '@/service/core/chat/utils';
+  assertWorkflowInputWithinTransportLimit,
+  settleUnstartedPreparedRound,
+  toTransportUserContent
+} from '@fastgpt/service/core/workflow/transport/httpRunner';
+import { getWorkflowDatasetCiteRetention } from '@/service/core/workflow/nodeResponse';
+import { ensureAppWorkflowLoopbackRegistered } from '@/service/core/workflow/realtimeWorker';
+import { runAppChatCompletionsViaTransport } from '@/service/core/workflow/completionsTransport';
+import { writeStoppedChatCompletionResponse } from '@fastgpt/service/core/chat/stoppedResponse';
+import type { WorkflowStreamResponseContext } from '@fastgpt/service/core/workflow/dispatch/context/streamResponse';
 import {
-  createModerationFilteredWorkflowResponse,
-  createWorkflowStreamResponseContext,
-  type WorkflowStreamResponseContext
-} from '@fastgpt/service/core/workflow/utils/streamResponseContext';
-import { authChatCompletionHeaderRequest } from '@/service/support/permission/auth/chatCompletion';
-import { buildChatSourceQuery } from '@fastgpt/service/core/chat/source';
+  authChatCompletionHeaderRequest,
+  authShareChatRequest
+} from '@/service/support/permission/auth/chatCompletion';
+import { CHAT_TEST_DRAFT_RESUME_REQUIRED_ERROR } from '@fastgpt/global/core/workflow/checkpoint/type';
+import { assertTestChatWriteAccess } from '@fastgpt/service/core/chat/auth';
+import { formatInterruptAnswersAsUserContent } from '@fastgpt/service/core/chat/interrupt/service';
 import {
   getCompletionStartHookText,
   normalizeCompletionMessages
 } from '@fastgpt/service/core/chat/completionMessage';
-const logger = getLogger(LogCategories.MODULE.CHAT.ITEM);
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
+  ensureAppWorkflowLoopbackRegistered();
+  const transport = getWorkflowRunTransport();
   const completionBody = parseApiInput({ req, bodySchema: CompletionsPropsSchema }).body;
   const {
     chatId,
@@ -103,11 +73,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     outLinkAuthData,
 
     stream,
-    showSkillReferences,
     messages,
     responseChatItemId,
     metadata,
-    authProxy
+    authProxy,
+    interruptId,
+    interruptAnswers
   } = completionBody;
   const { retainDatasetCite } = completionBody;
   let { detail, variables } = completionBody;
@@ -116,15 +87,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const originIp = getIpFromRequest(req);
 
-  const startTime = Date.now();
   let streamResponseContext: WorkflowStreamResponseContext | undefined;
-  let titleSender: ReturnType<typeof createGeneratedChatTitleSender> | undefined;
+  let leaseHandedOff = false;
+  let roundFinalized = false;
   const roundState = {
     preparedRound: undefined as PreChatRoundResult | undefined,
     sourceId: undefined as string | undefined,
     chatId: undefined as string | undefined,
     responseChatItemId: responseChatItemId || getNanoid(24)
   };
+  const releaseGenerationLeaseOnce = createGenerationLeaseReleaser(() =>
+    leaseHandedOff ? undefined : roundState.preparedRound?.releaseGenerationLease
+  );
 
   try {
     if (!Array.isArray(messages)) {
@@ -143,14 +117,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       app,
       showCite,
       authType,
+      apiKeyType,
+      isRoot,
       sourceName,
       publishSource,
-      apikey,
       responseAllData,
       canReadModerationRecords,
       outLinkUserId = customUid,
+      hasVerifiedMember,
+      isAnonymousVisitor,
       showRunningStatus,
-      showSkillReferences: authShowSkillReferences
+      isTestChat,
+      canWrite
     } = await (async () => {
       // share chat
       if (shareId && outLinkUid) {
@@ -163,7 +141,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           fallback: JSON.stringify(variables)
         });
 
-        return authShareChat({
+        return authShareChatRequest({
           req,
           shareId,
           outLinkUid,
@@ -181,6 +159,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         authProxy
       });
     })();
+
+    // 未发布调试会话（chatTest）禁止借线上已发布 completions 执行或被覆写 publishSource。
+    assertTestChatWriteAccess({
+      isTestChat: Boolean(isTestChat),
+      authType,
+      isProxy: Boolean(authProxy),
+      canWrite: Boolean(canWrite)
+    });
+    if (isTestChat) {
+      throw new UserError(CHAT_TEST_DRAFT_RESUME_REQUIRED_ERROR);
+    }
 
     if (
       !(await teamFrequencyLimit({
@@ -213,22 +202,19 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       showCite: !!showCite,
       isShare: !!shareId
     });
-    const finalShowSkillReferences =
-      (showSkillReferences ?? authShowSkillReferences ?? false) && !!showRunningStatus;
     const isPlugin = app.type === AppTypeEnum.workflowTool;
     const pluginFixedTitle = isPlugin ? variables.cTime || formatTime2YMDHM(new Date()) : undefined;
 
+    const hasInterruptAnswers = Boolean(interruptAnswers && interruptAnswers.length > 0);
     // Check message type
     if (isPlugin) {
       detail = true;
-    } else {
-      if (messages.length === 0) {
-        throw new UserError('messages is empty');
-      }
+    } else if (!hasInterruptAnswers && messages.length === 0) {
+      throw new UserError('messages is empty');
     }
 
     const workflowVersion = await getAppLatestVersion(app._id, app);
-    const { versionId, nodes, edges, chatConfig, resources } = workflowVersion;
+    const { versionId, nodes, chatConfig } = workflowVersion;
 
     // Get obj=Human history
     const userQuestion: UserChatItemType = (() => {
@@ -241,10 +227,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
 
       const latestHumanChat = chatMessages.pop() as UserChatItemType | undefined;
-      if (!latestHumanChat) {
-        throw new Error('User question is empty');
+      if (latestHumanChat) {
+        return latestHumanChat;
       }
-      return latestHumanChat;
+      if (hasInterruptAnswers && interruptAnswers) {
+        return formatInterruptAnswersAsUserContent(interruptAnswers);
+      }
+      throw new Error('User question is empty');
     })();
 
     // Get and concat history;
@@ -261,16 +250,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         limit,
         field: `obj value memories nodeOutputs`
       }),
-      MongoChat.findOne(
-        {
-          ...buildChatSourceQuery({
-            sourceType: ChatSourceTypeEnum.app,
-            sourceId: String(app._id)
-          }),
-          chatId
-        },
-        'source variableList variables'
-      )
+      injectRepo(ChatRepoToken).findVariablesBySourceChatId({
+        ...chatSource,
+        chatId
+      })
     ]);
 
     // Get store variables(Api variable precedence)
@@ -283,18 +266,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     // Get chat histories
     const newHistories = concatHistories(histories, chatMessages);
-    const interactive = getLastInteractiveValue(newHistories) || undefined;
-
-    // Get runtimeNodes
-    let runtimeNodes = storeNodes2RuntimeNodes(nodes, getWorkflowEntryNodeIds(nodes, interactive));
     const entryVariables = variables;
-    if (isPlugin) {
-      // Assign values to runtimeNodes using variables
-      runtimeNodes = updateWorkflowToolInputByVariables(runtimeNodes, variables);
-      // Plugin runtime does not need global variables(It has been injected into the pluginInputNode)
-      variables = {};
-    }
-    runtimeNodes = rewriteNodeOutputByHistories(runtimeNodes, interactive);
+    const runtimeVariables = isPlugin ? {} : variables;
 
     const source = (() => {
       if (shareId) {
@@ -321,6 +294,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       value: workflowQuery
     };
 
+    assertWorkflowInputWithinTransportLimit(
+      {
+        userContent: toTransportUserContent(workflowUserQuestion, isPlugin),
+        variables: runtimeVariables,
+        ...(isPlugin ? { pluginInputVariables: entryVariables } : {}),
+        extraMessages: chatId === NO_RECORD_CHAT_ID ? newHistories : chatMessages,
+        ...(metadata ? { metadata } : {})
+      },
+      'chatCompletions.preCheck'
+    );
+
     const preparedRound = await preChatRound({
       ...chatSource,
       chatId,
@@ -335,9 +319,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       requestId:
         typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'] : undefined,
       responseChatItemId: roundState.responseChatItemId,
-      interactive,
+      interruptId,
+      ...(hasInterruptAnswers ? { interruptAnswers } : {}),
+      ...(versionId ? { appVersionId: String(versionId) } : {}),
       fixedTitle: pluginFixedTitle,
-      locale: getLocale(req)
+      locale: getLocale(req),
+      deferTitleGeneration: true,
+      stream
     });
 
     const saveChatId = preparedRound.chatId;
@@ -348,248 +336,113 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     roundState.chatId = saveChatId;
     roundState.responseChatItemId = finalResponseChatItemId;
 
-    streamResponseContext = await createWorkflowStreamResponseContext({
+    if (preparedRound.stopped) {
+      await writeStoppedChatCompletionResponse({
+        req,
+        res,
+        stream,
+        detail,
+        teamId,
+        sourceId: runningAppId,
+        chatId: saveChatId,
+        showNodeStatus: showRunningStatus,
+        variablesConfig: chatConfig?.variables,
+        inputVariables: runtimeVariables,
+        maxFileAmount
+      });
+      return;
+    }
+
+    await runAppChatCompletionsViaTransport({
+      apiVersion: 'v2',
       req,
       res,
-      stream,
-      detail,
+      transport,
+      preparedRound,
       teamId,
-      sourceType: ChatSourceTypeEnum.app,
-      sourceId: runningAppId,
-      chatId: saveChatId,
-      responseId: saveChatId,
-      showNodeStatus: showRunningStatus
-    });
-    const shouldCollectFinalResponseData = shouldRetainWorkflowNodeResponses({
-      apiVersion: 'v2',
-      stream,
-      detail,
-      isShare: !!shareId
-    });
-    titleSender = createGeneratedChatTitleSender({
-      titleGeneration: preparedRound.titleGeneration,
-      stream,
-      detail,
-      writeChatTitle: streamResponseContext.responseWrite
-    });
-    if (stream) {
-      void titleSender.start();
-    }
-
-    /* start flow controller */
-    const {
-      flowUsages,
-      assistantResponses,
-      newVariables,
-      durationSeconds,
-      system_memories,
-      customFeedbacks,
-      workflowRuntimeSummary,
-      flatNodeResponses
-    } = await dispatchWorkFlow({
-      apiVersion: 'v2',
-      res,
-      lang: getLocale(req),
-      requestOrigin: req.headers.origin,
-      mode: 'chat',
-
-      usageSource: getUsageSourceByAuthType({ shareId, authType }),
-      runningAppInfo: {
-        sourceType: ChatSourceTypeEnum.app,
-        sourceId: String(app._id),
-        name: app.name,
-        teamId: String(app.teamId),
-        tmbId: String(app.tmbId)
-      },
-      runningUserInfo: await getRunningUserInfoByTmbId(tmbId),
+      tmbId: String(tmbId),
       uid: String(outLinkUserId || tmbId),
-
-      chatId: saveChatId,
-      responseChatItemId: finalResponseChatItemId,
-      runtimeNodes,
-      runtimeEdges: storeEdges2RuntimeEdges(edges, interactive),
-      variables,
-      query: removeEmptyUserInput(workflowQuery),
+      runningAppId,
+      versionId: versionId ? String(versionId) : undefined,
+      saveChatId,
+      finalResponseChatItemId,
+      stream,
+      detail,
+      showCite: Boolean(showCite),
+      showRunningStatus: showRunningStatus ?? true,
+      responseAllData: Boolean(responseAllData),
+      canReadModerationRecords: Boolean(canReadModerationRecords),
+      workflowRetainDatasetCite,
+      jsonRetainDatasetCite,
+      authType,
+      apiKeyType,
+      isRoot,
+      source,
+      sourceName: sourceName || '',
+      publishSource,
+      shareId,
+      outLinkUserId,
+      hasVerifiedMember,
+      isAnonymousVisitor,
+      isPlugin,
+      pluginFixedTitle,
+      originIp,
+      workflowUserQuestion,
+      newHistories,
+      chatMessages,
+      historyLimit: limit,
       maxFileAmount,
       maxBytesPerFile,
-      lastInteractive: interactive,
-      chatConfig,
-      resourceContext: createWorkflowResourceContext({
-        resources,
-        teamId
-      }),
-      histories: newHistories,
-      stream,
-      retainDatasetCite: workflowRetainDatasetCite,
-      showSkillReferences: finalShowSkillReferences,
-      maxRunTimes: getWorkflowMaxRunTimes(),
-      workflowStreamResponse: createModerationFilteredWorkflowResponse({
-        responseWrite: streamResponseContext.responseWrite,
-        canReadModerationRecords
-      }),
-      responseAllData,
-      responseDetail: showCite,
-      nodeResponseWriteConfig: {
-        persistToDb: preparedRound.shouldPersistChatRound,
-        retainInMemory: shouldCollectFinalResponseData
-      }
-    });
-
-    const aiResponse: AIChatItemType & { dataId?: string } = {
-      dataId: finalResponseChatItemId,
-      obj: ChatRoleEnum.AI,
-      value: assistantResponses,
-      memories: system_memories,
-      customFeedbacks
-    };
-
-    const params: SaveChatProps = {
-      ...chatSource,
-      chatId: saveChatId,
-      versionId,
-      teamId,
-      tmbId: tmbId,
-      nodes,
-      appChatConfig: chatConfig,
-      variables: newVariables,
-      outLinkUid: outLinkUserId,
-      source,
-      publishSource: preparedRound.publishSource,
-      sourceName: sourceName || '',
-      userContent: workflowUserQuestion,
-      aiContent: aiResponse,
-      metadata: {
-        originIp,
-        ...metadata
+      runtimeVariables,
+      entryVariables,
+      metadata,
+      getStreamResponseContext: () => streamResponseContext,
+      setStreamResponseContext: (ctx) => {
+        streamResponseContext = ctx;
       },
-      workflowRuntimeSummary,
-      durationSeconds
-    };
-    if (interactive) {
-      await updateInteractiveChat({
-        interactive,
-        shouldFinalizePreparedRound: preparedRound.shouldFinalizePreparedRound,
-        ...params
-      });
-    } else if (preparedRound.shouldFinalizePreparedRound) {
-      await finalizeChatRound(params);
-    }
-    const isOwnerUse = !shareId;
-    if (isOwnerUse && source === ChatSourceEnum.online) {
-      await recordAppUsage({
-        appId: app._id,
-        tmbId,
-        teamId
-      });
-    }
-
-    logger.info(`completions running time: ${(Date.now() - startTime) / 1000}s`);
-
-    /* select fe response field */
-    const finalResponseData = getWorkflowFinalResponseData({
-      flatNodeResponses,
-      shouldCollect: shouldCollectFinalResponseData
+      setLeaseHandedOff: (handedOff) => {
+        leaseHandedOff = handedOff;
+      },
+      markRoundFinalized: () => {
+        roundFinalized = true;
+      },
+      releaseGenerationLeaseOnce
     });
-    const finalError = getWorkflowFinalResponseError({
-      workflowRuntimeSummary,
-      finalResponseData
-    });
-    const feResponseData = filterWorkflowFinalResponseData({
-      responseData: finalResponseData,
-      responseAllData,
-      responseDetail: showCite,
-      canReadModerationRecords
-    });
-
-    if (stream) {
-      await titleSender.send();
-      titleSender.close();
-
-      streamResponseContext.responseWrite(workflowSseEvent.answerStop());
-
-      streamResponseContext.responseWrite(
-        workflowSseEvent.done(detail ? SseResponseEventEnum.answer : undefined)
-      );
-    } else {
-      const generatedTitle = await titleSender.send();
-      const formatResponseContent = removeAIResponseCite(assistantResponses, jsonRetainDatasetCite);
-      const formattdResponse = formatCompletionResponseContent({
-        responseContent: formatResponseContent,
-        detail,
-        includeLegacyType: false
-      });
-
-      res.json({
-        ...(detail ? { responseData: feResponseData, newVariables } : {}),
-        title: generatedTitle,
-        error: finalError,
-        id: saveChatId,
-        model: '',
-        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 1 },
-        choices: [
-          {
-            message: {
-              role: 'assistant',
-              ...(Array.isArray(formattdResponse)
-                ? { content: formattdResponse }
-                : {
-                    content: formattdResponse.content,
-                    ...(formattdResponse.reasoning && {
-                      reasoning_content: formattdResponse.reasoning
-                    })
-                  })
-            },
-            finish_reason: 'stop',
-            index: 0
-          }
-        ]
-      });
-    }
-
-    const totalPoints = flowUsages.reduce((sum, item) => sum + (item.totalPoints || 0), 0);
-    if (shareId) {
-      pushResult2Remote({
-        outLinkUid,
-        shareId,
-        appName: app.name,
-        flowResponses: stripModerationRecordsFromNodeResponses(finalResponseData),
-        chatId: saveChatId
-      });
-      addOutLinkUsage({
-        shareId,
-        totalPoints
-      });
-    }
-    if (apikey) {
-      updateApiKeyUsage({
-        apikey,
-        totalPoints
-      });
-    }
-
-    if (finalError) markProfileError(finalError);
   } catch (err) {
     markProfileError(err);
     const { preparedRound } = roundState;
-    if (preparedRound?.shouldPersistChatRound && roundState.sourceId && roundState.chatId) {
-      if (preparedRound.shouldFinalizePreparedRound) {
-        await failChatRound({
-          sourceType: ChatSourceTypeEnum.app,
-          sourceId: roundState.sourceId,
-          chatId: roundState.chatId,
-          responseChatItemId: roundState.responseChatItemId,
-          error: err
-        });
-      }
+    if (
+      !roundFinalized &&
+      !leaseHandedOff &&
+      preparedRound?.shouldPersistChatRound &&
+      roundState.sourceId &&
+      roundState.chatId
+    ) {
+      await settleUnstartedPreparedRound({
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: roundState.sourceId,
+        chatId: roundState.chatId,
+        responseChatItemId: roundState.responseChatItemId,
+        preparedRound,
+        error: err
+      });
+    }
+    if (isWorkflowServiceUnavailableError(err) && !res.headersSent) {
+      await releaseGenerationLeaseOnce();
+      jsonRes(res, {
+        code: 503,
+        error: err
+      });
+      return;
     }
     if (stream) {
-      titleSender?.close();
       if (streamResponseContext) {
         streamResponseContext.writeStreamError(err);
       } else {
         sseErrRes(res, err);
       }
     } else {
+      await releaseGenerationLeaseOnce();
       const errKey = typeof err === 'string' ? err : (err as Error)?.message;
       jsonRes(res, {
         code: errKey === ChatErrEnum.chatIsGenerating ? 409 : 500,
@@ -597,75 +450,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       });
     }
   } finally {
-    try {
-      if (stream) {
-        // 失败状态写入再次报错时，也必须等待续流缓存收尾后再关闭响应。
-        await streamResponseContext?.flushResume();
-        res.end();
-      }
-    } finally {
-      await roundState.preparedRound?.releaseGenerationLease?.();
-    }
+    await finalizeChatStreamResponse({
+      stream,
+      flushResume: () => streamResponseContext?.flushResume(),
+      releaseGenerationLease: releaseGenerationLeaseOnce,
+      res
+    });
   }
 }
 export default NextAPI(handler);
-
-const authShareChat = async ({
-  chatId,
-  req,
-  ...data
-}: AuthOutLinkChatProps & {
-  shareId: string;
-  chatId?: string;
-  req: NextApiRequest;
-}): Promise<AuthResponseType> => {
-  const {
-    teamId,
-    tmbId,
-    appId,
-    authType,
-    showCite,
-    showRunningStatus,
-    showSkillReferences,
-    uid,
-    publishSource,
-    sourceName
-  } = await authOutLinkChatStart({ ...data, req });
-  const app = await MongoApp.findById(appId).lean();
-
-  if (!app) {
-    return Promise.reject('app is empty');
-  }
-
-  // get chat
-  const chat = await MongoChat.findOne({
-    ...buildChatSourceQuery({ sourceType: ChatSourceTypeEnum.app, sourceId: String(appId) }),
-    chatId
-  }).lean();
-  if (chat) {
-    assertChatPublishSource({ previous: chat.publishSource, current: publishSource });
-    if (chat.outLinkUid !== uid) {
-      return Promise.reject(ChatErrEnum.unAuthChat);
-    }
-  }
-
-  return {
-    publishSource,
-    sourceName,
-    teamId,
-    tmbId,
-    app,
-    apikey: '',
-    authType,
-    canReadModerationRecords: false,
-    // 工作流工具的分享运行需要把完整节点链路返回给运行面板；普通对话仍按公开字段过滤。
-    responseAllData: app.type === AppTypeEnum.workflowTool,
-    showCite,
-    outLinkUserId: uid,
-    showRunningStatus,
-    showSkillReferences
-  };
-};
 export const config = {
   api: {
     bodyParser: {

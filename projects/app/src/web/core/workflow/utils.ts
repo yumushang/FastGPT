@@ -1,28 +1,44 @@
-import type { WorkflowDataContextType } from '@/pageComponents/app/detail/WorkflowComponents/context/workflowInitContext';
+import { materializeNode } from '@/global/core/workflow/materializeNode';
+import { cloneDeep } from 'lodash-es';
+import { getSecretReferenceValue } from '@fastgpt/global/common/secret/utils';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
-import { isEmptyModelValue } from '@fastgpt/global/core/ai/model/reference';
-import { normalizeFlowNodeInputType } from '@fastgpt/global/core/app/formEdit/utils';
-import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
-import { NodeInputKeyEnum, WorkflowIOValueTypeEnum } from '@fastgpt/global/core/workflow/constants';
+import { sanitizeSystemToolInputConfigForExport } from '@fastgpt/global/core/app/tool/systemTool/secret';
+import { stripAgentPromptRefs } from '@fastgpt/global/core/workflow/node/agent/promptRef/protocol';
+import { getWorkflowSecretInputKind } from '@fastgpt/global/common/workflow/input';
 import {
-  EDGE_TYPE,
+  getHandleId,
+  getSelectedInputRenderType,
+  getWorkflowReferenceSourceNodes,
+  getWorkflowReferenceVariables,
+  isValidReferenceValueFormat,
+  nodeInputIsReference
+} from '@fastgpt/global/common/workflow/reference';
+import { normalizeFlowNodeInputType } from '@fastgpt/global/core/app/formEdit/utils';
+import {
+  isToolParamInput,
+  isWorkflowTemplateOutputLabel
+} from '@fastgpt/global/common/workflow/editor/utils';
+import type { AppChatConfigType } from '@fastgpt/global/core/app/type';
+import { isEmptyModelValue } from '@fastgpt/global/core/ai/model/reference';
+import {
+  NodeInputKeyEnum,
+  VARIABLE_NODE_ID,
+  VariableInputEnum,
+  WorkflowIOValueTypeEnum
+} from '@fastgpt/global/core/workflow/constants';
+import {
   FlowNodeInputTypeEnum,
   FlowNodeOutputTypeEnum,
   FlowNodeTypeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
-import { moduleTemplatesFlat } from '@fastgpt/global/core/workflow/template/constants';
-import type { FlowNodeTemplateOutputItemType } from '@fastgpt/global/core/workflow/template/output';
-import { EmptyNode } from '@fastgpt/global/core/workflow/template/system/emptyNode';
 import type { ClassifyQuestionAgentItemType } from '@fastgpt/global/core/workflow/template/system/classifyQuestion/type';
-import { HttpToolSetNode } from '@fastgpt/global/core/workflow/template/system/httpToolSet';
 import type { IfElseListItemType } from '@fastgpt/global/core/workflow/template/system/ifElse/type';
 import { initNewIfElseList } from '@fastgpt/global/common/workflow/condition';
-import type { StoreEdgeItemType } from '@fastgpt/global/core/workflow/type/edge';
 import type {
+  EditorVariablePickerType,
   FlowNodeInputItemType,
   FlowNodeOutputItemType,
-  ReferenceItemValueType,
-  EditorVariablePickerType
+  ReferenceItemValueType
 } from '@fastgpt/global/core/workflow/type/io';
 import type {
   FlowNodeItemType,
@@ -30,23 +46,20 @@ import type {
   StoreNodeItemType
 } from '@fastgpt/global/core/workflow/type/node';
 import { formatEditorVariablePickerIcon } from '@fastgpt/web/core/workflow/utils';
-import { getAppChatConfig } from '@fastgpt/global/common/app/chat';
-import { getWorkflowSecretInputKind } from '@fastgpt/global/common/workflow/input';
-import {
-  getSelectedInputRenderType,
-  getWorkflowReferenceSourceNodes,
-  getWorkflowReferenceVariables,
-  isValidReferenceValueFormat,
-  nodeInputIsReference
-} from '@fastgpt/global/common/workflow/reference';
-import { isWorkflowSystemModelInput } from '@fastgpt/global/common/workflow/model';
-import { workflowModelKeyMappings } from '@fastgpt/global/core/workflow/model/constants';
-import { cloneDeep, isEqual } from 'lodash-es';
+import type { Node, Edge, XYPosition } from '@xyflow/react';
 import type { TFunction } from 'next-i18next';
-import type { Edge, Node, XYPosition } from 'reactflow';
 import { getGlobalVariableNode } from './adapt';
-import { DatasetTagFilterVersionEnum } from '@fastgpt/global/core/dataset/constants';
-import { resolveDatasetTagFilterVersion } from '@fastgpt/global/core/dataset/search/tagFilter';
+
+/** 只有明确标记且来自模板登记的输出文案作为翻译键。 */
+export const getWorkflowOutputDisplayLabel = ({
+  label,
+  localizeOutputLabel,
+  translate
+}: {
+  label: string;
+  localizeOutputLabel?: boolean;
+  translate: (key: string) => string;
+}) => (localizeOutputLabel && isWorkflowTemplateOutputLabel(label) ? translate(label) : label);
 
 /**
  * 将节点模板转换为画布节点，并按创建时语言初始化可编辑文本。
@@ -71,18 +84,20 @@ export const nodeTemplate2FlowNode = ({
   formatName?: (name: string) => string;
   /** 新建业务显式解析后的默认 ID；恢复和复制不传。 */
   initialModelId?: string;
-}): Node<FlowNodeItemType> => {
-  const name = t(template.name);
+}): Node<FlowNodeItemType, FlowNodeTypeEnum> => {
+  const translate = t as (key: string) => string;
+  const name = translate(template.name);
 
   // 用持久化节点数据覆盖模板默认值。
   const moduleItem: FlowNodeItemType = {
     ...template,
     name: formatName?.(name) ?? name,
-    intro: template.intro ? t(template.intro) : template.intro,
+    intro: template.intro ? translate(template.intro) : template.intro,
     nodeId: getNanoid(),
     parentNodeId
   };
-  // 仅创建时初始化主模型；已有值和引用模式原样保留，不读写“上次选择”的持久化记录。
+
+  // 仅创建时初始化主模型；已有值和引用模式原样保留，不读写持久化的上次选择记录。
   // 知识库搜索的辅助模型由参数弹窗负责，不在这里预填。
   moduleItem.inputs = moduleItem.inputs.map((input) => {
     const renderType = getSelectedInputRenderType(input);
@@ -96,6 +111,7 @@ export const nodeTemplate2FlowNode = ({
       return input;
     return { ...input, value: initialModelId };
   });
+
   if (moduleItem.flowNodeType === FlowNodeTypeEnum.ifElseNode) {
     moduleItem.inputs = moduleItem.inputs.map((input) => {
       if (input.key !== NodeInputKeyEnum.ifElseList) return input;
@@ -114,7 +130,7 @@ export const nodeTemplate2FlowNode = ({
         ...input,
         value: (input.value as ClassifyQuestionAgentItemType[]).map((item) => ({
           ...item,
-          value: t(item.value)
+          value: translate(item.value)
         }))
       };
     });
@@ -141,7 +157,7 @@ type StoreNode2FlowNodeProps = {
 
 /**
  * 将持久化节点恢复为画布节点，并在加载时实体化历史 i18n 文本。
- * 名称或描述命中翻译 key 时使用当前语言文本，后续保存会写回实体文本。
+ * 模板默认名称使用当前语言，用户填写的名称保留原文。
  *
  * 结构迁移不会解析需要服务端模型全集才能确认的 legacy model。模板合并前先按原始 key
  * 去重模型输入：canonical key 存在时删除 legacy key；只有 legacy key 时复用 canonical
@@ -154,276 +170,9 @@ export const storeNode2FlowNode = ({
   parentNodeId,
   isTool = false,
   t
-}: StoreNode2FlowNodeProps): Node<FlowNodeItemType> => {
-  // init some static data
-  const nodeTemplate =
-    (storeNode.flowNodeType === FlowNodeTypeEnum.toolSet &&
-    !storeNode.pluginId &&
-    storeNode.toolConfig?.httpToolSet &&
-    !('toolId' in storeNode.toolConfig.httpToolSet)
-      ? HttpToolSetNode
-      : moduleTemplatesFlat.find((template) => template.flowNodeType === storeNode.flowNodeType)) ||
-    EmptyNode;
-
-  const storedInputs = storeNode.inputs;
-  // 废弃模板输入仅在存量节点已有该字段时，按模板顺序保留。
-  const orderedTemplateInputs = nodeTemplate.inputs.filter(
-    (input) =>
-      (!input.canEdit && input.deprecated !== true) ||
-      (input.deprecated === true && storedInputs.some((item) => item.key === input.key))
-  );
-  const staticTemplateOutputs = nodeTemplate.outputs.filter(
-    (output) => output.type !== FlowNodeOutputTypeEnum.dynamic
-  );
-  const dynamicInputTemplate = nodeTemplate.inputs.find(
-    (input) => input.renderTypeList[0] === FlowNodeInputTypeEnum.addInputParam
-  );
-  const removedStoreInputs = new Set<FlowNodeInputItemType>();
-  const replacedStoreInputs = new Map<FlowNodeInputItemType, FlowNodeInputItemType>();
-  const isDynamicModelInput = (input: FlowNodeInputItemType) =>
-    getSelectedInputRenderType(input) === FlowNodeInputTypeEnum.reference ||
-    Array.isArray(input.value) ||
-    (typeof input.value === 'string' && /^\{\{.*\}\}$/.test(input.value));
-  for (const [legacyKey, modelIdKey] of workflowModelKeyMappings) {
-    const canonicalInputs = storeNode.inputs.filter(
-      (input) => input.key === modelIdKey && isWorkflowSystemModelInput({ node: storeNode, input })
-    );
-    const legacyInputs = storeNode.inputs.filter(
-      (input) => input.key === legacyKey && isWorkflowSystemModelInput({ node: storeNode, input })
-    );
-
-    if (canonicalInputs.length > 0) {
-      canonicalInputs.slice(1).forEach((input) => removedStoreInputs.add(input));
-      legacyInputs.forEach((input) => removedStoreInputs.add(input));
-    } else {
-      legacyInputs.slice(1).forEach((input) => removedStoreInputs.add(input));
-      const legacyInput = legacyInputs[0];
-      if (legacyInput && isDynamicModelInput(legacyInput)) {
-        replacedStoreInputs.set(legacyInput, { ...legacyInput, key: modelIdKey });
-      }
-    }
-  }
-  const adaptedStoreInputs = storeNode.inputs
-    .filter((input) => !removedStoreInputs.has(input))
-    .map((input) => replacedStoreInputs.get(input) ?? input);
-
-  const getStoredInputForTemplate = (templateInput: FlowNodeInputItemType) => {
-    const exactInput = adaptedStoreInputs.find((input) => input.key === templateInput.key);
-    if (exactInput) return exactInput;
-
-    const legacyKey = workflowModelKeyMappings.find(
-      ([, modelIdKey]) => modelIdKey === templateInput.key
-    )?.[0];
-    if (!legacyKey || !isWorkflowSystemModelInput({ node: storeNode, input: templateInput })) {
-      return templateInput;
-    }
-
-    return (
-      adaptedStoreInputs.find(
-        (input) => input.key === legacyKey && isWorkflowSystemModelInput({ node: storeNode, input })
-      ) ?? templateInput
-    );
-  };
-
-  const storedInputIsRepresentedByTemplate = (storeInput: FlowNodeInputItemType) => {
-    if (orderedTemplateInputs.some((templateInput) => templateInput.key === storeInput.key)) {
-      return true;
-    }
-    if (!isWorkflowSystemModelInput({ node: storeNode, input: storeInput })) return false;
-
-    const modelIdKey = workflowModelKeyMappings.find(
-      ([legacyKey]) => legacyKey === storeInput.key
-    )?.[1];
-    return orderedTemplateInputs.some(
-      (templateInput) =>
-        templateInput.key === modelIdKey &&
-        isWorkflowSystemModelInput({ node: storeNode, input: templateInput })
-    );
-  };
-  const collectionFilterVersion =
-    storeNode.flowNodeType === FlowNodeTypeEnum.datasetSearchNode
-      ? resolveDatasetTagFilterVersion({
-          version: adaptedStoreInputs.find(
-            (input) => input.key === NodeInputKeyEnum.collectionFilterVersion
-          )?.value,
-          filterValue: adaptedStoreInputs.find(
-            (input) => input.key === NodeInputKeyEnum.collectionFilterMatch
-          )?.value
-        })
-      : DatasetTagFilterVersionEnum.structured;
-  const usesLegacyDatasetSearchFilter =
-    storeNode.flowNodeType === FlowNodeTypeEnum.datasetSearchNode &&
-    collectionFilterVersion === DatasetTagFilterVersionEnum.legacy;
-  const isPluginNode = Boolean(storeNode.pluginId);
-
-  // replace item data
-  const nodeItem: FlowNodeItemType = {
-    parentNodeId,
-    ...nodeTemplate,
-    ...storeNode,
-    // 连接柄由当前模板控制，避免存量数据重新开启已禁用的 source。
-    showSourceHandle: nodeTemplate.showSourceHandle,
-    name: isPluginNode ? storeNode.name : t(storeNode.name),
-    intro: isPluginNode || !storeNode.intro ? storeNode.intro : t(storeNode.intro),
-    avatar:
-      isPluginNode && storeNode.flowNodeType === FlowNodeTypeEnum.toolSet
-        ? storeNode.avatar || nodeTemplate.avatar
-        : (nodeTemplate.avatar ?? storeNode.avatar),
-    version: nodeTemplate.version || storeNode.version,
-    catchError: storeNode.catchError ?? nodeTemplate.catchError,
-    // 按模板顺序恢复当前输入及存量废弃输入。
-    inputs: orderedTemplateInputs
-      .map<FlowNodeInputItemType>((inputTemplate) => {
-        const storeInput = getStoredInputForTemplate(inputTemplate);
-        const debugLabel = isPluginNode
-          ? (storeInput.debugLabel ?? inputTemplate.debugLabel)
-          : (inputTemplate.debugLabel ?? storeInput.debugLabel);
-        const toolDescription = isPluginNode
-          ? (storeInput.toolDescription ?? inputTemplate.toolDescription)
-          : (inputTemplate.toolDescription ?? storeInput.toolDescription);
-        const label =
-          usesLegacyDatasetSearchFilter &&
-          inputTemplate.key === NodeInputKeyEnum.collectionFilterMatch
-            ? 'workflow:collection_metadata_filter'
-            : isPluginNode
-              ? (storeInput.label ?? inputTemplate.label)
-              : inputTemplate.label;
-        const description =
-          usesLegacyDatasetSearchFilter &&
-          inputTemplate.key === NodeInputKeyEnum.collectionFilterMatch
-            ? 'workflow:filter_description'
-            : isPluginNode
-              ? (storeInput.description ?? inputTemplate.description)
-              : inputTemplate.description;
-
-        return {
-          ...storeInput,
-          // 插件节点保留实例 IO 文案快照；内部节点继续使用当前模板和 i18n key。
-          ...inputTemplate,
-          debugLabel: isPluginNode || !debugLabel ? debugLabel : t(debugLabel),
-          toolDescription: isPluginNode || !toolDescription ? toolDescription : t(toolDescription),
-          key: storeInput.key,
-          label,
-          description,
-          placeholder: isPluginNode
-            ? (storeInput.placeholder ?? inputTemplate.placeholder)
-            : inputTemplate.placeholder,
-          selectedType: (() => {
-            // 旧节点用 textarea 手写 JSON；切到条件行渲染类型，但保留字符串 value 以便展示升级 UI。
-            if (
-              inputTemplate.key === NodeInputKeyEnum.collectionFilterMatch &&
-              storeInput.selectedType === FlowNodeInputTypeEnum.textarea
-            ) {
-              return FlowNodeInputTypeEnum.datasetTagFilter;
-            }
-            return storeInput.selectedType ?? inputTemplate.selectedType;
-          })(),
-          value:
-            inputTemplate.key === NodeInputKeyEnum.collectionFilterVersion
-              ? collectionFilterVersion
-              : storeInput.value
-        };
-      })
-      .concat(
-        // 追加未按模板顺序恢复的存量输入，例如自定义动态字段。
-        adaptedStoreInputs
-          .filter((item) => !storedInputIsRepresentedByTemplate(item))
-          .map((item) => {
-            const inputTemplate = nodeTemplate.inputs.find((input) => input.key === item.key);
-
-            if (!dynamicInputTemplate) {
-              return {
-                ...item,
-                deprecated: inputTemplate?.deprecated
-              };
-            }
-
-            return {
-              ...item,
-              ...getInputComponentProps(dynamicInputTemplate),
-              ...(item.defaultToAgentGenerated === true
-                ? { canAgentGenerated: item.canAgentGenerated }
-                : {}),
-              deprecated: inputTemplate?.deprecated
-            };
-          })
-      ),
-    outputs: staticTemplateOutputs
-      .map<FlowNodeTemplateOutputItemType>((outputTemplate) => {
-        const storeOutput =
-          storeNode.outputs.find((item) => item.key === outputTemplate.key) || outputTemplate;
-        const outputDescription = storeOutput.description ?? outputTemplate.description;
-        const outputLabel = isPluginNode
-          ? (storeOutput.label ?? outputTemplate.label)
-          : outputTemplate.label;
-
-        return {
-          ...storeOutput,
-          ...outputTemplate,
-          label: outputLabel,
-          description:
-            isPluginNode || !outputDescription ? outputDescription : t(outputDescription),
-          id: storeOutput.id ?? outputTemplate.id,
-          value: storeOutput.value ?? outputTemplate.value
-        };
-      })
-      .concat(
-        storeNode.outputs
-          .filter((item) => !staticTemplateOutputs.find((output) => output.key === item.key))
-          .map((item) => {
-            const outputTemplate = nodeTemplate.outputs.find((output) => output.key === item.key);
-            return {
-              ...item,
-              deprecated: outputTemplate?.deprecated
-            };
-          })
-      )
-  };
-
-  // Loop 容器兜底：动态输出必须由同名 canEdit 输入声明驱动（NodeLoopRun 挂载时按
-  // canEdit 输入集合同步删除/补全动态输出，未声明的动态输出会被删除并带走连线）。
-  // AI 生成文档可能只声明了 outputs、未在 inputs 声明对应的 canEdit 输入
-  // （loopCustomOutputs 的 addInputParam 机制要求两者成对出现），此处按动态输出
-  // 自动补齐输入声明，避免应用后的画布内容被挂载逻辑误删还原。
-  if (nodeItem.flowNodeType === FlowNodeTypeEnum.loopRun) {
-    const declaredCanEditKeys = new Set(
-      nodeItem.inputs.filter((input) => input.canEdit === true).map((input) => input.key)
-    );
-    const missingDynamicInputs = nodeItem.outputs
-      .filter((output) => output.type === FlowNodeOutputTypeEnum.dynamic)
-      .filter((output) => !declaredCanEditKeys.has(output.key))
-      .map<FlowNodeInputItemType>((output) => ({
-        key: output.key,
-        label: output.label || output.key,
-        valueType: output.valueType || WorkflowIOValueTypeEnum.any,
-        renderTypeList: [FlowNodeInputTypeEnum.reference],
-        selectedType: FlowNodeInputTypeEnum.reference,
-        canEdit: true,
-        required: false
-      }));
-    if (missingDynamicInputs.length > 0) {
-      nodeItem.inputs = nodeItem.inputs.concat(missingDynamicInputs);
-    }
-  }
-  nodeItem.inputs =
-    nodeItem.flowNodeType === FlowNodeTypeEnum.pluginInput
-      ? nodeItem.inputs.map((input) => {
-          const renderTypeList = input.renderTypeList.filter(
-            (type) => type !== FlowNodeInputTypeEnum.agentGenerated
-          );
-          return {
-            ...input,
-            renderTypeList,
-            selectedType:
-              input.selectedType === FlowNodeInputTypeEnum.agentGenerated
-                ? renderTypeList[0]
-                : input.selectedType
-          };
-        })
-      : nodeItem.inputs.map((input) => normalizeFlowNodeInputType(input, { isTool }));
-
-  // 输出能力由始终挂载的节点逻辑就近读取模型后计算，折叠不影响能力同步。
-
+}: StoreNode2FlowNodeProps): Node<FlowNodeItemType, FlowNodeTypeEnum> => {
+  const translate = t as (key: string) => string;
+  const nodeItem = materializeNode({ storeNode, isTool, translate, parentNodeId });
   return {
     id: storeNode.nodeId,
     type: storeNode.flowNodeType,
@@ -434,9 +183,25 @@ export const storeNode2FlowNode = ({
   };
 };
 
+/** 保留变量声明，只允许密码默认值中的有效凭据引用随配置导出。 */
+export const filterSensitiveChatConfig = (chatConfig: AppChatConfigType): AppChatConfigType => {
+  if (!chatConfig.variables) return chatConfig;
+
+  return {
+    ...chatConfig,
+    variables: chatConfig.variables.map((variable) => {
+      if (variable.type !== VariableInputEnum.password) return variable;
+
+      const { defaultValue, ...definition } = variable;
+      const ref = getSecretReferenceValue(defaultValue);
+      return ref ? { ...definition, defaultValue: { ref } } : definition;
+    })
+  };
+};
+
 export const filterSensitiveNodesData = (nodes: StoreNodeItemType[]) => {
   // 只清理已确认的凭据容器，避免误删普通业务字段中的 value/defaultValue。
-  const cloneNodes = JSON.parse(JSON.stringify(nodes)) as StoreNodeItemType[];
+  const cloneNodes = cloneDeep(nodes);
   const isRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value);
   const keepSecretRef = (value: unknown) => isRecord(value) && 'ref' in value;
@@ -456,17 +221,7 @@ export const filterSensitiveNodesData = (nodes: StoreNodeItemType[]) => {
   };
   const clearSystemInputConfig = (input: StoreNodeItemType['inputs'][number]) => {
     if (!isRecord(input.value)) return;
-    const configValue = input.value.value;
-    if (!isRecord(configValue)) return;
-
-    const secretKeys = new Set(
-      (input.inputList ?? []).filter((item) => item.inputType === 'secret').map((item) => item.key)
-    );
-    input.value.value = Object.fromEntries(
-      Object.entries(configValue).filter(
-        ([key, value]) => secretKeys.has(key) && keepSecretRef(value)
-      )
-    );
+    input.value = sanitizeSystemToolInputConfigForExport(input.value, input.inputList);
   };
   const clearToolCredentials = (toolConfig: unknown) => {
     if (!isRecord(toolConfig)) return;
@@ -533,7 +288,7 @@ export const filterSensitiveNodesData = (nodes: StoreNodeItemType[]) => {
           input.key === NodeInputKeyEnum.aiSystemPrompt &&
           typeof input.value === 'string'
         ) {
-          input.value = input.value.replace(/\{\{@[^@{}]+@\}\}/g, '');
+          input.value = stripAgentPromptRefs(input.value);
         }
       });
     }
@@ -568,34 +323,55 @@ export const filterSensitiveNodesData = (nodes: StoreNodeItemType[]) => {
   return cloneNodes;
 };
 
-/* ====== edge ======= */
-export const storeEdge2RenderEdge = ({ edge }: { edge: StoreEdgeItemType }) => {
-  const sourceHandle = edge.sourceHandle.replace(/-source-(top|bottom|left)$/, '-source-right');
-  const targetHandle = edge.targetHandle.replace(/-target-(top|bottom|right)$/, '-target-left');
+/* ====== 节点 IO 分类 ======= */
+
+/**
+ * 将工具输入和普通节点输入分开，避免 Agent 生成参数在节点内重复渲染。
+ * isTool 由调用方按连线判定（见 useIsToolNode），本函数只做纯分类。
+ */
+export const splitToolInputsByMode = (inputs: FlowNodeInputItemType[], isTool: boolean) => {
+  const toolInputs: FlowNodeInputItemType[] = [];
+  const commonInputs: FlowNodeInputItemType[] = [];
+
+  inputs.forEach((item) => {
+    if (isTool && isToolParamInput(item)) {
+      toolInputs.push(item);
+      return;
+    }
+
+    commonInputs.push(normalizeFlowNodeInputType(item, { isTool }));
+  });
 
   return {
-    ...edge,
-    id: getNanoid(),
-    type: EDGE_TYPE,
-    sourceHandle,
-    targetHandle
+    toolInputs,
+    commonInputs
   };
 };
 
-/* ====== IO ======= */
-export const getInputComponentProps = (input: FlowNodeInputItemType) => {
+/** 单次遍历把输出分成可展示的成功输出、隐藏输出与错误捕获输出。 */
+export const splitNodeOutputs = (outputs: FlowNodeOutputItemType[]) => {
+  const successOutputs: FlowNodeOutputItemType[] = [];
+  const hiddenOutputs: FlowNodeOutputItemType[] = [];
+  const errorOutputs: FlowNodeOutputItemType[] = [];
+
+  outputs.forEach((item) => {
+    if (
+      item.type === FlowNodeOutputTypeEnum.dynamic ||
+      item.type === FlowNodeOutputTypeEnum.static ||
+      item.type === FlowNodeOutputTypeEnum.source
+    ) {
+      successOutputs.push(item);
+    } else if (item.type === FlowNodeOutputTypeEnum.hidden) {
+      hiddenOutputs.push(item);
+    } else {
+      errorOutputs.push(item);
+    }
+  });
+
   return {
-    referencePlaceholder: input.referencePlaceholder,
-    placeholder: input.placeholder,
-    maxLength: input.maxLength,
-    list: input.list,
-    markList: input.markList,
-    step: input.step,
-    max: input.max,
-    min: input.min,
-    defaultValue: input.defaultValue,
-    customInputConfig: input.customInputConfig,
-    ...(input.canAgentGenerated === undefined ? {} : { canAgentGenerated: input.canAgentGenerated })
+    successOutputs,
+    hiddenOutputs,
+    errorOutputs
   };
 };
 
@@ -606,8 +382,8 @@ export const getRefData = ({
   chatConfig
 }: {
   variable?: ReferenceItemValueType;
-  getNodeById: WorkflowDataContextType['getNodeById'];
-  chatConfig: AppChatConfigType;
+  getNodeById: (nodeId: string | null | undefined) => FlowNodeItemType | undefined;
+  chatConfig?: AppChatConfigType;
 }) => {
   if (!variable)
     return {
@@ -616,13 +392,20 @@ export const getRefData = ({
     };
 
   const node = getNodeById(variable[0]);
-  const systemVariables = getWorkflowGlobalVariables({ chatConfig });
+  if (!node && variable[0] === VARIABLE_NODE_ID) {
+    const globalVariable = getWorkflowGlobalVariables({
+      chatConfig: chatConfig ?? {}
+    }).find((item) => item.key === variable[1]);
+    return {
+      valueType: globalVariable?.valueType ?? WorkflowIOValueTypeEnum.any,
+      required: !!globalVariable?.required
+    };
+  }
 
   if (!node) {
-    const globalVariable = systemVariables.find((item) => item.key === variable?.[1]);
     return {
-      valueType: globalVariable?.valueType || WorkflowIOValueTypeEnum.any,
-      required: !!globalVariable?.required
+      valueType: WorkflowIOValueTypeEnum.any,
+      required: false
     };
   }
 
@@ -638,11 +421,33 @@ export const getRefData = ({
     required: !!output.required
   };
 };
-/**
- * 获取当前节点可引用的所有上游节点。
- * 结果按工作流入边距离由近到远排列；嵌套节点先取自身入边，再取父容器入边，
- * 最后追加全局变量，保证引用选择器优先展示最近的可用输出。
- */
+/** 图查询只使用边端点与 handle，画布边和 Runtime 边都满足该形状。 */
+export type WorkflowGraphEdge = {
+  source: string;
+  target: string;
+  sourceHandle?: string | null;
+  targetHandle?: string | null;
+};
+
+/** 收集某个输出 handle 的断线命令，按降序索引保证同一批删除有效。 */
+export const getOutputDisconnectCommands = ({
+  edges,
+  nodeId,
+  outputKey
+}: {
+  edges: readonly WorkflowGraphEdge[];
+  nodeId: string;
+  outputKey: string;
+}): { index: number }[] => {
+  const handle = getHandleId({ nodeId, type: 'source', key: outputKey });
+  const indexes: number[] = [];
+  edges.forEach((edge, index) => {
+    if (edge.source === nodeId && edge.sourceHandle === handle) indexes.push(index);
+  });
+  return indexes.sort((a, b) => b - a).map((index) => ({ index }));
+};
+
+/** 获取当前节点可引用的来源节点；作用域规则由 global reference 模块统一维护。 */
 export const getNodeAllSource = ({
   nodeId,
   getNodeById,
@@ -660,11 +465,7 @@ export const getNodeAllSource = ({
   includeChildren?: boolean;
   childrenNodeIdListMap?: Record<string, string[]>;
 }): FlowNodeItemType[] => {
-  // get current node
-  const node = getNodeById(nodeId);
-  if (!node) {
-    return [];
-  }
+  if (!getNodeById(nodeId)) return [];
 
   const sourceNodes = new Map(
     getWorkflowReferenceSourceNodes({
@@ -675,16 +476,9 @@ export const getNodeAllSource = ({
       childrenNodeIdListMap
     }).map((source) => [source.nodeId, source])
   );
+  sourceNodes.set('system_global_variable', getGlobalVariableNode({ t, chatConfig }));
 
-  sourceNodes.set(
-    'system_global_variable',
-    getGlobalVariableNode({
-      t,
-      chatConfig
-    })
-  );
-
-  return Array.from(sourceNodes.values());
+  return [...sourceNodes.values()];
 };
 
 /* ====== Variables ======= */
@@ -694,129 +488,24 @@ export const getWorkflowGlobalVariables = ({
 }: {
   chatConfig: AppChatConfigType;
 }): EditorVariablePickerType[] => {
-  return formatEditorVariablePickerIcon(
-    getWorkflowReferenceVariables({
-      chatConfig: getAppChatConfig({ chatConfig, isPublicFetch: true })
-    })
-  );
+  return formatEditorVariablePickerIcon(getWorkflowReferenceVariables({ chatConfig }));
 };
 
-/* ====== Snapshot ======= */
-export const compareSnapshot = (
-  snapshot1: {
-    nodes?: Node[];
-    edges?: Edge<any>[] | undefined;
-    chatConfig?: AppChatConfigType;
-  },
-  snapshot2: {
-    nodes?: Node[];
-    edges?: Edge<any>[];
-    chatConfig?: AppChatConfigType;
-  }
-) => {
-  const clone1 = cloneDeep(snapshot1);
-  const clone2 = cloneDeep(snapshot2);
+const OPTIONAL_INTRO_NODE_TYPES = new Set<FlowNodeTypeEnum>([
+  FlowNodeTypeEnum.workflowStart,
+  FlowNodeTypeEnum.nestedStart,
+  FlowNodeTypeEnum.loopRunStart,
+  FlowNodeTypeEnum.nestedEnd
+]);
 
-  if (!clone1.nodes || !clone2.nodes) return false;
-  if (!clone1.edges || !clone2.edges) return false;
-
-  const formatEdge = (edges: Edge[] | undefined) => {
-    if (!edges) return [];
-    return edges.map((edge) => ({
-      source: edge.source,
-      target: edge.target,
-      sourceHandle: edge.sourceHandle,
-      targetHandle: edge.targetHandle,
-      type: edge.type
-    }));
-  };
-
-  if (!isEqual(formatEdge(clone1.edges), formatEdge(clone2.edges))) {
-    console.log('Edge not equal');
-    return false;
-  }
-
-  if (
-    clone1.chatConfig &&
-    clone2.chatConfig &&
-    !isEqual(
-      {
-        welcomeText: clone1.chatConfig?.welcomeText || '',
-        welcomeConfig: clone1.chatConfig?.welcomeConfig || undefined,
-        variables: clone1.chatConfig?.variables || [],
-        questionGuide: clone1.chatConfig?.questionGuide || false,
-        ttsConfig: clone1.chatConfig?.ttsConfig || undefined,
-        whisperConfig: clone1.chatConfig?.whisperConfig || undefined,
-        scheduledTriggerConfig: clone1.chatConfig?.scheduledTriggerConfig || undefined,
-        chatInputGuide: clone1.chatConfig?.chatInputGuide || undefined,
-        fileSelectConfig: clone1.chatConfig?.fileSelectConfig || undefined,
-        instruction: clone1.chatConfig?.instruction || '',
-        autoExecute: clone1.chatConfig?.autoExecute || undefined
-      },
-      {
-        welcomeText: clone2.chatConfig?.welcomeText || '',
-        welcomeConfig: clone2.chatConfig?.welcomeConfig || undefined,
-        variables: clone2.chatConfig?.variables || [],
-        questionGuide: clone2.chatConfig?.questionGuide || false,
-        ttsConfig: clone2.chatConfig?.ttsConfig || undefined,
-        whisperConfig: clone2.chatConfig?.whisperConfig || undefined,
-        scheduledTriggerConfig: clone2.chatConfig?.scheduledTriggerConfig || undefined,
-        chatInputGuide: clone2.chatConfig?.chatInputGuide || undefined,
-        fileSelectConfig: clone2.chatConfig?.fileSelectConfig || undefined,
-        instruction: clone2.chatConfig?.instruction || '',
-        autoExecute: clone2.chatConfig?.autoExecute || undefined
-      }
-    )
-  ) {
-    console.log('chatConfig not equal');
-    return false;
-  }
-
-  const formatNodes = (nodes: Node[]) => {
-    return nodes
-      .filter((node) => {
-        if (!node) return;
-
-        return true;
-      })
-      .map((node) => ({
-        id: node.id,
-        type: node.type,
-        position: node.position,
-        data: {
-          id: node.data.id,
-          flowNodeType: node.data.flowNodeType,
-          inputs: node.data.inputs.map((input: FlowNodeInputItemType) => ({
-            key: input.key,
-            selectedType: getSelectedInputRenderType(input),
-            renderTypeLis: input.renderTypeList,
-            // set to arrayAny for nestedInputArray to skip valueType comparison
-            // valueType: input.key === NodeInputKeyEnum.nestedInputArray ? 'arrayAny' : input.valueType,
-            value: input.value ?? undefined
-          })),
-          outputs: node.data.outputs.map((item: FlowNodeOutputItemType) => ({
-            key: item.key,
-            type: item.type,
-            value: item.value ?? undefined
-          })),
-          name: node.data.name,
-          intro: node.data.intro,
-          avatar: node.data.avatar,
-          version: node.data.version,
-          // 工具集配置随节点持久化，必须参与脏状态和撤销快照比较。
-          toolConfig: node.data.toolConfig,
-          isFolded: node.data.isFolded
-        }
-      }));
-  };
-  const node1 = formatNodes(clone1.nodes);
-  const node2 = formatNodes(clone2.nodes);
-
-  node1.forEach((node, i) => {
-    if (!isEqual(node, node2[i])) {
-      console.log('node not equal');
-    }
-  });
-
-  return isEqual(node1, node2);
+/** 判断节点卡片是否渲染介绍区域：流程/循环起止类节点无介绍时不展示“节点缺少介绍”占位提示。 */
+export const shouldRenderNodeIntro = ({
+  flowNodeType,
+  intro
+}: {
+  flowNodeType?: FlowNodeTypeEnum;
+  intro?: string;
+}): boolean => {
+  if (intro?.trim()) return true;
+  return !flowNodeType || !OPTIONAL_INTRO_NODE_TYPES.has(flowNodeType);
 };

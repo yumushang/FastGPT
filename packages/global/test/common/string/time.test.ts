@@ -9,6 +9,7 @@ import {
   formatTimeToChatTime,
   formatTimeToChatItemTime,
   cronParser2Fields,
+  parseCronNextTime,
   getNextTimeByCronStringAndTimezone
 } from '@fastgpt/global/common/string/time';
 
@@ -196,16 +197,20 @@ describe('cronParser2Fields', () => {
   it('should parse valid cron expression', () => {
     const result = cronParser2Fields('0 0 * * *');
     expect(result).not.toBeNull();
-    expect(result).toHaveProperty('minute');
-    expect(result).toHaveProperty('hour');
-    expect(result).toHaveProperty('dayOfMonth');
-    expect(result).toHaveProperty('month');
-    expect(result).toHaveProperty('dayOfWeek');
+    expect(result?.minute).toEqual([0]);
+    expect(result?.hour).toEqual([0]);
+    expect(result?.dayOfMonth).toHaveLength(31);
+    expect(result?.month).toHaveLength(12);
+    expect(result?.dayOfWeek).toHaveLength(8);
   });
 
-  it('should return null for invalid cron expression', () => {
-    const result = cronParser2Fields('invalid cron');
-    expect(result).toBeNull();
+  it('should return null for invalid, empty, missing, or non-string cron expression', () => {
+    expect(cronParser2Fields('invalid cron')).toBeNull();
+    expect(cronParser2Fields('0 */0 * * *')).toBeNull();
+    expect(cronParser2Fields('')).toBeNull();
+    expect(cronParser2Fields('   ')).toBeNull();
+    expect(cronParser2Fields(undefined)).toBeNull();
+    expect(cronParser2Fields(123)).toBeNull();
   });
 
   it('should parse complex cron expression', () => {
@@ -214,6 +219,67 @@ describe('cronParser2Fields', () => {
     if (result) {
       expect(result.minute).toContain(30);
       expect(result.hour).toContain(14);
+    }
+  });
+});
+
+describe('parseCronNextTime', () => {
+  it('should return next execution time for valid cron and timezone', () => {
+    const result = parseCronNextTime({
+      cronString: ' 0 */2 * * * ',
+      timezone: 'Asia/Shanghai'
+    });
+    expect(result).toBeInstanceOf(Date);
+    expect(result!.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it('should return null for invalid, empty, missing, or non-string cron/timezone', () => {
+    expect(parseCronNextTime(undefined)).toBeNull();
+    expect(parseCronNextTime({ cronString: '0 */0 * * *', timezone: 'Asia/Shanghai' })).toBeNull();
+    expect(parseCronNextTime({ cronString: '', timezone: 'Asia/Shanghai' })).toBeNull();
+    expect(parseCronNextTime({ cronString: '   ', timezone: 'UTC' })).toBeNull();
+    expect(parseCronNextTime({ cronString: '0 0 * * *' })).toBeNull();
+    expect(parseCronNextTime({ timezone: 'Asia/Shanghai' })).toBeNull();
+    expect(
+      parseCronNextTime({
+        cronString: '0 0 * * *',
+        timezone: 8
+      })
+    ).toBeNull();
+    expect(parseCronNextTime({ cronString: '0 0 * * *', timezone: 'Invalid/Zone' })).toBeNull();
+    expect(parseCronNextTime({ cronString: '0 0 * * *', timezone: '' })).toBeNull();
+  });
+
+  it('parses standard cron expressions under fixed clock and rejects Jenkins hash syntax and DoS expansion', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-25T10:00:00.000Z'));
+
+      expect(parseCronNextTime({ cronString: '0 9 * * 1-5', timezone: 'UTC' })?.toISOString()).toBe(
+        '2026-12-28T09:00:00.000Z'
+      );
+      expect(parseCronNextTime({ cronString: '0 9 * * THU', timezone: 'UTC' })?.toISOString()).toBe(
+        '2026-12-31T09:00:00.000Z'
+      );
+      expect(
+        parseCronNextTime({ cronString: '0 9 * * THU#2', timezone: 'UTC' })?.toISOString()
+      ).toBe('2027-01-14T09:00:00.000Z');
+      expect(parseCronNextTime({ cronString: '@hourly', timezone: 'UTC' })?.toISOString()).toBe(
+        '2026-12-25T11:00:00.000Z'
+      );
+
+      // 拒绝 Jenkins H 随机语法（含星期 H#n，未传 hashSeed 会反复漂移）与超量展开（GHSA-r9w7-75q6-r884）
+      expect(parseCronNextTime({ cronString: '0 H * * *', timezone: 'UTC' })).toBeNull();
+      expect(parseCronNextTime({ cronString: 'H/5 * * * *', timezone: 'UTC' })).toBeNull();
+      expect(parseCronNextTime({ cronString: '0 H(1-5) * * *', timezone: 'UTC' })).toBeNull();
+      expect(parseCronNextTime({ cronString: '0 9 * * H#2', timezone: 'UTC' })).toBeNull();
+      expect(cronParser2Fields('0 H * * *')).toBeNull();
+      expect(cronParser2Fields('0 9 * * H#2')).toBeNull();
+      expect(
+        parseCronNextTime({ cronString: `${'*,'.repeat(10)}* * * * *`, timezone: 'UTC' })
+      ).toBeNull();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

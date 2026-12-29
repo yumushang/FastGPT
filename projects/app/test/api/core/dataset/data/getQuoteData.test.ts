@@ -1,7 +1,16 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { GetQuoteDataBodySchema } from '@fastgpt/global/openapi/core/dataset/data/api';
+import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import type { ChatItemRepository } from '@fastgpt/dal/db/repos/chatItem/repo.type';
+import type { DatasetCollectionRepository } from '@fastgpt/dal/db/repos/datasetCollection/repo.type';
+import type { DatasetDataRepository } from '@fastgpt/dal/db/repos/datasetData/repo.type';
+import { resetDalRepoOverrides } from '@fastgpt/service/test/utils/dalRepoMock';
 
 const VALID_ID = '68ad85a7463006c963799a05';
+const UNCITED_SIBLING_ID = '68ad85a7463006c963799a25';
+const VALID_COLLECTION_ID = '68ad85a7463006c963799a06';
+const OTHER_COLLECTION_ID = '68ad85a7463006c963799a26';
 const VALID_APP_ID = '68ad85a7463006c963799a10';
 
 /**
@@ -15,10 +24,13 @@ describe('GetQuoteDataBodySchema', () => {
     it('should parse with only id', () => {
       const result = GetQuoteDataBodySchema.parse({ id: VALID_ID });
       expect(result.id).toBe(VALID_ID);
-      expect(result.appId).toBeUndefined();
+      expect(result.sourceType).toBeUndefined();
+      expect(result.sourceId).toBeUndefined();
       expect(result.chatId).toBeUndefined();
       expect(result.chatItemDataId).toBeUndefined();
-      expect(result.shareId).toBeUndefined();
+      expect(result.outLinkAuthData).toBeUndefined();
+      expect('appId' in result).toBe(false);
+      expect('shareId' in result).toBe(false);
     });
 
     it('should reject invalid ObjectId', () => {
@@ -103,6 +115,8 @@ const authCollectionInChatMock = vi.fn();
 const authDatasetDataMock = vi.fn();
 const findByIdDatasetDataMock = vi.fn();
 const findByIdCollectionMock = vi.fn();
+const findChatItemByDataIdMock = vi.fn();
+const getChatItemResponseRowsMock = vi.fn();
 const formatDatasetDataValueMock = vi.fn();
 
 vi.mock('@fastgpt/service/core/chat/auth', async (importOriginal) => ({
@@ -110,7 +124,13 @@ vi.mock('@fastgpt/service/core/chat/auth', async (importOriginal) => ({
   authChatTargetCrud: (props: any) => authChatTargetCrudMock(props)
 }));
 
-vi.mock('@/service/support/permission/auth/chat', () => ({
+vi.mock('@fastgpt/service/core/chat/nodeResponseStorage', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@fastgpt/service/core/chat/nodeResponseStorage')>()),
+  getChatItemResponseRows: (...args: any[]) => getChatItemResponseRowsMock(...args)
+}));
+
+vi.mock('@/service/support/permission/auth/chat', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/service/support/permission/auth/chat')>()),
   authCollectionInChat: (props: any) => authCollectionInChatMock(props)
 }));
 
@@ -118,17 +138,31 @@ vi.mock('@fastgpt/service/support/permission/dataset/auth', () => ({
   authDatasetData: (props: any) => authDatasetDataMock(props)
 }));
 
-vi.mock('@fastgpt/service/core/dataset/data/schema', () => ({
-  MongoDatasetData: {
-    findById: (id: string) => ({ lean: () => findByIdDatasetDataMock(id) })
-  }
-}));
+const chatItemRepoOverrides = vi.hoisted((): Partial<ChatItemRepository> => ({}));
+const datasetCollectionRepoOverrides = vi.hoisted((): Partial<DatasetCollectionRepository> => ({}));
+const datasetDataRepoOverrides = vi.hoisted((): Partial<DatasetDataRepository> => ({}));
 
-vi.mock('@fastgpt/service/core/dataset/collection/schema', () => ({
-  MongoDatasetCollection: {
-    findById: (id: string) => ({ lean: () => findByIdCollectionMock(id) })
-  }
-}));
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  const withChatItemMock = createDalRepoContainerMock({
+    actual,
+    tokenName: 'ChatItemRepository',
+    overrides: chatItemRepoOverrides
+  });
+  const withCollectionMock = createDalRepoContainerMock({
+    actual: withChatItemMock,
+    tokenName: 'DatasetCollectionRepository',
+    overrides: datasetCollectionRepoOverrides
+  });
+  return createDalRepoContainerMock({
+    actual: withCollectionMock,
+    tokenName: 'DatasetDataRepository',
+    overrides: datasetDataRepoOverrides
+  });
+});
 
 vi.mock('@fastgpt/service/core/dataset/data/controller', () => ({
   formatDatasetDataValue: (...args: any[]) => formatDatasetDataValueMock(...args)
@@ -153,7 +187,16 @@ const makeCollection = (overrides: Record<string, any> = {}) => ({
 describe('getQuoteData handler', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    chatItemRepoOverrides.findByDataId = findChatItemByDataIdMock;
+    datasetCollectionRepoOverrides.findById = ({ id }) => findByIdCollectionMock(id);
+    datasetDataRepoOverrides.findQuoteDetailById = ({ id }) => findByIdDatasetDataMock(id);
     formatDatasetDataValueMock.mockImplementation(({ q, a }: any) => ({ q, a }));
+  });
+
+  afterEach(() => {
+    resetDalRepoOverrides(chatItemRepoOverrides);
+    resetDalRepoOverrides(datasetCollectionRepoOverrides);
+    resetDalRepoOverrides(datasetDataRepoOverrides);
   });
 
   it('chat mode: forwards outLinkAuthData to authChatTargetCrud', async () => {
@@ -165,7 +208,11 @@ describe('getQuoteData handler', () => {
       imageId: undefined
     });
     findByIdCollectionMock.mockResolvedValue(makeCollection());
-    authChatTargetCrudMock.mockResolvedValue({ sourceId: VALID_APP_ID, showCite: true });
+    authChatTargetCrudMock.mockResolvedValue({
+      sourceId: VALID_APP_ID,
+      showCite: true,
+      showFullText: true
+    });
     authCollectionInChatMock.mockResolvedValue(undefined);
 
     const res = await Call(handler, {
@@ -208,16 +255,12 @@ describe('getQuoteData handler', () => {
     });
   });
 
-  it('chat mode: rejects when showCite is false', async () => {
-    findByIdDatasetDataMock.mockResolvedValue({
-      _id: VALID_ID,
-      collectionId: 'col_1',
-      q: 'Q',
-      a: 'A'
+  it('chat mode: rejects when showCite is false before querying dataset data', async () => {
+    authChatTargetCrudMock.mockResolvedValue({
+      sourceId: VALID_APP_ID,
+      showCite: false,
+      showFullText: false
     });
-    findByIdCollectionMock.mockResolvedValue(makeCollection());
-    authChatTargetCrudMock.mockResolvedValue({ sourceId: VALID_APP_ID, showCite: false });
-    authCollectionInChatMock.mockResolvedValue(undefined);
 
     const res = await Call(handler, {
       body: {
@@ -230,11 +273,202 @@ describe('getQuoteData handler', () => {
 
     expect(res.code).toBe(500);
     expect(res.error).toBeDefined();
+    expect(findByIdDatasetDataMock).not.toHaveBeenCalled();
+  });
+
+  it('chat mode: rejects uncited chunk from the same search node before querying dataset data when showFullText is false', async () => {
+    authChatTargetCrudMock.mockResolvedValue({
+      sourceId: VALID_APP_ID,
+      showCite: true,
+      showFullText: false
+    });
+    findChatItemByDataIdMock.mockResolvedValue({
+      _id: '68ad85a7463006c963799a99',
+      obj: ChatRoleEnum.AI,
+      value: [{ text: { content: `answer cites [${VALID_ID}](CITE)` } }]
+    });
+    getChatItemResponseRowsMock.mockResolvedValue([
+      {
+        data: {
+          id: 'search-1',
+          nodeId: 'n1',
+          moduleName: 'search',
+          moduleType: FlowNodeTypeEnum.datasetSearchNode,
+          quoteList: [
+            { id: VALID_ID, collectionId: VALID_COLLECTION_ID },
+            { id: UNCITED_SIBLING_ID, collectionId: VALID_COLLECTION_ID }
+          ]
+        }
+      }
+    ]);
+
+    const res = await Call(handler, {
+      body: {
+        id: UNCITED_SIBLING_ID,
+        appId: VALID_APP_ID,
+        chatId: 'chat_123',
+        chatItemDataId: 'item_456'
+      }
+    });
+
+    expect(res.code).toBe(500);
+    expect(res.error).toBeDefined();
+    expect(findByIdDatasetDataMock).not.toHaveBeenCalled();
+  });
+
+  it('chat mode: allows cited chunk with uppercase request id when showFullText is false', async () => {
+    authChatTargetCrudMock.mockResolvedValue({
+      sourceId: VALID_APP_ID,
+      showCite: true,
+      showFullText: false
+    });
+    findChatItemByDataIdMock.mockResolvedValue({
+      _id: '68ad85a7463006c963799a99',
+      obj: ChatRoleEnum.AI,
+      value: [{ text: { content: `answer cites [${VALID_ID}](CITE)` } }]
+    });
+    getChatItemResponseRowsMock.mockResolvedValue([
+      {
+        data: {
+          id: 'search-1',
+          nodeId: 'n1',
+          moduleName: 'search',
+          moduleType: FlowNodeTypeEnum.datasetSearchNode,
+          quoteList: [
+            { id: VALID_ID, collectionId: VALID_COLLECTION_ID },
+            { id: UNCITED_SIBLING_ID, collectionId: VALID_COLLECTION_ID }
+          ]
+        }
+      }
+    ]);
+    findByIdDatasetDataMock.mockResolvedValue({
+      _id: VALID_ID,
+      collectionId: VALID_COLLECTION_ID,
+      q: 'Cited Q',
+      a: 'Cited A',
+      imageId: undefined
+    });
+    findByIdCollectionMock.mockResolvedValue(makeCollection());
+    authCollectionInChatMock.mockResolvedValue(undefined);
+
+    const res = await Call(handler, {
+      body: {
+        id: VALID_ID.toUpperCase(),
+        appId: VALID_APP_ID,
+        chatId: 'chat_123',
+        chatItemDataId: 'item_456'
+      }
+    });
+
+    expect(res.code).toBe(200);
+    expect(res.data?.q).toBe('Cited Q');
+    expect(findByIdDatasetDataMock).toHaveBeenCalledWith(VALID_ID);
+  });
+
+  it('chat mode: rejects cited chunk id when persisted datasetData belongs to a different collection', async () => {
+    authChatTargetCrudMock.mockResolvedValue({
+      sourceId: VALID_APP_ID,
+      showCite: true,
+      showFullText: false
+    });
+    findChatItemByDataIdMock.mockResolvedValue({
+      _id: '68ad85a7463006c963799a99',
+      obj: ChatRoleEnum.AI,
+      value: [{ text: { content: `answer cites [${VALID_ID}](CITE)` } }]
+    });
+    getChatItemResponseRowsMock.mockResolvedValue([
+      {
+        data: {
+          id: 'search-1',
+          nodeId: 'n1',
+          moduleName: 'search',
+          moduleType: FlowNodeTypeEnum.datasetSearchNode,
+          quoteList: [{ id: VALID_ID, collectionId: VALID_COLLECTION_ID }]
+        }
+      }
+    ]);
+    findByIdDatasetDataMock.mockResolvedValue({
+      _id: VALID_ID,
+      collectionId: OTHER_COLLECTION_ID,
+      q: 'Wrong Collection Q',
+      a: 'Wrong Collection A',
+      imageId: undefined
+    });
+
+    const res = await Call(handler, {
+      body: {
+        id: VALID_ID,
+        appId: VALID_APP_ID,
+        chatId: 'chat_123',
+        chatItemDataId: 'item_456'
+      }
+    });
+
+    expect(res.code).toBe(500);
+    expect(res.error).toBeDefined();
+    expect(findByIdCollectionMock).not.toHaveBeenCalled();
+    expect(authCollectionInChatMock).not.toHaveBeenCalled();
+  });
+
+  it('share mode with showFullText false: rejects retrievalResults-only chunk and non-AI item before querying dataset data', async () => {
+    authChatTargetCrudMock.mockResolvedValue({
+      sourceType: 'share',
+      sourceId: VALID_APP_ID,
+      showCite: true,
+      showFullText: false
+    });
+    findChatItemByDataIdMock.mockResolvedValueOnce({
+      _id: '68ad85a7463006c963799a99',
+      obj: ChatRoleEnum.AI,
+      value: [{ text: { content: `fake [${UNCITED_SIBLING_ID}](CITE)` } }]
+    });
+    getChatItemResponseRowsMock.mockResolvedValueOnce([
+      {
+        data: {
+          id: 'search-1',
+          nodeId: 'n1',
+          moduleName: 'search',
+          moduleType: FlowNodeTypeEnum.datasetSearchNode,
+          quoteList: [{ id: VALID_ID, collectionId: VALID_COLLECTION_ID }],
+          retrievalResults: [{ id: UNCITED_SIBLING_ID, collectionId: VALID_COLLECTION_ID }]
+        }
+      }
+    ]);
+
+    const retrievalRes = await Call(handler, {
+      body: {
+        id: UNCITED_SIBLING_ID,
+        chatId: 'chat_share_1',
+        chatItemDataId: 'ai_1',
+        outLinkAuthData: { shareId: 'share_abc', outLinkUid: 'uid_xyz' }
+      }
+    });
+    expect(retrievalRes.code).toBe(500);
+    expect(retrievalRes.error).toBeDefined();
+    expect(findByIdDatasetDataMock).not.toHaveBeenCalled();
+
+    // 若 chatItemDataId 仅对应 Human 消息，findByDataId({ obj: AI }) 返回 null，也必须提前拒绝且不查分片。
+    findChatItemByDataIdMock.mockResolvedValueOnce(null);
+    const humanRes = await Call(handler, {
+      body: {
+        id: VALID_ID,
+        chatId: 'chat_share_1',
+        chatItemDataId: 'human_only_1',
+        outLinkAuthData: { shareId: 'share_abc', outLinkUid: 'uid_xyz' }
+      }
+    });
+    expect(humanRes.code).toBe(500);
+    expect(humanRes.error).toBeDefined();
+    expect(findByIdDatasetDataMock).not.toHaveBeenCalled();
   });
 
   it('chat mode: rejects when dataset data not found', async () => {
     findByIdDatasetDataMock.mockResolvedValue(null);
-    authChatTargetCrudMock.mockResolvedValue({ sourceId: VALID_APP_ID, showCite: true });
+    authChatTargetCrudMock.mockResolvedValue({
+      sourceId: VALID_APP_ID,
+      showCite: true,
+      showFullText: true
+    });
 
     const res = await Call(handler, {
       body: {
@@ -257,7 +491,11 @@ describe('getQuoteData handler', () => {
       a: 'A'
     });
     findByIdCollectionMock.mockResolvedValue(null);
-    authChatTargetCrudMock.mockResolvedValue({ sourceId: VALID_APP_ID, showCite: true });
+    authChatTargetCrudMock.mockResolvedValue({
+      sourceId: VALID_APP_ID,
+      showCite: true,
+      showFullText: true
+    });
     authCollectionInChatMock.mockResolvedValue(undefined);
 
     const res = await Call(handler, {
@@ -306,5 +544,127 @@ describe('getQuoteData handler', () => {
     expect(res.data?.q).toBe('Hello');
     expect(res.data?.a).toBe('World');
     expect(res.data?.collection?.name).toBe('my-col');
+  });
+
+  it('strips internal collection fields for both member and outLink, and gates source fields by canDownloadSource', async () => {
+    const fullCollection = makeCollection({
+      name: 'FastGPT Docs',
+      type: 'link',
+      fileId: 'dataset/file-1.pdf',
+      rawLink: 'https://internal.example.com/doc',
+      externalFileId: 'ext-file-1',
+      externalFileUrl: 'https://internal.example.com/ext',
+      apiFileId: 'api-file-1',
+      apiFileParentId: 'api-parent-1',
+      qaPrompt: 'internal-secret-prompt',
+      metadata: { internalToken: 'secret' },
+      tags: ['tag-1'],
+      forbid: false,
+      inheritPermission: true,
+      chunkSize: 512
+    });
+    const internalKeys = [
+      'tmbId',
+      'teamId',
+      'metadata',
+      'qaPrompt',
+      'chunkSize',
+      'apiFileParentId',
+      'tags',
+      'forbid',
+      'inheritPermission',
+      'createTime',
+      'updateTime'
+    ];
+    const sourceKeys = ['fileId', 'rawLink', 'externalFileId', 'externalFileUrl', 'apiFileId'];
+
+    // 1. Symmetric chat modes: (outLink/member) x (canDownloadSource false/true)
+    const chatCases = [
+      {
+        body: {
+          id: VALID_ID,
+          chatId: 'chat_123',
+          chatItemDataId: 'item_456',
+          outLinkAuthData: { shareId: 'share_abc', outLinkUid: 'uid_xyz' }
+        },
+        canDownloadSource: false
+      },
+      {
+        body: {
+          id: VALID_ID,
+          chatId: 'chat_123',
+          chatItemDataId: 'item_456',
+          outLinkAuthData: { shareId: 'share_abc', outLinkUid: 'uid_xyz' }
+        },
+        canDownloadSource: true
+      },
+      {
+        body: {
+          id: VALID_ID,
+          appId: VALID_APP_ID,
+          chatId: 'chat_123',
+          chatItemDataId: 'item_456'
+        },
+        canDownloadSource: false
+      },
+      {
+        body: {
+          id: VALID_ID,
+          appId: VALID_APP_ID,
+          chatId: 'chat_123',
+          chatItemDataId: 'item_456'
+        },
+        canDownloadSource: true
+      }
+    ];
+    for (const { body, canDownloadSource } of chatCases) {
+      findByIdDatasetDataMock.mockResolvedValueOnce({
+        _id: VALID_ID,
+        collectionId: VALID_COLLECTION_ID,
+        q: 'Q',
+        a: 'A'
+      });
+      findByIdCollectionMock.mockResolvedValueOnce(fullCollection);
+      authChatTargetCrudMock.mockResolvedValueOnce({
+        sourceId: VALID_APP_ID,
+        showCite: true,
+        showFullText: true,
+        canDownloadSource
+      });
+      authCollectionInChatMock.mockResolvedValueOnce(undefined);
+
+      const res = await Call(handler, { body });
+      expect(res.code).toBe(200);
+      expect(res.data?.collection).toEqual({
+        _id: fullCollection._id,
+        datasetId: fullCollection.datasetId,
+        name: 'FastGPT Docs',
+        type: 'link',
+        ...(canDownloadSource
+          ? {
+              fileId: 'dataset/file-1.pdf',
+              rawLink: 'https://internal.example.com/doc',
+              externalFileId: 'ext-file-1',
+              externalFileUrl: 'https://internal.example.com/ext',
+              apiFileId: 'api-file-1'
+            }
+          : {})
+      });
+      for (const key of canDownloadSource ? internalKeys : [...internalKeys, ...sourceKeys]) {
+        expect(res.data?.collection).not.toHaveProperty(key);
+      }
+    }
+
+    // 2. Direct dataset API mode -> keeps source fields, strips internal fields
+    authDatasetDataMock.mockResolvedValueOnce({
+      datasetData: { q: 'Q', a: 'A' },
+      collection: fullCollection
+    });
+    const directRes = await Call(handler, { body: { id: VALID_ID } });
+    expect(directRes.code).toBe(200);
+    expect(directRes.data?.collection?.rawLink).toBe('https://internal.example.com/doc');
+    for (const key of internalKeys) {
+      expect(directRes.data?.collection).not.toHaveProperty(key);
+    }
   });
 });

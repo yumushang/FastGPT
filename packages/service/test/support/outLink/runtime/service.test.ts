@@ -1,5 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { generatedLoaders } from '@fastgpt/web/i18n/resourceLoaders.generated';
+import { createServerTranslator } from '@fastgpt/service/common/i18n/server';
+import { UserError } from '@fastgpt/global/common/error/utils';
+import type { ChatRepository } from '@fastgpt/dal/db/repos/chat/repo.type';
+import { resetDalRepoOverrides } from '@fastgpt/service/test/utils/dalRepoMock';
 import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
+import { createWechatOutlinkAdapter } from '@fastgpt/service/support/outLink/wechat/adapter';
+import { ILinkClient } from '@fastgpt/service/support/outLink/wechat/ilinkClient';
 import { workflowSseEvent } from '@fastgpt/global/core/workflow/runtime/sse';
 import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import {
@@ -11,11 +18,11 @@ import type {
   OutlinkResponseEvent
 } from '@fastgpt/service/support/outLink/runtime/type';
 import { dispatchWorkFlow } from '@fastgpt/service/core/workflow/dispatch';
+import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { getAppLatestVersion } from '@fastgpt/service/core/app/version/controller';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoChatItem } from '@fastgpt/service/core/chat/chatItemSchema';
+import type { AppDTO, AppRepository } from '@fastgpt/dal/db/repos/app/repo.type';
 import { getChatItems } from '@fastgpt/service/core/chat/controller';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
+import { rebindChatId } from '@fastgpt/service/core/chat/delete';
 import { preChatRound } from '@fastgpt/service/core/chat/utils/prepare';
 import { failChatRound, finalizeChatRound } from '@fastgpt/service/core/chat/saveChat';
 import { authOutLinkLimit } from '@fastgpt/service/support/outLink/runtime/auth';
@@ -25,31 +32,51 @@ import {
   getUserIdByTmbId
 } from '@fastgpt/service/support/user/team/utils';
 import { getWorkflowFileLimits } from '@fastgpt/service/core/workflow/utils/fileLimits';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
 import { assertCancellation } from '@fastgpt/service/support/user/account/cancellation/guard';
 import { assertTeamFrequencyLimit } from '@fastgpt/service/common/api/frequencyLimit';
 
-vi.mock('@fastgpt/service/core/app/schema', () => ({
-  AppCollectionName: 'apps',
-  MongoApp: { findById: vi.fn() }
+const mockLogger = vi.hoisted(() => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn()
 }));
+
+vi.mock('@fastgpt/service/common/logger', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fastgpt/service/common/logger')>();
+  return {
+    ...actual,
+    getLogger: () => mockLogger
+  };
+});
+
 vi.mock('@fastgpt/service/core/app/version/controller', () => ({
   getAppLatestVersion: vi.fn()
 }));
 vi.mock('@fastgpt/service/core/chat/controller', () => ({
   getChatItems: vi.fn()
 }));
-vi.mock('@fastgpt/service/core/chat/chatSchema', () => ({
-  MongoChat: {
-    findOne: vi.fn(() => ({ variables: { retained: 'value' } })),
-    updateOne: vi.fn()
-  }
-}));
-vi.mock('@fastgpt/service/core/chat/chatItemSchema', () => ({
-  MongoChatItem: { updateMany: vi.fn() }
-}));
-vi.mock('@fastgpt/service/common/mongo/sessionRun', () => ({
-  mongoSessionRun: vi.fn(async (callback: (session: undefined) => unknown) => callback(undefined))
+const appRepoOverrides = vi.hoisted<Partial<AppRepository>>(() => ({}));
+const chatRepoOverrides = vi.hoisted<Partial<ChatRepository>>(() => ({}));
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  const withApp = createDalRepoContainerMock({
+    actual,
+    tokenName: 'AppRepository',
+    overrides: appRepoOverrides
+  });
+  return createDalRepoContainerMock({
+    actual: withApp,
+    tokenName: 'ChatRepository',
+    overrides: chatRepoOverrides
+  });
+});
+vi.mock('@fastgpt/service/core/chat/delete', () => ({
+  rebindChatId: vi.fn()
 }));
 vi.mock('@fastgpt/service/core/chat/utils/prepare', () => ({
   preChatRound: vi.fn()
@@ -79,7 +106,8 @@ vi.mock('@fastgpt/service/common/api/frequencyLimit', () => ({
   LimitTypeEnum: { chat: 'chat' },
   assertTeamFrequencyLimit: vi.fn()
 }));
-vi.mock('@fastgpt/service/support/outLink/tools', () => ({
+vi.mock('@fastgpt/service/support/outLink/tools', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@fastgpt/service/support/outLink/tools')>()),
   addOutLinkUsage: vi.fn()
 }));
 vi.mock('@fastgpt/global/core/workflow/runtime/utils', async (importOriginal) => {
@@ -89,10 +117,12 @@ vi.mock('@fastgpt/global/core/workflow/runtime/utils', async (importOriginal) =>
     ...actual,
     getMaxHistoryLimitFromNodes: vi.fn(() => 10),
     getWorkflowEntryNodeIds: vi.fn(() => ['start']),
-    storeNodes2RuntimeNodes: vi.fn(() => [{ nodeId: 'runtime-start' }]),
     storeEdges2RuntimeEdges: vi.fn(() => [])
   };
 });
+vi.mock('@fastgpt/global/common/workflow/runtime', () => ({
+  storeNodes2RuntimeNodes: vi.fn(() => [{ nodeId: 'runtime-start' }])
+}));
 
 const outLinkConfig = {
   _id: 'outlink-id',
@@ -142,16 +172,37 @@ const createResponder = () => {
 };
 
 describe('runOutlinkRuntime', () => {
+  afterEach(() => {
+    resetDalRepoOverrides(chatRepoOverrides);
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(MongoApp.findById).mockReturnValue({
-      lean: () => ({
-        _id: 'app-id',
-        name: 'App',
-        teamId: 'app-team-id',
-        tmbId: 'app-tmb-id'
-      })
-    } as any);
+    resetDalRepoOverrides(appRepoOverrides);
+    resetDalRepoOverrides(chatRepoOverrides);
+    chatRepoOverrides.findVariablesBySourceChatId = vi.fn(async () => ({
+      _id: 'chat-doc-id',
+      variables: { retained: 'value' }
+    }));
+    const mockApp: AppDTO = {
+      _id: 'app-id',
+      parentId: null,
+      name: 'App',
+      teamId: 'app-team-id',
+      tmbId: 'app-tmb-id',
+      type: AppTypeEnum.simple,
+      avatar: undefined,
+      intro: '',
+      templateId: undefined,
+      modules: [],
+      edges: [],
+      chatConfig: {},
+      resourceRefs: {},
+      pluginData: undefined,
+      scheduledTriggerConfig: undefined,
+      publishedVersionId: undefined
+    };
+    appRepoOverrides.findById = vi.fn(async () => mockApp);
     vi.mocked(getAppLatestVersion).mockResolvedValue({
       nodes: [{ nodeId: 'start', inputs: [], outputs: [] }],
       edges: [],
@@ -181,6 +232,80 @@ describe('runOutlinkRuntime', () => {
     vi.mocked(finalizeChatRound).mockResolvedValue(undefined as any);
     vi.mocked(failChatRound).mockResolvedValue(undefined as any);
     vi.mocked(addOutLinkUsage).mockResolvedValue(undefined as any);
+  });
+
+  it('reports uncaught workflow errors instead of a default answer', async () => {
+    vi.mocked(dispatchWorkFlow).mockResolvedValue({
+      ...workflowResult,
+      assistantResponses: [],
+      workflowRuntimeSummary: {
+        ...workflowResult.workflowRuntimeSummary,
+        errorCount: 1,
+        errorText: 'model failed'
+      }
+    } as any);
+    const { events, respond } = createResponder();
+
+    await runOutlinkRuntime({ outLinkConfig, message, respond });
+
+    expect(events).toEqual([
+      { type: 'start' },
+      {
+        type: 'error',
+        content: 'App run error: model failed'
+      }
+    ]);
+    expect(finalizeChatRound).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workflowRuntimeSummary: expect.objectContaining({ errorCount: 1 })
+      })
+    );
+  });
+
+  it('reports workflow errors after streaming a partial answer', async () => {
+    vi.mocked(dispatchWorkFlow).mockImplementation(async (props) => {
+      props.workflowStreamResponse?.(workflowSseEvent.answerDelta('partial'));
+      return {
+        ...workflowResult,
+        assistantResponses: [{ text: { content: 'partial' } }],
+        workflowRuntimeSummary: {
+          ...workflowResult.workflowRuntimeSummary,
+          errorCount: 1,
+          errorText: 'model failed'
+        }
+      } as any;
+    });
+    const { events, respond } = createResponder();
+
+    await runOutlinkRuntime({ outLinkConfig, message, respond });
+
+    expect(events).toEqual([
+      { type: 'start' },
+      { type: 'chunk', content: 'partial' },
+      {
+        type: 'error',
+        content: 'App run error: model failed'
+      }
+    ]);
+  });
+
+  it('reports an exception after streaming a partial answer', async () => {
+    vi.mocked(dispatchWorkFlow).mockImplementation(async (props) => {
+      props.workflowStreamResponse?.(workflowSseEvent.answerDelta('partial'));
+      throw new Error('workflow failed');
+    });
+    const { events, respond } = createResponder();
+
+    await runOutlinkRuntime({ outLinkConfig, message, respond });
+
+    expect(events).toEqual([
+      { type: 'start' },
+      { type: 'chunk', content: 'partial' },
+      {
+        type: 'error',
+        content: 'App run error: workflow failed'
+      }
+    ]);
   });
 
   it('resolves the query after limits and start, then streams the final answer', async () => {
@@ -351,17 +476,13 @@ describe('runOutlinkRuntime', () => {
       respond
     });
 
-    expect(mongoSessionRun).toHaveBeenCalledTimes(1);
-    expect(MongoChat.updateOne).toHaveBeenCalledWith(
-      expect.objectContaining({ chatId: message.chatId }),
-      { $set: { chatId: expect.any(String) } },
-      { session: undefined }
-    );
-    expect(MongoChatItem.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({ chatId: message.chatId }),
-      { $set: { chatId: expect.any(String) } },
-      { session: undefined }
-    );
+    expect(rebindChatId).toHaveBeenCalledTimes(1);
+    expect(rebindChatId).toHaveBeenCalledWith({
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: outLinkConfig.appId,
+      oldChatId: message.chatId,
+      newChatId: expect.any(String)
+    });
     expect(events).toEqual([{ type: 'done', content: expect.stringContaining('reset') }]);
     expect(getChatItems).not.toHaveBeenCalled();
     expect(dispatchWorkFlow).not.toHaveBeenCalled();
@@ -371,7 +492,7 @@ describe('runOutlinkRuntime', () => {
     vi.useFakeTimers();
     try {
       const resolveQuery = vi.fn();
-      const respond: OutlinkResponder = vi.fn(async () => new Promise(() => {}));
+      const respond: OutlinkResponder = vi.fn(async () => new Promise<void>(() => {}));
       respond.startTimeoutMs = 1000;
 
       const result = runOutlinkRuntime({
@@ -409,6 +530,167 @@ describe('runOutlinkRuntime', () => {
       error
     });
   });
+
+  it('logs expected UserError runtime failures at info level while keeping unexpected errors as error', async () => {
+    const limitError = new UserError('链接超出使用限制');
+    vi.mocked(authOutLinkLimit).mockRejectedValueOnce(limitError);
+
+    await expect(
+      runOutlinkRuntime({
+        outLinkConfig,
+        message,
+        respond: async () => undefined
+      })
+    ).resolves.toEqual({ status: 'handled' });
+
+    expect(mockLogger.error).not.toHaveBeenCalled();
+    expect(mockLogger.info).toHaveBeenCalledWith(
+      'Outlink runtime failed',
+      expect.objectContaining({
+        shareId: outLinkConfig.shareId,
+        chatId: message.chatId,
+        messageId: message.messageId,
+        error: limitError
+      })
+    );
+
+    vi.clearAllMocks();
+    const systemError = new Error('unexpected runtime crash');
+    vi.mocked(authOutLinkLimit).mockRejectedValueOnce(systemError);
+
+    await expect(
+      runOutlinkRuntime({
+        outLinkConfig,
+        message,
+        respond: async () => undefined
+      })
+    ).resolves.toEqual({ status: 'handled' });
+
+    expect(mockLogger.error).toHaveBeenCalledWith(
+      'Outlink runtime failed',
+      expect.objectContaining({
+        shareId: outLinkConfig.shareId,
+        error: systemError
+      })
+    );
+  });
+
+  it('logs expected UserError responder failures as warn while preserving chat errorMsg', async () => {
+    const respond = vi.fn(async (stream: AsyncIterable<OutlinkResponseEvent>) => {
+      for await (const event of stream) {
+        if (event.type === 'done') {
+          throw new UserError('session expired', 'WeChat session expired');
+        }
+      }
+    });
+
+    await expect(runOutlinkRuntime({ outLinkConfig, message, respond })).resolves.toEqual({
+      status: 'handled'
+    });
+    expect(mockLogger.error).not.toHaveBeenCalled();
+    expect(mockLogger.warn).toHaveBeenCalledWith(
+      'Outlink responder failed',
+      expect.objectContaining({
+        shareId: outLinkConfig.shareId,
+        chatId: message.chatId,
+        messageId: message.messageId
+      })
+    );
+    expect(finalizeChatRound).toHaveBeenCalledWith(
+      expect.objectContaining({
+        errorMsg: 'WeChat session expired'
+      })
+    );
+  });
+
+  it('translates a scheduling error before delivering the final Wechat reply', async () => {
+    const key = 'common:api_error.workflow_step_limit';
+    const client = new ILinkClient('https://ilinkai.weixin.qq.com', 'bot-token');
+    const send = vi.spyOn(client, 'sendMessage').mockResolvedValue(undefined);
+    const adapter = createWechatOutlinkAdapter({
+      client,
+      appId: 'app-id',
+      jobData: {
+        shareId: outLinkConfig.shareId,
+        userId: message.chatUserId,
+        contextToken: 'context-1',
+        lastMsgId: message.messageId,
+        items: [{ type: 1, text_item: { text: 'hello' } }]
+      }
+    });
+    const dispatch = vi.mocked(dispatchWorkFlow).getMockImplementation()!;
+    vi.mocked(dispatchWorkFlow).mockImplementationOnce(async (props) => {
+      const result = await dispatch(props);
+      return {
+        ...result,
+        scheduleError: new UserError(key),
+        workflowRuntimeSummary: { ...result.workflowRuntimeSummary, errorCount: 1, errorText: key }
+      };
+    });
+    const { t } = await createServerTranslator({
+      resourceLoaders: generatedLoaders,
+      locale: 'en',
+      namespaces: []
+    });
+    const english = 'The workflow reached its step limit. Check the loop logic.';
+    await runOutlinkRuntime({
+      outLinkConfig,
+      message: await adapter.normalizeMessage(),
+      respond: adapter.respond,
+      translateError: t
+    });
+    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({ text: 'App run error: ' + english })
+    );
+  });
+
+  it('does not retry sendMessage or log errmsg across the real Wechat responder chain on -14', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: vi.fn().mockResolvedValue('{"errcode":-14,"errmsg":"session timeout: upstream-secret"}')
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const adapter = createWechatOutlinkAdapter({
+        client: new ILinkClient('https://ilinkai.weixin.qq.com', 'bot-token'),
+        appId: 'app-id',
+        jobData: {
+          shareId: outLinkConfig.shareId,
+          userId: message.chatUserId,
+          contextToken: 'context-1',
+          lastMsgId: message.messageId,
+          items: [{ type: 1, text_item: { text: 'hello' } }]
+        }
+      });
+
+      await expect(
+        runOutlinkRuntime({
+          outLinkConfig,
+          message: await adapter.normalizeMessage(),
+          respond: adapter.respond
+        })
+      ).resolves.toEqual({ status: 'handled' });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(mockLogger.error).not.toHaveBeenCalled();
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        'Outlink responder failed',
+        expect.objectContaining({
+          shareId: outLinkConfig.shareId
+        })
+      );
+      expect(JSON.stringify(mockLogger.warn.mock.calls)).not.toContain('upstream-secret');
+      expect(finalizeChatRound).toHaveBeenCalledWith(
+        expect.objectContaining({
+          errorMsg: 'publish:wechat.error.session_expired'
+        })
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('dispatchOutlinkProviderMessage', () => {
@@ -440,7 +722,7 @@ describe('dispatchOutlinkProviderMessage', () => {
       onMessage: vi.fn().mockResolvedValue({ status: 'duplicate' }),
       outLinkConfig: outLinkConfig as any,
       message,
-      respond: vi.fn(),
+      respond: vi.fn<OutlinkResponder>(),
       onProcessingError: vi.fn(),
       onResponseError: vi.fn(),
       onMessageResult

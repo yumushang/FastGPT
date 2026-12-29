@@ -6,7 +6,7 @@ const {
   mockAuthDatasetData,
   mockUpdateDatasetDataByIndexes,
   mockUpdateDatasetDataSystemIndexes,
-  mockPushGenerateVectorUsage,
+  mockCreateVectorUsageRecorder,
   mockAddAuditLog,
   mockReplaceS3KeysToPreviewUrls,
   mockGetAuthorizedModelIds,
@@ -15,7 +15,7 @@ const {
   mockAuthDatasetData: vi.fn(),
   mockUpdateDatasetDataByIndexes: vi.fn(),
   mockUpdateDatasetDataSystemIndexes: vi.fn(),
-  mockPushGenerateVectorUsage: vi.fn(),
+  mockCreateVectorUsageRecorder: vi.fn(),
   mockAddAuditLog: vi.fn(),
   mockReplaceS3KeysToPreviewUrls: vi.fn(),
   mockGetAuthorizedModelIds: vi.fn(),
@@ -56,7 +56,7 @@ vi.mock('@/service/core/dataset/data/data', () => ({
 }));
 
 vi.mock('@/service/support/wallet/usage/push', () => ({
-  pushGenerateVectorUsage: mockPushGenerateVectorUsage
+  createVectorUsageRecorder: mockCreateVectorUsageRecorder
 }));
 
 vi.mock('@fastgpt/service/support/user/audit/util', () => ({
@@ -74,6 +74,7 @@ vi.mock('@fastgpt/service/core/ai/model/catalog/service', () => ({
 }));
 
 import handler from '@/pages/api/core/dataset/data/update';
+import { Call } from '@test/utils/request';
 
 const dataId = '68ad85a7463006c963799a05';
 
@@ -82,6 +83,7 @@ const buildAuthResult = () => ({
   tmbId: 'tmb-id',
   isRoot: false,
   collection: {
+    _id: '68ad85a7463006c963799a07',
     datasetId: 'dataset-id',
     name: 'Collection',
     indexPrefixTitle: true,
@@ -118,15 +120,18 @@ const buildAuthResult = () => ({
 describe('PUT /api/core/dataset/data/update', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockCreateVectorUsageRecorder.mockReturnValue(vi.fn());
     mockGetAuthorizedModelIds.mockResolvedValue(new Set<string>());
     mockAuthDatasetData.mockResolvedValue(buildAuthResult());
-    mockReplaceS3KeysToPreviewUrls.mockImplementation((texts: string[]) => texts);
+    mockReplaceS3KeysToPreviewUrls.mockImplementation(
+      ({ documentQuoteTexts }: { documentQuoteTexts: string[] }) => documentQuoteTexts
+    );
     mockUpdateDatasetDataByIndexes.mockResolvedValue({ tokens: 12 });
     mockUpdateDatasetDataSystemIndexes.mockResolvedValue({ tokens: 0 });
   });
 
   it('should keep legacy indexes update API compatible while rebuilding system image embedding indexes', async () => {
-    const result = await handler({
+    const result = await Call(handler, {
       body: {
         dataId,
         q: 'new question',
@@ -142,9 +147,10 @@ describe('PUT /api/core/dataset/data/update', () => {
           }
         ]
       }
-    } as any);
+    });
 
     expect(mockUpdateDatasetDataByIndexes).toHaveBeenCalledWith({
+      recordUsage: expect.any(Function),
       dataId,
       q: 'new question',
       a: 'new answer',
@@ -161,10 +167,22 @@ describe('PUT /api/core/dataset/data/update', () => {
       indexPrefix: '# Collection'
     });
     expect(mockUpdateDatasetDataSystemIndexes).not.toHaveBeenCalled();
-    expect(mockPushGenerateVectorUsage).toHaveBeenCalledWith({
+    expect(mockAddAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        resources: [
+          {
+            type: 'collection',
+            id: '68ad85a7463006c963799a07',
+            name: 'Collection',
+            collectionType: DatasetCollectionTypeEnum.images
+          }
+        ]
+      })
+    );
+    expect(mockCreateVectorUsageRecorder).toHaveBeenCalledWith({
       teamId: 'team-id',
       tmbId: 'tmb-id',
-      inputTokens: 12,
+
       model: mockEmbeddingModel
     });
     expect(result).toEqual({
@@ -172,21 +190,21 @@ describe('PUT /api/core/dataset/data/update', () => {
       a: 'new answer'
     });
     expect(mockReplaceS3KeysToPreviewUrls).toHaveBeenCalledTimes(1);
-    expect(mockReplaceS3KeysToPreviewUrls.mock.calls[0]?.[0]).toEqual([
+    expect(mockReplaceS3KeysToPreviewUrls.mock.calls[0]?.[0]?.documentQuoteTexts).toEqual([
       'new question',
       'new answer'
     ]);
   });
 
   it('should pass an explicit empty question to the index update path', async () => {
-    await handler({
+    await Call(handler, {
       body: {
         dataId,
         q: '',
         a: '',
         indexes: []
       }
-    } as any);
+    });
 
     expect(mockUpdateDatasetDataByIndexes).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -201,14 +219,15 @@ describe('PUT /api/core/dataset/data/update', () => {
   });
 
   it('should pass image context when rebuilding generated indexes', async () => {
-    await handler({
+    await Call(handler, {
       body: {
         dataId,
         q: 'new question ![new](dataset/team/new.png)'
       }
-    } as any);
+    });
 
     expect(mockUpdateDatasetDataSystemIndexes).toHaveBeenCalledWith({
+      recordUsage: expect.any(Function),
       dataId,
       q: 'new question ![new](dataset/team/new.png)',
       a: 'old answer',
@@ -222,26 +241,124 @@ describe('PUT /api/core/dataset/data/update', () => {
   });
 
   it('should pass datasetId filter to replaceS3KeysToPreviewUrls to prevent signing foreign keys', async () => {
-    await handler({
+    await Call(handler, {
       body: {
         dataId,
         q: 'question',
         a: 'answer',
         indexes: []
       }
-    } as any);
+    });
 
-    expect(mockReplaceS3KeysToPreviewUrls).toHaveBeenCalledWith(
-      ['question', 'answer'],
-      expect.any(Date),
-      expect.objectContaining({
+    expect(mockReplaceS3KeysToPreviewUrls).toHaveBeenCalledWith({
+      documentQuoteTexts: ['question', 'answer'],
+      expiry: { ttlMs: 60 * 60 * 1000 },
+      options: expect.objectContaining({
         filter: expect.any(Function)
       })
-    );
+    });
 
-    const filter = mockReplaceS3KeysToPreviewUrls.mock.calls[0]?.[2]?.filter;
+    const filter = mockReplaceS3KeysToPreviewUrls.mock.calls[0]?.[0]?.options?.filter;
     expect(filter('dataset/dataset-id/image.png')).toBe(true);
     expect(filter('dataset/foreign-dataset/image.png')).toBe(false);
     expect(filter('chat/app/user/chat/image.png')).toBe(false);
+  });
+
+  it('persists pure body q and slim single-source metadata without startTime/endTime when updating media chunks', async () => {
+    const base = buildAuthResult();
+    mockAuthDatasetData.mockResolvedValueOnce({
+      ...base,
+      collection: {
+        ...base.collection,
+        type: DatasetCollectionTypeEnum.video,
+        imageIndex: false
+      },
+      datasetData: {
+        q: '旧转写正文',
+        a: '',
+        metadata: {
+          startSeconds: 12,
+          endSeconds: 45,
+          title: '旧章节标题'
+        },
+        indexes: []
+      }
+    });
+
+    const result = await Call(handler, {
+      body: {
+        dataId,
+        title: '  新章节标题  ',
+        q: '更新后的纯正文内容'
+      }
+    });
+
+    expect(mockUpdateDatasetDataSystemIndexes).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dataId,
+        q: '更新后的纯正文内容',
+        metadata: {
+          startSeconds: 12,
+          endSeconds: 45,
+          title: '新章节标题'
+        }
+      })
+    );
+    expect(result).toEqual({
+      q: '更新后的纯正文内容',
+      metadata: {
+        startSeconds: 12,
+        endSeconds: 45,
+        title: '新章节标题'
+      }
+    });
+  });
+
+  it('clears media metadata.title when title is submitted as empty string while preserving time bounds', async () => {
+    const base = buildAuthResult();
+    mockAuthDatasetData.mockResolvedValueOnce({
+      ...base,
+      collection: {
+        ...base.collection,
+        type: DatasetCollectionTypeEnum.audio,
+        imageIndex: false
+      },
+      datasetData: {
+        q: '音频原文',
+        a: '',
+        metadata: {
+          startSeconds: 5,
+          endSeconds: 20,
+          title: '待清空标题'
+        },
+        indexes: []
+      }
+    });
+
+    const result = await Call(handler, {
+      body: {
+        dataId,
+        q: '音频原文',
+        title: '   '
+      }
+    });
+
+    expect(mockUpdateDatasetDataSystemIndexes).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dataId,
+        q: '音频原文',
+        metadata: {
+          startSeconds: 5,
+          endSeconds: 20
+        }
+      })
+    );
+    expect(result).toEqual({
+      q: '音频原文',
+      metadata: {
+        startSeconds: 5,
+        endSeconds: 20
+      }
+    });
   });
 });

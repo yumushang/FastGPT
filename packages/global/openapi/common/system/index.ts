@@ -4,6 +4,7 @@ import {
   GetSystemInitDataQuerySchema,
   GetSystemInitDataResponseSchema,
   ProHealthResponseSchema,
+  ProSsoConfigQuerySchema,
   ProSsoConfigResponseSchema,
   UnlockSystemTaskQuerySchema,
   UnlockSystemTaskResponseSchema
@@ -14,8 +15,11 @@ export const CommonSystemPath: OpenAPIPath = {
     get: {
       summary: '获取 Pro SSO 接入状态（内部接口）',
       description:
-        '仅供主服务携带 x-fastgpt-pro-token 直连 Pro /api 路由；浏览器代理不提供内部令牌。返回值不含 SSO 地址或凭据。',
+        '仅供主服务携带 x-fastgpt-pro-token 直连 Pro /api 路由；浏览器代理不提供内部令牌。仅返回 SSO 接入状态 enabled，不含 SSO 地址或凭据。',
       tags: [DevApiTagsMap.commonSystem],
+      requestParams: {
+        query: ProSsoConfigQuerySchema
+      },
       responses: {
         200: {
           description: 'Pro 当前 SSO 接入状态',
@@ -66,7 +70,7 @@ export const CommonSystemPath: OpenAPIPath = {
   '/common/system/unlockTask': {
     get: {
       summary: '唤醒训练队列',
-      description: '尝试鉴权并唤醒当前实例的知识库训练队列',
+      description: '鉴权成功后尝试恢复当前团队因欠费暂停的知识库文档训练',
       tags: [DevApiTagsMap.commonSystem],
       requestParams: {
         query: UnlockSystemTaskQuerySchema

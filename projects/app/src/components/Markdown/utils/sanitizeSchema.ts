@@ -1,4 +1,7 @@
 import { defaultSchema } from 'rehype-sanitize';
+import { MEDIA_CITE_IDS_HAST_PROP } from '@fastgpt/global/core/dataset/mediaCitation';
+
+import { SINGLE_DOLLAR_MATH_CLASS } from './remarkSafeSingleDollarMath';
 
 /**
  * FastGPT Markdown 受控 HTML 渲染安全白名单 Schema
@@ -43,8 +46,18 @@ export const fastgptMarkdownSanitizeSchema = {
   ],
   attributes: {
     ...defaultSchema.attributes,
-    video: ['src', 'controls', 'poster', 'width', 'height', 'preload', 'loop', 'muted'],
-    audio: ['src', 'controls', 'preload', 'loop', 'muted'],
+    video: [
+      'src',
+      'controls',
+      'poster',
+      'width',
+      'height',
+      'preload',
+      'loop',
+      'muted',
+      MEDIA_CITE_IDS_HAST_PROP
+    ],
+    audio: ['src', 'controls', 'preload', 'loop', 'muted', MEDIA_CITE_IDS_HAST_PROP],
     source: ['src', 'type'],
     track: ['src', 'kind', 'srcLang', 'srclang', 'label'],
     details: ['open', 'dataThink'],
@@ -82,7 +95,7 @@ export const fastgptMarkdownSanitizeSchema = {
     ],
     textarea: ['name', 'placeholder', 'value', 'rows', 'disabled', 'readOnly'],
     label: ['htmlFor'],
-    code: [['className', /^language-./, 'math-inline', 'math-display']]
+    code: [['className', /^language-./, 'math-inline', 'math-display', SINGLE_DOLLAR_MATH_CLASS]]
   },
   protocols: {
     ...defaultSchema.protocols,

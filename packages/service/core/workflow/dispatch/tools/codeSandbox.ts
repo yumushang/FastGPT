@@ -2,8 +2,10 @@ import { NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workfl
 import type { DispatchNodeResultType, ModuleDispatchProps } from '../../types/runtime';
 import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
 import { getErrText } from '@fastgpt/global/common/error/utils';
+import { isPlainRecord } from '@fastgpt/global/common/system/utils';
 import { codeSandbox, isCodeSandboxConfigured } from '../../../../thirdProvider/codeSandbox';
 import { getNodeErrResponse } from '../utils';
+import { isWorkflowStopping, WorkflowContext } from '../context';
 
 type RunCodeType = ModuleDispatchProps<{
   [NodeInputKeyEnum.codeType]: string;
@@ -12,11 +14,8 @@ type RunCodeType = ModuleDispatchProps<{
 }>;
 type RunCodeResponse = DispatchNodeResultType<
   {
-    [NodeOutputKeyEnum.rawResponse]?: Record<string, any>;
+    [NodeOutputKeyEnum.rawResponse]?: unknown;
     [key: string]: any;
-
-    /** @deprecated */
-    [NodeOutputKeyEnum.error]?: any;
   },
   {
     [NodeOutputKeyEnum.error]: string;
@@ -42,25 +41,38 @@ export const dispatchCodeSandbox = async (props: RunCodeType): Promise<RunCodeRe
   }
 
   try {
+    const workflowStore = WorkflowContext.getStore();
+    if (isWorkflowStopping(workflowStore)) {
+      return {};
+    }
     const { codeReturn, log } = await codeSandbox.runCode({
       codeType,
       code,
-      variables: customVariables
+      variables: customVariables,
+      signal: workflowStore?.stopSignal
     });
+    if (isWorkflowStopping(workflowStore)) {
+      return {};
+    }
+
+    const customOutputs = isPlainRecord(codeReturn) ? codeReturn : undefined;
 
     return {
       data: {
         [NodeOutputKeyEnum.rawResponse]: codeReturn,
-        ...codeReturn
+        ...(customOutputs ?? {})
       },
       [DispatchNodeResponseKeyEnum.nodeResponse]: {
         customInputs: customVariables,
-        customOutputs: codeReturn,
+        ...(customOutputs ? { customOutputs } : {}),
         codeLog: log
       },
       [DispatchNodeResponseKeyEnum.toolResponse]: codeReturn
     };
   } catch (error: any) {
+    if (isWorkflowStopping()) {
+      return {};
+    }
     const text = getErrText(error, 'Request code sandbox failed');
 
     return getNodeErrResponse({

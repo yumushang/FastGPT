@@ -1,58 +1,69 @@
 import { i18nT } from '../../i18n/utils';
-import type { ErrType } from '../errorCode';
+import type { ErrorHttpStatus, ErrType } from '../errorCode';
 
-/* sandbox: 510000 */
-const startCode = 510000;
-
+/* sandbox: 511000 */
 export enum SandboxErrEnum {
   agentSandboxPermissionDenied = 'agentSandboxPermissionDenied',
   agentSandboxInitializing = 'agentSandboxInitializing',
-  runtimeUpgradeFailed = 'runtimeUpgradeFailed',
-  runtimeUpgradeInProgress = 'runtimeUpgradeInProgress',
+  agentSandboxMigrationInProgress = 'agentSandboxMigrationInProgress',
   agentSandboxLimitReached = 'agentSandboxLimitReached',
-  agentSandboxTeamLimitReached = 'agentSandboxTeamLimitReached'
+  agentSandboxTeamLimitReached = 'agentSandboxTeamLimitReached',
+  agentSandboxDiskQuotaExceeded = 'agentSandboxDiskQuotaExceeded'
 }
 
-const sandboxErr = [
+const sandboxErr: Array<{
+  code: number;
+  statusText: SandboxErrEnum;
+  message: string;
+  httpStatus: ErrorHttpStatus;
+}> = [
   {
+    code: 511000,
     statusText: SandboxErrEnum.agentSandboxPermissionDenied,
-    message: i18nT('common:code_error.sandbox_error.agent_sandbox_permission_denied')
+    message: i18nT('common:code_error.sandbox_error.agent_sandbox_permission_denied'),
+    httpStatus: 403
   },
   {
+    code: 511001,
     statusText: SandboxErrEnum.agentSandboxInitializing,
     message: i18nT('common:code_error.sandbox_error.agent_sandbox_initializing'),
     httpStatus: 409
   },
   {
-    statusText: SandboxErrEnum.runtimeUpgradeFailed,
-    message: i18nT('common:code_error.sandbox_error.runtime_upgrade_failed')
-  },
-  {
-    statusText: SandboxErrEnum.runtimeUpgradeInProgress,
-    message: i18nT('skill:sandbox_runtime_upgrade_in_progress'),
-    httpStatus: 409
-  },
-  {
+    code: 511002,
     statusText: SandboxErrEnum.agentSandboxLimitReached,
     message: i18nT('common:code_error.sandbox_error.agent_sandbox_limit_reached'),
     httpStatus: 409
   },
   {
+    code: 511003,
     statusText: SandboxErrEnum.agentSandboxTeamLimitReached,
     message: i18nT('common:code_error.sandbox_error.agent_sandbox_team_limit_reached'),
     httpStatus: 409
+  },
+  {
+    code: 511004,
+    statusText: SandboxErrEnum.agentSandboxMigrationInProgress,
+    message: i18nT('common:code_error.sandbox_error.agent_sandbox_migration_in_progress'),
+    httpStatus: 409
+  },
+  {
+    code: 511005,
+    statusText: SandboxErrEnum.agentSandboxDiskQuotaExceeded,
+    message: i18nT('common:code_error.sandbox_error.agent_sandbox_disk_quota_exceeded'),
+    httpStatus: 403
   }
 ];
 
-export default sandboxErr.reduce((acc, cur, index) => {
+export default sandboxErr.reduce((acc, cur) => {
   return {
     ...acc,
     [cur.statusText]: {
-      code: startCode + index,
+      code: cur.code,
       statusText: cur.statusText,
       message: cur.message,
       data: null,
-      httpStatus: cur.httpStatus ?? 403
+      httpStatus: cur.httpStatus
     }
   };
 }, {} as ErrType<`${SandboxErrEnum}`>);

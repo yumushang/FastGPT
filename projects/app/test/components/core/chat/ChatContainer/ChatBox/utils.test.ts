@@ -5,7 +5,10 @@ import {
   ChatRoleEnum
 } from '@fastgpt/global/core/chat/constants';
 import type { ChatItemValueItemType } from '@fastgpt/global/core/chat/type';
-import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import {
+  FlowNodeInputTypeEnum,
+  FlowNodeTypeEnum
+} from '@fastgpt/global/core/workflow/node/constant';
 import type { ChatSiteItemType } from '@/components/core/chat/ChatContainer/ChatBox/type';
 import { stripChatValueFileUrls } from '@/components/core/chat/ChatContainer/ChatBox/utils/chatValue';
 import { refreshSubmittedFormInteractiveValues } from '@/components/core/chat/ChatContainer/ChatBox/utils/interactive';
@@ -222,19 +225,15 @@ describe('shouldAppendResumeInteractive', () => {
   it('does not append an unsubmitted resume interactive over a submitted one', () => {
     const baseInteractive = {
       type: 'userInput',
-      entryNodeIds: ['form-node-id'],
-      interactiveId: 'interactive-id',
-      memoryEdges: [],
-      nodeOutputs: [],
-      usageId: 'usage-id',
+      interruptId: 'interrupt-1',
+      status: 'pending',
       params: {
         description: '',
         inputForm: [
           {
-            type: 'fileSelect',
+            type: FlowNodeInputTypeEnum.fileSelect,
             key: 'File',
             label: 'File',
-            valueType: 'arrayString',
             description: '',
             required: false,
             defaultValue: '',
@@ -253,9 +252,9 @@ describe('shouldAppendResumeInteractive', () => {
           {
             interactive: {
               ...baseInteractive,
+              status: 'submitted',
               params: {
                 ...baseInteractive.params,
-                submitted: true,
                 inputForm: [
                   {
                     ...baseInteractive.params.inputForm[0],
@@ -273,7 +272,7 @@ describe('shouldAppendResumeInteractive', () => {
             }
           }
         ],
-        incomingInteractive: baseInteractive
+        incomingInteractive: baseInteractive as any
       })
     ).toBe(false);
   });
@@ -281,15 +280,11 @@ describe('shouldAppendResumeInteractive', () => {
   it('appends a repeated form node when it is a different interactive trigger', () => {
     const submittedInteractive = {
       type: 'userInput',
-      entryNodeIds: ['form-node-id'],
-      interactiveId: 'first-interactive-id',
-      memoryEdges: [],
-      nodeOutputs: [],
-      usageId: 'usage-id',
+      interruptId: 'first-interrupt-id',
+      status: 'submitted',
       params: {
         description: '',
-        inputForm: [],
-        submitted: true
+        inputForm: []
       }
     } as const;
 
@@ -297,17 +292,14 @@ describe('shouldAppendResumeInteractive', () => {
       shouldAppendResumeInteractive({
         existingValues: [
           {
-            interactive: submittedInteractive
+            interactive: submittedInteractive as any
           }
         ],
         incomingInteractive: {
           ...submittedInteractive,
-          interactiveId: 'second-interactive-id',
-          params: {
-            ...submittedInteractive.params,
-            submitted: false
-          }
-        }
+          interruptId: 'second-interrupt-id',
+          status: 'pending'
+        } as any
       })
     ).toBe(true);
   });
@@ -318,14 +310,11 @@ describe('shouldAppendResumeInteractive', () => {
         existingValues: [],
         incomingInteractive: {
           type: 'userInput',
-          entryNodeIds: ['form-node-id'],
-          memoryEdges: [],
-          nodeOutputs: [],
-          usageId: 'usage-id',
+          interruptId: 'interrupt-1',
+          status: 'pending',
           params: {
             description: '',
-            inputForm: [],
-            submitted: false
+            inputForm: []
           }
         }
       })
@@ -335,14 +324,11 @@ describe('shouldAppendResumeInteractive', () => {
   it('appends a repeated form node after a previous submitted form is no longer last', () => {
     const submittedInteractive = {
       type: 'userInput',
-      entryNodeIds: ['form-node-id'],
-      memoryEdges: [],
-      nodeOutputs: [],
-      usageId: 'first-usage-id',
+      interruptId: 'first-interrupt-id',
+      status: 'submitted',
       params: {
         description: '',
-        inputForm: [],
-        submitted: true
+        inputForm: []
       }
     } as const;
 
@@ -350,7 +336,7 @@ describe('shouldAppendResumeInteractive', () => {
       shouldAppendResumeInteractive({
         existingValues: [
           {
-            interactive: submittedInteractive
+            interactive: submittedInteractive as any
           },
           {
             text: {
@@ -360,12 +346,9 @@ describe('shouldAppendResumeInteractive', () => {
         ],
         incomingInteractive: {
           ...submittedInteractive,
-          usageId: 'second-usage-id',
-          params: {
-            ...submittedInteractive.params,
-            submitted: false
-          }
-        }
+          interruptId: 'second-interrupt-id',
+          status: 'pending'
+        } as any
       })
     ).toBe(true);
   });
@@ -462,19 +445,15 @@ describe('mergeResumeCompletedChatRecords', () => {
     const responseChatId = 'ai-data-id';
     const hydratedInteractive = {
       type: 'userInput',
-      entryNodeIds: ['form-node-id'],
-      memoryEdges: [],
-      nodeOutputs: [],
-      usageId: 'usage-id',
+      interruptId: 'int-hydrate-1',
+      status: 'submitted',
       params: {
         description: '',
-        submitted: true,
         inputForm: [
           {
-            type: 'fileSelect',
+            type: FlowNodeInputTypeEnum.fileSelect,
             key: 'File',
             label: 'File',
-            valueType: 'arrayString',
             description: '',
             required: false,
             defaultValue: '',
@@ -544,19 +523,15 @@ describe('mergeResumeCompletedChatRecords', () => {
     const interactiveChatId = 'interactive-ai-data-id';
     const hydratedInteractive = {
       type: 'userInput',
-      entryNodeIds: ['form-node-id'],
-      memoryEdges: [],
-      nodeOutputs: [],
-      usageId: 'usage-id',
+      interruptId: 'int-hydrate-1',
+      status: 'submitted',
       params: {
         description: '',
-        submitted: true,
         inputForm: [
           {
-            type: 'fileSelect',
+            type: FlowNodeInputTypeEnum.fileSelect,
             key: 'File',
             label: 'File',
-            valueType: 'arrayString',
             description: '',
             required: false,
             defaultValue: '',
@@ -640,19 +615,15 @@ describe('mergeResumeCompletedChatRecords', () => {
     const responseChatId = 'streaming-ai-data-id';
     const hydratedInteractive = {
       type: 'userInput',
-      entryNodeIds: ['form-node-id'],
-      memoryEdges: [],
-      nodeOutputs: [],
-      usageId: 'usage-id',
+      interruptId: 'int-hydrate-1',
+      status: 'submitted',
       params: {
         description: '',
-        submitted: true,
         inputForm: [
           {
-            type: 'fileSelect',
+            type: FlowNodeInputTypeEnum.fileSelect,
             key: 'File',
             label: 'File',
-            valueType: 'arrayString',
             description: '',
             required: false,
             defaultValue: '',
@@ -744,18 +715,15 @@ describe('refreshSubmittedFormInteractiveValues', () => {
           {
             interactive: {
               type: 'userInput',
-              entryNodeIds: ['form-node-id'],
-              memoryEdges: [],
-              nodeOutputs: [],
+              interruptId: 'int-form-1',
+              status: 'submitted',
               params: {
                 description: '',
-                submitted: true,
                 inputForm: [
                   {
                     type: 'fileSelect',
                     key: 'File',
                     label: 'File',
-                    valueType: 'arrayString',
                     description: '',
                     required: false,
                     defaultValue: '',
@@ -813,19 +781,15 @@ describe('refreshSubmittedFormInteractiveValues', () => {
           {
             interactive: {
               type: 'userInput',
-              entryNodeIds: ['form-node-id'],
-              memoryEdges: [],
-              nodeOutputs: [],
-              usageId: 'usage-id',
+              interruptId: 'int-form-2',
+              status: 'submitted',
               params: {
                 description: '',
-                submitted: true,
                 inputForm: [
                   {
                     type: 'fileSelect',
                     key: 'File',
                     label: 'File',
-                    valueType: 'arrayString',
                     description: '',
                     required: false,
                     defaultValue: '',
@@ -875,12 +839,10 @@ describe('refreshSubmittedFormInteractiveValues', () => {
           {
             interactive: {
               type: 'userInput',
-              entryNodeIds: ['other-form-node-id'],
-              memoryEdges: [],
-              nodeOutputs: [],
+              interruptId: 'int-form-3',
+              status: 'submitted',
               params: {
                 description: '',
-                submitted: true,
                 inputForm: []
               }
             }
@@ -918,18 +880,15 @@ describe('refreshSubmittedFormInteractiveValues', () => {
           {
             interactive: {
               type: 'userInput',
-              entryNodeIds: ['different-node-id'],
-              memoryEdges: [],
-              nodeOutputs: [],
+              interruptId: 'int-form-4',
+              status: 'submitted',
               params: {
                 description: '',
-                submitted: true,
                 inputForm: [
                   {
                     type: 'fileSelect',
                     key: 'File',
                     label: 'File',
-                    valueType: 'arrayString',
                     description: '',
                     required: false,
                     defaultValue: '',

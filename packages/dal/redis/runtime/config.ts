@@ -1,5 +1,7 @@
 import type { RedisOptions } from 'ioredis';
 import { z } from 'zod';
+import { strictEnum } from '@fastgpt/global/common/zod/enum';
+import { RedisError } from './errors';
 
 export type RedisEndpoint = {
   transport: 'tcp' | 'unix';
@@ -17,10 +19,9 @@ export type RedisConnectionConfig = {
   endpoint: RedisEndpoint;
 };
 
-export class RedisConfigurationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'RedisConfigurationError';
+export class RedisConfigurationError extends RedisError {
+  constructor(message: string, cause?: unknown) {
+    super({ message, code: 'REDIS_CONFIGURATION_ERROR', cause });
   }
 }
 
@@ -45,7 +46,8 @@ const RedisDbPathSchema = z
   );
 
 const RedisTcpUrlSchema = z.object({
-  protocol: z.enum(['redis:', 'rediss:'], {
+  protocol: strictEnum(['redis:', 'rediss:'], {
+    reason: 'Redis TCP 连接 URL 协议强校验，拒绝非 redis/rediss 协议以防启动期配置误连',
     error: 'REDIS_URL protocol must be redis or rediss'
   }),
   hostname: z.string().min(1, { error: 'REDIS_URL host must not be empty' }),

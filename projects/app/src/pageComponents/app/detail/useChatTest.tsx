@@ -52,6 +52,8 @@ export const useChatTest = ({
     async ({
       messages,
       responseChatItemId,
+      interruptId,
+      interruptAnswers,
       controller,
       generatingMessage,
       variables
@@ -82,6 +84,8 @@ export const useChatTest = ({
           edges,
           variables,
           responseChatItemId,
+          ...(interruptId ? { interruptId } : {}),
+          ...(interruptAnswers && interruptAnswers.length > 0 ? { interruptAnswers } : {}),
           appId,
           appName: t('chat:chat_test_app', { name: appDetail.name }),
           chatId,
@@ -180,17 +184,17 @@ export const useChatTest = ({
   }, [clearChatRecords, setChatId]);
 
   // 新增变量时候，自动加入默认值
+  const { getValues, setValue } = variablesForm;
   useEffect(() => {
     if (variableList) {
       variableList.forEach((item) => {
-        const val = variablesForm.getValues(`variables.${item.key}`);
+        const val = getValues(`variables.${item.key}`);
         if (item.defaultValue !== undefined && (val === undefined || val === null || val === '')) {
-          variablesForm.setValue(`variables.${item.key}`, item.defaultValue);
+          setValue(`variables.${item.key}`, item.defaultValue);
         }
       });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [variableList]);
+  }, [getValues, setValue, variableList]);
 
   const CustomChatContainer = useMemoizedFn(() =>
     appDetail.type === AppTypeEnum.workflowTool ? (
@@ -204,6 +208,7 @@ export const useChatTest = ({
         flexDirection={'column'}
       >
         <PluginRunBox
+          isReady={isReady}
           appId={appId}
           chatId={chatId}
           fileUploadMode="draft"

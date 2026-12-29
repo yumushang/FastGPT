@@ -7,7 +7,35 @@ import { parseApiInput } from '@fastgpt/service/common/zod/requestParseError';
 import { UserConfigError } from '@fastgpt/global/common/error/utils';
 import { ApiHttpError } from '@fastgpt/service/common/http/apiError';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
+import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
+import {
+  FASTGPT_ERROR_RETRYABLE_HEADER,
+  FASTGPT_PRO_TOKEN_HEADER
+} from '@fastgpt/global/common/system/constants';
+import { ModelErrEnum } from '@fastgpt/global/common/error/code/model';
+import { ModelRequestError } from '@fastgpt/service/core/ai/error';
+import { serviceEnv } from '@fastgpt/service/env';
+import { SandboxErrEnum } from '@fastgpt/global/common/error/code/sandbox';
+import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
+import { ModelScopeEnum, ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
+import type { LLMModelDataType } from '@fastgpt/global/core/ai/model/schema';
+import { createModelHandle } from '@fastgpt/service/core/ai/model/catalog/handle';
 import { validateEvaluationFile } from '@fastgpt/service/core/app/evaluation/utils';
+
+const tracingMocks = vi.hoisted(() => ({
+  setSpanError: vi.fn()
+}));
+
+vi.mock('@fastgpt/service/common/tracing', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fastgpt/service/common/tracing')>();
+  return {
+    ...actual,
+    setSpanError: (...args: Parameters<typeof actual.setSpanError>) => {
+      tracingMocks.setSpanError(...args);
+      return actual.setSpanError(...args);
+    }
+  };
+});
 
 // 必须运行真实入口和 JSON 响应，才能验证 end/finish/close 之间的边界。
 vi.unmock('@fastgpt/service/common/http/entry');
@@ -243,6 +271,31 @@ describe('createApiEntry response lifecycle', () => {
     expect(res.json).toHaveBeenCalledOnce();
   });
 
+  it('preserves 501 for an unsupported channel model catalog', async () => {
+    const { req, res } = createHttpObjects();
+
+    await createApiEntry({ requestI18n })(async () => {
+      throw ModelErrEnum.channelCatalogUnsupported;
+    })(req, res);
+
+    expect(res.statusCode).toBe(501);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 513028, statusText: ModelErrEnum.channelCatalogUnsupported })
+    );
+  });
+
+  it.each([
+    [ModelErrEnum.channelNameConflict, 513009],
+    [ModelErrEnum.noAvailableChannel, 513010],
+    [ModelErrEnum.teamModelDisabled, 513011]
+  ])('preserves the error code for %s', async (statusText, code) => {
+    const { req, res } = createHttpObjects();
+    await createApiEntry({ requestI18n })(async () => {
+      throw statusText;
+    })(req, res);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ code, statusText }));
+  });
+
   it('keeps request validation at 400 across separately loaded module instances', async () => {
     vi.resetModules();
     const reloaded = await import('../../../common/zod/requestParseError');
@@ -269,6 +322,194 @@ describe('createApiEntry response lifecycle', () => {
 
     expect(res.statusCode).toBe(409);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ code: 409 }));
+  });
+
+  it.each([
+    { error: ERROR_ENUM.unAuthApiKey, status: 401, code: 514 },
+    { error: TeamErrEnum.aiPointsNotEnough, status: 402, code: 500005 },
+    { error: AppErrEnum.unAuthApp, status: 403, code: 502001 },
+    { error: AppErrEnum.unExist, status: 404, code: 502000 },
+    { error: SandboxErrEnum.agentSandboxInitializing, status: 409, code: 511001 },
+    { error: ModelErrEnum.unConfigured, status: 500, code: 513001 }
+  ])(
+    'maps domain business error $error to HTTP $status while preserving business code $code',
+    async ({ error, status, code }) => {
+      const { req, res } = createHttpObjects();
+
+      await createApiEntry({ requestI18n })(async () => {
+        throw error;
+      })(req, res);
+
+      expect(res.statusCode).toBe(status);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code,
+          statusText: error
+        })
+      );
+    }
+  );
+
+  it('distinguishes missing server default model (500 + span error) from empty request model ref (400)', async () => {
+    const emptyHandle = createModelHandle({
+      models: [],
+      defaultModels: {},
+      configuredDefaultModelIds: {},
+      revision: 0,
+      version: 'empty'
+    });
+
+    tracingMocks.setSpanError.mockClear();
+    const serverMissing = createHttpObjects();
+    await createApiEntry({ requestI18n })(async () => {
+      emptyHandle.getDefaultModelData(ModelTypeEnum.llm);
+    })(serverMissing.req, serverMissing.res);
+
+    expect(serverMissing.res.statusCode).toBe(500);
+    expect(serverMissing.res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 513001,
+        statusText: ModelErrEnum.unConfigured
+      })
+    );
+    expect(tracingMocks.setSpanError).toHaveBeenCalledTimes(1);
+
+    tracingMocks.setSpanError.mockClear();
+    const requestMissing = createHttpObjects();
+    await createApiEntry({ requestI18n })(async () => {
+      emptyHandle.getModelData({ modelId: '' }, { type: ModelTypeEnum.llm });
+    })(requestMissing.req, requestMissing.res);
+
+    expect(requestMissing.res.statusCode).toBe(400);
+    expect(requestMissing.res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 513001,
+        statusText: ModelErrEnum.unConfigured
+      })
+    );
+    expect(tracingMocks.setSpanError).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes disabled server default model (500 + span error) from explicit disabled model lookup (404)', async () => {
+    const disabledDefault: LLMModelDataType = {
+      modelId: '68ee0bd23d17260b7829b137',
+      type: ModelTypeEnum.llm,
+      scope: ModelScopeEnum.system,
+      provider: 'OpenAI',
+      model: 'default-llm',
+      name: 'Default LLM',
+      isActive: false,
+      config: { maxContext: 16000, maxResponse: 8000, quoteMaxToken: 12000, vision: false }
+    };
+    const handle = createModelHandle({
+      models: [disabledDefault],
+      defaultModels: { llm: disabledDefault },
+      configuredDefaultModelIds: { llm: disabledDefault.modelId },
+      revision: 1,
+      version: 'disabled-default'
+    });
+
+    tracingMocks.setSpanError.mockClear();
+    const defaultCall = createHttpObjects();
+    await createApiEntry({ requestI18n })(async () => {
+      handle.getDefaultModelData(ModelTypeEnum.llm, {
+        authorizedIds: new Set([disabledDefault.modelId])
+      });
+    })(defaultCall.req, defaultCall.res);
+
+    expect(defaultCall.res.statusCode).toBe(500);
+    expect(defaultCall.res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 513000,
+        statusText: ModelErrEnum.unExist,
+        message: 'Model is disabled: Default LLM'
+      })
+    );
+    expect(tracingMocks.setSpanError).toHaveBeenCalledTimes(1);
+
+    tracingMocks.setSpanError.mockClear();
+    const explicitCall = createHttpObjects();
+    await createApiEntry({ requestI18n })(async () => {
+      handle.getModelData({ modelId: disabledDefault.modelId }, { type: ModelTypeEnum.llm });
+    })(explicitCall.req, explicitCall.res);
+
+    expect(explicitCall.res.statusCode).toBe(404);
+    expect(explicitCall.res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 513000,
+        statusText: ModelErrEnum.unExist,
+        message: 'Model is disabled: Default LLM'
+      })
+    );
+    expect(tracingMocks.setSpanError).not.toHaveBeenCalled();
+  });
+
+  it('returns HTTP 503 and marks span error when instance externalChunkNotConfigured is thrown', async () => {
+    tracingMocks.setSpanError.mockClear();
+    const { req, res } = createHttpObjects();
+
+    await createApiEntry({ requestI18n })(async () => {
+      throw DatasetErrEnum.externalChunkNotConfigured;
+    })(req, res);
+
+    expect(res.statusCode).toBe(503);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 501015,
+        statusText: DatasetErrEnum.externalChunkNotConfigured
+      })
+    );
+    expect(tracingMocks.setSpanError).toHaveBeenCalledTimes(1);
+  });
+
+  it('emits x-fastgpt-error-retryable only for authenticated internal Pro RPC requests and omits it on public responses', async () => {
+    const configuredProToken = serviceEnv.PRO_TOKEN;
+    expect(configuredProToken).toBeTruthy();
+
+    // 1. 公开 API（如 /api/core/dataset/search）遇到不可重试模型错误时，不得返回内部重试头
+    const publicCall = createHttpObjects();
+    publicCall.req.method = 'POST';
+    publicCall.req.url = '/api/core/dataset/search';
+    await createApiEntry({ requestI18n })(async () => {
+      throw new ModelRequestError(ModelErrEnum.inputTooLong, {
+        category: 'inputTooLong',
+        retryable: false,
+        errorCode: ModelErrEnum.inputTooLong,
+        upstreamStatus: 400
+      });
+    })(publicCall.req, publicCall.res);
+    expect(publicCall.res.statusCode).toBe(400);
+    expect(publicCall.res.getHeader(FASTGPT_ERROR_RETRYABLE_HEADER)).toBeUndefined();
+
+    // 2. 伪造或错误 PRO_TOKEN 的请求同样不得透出内部重试头
+    const forgedCall = createHttpObjects();
+    forgedCall.req.headers[FASTGPT_PRO_TOKEN_HEADER] = 'invalid_token_value';
+    await createApiEntry({ requestI18n })(async () => {
+      throw new ModelRequestError(ModelErrEnum.imageDownloadFailed, {
+        category: 'imageDownloadFailed',
+        retryable: false,
+        errorCode: ModelErrEnum.imageDownloadFailed,
+        upstreamStatus: 400
+      });
+    })(forgedCall.req, forgedCall.res);
+    expect(forgedCall.res.statusCode).toBe(502);
+    expect(forgedCall.res.getHeader(FASTGPT_ERROR_RETRYABLE_HEADER)).toBeUndefined();
+
+    // 3. 携带合法 PRO_TOKEN 的内部 Pro RPC 请求保留已确认的 retryable 标记头
+    const internalCall = createHttpObjects();
+    internalCall.req.method = 'POST';
+    internalCall.req.url = '/api/core/dataset/training/enhance';
+    internalCall.req.headers[FASTGPT_PRO_TOKEN_HEADER] = configuredProToken;
+    await createApiEntry({ requestI18n })(async () => {
+      throw new ModelRequestError(ModelErrEnum.imageDownloadFailed, {
+        category: 'imageDownloadFailed',
+        retryable: false,
+        errorCode: ModelErrEnum.imageDownloadFailed,
+        upstreamStatus: 400
+      });
+    })(internalCall.req, internalCall.res);
+    expect(internalCall.res.statusCode).toBe(502);
+    expect(internalCall.res.getHeader(FASTGPT_ERROR_RETRYABLE_HEADER)).toBe('false');
   });
 
   it('destroys a partial response instead of appending a JSON error', async () => {

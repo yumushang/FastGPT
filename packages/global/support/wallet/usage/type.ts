@@ -1,5 +1,13 @@
+import { fallbackEnum, strictEnum } from '../../../common/zod/enum';
 import type { SourceMemberType } from '../../../support/user/type';
-import type { UsageItemTypeEnum, UsageSourceEnum } from './constants';
+import { UsageSourceEnum, type UsageItemTypeEnum } from './constants';
+
+export const UsageSourceWriteSchema = strictEnum(UsageSourceEnum, {
+  reason: '用量账单写入与多选来源筛选入参强校验，拒绝非法来源避免脏写或筛选静默放宽为全量'
+});
+
+/** 用量来源读契约（兼容存量及滚动升级期未知来源，未命中枚举值时统一回退为 `'unknown'`）。 */
+export const UsageSourceReadSchema = fallbackEnum(UsageSourceEnum);
 
 export type UsageSchemaType = {
   _id: string;
@@ -18,15 +26,6 @@ export type UsageSchemaType = {
   /** @deprecated */
   list?: UsageItemType[];
 };
-export type UsageItemSchemaType = {
-  _id: string;
-  teamId: string;
-  usageId: string;
-  name: string;
-  amount: number;
-  time: Date;
-  itemType?: UsageItemTypeEnum; // Use in usage concat
-} & UsageItemCountType;
 
 export type UsageItemCountType = {
   modelId?: string;
@@ -35,6 +34,10 @@ export type UsageItemCountType = {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
+  /** 包含在 inputTokens 中的缓存读取量。 */
+  cacheReadTokens?: number;
+  /** 包含在 inputTokens 中的缓存创建量。 */
+  cacheCreationTokens?: number;
   charsLength?: number;
   duration?: number;
   pages?: number;

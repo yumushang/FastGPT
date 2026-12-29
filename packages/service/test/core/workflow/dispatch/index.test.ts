@@ -4,38 +4,69 @@ import * as secretUtils from '@fastgpt/service/common/secret/utils';
 import * as teamLimit from '@fastgpt/service/support/permission/teamLimit';
 import { WorkflowStopSignalCache } from '@fastgpt/dal/redis/caches/workflowStopSignal';
 import { setAgentRuntimeStop, shouldWorkflowStop } from '@fastgpt/service/core/chat/stop';
-import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
+import { ChatSourceTypeEnum, ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+import {
+  createTestWorkflowDispatch,
+  createTestVariableContext
+} from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
+import {
+  WorkflowContext,
+  getWorkflowContext,
+  getWorkflowFileContext
+} from '@fastgpt/service/core/workflow/dispatch/context';
+import * as WorkflowNodeResponse from '@fastgpt/service/core/workflow/dispatch/context/nodeResponse';
+import * as Tracing from '@fastgpt/service/common/tracing';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import {
+  FlowNodeTypeEnum,
+  FlowNodeInputTypeEnum,
+  FlowNodeOutputTypeEnum
+} from '@fastgpt/global/core/workflow/node/constant';
+import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
 import {
   dispatchWorkFlow,
-  runWorkflow,
-  WorkflowQueue
+  runWorkflow as runWorkflowWithoutContext
 } from '@fastgpt/service/core/workflow/dispatch/index';
-import { getWorkflowNodeRunParams } from '@fastgpt/service/core/workflow/dispatch/utils/runtime';
+import { WorkflowQueue } from '@fastgpt/service/core/workflow/dispatch/queue';
+import {
+  createRuntimeReferenceGraph,
+  getWorkflowNodeRunParams
+} from '@fastgpt/service/core/workflow/dispatch/utils/runtime';
 import { createClientAbortTracker } from '@fastgpt/service/core/workflow/dispatch/utils/clientAbort';
-import { getWorkflowResponseWrite } from '@fastgpt/service/core/workflow/dispatch/utils';
+import {
+  getWorkflowResponseWrite,
+  getNodeErrResponse
+} from '@fastgpt/service/core/workflow/dispatch/utils';
 import { createNode, createEdge } from '../utils';
 import {
   NodeInputKeyEnum,
   NodeOutputKeyEnum,
   VARIABLE_NODE_ID,
+  VariableInputEnum,
   WorkflowIOValueTypeEnum
 } from '@fastgpt/global/core/workflow/constants';
+import type { WorkflowVariableStateLike } from '@fastgpt/service/core/workflow/dispatch/context/variables';
 import {
-  FlowNodeInputTypeEnum,
-  FlowNodeOutputTypeEnum
-} from '@fastgpt/global/core/workflow/node/constant';
-import type { WorkflowVariableStateLike } from '@fastgpt/service/core/workflow/types/runtime';
-import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
+  DispatchNodeResponseKeyEnum,
+  SseResponseEventEnum
+} from '@fastgpt/global/core/workflow/runtime/constants';
 import { callbackMap } from '@fastgpt/service/core/workflow/dispatch/constants';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
-import { UserConfigError } from '@fastgpt/global/common/error/utils';
-import { getNodeErrResponse } from '@fastgpt/service/core/workflow/dispatch/utils';
+import { UserConfigError, UserError } from '@fastgpt/global/common/error/utils';
+import {
+  MODERATION_BLOCKED_ERROR_MESSAGE,
+  MODERATION_BLOCKED_REPLACE_TEXT
+} from '@fastgpt/global/core/plugin/moderation/constants';
 import { resolveSystemInstanceConfig } from '@fastgpt/global/common/system/config/schema';
 import { getWorkflowMaxRunTimes } from '@fastgpt/service/core/workflow/constants';
+import { getUser } from '@test/datas/users';
+import { getRunningUserInfoByTmbId } from '@fastgpt/service/support/user/team/utils';
+import { initWorkflowSseResponse } from '@fastgpt/service/core/workflow/dispatch/context/streamResponse';
+import { createWorkflowCheckpointContext } from '@fastgpt/service/core/workflow/checkpoint/context';
+
+const runWorkflow = createTestWorkflowDispatch(runWorkflowWithoutContext, { newWorkflow: true });
 
 const waitWithTimeout = async <T>(promise: Promise<T>, timeoutMs: number, label: string) => {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -55,21 +86,6 @@ const waitWithTimeout = async <T>(promise: Promise<T>, timeoutMs: number, label:
     }
   }
 };
-
-const createWorkflowVariableState = (
-  variables: Record<string, unknown> = {}
-): WorkflowVariableStateLike => ({
-  get: (key) => variables[key],
-  set: async (key, value) => {
-    variables[key] = value;
-    return value;
-  },
-  getStoreValue: (key) => variables[key],
-  getFileStoreValueByRuntimeUrl: () => undefined,
-  toRuntimeRecord: () => ({ ...variables }),
-  toStoreRecord: () => ({ ...variables }),
-  clone: () => createWorkflowVariableState({ ...variables })
-});
 
 describe('runWorkflow instance execution budget', () => {
   it.each([0, 1, 3])(
@@ -124,8 +140,10 @@ describe('runWorkflow instance execution budget', () => {
           variables: {},
           chatConfig: {},
           runtimeNodes: nodes,
-          runtimeEdges: [createEdge('first', 'second'), createEdge('second', 'third')],
-          variableState: createWorkflowVariableState(),
+          runtimeEdges: [
+            createEdge({ source: 'first', target: 'second' }),
+            createEdge({ source: 'second', target: 'third' })
+          ],
           externalProvider: {},
           workflowDispatchDeep: 0,
           maxRunTimes: getWorkflowMaxRunTimes(),
@@ -150,7 +168,6 @@ describe('runWorkflow instance execution budget', () => {
     }
   );
 });
-
 describe('dispatchWorkFlow SSE initialization guard', () => {
   it('rejects stream responses when SSE was not initialized before dispatch', async () => {
     const res = new EventEmitter() as any;
@@ -179,6 +196,473 @@ describe('dispatchWorkFlow SSE initialization guard', () => {
       } as any)
     ).rejects.toThrow('Workflow SSE response must be initialized before dispatchWorkFlow');
   });
+});
+
+describe('runWorkflow single-step debug', () => {
+  type StepProps = Parameters<typeof runWorkflow>[0];
+  type DebugResponse = Awaited<ReturnType<typeof runWorkflow>>['debugResponse'];
+  type InteractiveInput = Pick<
+    StepProps,
+    'checkpointContext' | 'debugResumeNodeIds' | 'query' | 'debugSchedule'
+  >;
+  const actor = { teamId: '507f1f77bcf86cd799439013', tmbId: '507f1f77bcf86cd799439014' };
+  const runStep = ({
+    runtimeNodes,
+    runtimeEdges = [],
+    checkpointContext,
+    debugResumeNodeIds,
+    debugSchedule,
+    query = [],
+    mode = 'debug',
+    apiVersion
+  }: Pick<StepProps, 'runtimeNodes'> &
+    Partial<Pick<StepProps, 'runtimeEdges' | 'mode' | 'apiVersion'>> &
+    Partial<InteractiveInput>) =>
+    runWorkflow({
+      apiVersion,
+      mode,
+      timezone: 'UTC',
+      runningAppInfo: {
+        ...actor,
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: '507f1f77bcf86cd799439012',
+        name: 'Single-step debug'
+      },
+      runningUserInfo: {
+        ...actor,
+        username: 'debug',
+        teamName: 'test',
+        memberName: 'test',
+        contact: ''
+      },
+      uid: actor.tmbId,
+      chatId: 'single-step-debug',
+      responseChatItemId: 'single-step-debug-response',
+      histories: [],
+      query,
+      externalProvider: {},
+      workflowDispatchDeep: 0,
+      maxRunTimes: 10,
+      stream: false,
+      runtimeNodes,
+      runtimeEdges,
+      checkpointContext,
+      debugResumeNodeIds,
+      debugSchedule
+    });
+  const nextStep = (response: DebugResponse, input?: InteractiveInput) =>
+    runStep({
+      ...input,
+      runtimeNodes: response.memoryNodes.map((node) => ({
+        ...node,
+        isEntry: response.entryNodeIds.includes(node.nodeId)
+      })),
+      runtimeEdges: response.memoryEdges.map((edge) => ({ ...edge })),
+      debugSchedule: response.schedule
+    });
+  const branch = (nodeId: string): ReturnType<typeof createNode> => ({
+    ...createNode(nodeId, FlowNodeTypeEnum.ifElseNode),
+    inputs: [
+      {
+        label: 'ifElseList',
+        key: NodeInputKeyEnum.ifElseList,
+        renderTypeList: [FlowNodeInputTypeEnum.hidden],
+        value: []
+      }
+    ]
+  });
+  const select = (nodeId: string) => ({
+    ...createNode(nodeId, FlowNodeTypeEnum.userSelect),
+    inputs: [
+      {
+        label: 'userSelectOptions',
+        key: NodeInputKeyEnum.userSelectOptions,
+        renderTypeList: [FlowNodeInputTypeEnum.custom],
+        value: [{ key: 'choice', value: 'Choice' }]
+      }
+    ]
+  });
+
+  beforeEach(() => vi.spyOn(teamLimit, 'checkTeamAIPoints').mockResolvedValue(undefined));
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    ['removed', undefined],
+    ['kept', 'previous result']
+  ])(
+    'resolves ordinary inputs through the %s branch in a restored graph',
+    async (branch, value) => {
+      const classifier = createNode('classify', FlowNodeTypeEnum.classifyQuestion);
+      classifier.inputs = [
+        {
+          label: 'agents',
+          key: NodeInputKeyEnum.agents,
+          renderTypeList: [FlowNodeInputTypeEnum.custom],
+          value: [{ key: 'kept', value: 'Kept' }]
+        }
+      ];
+      classifier.outputs = [
+        {
+          id: 'result',
+          key: 'result',
+          type: FlowNodeOutputTypeEnum.static,
+          value: 'previous result'
+        }
+      ];
+      const target = createNode('target', FlowNodeTypeEnum.textEditor);
+      target.isEntry = true;
+      target.inputs = [
+        {
+          label: 'textareaInput',
+          key: NodeInputKeyEnum.textareaInput,
+          renderTypeList: [FlowNodeInputTypeEnum.reference],
+          value: ['classify', 'result']
+        }
+      ];
+      const dispatchTextEditor = vi.spyOn(callbackMap, FlowNodeTypeEnum.textEditor);
+      await runStep({
+        apiVersion: 'v2',
+        mode: 'chat',
+        runtimeNodes: [classifier, target],
+        runtimeEdges: [
+          createEdge({
+            source: 'classify',
+            target: 'target',
+            status: 'active',
+            sourceHandle: `classify-source-${branch}`
+          })
+        ]
+      });
+
+      expect(dispatchTextEditor).toHaveBeenCalledOnce();
+      expect(dispatchTextEditor.mock.calls[0][0].params[NodeInputKeyEnum.textareaInput]).toBe(
+        value
+      );
+    }
+  );
+
+  it.each(['debug', 'test'] as const)('respects the queue run mode %s', async (mode) => {
+    const input = {
+      key: NodeInputKeyEnum.userSelectOptions,
+      label: 'Options',
+      renderTypeList: [FlowNodeInputTypeEnum.reference],
+      valueType: WorkflowIOValueTypeEnum.any,
+      value: ['red', 'blue'],
+      debugValueOverride: true
+    };
+    const result = await runStep({
+      apiVersion: 'v2',
+      mode,
+      runtimeNodes: [
+        { ...createNode('select', FlowNodeTypeEnum.userSelect), isEntry: true, inputs: [input] }
+      ]
+    });
+
+    if (mode === 'debug') {
+      expect(result.workflowInteractiveResponse).toMatchObject({
+        type: 'userSelect',
+        params: { userSelectOptions: [{ value: 'red' }, { value: 'blue' }] }
+      });
+    } else {
+      expect(result.workflowInteractiveResponse).toBeUndefined();
+    }
+  });
+
+  it('preserves the branch status on every edge into the next node and resumes an interactive step', async () => {
+    const result = await runStep({
+      runtimeNodes: [{ ...branch('branch'), isEntry: true }, select('select')],
+      runtimeEdges: [
+        createEdge({
+          source: 'branch',
+          target: 'select',
+          status: 'waiting',
+          sourceHandle: 'branch-source-IF',
+          targetHandle: 'select-target-right'
+        }),
+        createEdge({
+          source: 'branch',
+          target: 'select',
+          status: 'waiting',
+          sourceHandle: 'branch-source-ELSE'
+        })
+      ]
+    });
+
+    expect(result.debugResponse.entryNodeIds).toEqual(['select']);
+    expect(result.debugResponse.memoryEdges).toMatchObject([
+      { sourceHandle: 'branch-source-IF', targetHandle: 'select-target-right', status: 'skipped' },
+      { sourceHandle: 'branch-source-ELSE', targetHandle: 'select-target-left', status: 'active' }
+    ]);
+
+    const paused = await nextStep(result.debugResponse);
+    expect(paused.debugResponse.entryNodeIds).toEqual(['select']);
+    expect(paused.workflowInteractiveResponse).toMatchObject({
+      type: 'userSelect',
+      status: 'pending'
+    });
+    expect(paused.workflowSuspendResult?.pendingInterrupts[0]?.sourceNodeId).toBe('select');
+    expect(paused.debugResponse.memoryEdges).toEqual(result.debugResponse.memoryEdges);
+    const suspendResult = paused.workflowSuspendResult!;
+    const resumed = await nextStep(paused.debugResponse, {
+      checkpointContext: createWorkflowCheckpointContext({
+        checkpoint: {
+          scopes: suspendResult.scopes,
+          pendingInterrupts: suspendResult.pendingInterrupts
+        },
+        answeringInterrupt: suspendResult.pendingInterrupts[0]
+      }),
+      debugResumeNodeIds: ['select'],
+      query: [{ text: { content: 'Choice' } }]
+    });
+    expect(resumed.debugResponse.nodeResponses.select.response).toMatchObject({
+      userSelectResult: 'Choice'
+    });
+    expect(resumed.debugResponse.entryNodeIds).toEqual([]);
+  });
+
+  it('keeps both paused cards addressable and applies an answer only to its card', async () => {
+    const form = {
+      ...createNode('form', FlowNodeTypeEnum.formInput),
+      inputs: [
+        {
+          key: NodeInputKeyEnum.userInputForms,
+          label: 'Form fields',
+          renderTypeList: [FlowNodeInputTypeEnum.hidden],
+          value: [
+            {
+              key: 'answer',
+              label: 'Answer',
+              type: FlowNodeInputTypeEnum.input,
+              valueType: WorkflowIOValueTypeEnum.string,
+              required: true,
+              value: ''
+            }
+          ]
+        }
+      ]
+    };
+    const start = await runStep({
+      runtimeNodes: [
+        { ...createNode('start', FlowNodeTypeEnum.workflowStart), isEntry: true },
+        select('choice'),
+        form
+      ],
+      runtimeEdges: [
+        createEdge({ source: 'start', target: 'choice' }),
+        createEdge({ source: 'start', target: 'form' })
+      ]
+    });
+    const pausedStep = await nextStep(start.debugResponse);
+    const paused = pausedStep.debugResponse;
+    expect(paused.entryNodeIds.toSorted()).toEqual(['choice', 'form']);
+    expect(paused.memoryEdges.map(({ status }) => status)).toEqual(['active', 'active']);
+    expect(paused.nodeResponses.form.interactiveResponse?.type).toBe('userInput');
+    const answer = paused.nodeResponses.choice.interactiveResponse;
+    expect(answer?.type).toBe('userSelect');
+    const suspendResult = pausedStep.workflowSuspendResult!;
+    const choiceInterrupt = suspendResult.pendingInterrupts.find(
+      (entry) => entry.interruptId === answer?.interruptId
+    )!;
+    const afterChoice = (
+      await nextStep(paused, {
+        checkpointContext: createWorkflowCheckpointContext({
+          checkpoint: {
+            scopes: suspendResult.scopes,
+            pendingInterrupts: suspendResult.pendingInterrupts
+          },
+          answeringInterrupt: choiceInterrupt
+        }),
+        debugResumeNodeIds: ['choice'],
+        query: [{ text: { content: 'Choice' } }]
+      })
+    ).debugResponse;
+    expect(afterChoice.nodeResponses.choice.response).toMatchObject({ userSelectResult: 'Choice' });
+    expect(afterChoice.nodeResponses.form.interactiveResponse?.type).toBe('userInput');
+    expect(afterChoice.entryNodeIds).toEqual(['form']);
+  });
+
+  it.each([
+    ['ELSE', 'skipped', 'active'],
+    ['IF', 'active', 'skipped']
+  ] as const)(
+    'keeps the new state of %s when another node runs in the same step as an interactive pause',
+    async (branchKey, originalStatus, finalStatus) => {
+      const result = await runStep({
+        runtimeNodes: [
+          { ...select('select'), isEntry: true },
+          { ...branch('next'), isEntry: true },
+          createNode('earlier', FlowNodeTypeEnum.textEditor)
+        ],
+        runtimeEdges: [
+          createEdge({ source: 'earlier', target: 'select', status: 'active' }),
+          createEdge({
+            source: 'next',
+            target: 'select',
+            status: originalStatus,
+            sourceHandle: `next-source-${branchKey}`
+          })
+        ]
+      });
+
+      expect(result.debugResponse.entryNodeIds).toEqual(['select']);
+      expect(result.debugResponse.memoryEdges.map(({ status }) => status)).toEqual([
+        'active',
+        finalStatus
+      ]);
+    }
+  );
+
+  it('finishes the current choice before entering the next loop round', async () => {
+    const firstBranch = Promise.withResolvers<void>();
+    const dispatchBranch = callbackMap[FlowNodeTypeEnum.ifElseNode];
+    const dispatchTextEditor = callbackMap[FlowNodeTypeEnum.textEditor];
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.ifElseNode).mockImplementation(async (props) => {
+      const result = await dispatchBranch(props);
+      firstBranch.resolve();
+      return result;
+    });
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.textEditor).mockImplementation(async (props) => {
+      await firstBranch.promise;
+      return dispatchTextEditor(props);
+    });
+    const loop = branch('loop');
+    loop.inputs[0].value = [
+      {
+        branchId: 'IF',
+        condition: 'AND',
+        list: [{ variable: ['marker', NodeOutputKeyEnum.text], condition: 'isEmpty' }]
+      }
+    ];
+    const marker = createNode('marker', FlowNodeTypeEnum.textEditor);
+    marker.inputs = [
+      {
+        label: 'textareaInput',
+        key: NodeInputKeyEnum.textareaInput,
+        renderTypeList: [FlowNodeInputTypeEnum.textarea],
+        value: 'visited'
+      }
+    ];
+    marker.outputs = [
+      {
+        id: NodeOutputKeyEnum.text,
+        key: NodeOutputKeyEnum.text,
+        type: FlowNodeOutputTypeEnum.static
+      }
+    ];
+    const start = await runStep({
+      runtimeNodes: [
+        select('select'),
+        loop,
+        marker,
+        { ...createNode('start', FlowNodeTypeEnum.workflowStart), isEntry: true }
+      ],
+      runtimeEdges: [
+        createEdge({ source: 'start', target: 'loop' }),
+        createEdge({ source: 'start', target: 'marker' }),
+        createEdge({
+          source: 'loop',
+          target: 'select',
+          status: 'waiting',
+          sourceHandle: 'loop-source-IF'
+        }),
+        createEdge({
+          source: 'loop',
+          target: 'marker',
+          status: 'waiting',
+          sourceHandle: 'loop-source-IF'
+        }),
+        createEdge({ source: 'marker', target: 'loop' })
+      ]
+    });
+
+    const initialBranch = await nextStep(start.debugResponse);
+    // 同一出口回连并出卡时，先完成这一轮的交互，回连不会覆盖待答入边。
+    expect(initialBranch.debugResponse.entryNodeIds).toEqual(['select']);
+    const paused = await nextStep(initialBranch.debugResponse);
+    expect(paused.workflowInteractiveResponse).toMatchObject({
+      type: 'userSelect',
+      status: 'pending'
+    });
+    expect(paused.workflowSuspendResult?.pendingInterrupts[0]?.sourceNodeId).toBe('select');
+    expect(paused.debugResponse.entryNodeIds).toEqual(['select']);
+    expect(paused.debugResponse.memoryEdges.find(({ target }) => target === 'select')?.status).toBe(
+      'active'
+    );
+
+    const suspendResult = paused.workflowSuspendResult!;
+    const resumed = await nextStep(paused.debugResponse, {
+      // 兼容请求携带额外历史节点 ID，只有实际排入本步的节点可以续跑。
+      checkpointContext: createWorkflowCheckpointContext({
+        checkpoint: {
+          scopes: suspendResult.scopes,
+          pendingInterrupts: suspendResult.pendingInterrupts
+        },
+        answeringInterrupt: suspendResult.pendingInterrupts[0]
+      }),
+      debugResumeNodeIds: ['select', 'marker'],
+      query: [{ text: { content: 'Choice' } }]
+    });
+    expect(resumed.debugResponse.nodeResponses.select).toMatchObject({
+      type: 'run',
+      response: { userSelectResult: 'Choice' }
+    });
+    expect(resumed.debugResponse.nodeResponses.marker?.type).not.toBe('run');
+  });
+
+  it.each(['skip', 'run'] as const)(
+    'leaves a merge waiting until the longer branch resolves to %s',
+    async (longPath) => {
+      const end =
+        longPath === 'skip' ? branch('end') : createNode('end', FlowNodeTypeEnum.textEditor);
+      const lastUpstreamId = longPath === 'skip' ? 'ignored' : 'end';
+      const start = await runStep({
+        runtimeNodes: [
+          { ...createNode('start', FlowNodeTypeEnum.workflowStart), isEntry: true },
+          ...['short', 'long', 'merge'].map((id) => createNode(id, FlowNodeTypeEnum.textEditor)),
+          end,
+          ...(longPath === 'skip' ? [createNode('ignored', FlowNodeTypeEnum.textEditor)] : [])
+        ],
+        runtimeEdges: [
+          createEdge({ source: 'start', target: 'short' }),
+          createEdge({ source: 'start', target: 'long' }),
+          createEdge({ source: 'short', target: 'merge' }),
+          createEdge({ source: 'long', target: 'end' }),
+          ...(longPath === 'skip'
+            ? [
+                createEdge({
+                  source: 'end',
+                  target: 'ignored',
+                  status: 'waiting',
+                  sourceHandle: 'end-source-IF'
+                })
+              ]
+            : []),
+          createEdge({ source: lastUpstreamId, target: 'merge' })
+        ]
+      });
+
+      const forked = await nextStep(start.debugResponse);
+      expect(forked.debugResponse.entryNodeIds).toEqual(['end']);
+      expect(
+        forked.debugResponse.memoryEdges.filter(({ target }) => target === 'merge')
+      ).toMatchObject([
+        { source: 'short', status: 'active' },
+        { source: lastUpstreamId, status: 'waiting' }
+      ]);
+
+      const ready = await nextStep(forked.debugResponse);
+      expect(ready.debugResponse.entryNodeIds).toEqual(['merge']);
+      expect(ready.debugResponse.nodeResponses.merge).toBeUndefined();
+      if (longPath === 'skip') expect(ready.debugResponse.nodeResponses.ignored.type).toBe('skip');
+      expect(
+        ready.debugResponse.memoryEdges.find(({ source }) => source === lastUpstreamId)?.status
+      ).toBe(longPath === 'skip' ? 'skipped' : 'active');
+
+      const done = await nextStep(ready.debugResponse);
+      expect(done.debugResponse.nodeResponses.merge.type).toBe('run');
+      expect(done.debugResponse.entryNodeIds).toEqual([]);
+    }
+  );
 });
 
 describe('dispatchWorkFlow explicit stop lifecycle', () => {
@@ -211,7 +695,10 @@ describe('dispatchWorkFlow explicit stop lifecycle', () => {
     query: [],
     histories: [],
     stream: false,
-    maxRunTimes: 10,
+    maxFileAmount: 20,
+    maxBytesPerFile: 1024,
+    concatUsage: vi.fn(),
+    resourceContext: { isRoot: false, resourceMap: new Map() },
     nodeResponseWriteConfig: { persistToDb: false, retainInMemory: true }
   });
 
@@ -221,33 +708,71 @@ describe('dispatchWorkFlow explicit stop lifecycle', () => {
   afterEach(() => vi.restoreAllMocks());
 
   it.each([undefined, 'v2'] as const)(
-    'honors an early stop for API version %s and cleans up before returning',
+    'honors an early stop for API version %s, preserves configured store variables, and cleans up before returning',
     async (version) => {
       await setAgentRuntimeStop(params);
       const start = vi.spyOn(callbackMap, FlowNodeTypeEnum.workflowStart);
 
-      await dispatchWorkFlow(createParams(version));
+      const result = await dispatchWorkFlow({
+        ...createParams(version),
+        variables: { customer: 'alice', ephemeralExtra: 'ignored' },
+        chatConfig: {
+          variables: [
+            {
+              key: 'customer',
+              type: VariableInputEnum.input,
+              valueType: WorkflowIOValueTypeEnum.string
+            } as any
+          ]
+        }
+      });
 
       expect(start).not.toHaveBeenCalled();
+      expect(result.stopped).toBe(true);
+      expect(result[DispatchNodeResponseKeyEnum.runTimes]).toBe(0);
+      expect(result[DispatchNodeResponseKeyEnum.newVariables]).toEqual({ customer: 'alice' });
       expect(await shouldWorkflowStop(params)).toBe(false);
     }
   );
 
+  it('initializes root memory from histories before running nodes and preserves untouched memories', async () => {
+    const baseline = { untouched: { value: 'history' } };
+    let observed = false;
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.workflowStart).mockImplementationOnce(async (props) => {
+      expect(props).not.toHaveProperty('memoryContext');
+      expect(getWorkflowContext().memoryContext.toRecord()).toEqual(baseline);
+      observed = true;
+      return { system_memories: { updated: { value: 42 } } };
+    });
+    const result = await dispatchWorkFlow({
+      ...createParams(),
+      histories: [
+        { obj: ChatRoleEnum.AI, value: [{ text: { content: 'previous' } }], memories: baseline }
+      ]
+    });
+    expect(observed).toBe(true);
+    expect(result.system_memories).toEqual({ ...baseline, updated: { value: 42 } });
+  });
+
   it('keeps a headless run alive after response close and stops on the shared Redis signal', async () => {
     const res = new EventEmitter();
+    let callbackCompleted = false;
     const start = vi
       .spyOn(callbackMap, FlowNodeTypeEnum.workflowStart)
-      .mockImplementationOnce(async ({ checkIsStopping }) => {
+      .mockImplementationOnce(async () => {
+        const { checkIsStopping } = getWorkflowContext();
         res.emit('close');
         expect(checkIsStopping()).toBe(false);
         await setAgentRuntimeStop(params);
         await vi.waitFor(() => expect(checkIsStopping()).toBe(true));
+        callbackCompleted = true;
         return {};
       });
 
     await dispatchWorkFlow({ ...createParams(), res: res as any });
 
     expect(start).toHaveBeenCalledOnce();
+    expect(callbackCompleted).toBe(true);
     expect(await shouldWorkflowStop(params)).toBe(false);
   });
 
@@ -262,6 +787,202 @@ describe('dispatchWorkFlow explicit stop lifecycle', () => {
     const count = read.mock.calls.length;
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(read).toHaveBeenCalledTimes(count);
+  });
+
+  it('strips failure details on non-moderation node error during stop and reports stopped in dispatchWorkFlow', async () => {
+    const originalTool = callbackMap[FlowNodeTypeEnum.tool];
+    const node = createNode('tool-normal-stop', FlowNodeTypeEnum.tool);
+    node.isEntry = true;
+    callbackMap[FlowNodeTypeEnum.tool] = vi.fn(async () => {
+      await setAgentRuntimeStop(params);
+      throw new Error('Request aborted by stop');
+    });
+
+    try {
+      const result = await dispatchWorkFlow({
+        ...createParams('v2'),
+        runtimeNodes: [node]
+      });
+
+      expect(result.stopped).toBe(true);
+      expect(result.workflowRuntimeSummary.errorCount).toBe(0);
+      expect(result.flatNodeResponses?.[0]?.error).toBeUndefined();
+      expect(result.flatNodeResponses?.[0]?.errorText).toBeUndefined();
+    } finally {
+      callbackMap[FlowNodeTypeEnum.tool] = originalTool;
+    }
+  });
+});
+
+describe('dispatchWorkFlow entry context isolation', () => {
+  it.each([true, false])('stream=%s 时隔离入口参数，并保留断连检测和文件限额', async (stream) => {
+    const { teamId, tmbId } = await getUser('workflow-http-context');
+    const req = Object.assign(new EventEmitter(), {
+      aborted: false,
+      socket: new EventEmitter()
+    });
+    const res = Object.assign(new EventEmitter(), {
+      closed: false,
+      destroyed: false,
+      writableEnded: false,
+      writableFinished: false,
+      headersSent: false,
+      setHeader: vi.fn(),
+      end: vi.fn()
+    });
+    const workflowStreamResponse = getWorkflowResponseWrite({
+      res: res as any,
+      detail: true,
+      streamResponse: stream
+    });
+    initWorkflowSseResponse({ res: res as any, stream, responseWrite: workflowStreamResponse });
+
+    const nodeType = stream ? FlowNodeTypeEnum.agent : FlowNodeTypeEnum.textEditor;
+    const node = createNode('http-context-node', nodeType);
+    node.isEntry = true;
+    const agentSandboxPrepareActions: Parameters<
+      typeof dispatchWorkFlow
+    >[0]['agentSandboxPrepareActions'] = stream ? [async (context) => context] : undefined;
+    const concatUsage = vi.fn();
+    const executionContexts: Record<string, unknown>[] = [];
+    const fileContexts: ReturnType<typeof getWorkflowFileContext>[] = [];
+    const stoppingStates: boolean[] = [];
+    const variableValues: unknown[] = [];
+    const responseScopes: ReturnType<typeof getWorkflowContext>['nodeResponseSink'][] = [];
+    const runtimeControls: ReturnType<typeof getWorkflowContext>['runtimeControl'][] = [];
+    const previousConfig = global.systemInstanceConfig;
+    const entryBudget = stream ? 2 : 3;
+    const entryBudgetSnapshots: number[] = [];
+    const originalRun = WorkflowContext.run.bind(WorkflowContext);
+    const contextRun = vi.spyOn(WorkflowContext, 'run').mockImplementation((store, fn, ...rest) => {
+      entryBudgetSnapshots.push(store.runtimeControl.budget.remainingSteps);
+      return originalRun(store, fn, ...rest);
+    });
+    const responseSinkFactory = vi.spyOn(
+      WorkflowNodeResponse,
+      'createWorkflowEntryNodeResponseSink'
+    );
+    const activeSpan = vi.spyOn(Tracing, 'withActiveSpan');
+    const callback = vi.spyOn(callbackMap, nodeType).mockImplementation(async (props) => {
+      executionContexts.push(props);
+      props.usagePush([{ moduleName: 'context test', totalPoints: 2 }]);
+      fileContexts.push(getWorkflowFileContext());
+      stoppingStates.push(getWorkflowContext().checkIsStopping());
+      variableValues.push(getWorkflowContext().variableContext.get('chatId'));
+      responseScopes.push(getWorkflowContext().nodeResponseSink);
+      const currentControl = getWorkflowContext().runtimeControl;
+      runtimeControls.push({ ...currentControl, budget: { ...currentControl.budget } });
+      res.emit('close');
+      stoppingStates.push(getWorkflowContext().checkIsStopping());
+      return {};
+    });
+
+    try {
+      global.systemInstanceConfig = resolveSystemInstanceConfig({
+        performance: { workflow: { maxRunTimes: entryBudget } }
+      });
+      const result = await dispatchWorkFlow({
+        req: req as any,
+        res: res as any,
+        apiVersion: 'v1',
+        responseAllData: stream,
+        responseDetail: !stream,
+        mode: 'test',
+        uid: tmbId,
+        runningAppInfo: {
+          sourceType: ChatSourceTypeEnum.app,
+          sourceId: '507f1f77bcf86cd799439120',
+          teamId,
+          tmbId,
+          name: 'HTTP context isolation'
+        },
+        runningUserInfo: await getRunningUserInfoByTmbId(tmbId),
+        chatId: 'http-context-chat',
+        responseChatItemId: 'http-context-response',
+        histories: [],
+        query: [],
+        variables: {},
+        runtimeNodes: [node],
+        runtimeEdges: [],
+        maxFileAmount: 5,
+        maxBytesPerFile: 1024,
+        stream,
+        workflowStreamResponse,
+        concatUsage,
+        agentSandboxPrepareActions,
+        // 模拟入口扩展或旧调用方夹带的字段；类型收敛不能代替运行时正向选择。
+        ...{ unexpectedEntryField: 'must not reach callback' },
+        nodeResponseWriteConfig: { persistToDb: false, retainInMemory: false },
+        resourceContext: { teamId, isRoot: false, resourceMap: new Map() }
+      });
+
+      expect(executionContexts).toHaveLength(1);
+      expect(Object.keys(executionContexts[0]).sort()).toEqual(
+        [
+          'lang',
+          'requestOrigin',
+          'timezone',
+          'externalProvider',
+          'runningAppInfo',
+          'runningUserInfo',
+          'uid',
+          'chatId',
+          'responseChatItemId',
+          'histories',
+          'query',
+          'chatConfig',
+          'stream',
+          'retainDatasetCite',
+          'nodeResponseParentId',
+          'usageId',
+          'agentSandboxPrepareActions',
+          'node',
+          'runtimeNodes',
+          'runtimeNodesMap',
+          'runtimeEdges',
+          'params',
+          'usagePush',
+          'nodeSummary'
+        ].sort()
+      );
+      expect(executionContexts[0].agentSandboxPrepareActions).toBe(agentSandboxPrepareActions);
+      expect(executionContexts[0].node).toBe(node);
+      expect(concatUsage).toHaveBeenCalledExactlyOnceWith(2);
+      expect(variableValues).toEqual(['http-context-chat']);
+      // 入口激活流程 Context 时持有初始预算；进入节点 callback 前已同步预扣 1 步。
+      expect(contextRun).toHaveBeenCalledTimes(2);
+      expect(entryBudgetSnapshots).toEqual([entryBudget, entryBudget - 1]);
+      expect(runtimeControls[0]).toMatchObject({
+        mode: 'test',
+        callStack: [{ kind: 'root', appId: '507f1f77bcf86cd799439120' }],
+        budget: expect.objectContaining({ remainingSteps: entryBudget - 1 })
+      });
+      expect(responseScopes[0].workflowRuntimeSummary).toBe(result.workflowRuntimeSummary);
+      expect(fileContexts[0]?.limits).toEqual({ maxFileAmount: 5, maxBytesPerFile: 1024 });
+      expect(stoppingStates).toEqual([false, true]);
+      expect(responseSinkFactory).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apiVersion: 'v1',
+          responseAllData: stream,
+          responseDetail: !stream
+        })
+      );
+      expect(activeSpan).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'workflow.run',
+          attributes: expect.objectContaining({ 'fastgpt.workflow.app_version': 'v1' })
+        }),
+        expect.any(Function)
+      );
+      expect(res.setHeader).toHaveBeenCalledTimes(stream ? 5 : 0);
+    } finally {
+      global.systemInstanceConfig = previousConfig;
+      activeSpan.mockRestore();
+      responseSinkFactory.mockRestore();
+      contextRun.mockRestore();
+      callback.mockRestore();
+      res.emit('close');
+    }
   });
 });
 
@@ -638,6 +1359,47 @@ describe('getWorkflowNodeRunParams', () => {
     };
   };
 
+  it.each([FlowNodeTypeEnum.userSelect, FlowNodeTypeEnum.formInput])(
+    'uses the default configuration when %s has a null option value',
+    (flowNodeType) => {
+      const node = createNode('choices', flowNodeType);
+      const isUserSelect = flowNodeType === FlowNodeTypeEnum.userSelect;
+      const key = isUserSelect
+        ? NodeInputKeyEnum.userSelectOptions
+        : NodeInputKeyEnum.userInputForms;
+      const listReference = [[VARIABLE_NODE_ID, 'options']];
+      const defaultValue = isUserSelect
+        ? listReference
+        : [
+            {
+              type: FlowNodeInputTypeEnum.select,
+              listInputType: FlowNodeInputTypeEnum.reference,
+              listReference
+            }
+          ];
+      const input = {
+        key,
+        label: 'Options',
+        renderTypeList: [
+          isUserSelect ? FlowNodeInputTypeEnum.reference : FlowNodeInputTypeEnum.custom
+        ],
+        valueType: WorkflowIOValueTypeEnum.any,
+        value: null,
+        defaultValue,
+        debugValueOverride: true
+      };
+      node.inputs = [input];
+      const runtimeArgs = {
+        node,
+        runtimeNodesMap: new Map(),
+        variableState: createVariableState().state
+      };
+
+      expect(getWorkflowNodeRunParams(runtimeArgs)[key]).toEqual(defaultValue);
+      expect(getWorkflowNodeRunParams({ ...runtimeArgs, isDebugMode: true })[key]).toBeNull();
+    }
+  );
+
   it('resolves the same whole-filter reference in Agent inputs and legacy nested settings', () => {
     const filterJson = '{"tags":{"$and":[{"department":{"$in":["finance"]}}]}}';
     const node = createNode('agent', FlowNodeTypeEnum.agent);
@@ -879,6 +1641,114 @@ describe('getWorkflowNodeRunParams', () => {
 
     expect(params.payload).toBe(refValue);
     expect(variableState.getToRuntimeRecordCount()).toBe(1);
+  });
+
+  it.each(['previous', 'first'])(
+    'visits one incoming bucket per node when a chain refers to the %s node',
+    (source) => {
+      const nodes = Array.from({ length: 240 }, (_, index) => {
+        const node = createNode(String(index), FlowNodeTypeEnum.textEditor);
+        node.inputs = [
+          {
+            key: 'payload',
+            label: '',
+            renderTypeList: [FlowNodeInputTypeEnum.reference],
+            value: [String(source === 'first' ? 0 : index - 1), 'payload'],
+            valueType: WorkflowIOValueTypeEnum.number
+          }
+        ];
+        node.outputs = [
+          {
+            id: 'payload',
+            key: 'payload',
+            type: FlowNodeOutputTypeEnum.static,
+            value: index,
+            valueType: WorkflowIOValueTypeEnum.number
+          }
+        ];
+        return node;
+      });
+      const runtimeNodesMap = new Map(nodes.map((node) => [node.nodeId, node]));
+      const graph = createRuntimeReferenceGraph({
+        runtimeNodesMap,
+        runtimeEdges: nodes
+          .slice(1)
+          .map((node, index) => createEdge({ source: String(index), target: node.nodeId }))
+      });
+      const getIncomingEdges = vi.spyOn(graph, 'getIncomingEdges');
+      const variableState = createTestVariableContext();
+      for (const [index, node] of nodes.slice(1).entries()) {
+        expect(
+          getWorkflowNodeRunParams({
+            node,
+            runtimeNodesMap,
+            variableState,
+            getReferenceGraph: () => graph
+          }).payload
+        ).toBe(source === 'first' ? 0 : index);
+      }
+      expect(getIncomingEdges).toHaveBeenCalledTimes(nodes.length - 1);
+    }
+  );
+
+  it.each([
+    { label: 'string', value: 'debug value', valueType: WorkflowIOValueTypeEnum.string },
+    { label: 'number', value: 42, valueType: WorkflowIOValueTypeEnum.number },
+    { label: 'boolean', value: false, valueType: WorkflowIOValueTypeEnum.boolean },
+    { label: 'object', value: { nested: true }, valueType: WorkflowIOValueTypeEnum.object },
+    {
+      label: 'array',
+      value: ['first', 'second'],
+      valueType: WorkflowIOValueTypeEnum.arrayString
+    }
+  ])('preserves $label debug overrides on reference inputs', ({ value, valueType }) => {
+    const node = createNode('target', FlowNodeTypeEnum.textEditor);
+    node.inputs = [
+      Object.assign(
+        {
+          key: 'payload',
+          label: '',
+          renderTypeList: [FlowNodeInputTypeEnum.reference],
+          selectedType: FlowNodeInputTypeEnum.reference,
+          value,
+          valueType
+        },
+        { debugValueOverride: true }
+      )
+    ];
+
+    expect(
+      getWorkflowNodeRunParams({
+        node,
+        runtimeNodesMap: new Map(),
+        variableState: createTestVariableContext(),
+        isDebugMode: true
+      }).payload
+    ).toEqual(value);
+  });
+
+  it('keeps legacy unmarked debug literals while clearing a saved reference', () => {
+    const value = ['first', 'second'];
+    const node = createNode('target', FlowNodeTypeEnum.textEditor);
+    const args = {
+      node,
+      runtimeNodesMap: new Map(),
+      variableState: createTestVariableContext(),
+      isDebugMode: true,
+      getReferenceGraph: () => ({ getIncomingEdges: () => [] })
+    };
+    const input = {
+      key: 'payload',
+      label: '',
+      renderTypeList: [FlowNodeInputTypeEnum.reference],
+      value,
+      valueType: WorkflowIOValueTypeEnum.arrayString
+    };
+    node.inputs = [input];
+    expect(getWorkflowNodeRunParams(args).payload).toEqual(value);
+
+    node.inputs = [Object.assign({}, input, { debugValueOverride: false })];
+    expect(getWorkflowNodeRunParams(args).payload).toBeUndefined();
   });
 
   it('同节点引用工具参数时不读取 input value', () => {
@@ -1139,17 +2009,26 @@ describe('runWorkflow catchError', () => {
           createNode('error', FlowNodeTypeEnum.textEditor)
         ],
         runtimeEdges: [
-          createEdge('source', 'success', 'waiting', 'source-source-right'),
-          createEdge('source', 'error', 'waiting', 'source-source_catch-right')
+          createEdge({
+            source: 'source',
+            target: 'success',
+            status: 'waiting',
+            sourceHandle: 'source-source-right'
+          }),
+          createEdge({
+            source: 'source',
+            target: 'error',
+            status: 'waiting',
+            sourceHandle: 'source-source_catch-right'
+          })
         ],
-        variableState: createWorkflowVariableState(),
+        variableContext: createTestVariableContext(),
         externalProvider: {},
         workflowDispatchDeep: 0,
         maxRunTimes: 10,
         stream: false,
         responseDetail: true,
-        responseAllData: true,
-        checkIsStopping: () => false
+        responseAllData: true
       } as any);
       expect(called).toEqual(['source', outcome === 'success' ? 'success' : 'error']);
       expect(source.outputs[0].value).toBe(
@@ -1261,7 +2140,7 @@ describe('runWorkflow catchError', () => {
               status: 'waiting'
             }
           ],
-          variableState: createWorkflowVariableState(),
+          variableContext: createTestVariableContext(),
           externalProvider: {},
           workflowDispatchDeep: 0,
           maxRunTimes: 10,
@@ -1337,14 +2216,13 @@ describe('runWorkflow assistant response aggregation', () => {
         chatConfig: {},
         runtimeNodes: [chatNode],
         runtimeEdges: [],
-        variableState: createWorkflowVariableState(),
+        variableContext: createTestVariableContext(),
         externalProvider: {},
         workflowDispatchDeep: 0,
         maxRunTimes: 10,
         stream: false,
         responseDetail: true,
-        responseAllData: true,
-        checkIsStopping: () => false
+        responseAllData: true
       } as any);
 
       expect(callbackMap[FlowNodeTypeEnum.chatNode]).toHaveBeenCalledTimes(1);
@@ -1363,7 +2241,6 @@ describe('runWorkflow assistant response aggregation', () => {
 
 describe('WorkflowQueue', () => {
   describe('WorkflowQueue utils', () => {
-    // buildNodeEdgeGroupsMap 已经单独写了
     describe('buildEdgeIndex', () => {
       it('应该正确构建空边列表的索引', () => {
         const result = WorkflowQueue.buildEdgeIndex({ runtimeEdges: [] });
@@ -1373,7 +2250,7 @@ describe('WorkflowQueue', () => {
       });
 
       it('应该正确构建单条边的索引', () => {
-        const edges = [createEdge('A', 'B', 'waiting')];
+        const edges = [createEdge({ source: 'A', target: 'B', status: 'waiting' })];
 
         const result = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
 
@@ -1384,7 +2261,10 @@ describe('WorkflowQueue', () => {
       });
 
       it('应该正确构建多条边的索引 (A→B, B→C)', () => {
-        const edges = [createEdge('A', 'B', 'waiting'), createEdge('B', 'C', 'active')];
+        const edges = [
+          createEdge({ source: 'A', target: 'B', status: 'waiting' }),
+          createEdge({ source: 'B', target: 'C', status: 'active' })
+        ];
 
         const result = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
 
@@ -1395,7 +2275,10 @@ describe('WorkflowQueue', () => {
       });
 
       it('应该正确处理一个节点有多条输出边 (A→B, A→C)', () => {
-        const edges = [createEdge('A', 'B', 'waiting'), createEdge('A', 'C', 'active')];
+        const edges = [
+          createEdge({ source: 'A', target: 'B', status: 'waiting' }),
+          createEdge({ source: 'A', target: 'C', status: 'active' })
+        ];
 
         const result = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
 
@@ -1405,7 +2288,10 @@ describe('WorkflowQueue', () => {
       });
 
       it('应该正确处理一个节点有多条输入边 (A→C, B→C)', () => {
-        const edges = [createEdge('A', 'C', 'waiting'), createEdge('B', 'C', 'active')];
+        const edges = [
+          createEdge({ source: 'A', target: 'C', status: 'waiting' }),
+          createEdge({ source: 'B', target: 'C', status: 'active' })
+        ];
 
         const result = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
 
@@ -1416,15 +2302,29 @@ describe('WorkflowQueue', () => {
 
       it('应该过滤掉 selectedTools 相关的边', () => {
         const edges = [
-          createEdge('A', 'B', 'waiting'),
-          createEdge('A', 'C', 'active', 'selectedTools', 'target-left'),
-          createEdge('D', 'E', 'waiting', 'source-right', 'selectedTools')
+          createEdge({ source: 'A', target: 'B', status: 'waiting' }),
+          createEdge({
+            source: 'A',
+            target: 'C',
+            status: 'active',
+            sourceHandle: 'selectedTools',
+            targetHandle: 'target-left'
+          }),
+          createEdge({
+            source: 'D',
+            target: 'E',
+            status: 'waiting',
+            sourceHandle: 'source-right',
+            targetHandle: 'selectedTools'
+          })
         ];
 
         const result = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
 
         // 只有第一条边应该被索引
         expect(result.bySource.get('A')).toHaveLength(1);
+        expect(result.controlEdges).toEqual([edges[0]]);
+        expect(result.controlEdges[0]).toBe(result.bySource.get('A')?.[0]);
         expect(result.bySource.get('A')?.[0].target).toBe('B');
         expect(result.bySource.has('D')).toBe(false);
         expect(result.byTarget.has('C')).toBe(false);
@@ -1432,7 +2332,10 @@ describe('WorkflowQueue', () => {
       });
 
       it('应该正确处理循环边 (A→B→A)', () => {
-        const edges = [createEdge('A', 'B', 'active'), createEdge('B', 'A', 'waiting')];
+        const edges = [
+          createEdge({ source: 'A', target: 'B', status: 'active' }),
+          createEdge({ source: 'B', target: 'A', status: 'waiting' })
+        ];
 
         const result = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
 
@@ -1444,11 +2347,11 @@ describe('WorkflowQueue', () => {
 
       it('应该正确处理复杂图结构', () => {
         const edges = [
-          createEdge('A', 'B', 'active'),
-          createEdge('A', 'C', 'active'),
-          createEdge('B', 'D', 'waiting'),
-          createEdge('C', 'D', 'waiting'),
-          createEdge('D', 'E', 'skipped')
+          createEdge({ source: 'A', target: 'B', status: 'active' }),
+          createEdge({ source: 'A', target: 'C', status: 'active' }),
+          createEdge({ source: 'B', target: 'D', status: 'waiting' }),
+          createEdge({ source: 'C', target: 'D', status: 'waiting' }),
+          createEdge({ source: 'D', target: 'E', status: 'skipped' })
         ];
 
         const result = WorkflowQueue.buildEdgeIndex({ runtimeEdges: edges });
@@ -1458,173 +2361,6 @@ describe('WorkflowQueue', () => {
         expect(result.bySource.get('C')).toHaveLength(1);
         expect(result.bySource.get('D')).toHaveLength(1);
         expect(result.byTarget.get('D')).toHaveLength(2);
-      });
-    });
-
-    describe('getNodeRunStatus', () => {
-      it('应该返回 run - 入口节点无输入边', () => {
-        const node = createNode('A', FlowNodeTypeEnum.workflowStart);
-        const nodeEdgeGroupsMap = new Map();
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('run');
-      });
-
-      it('应该返回 run - 节点有空的边分组', () => {
-        const node = createNode('A', FlowNodeTypeEnum.pluginInput);
-        const nodeEdgeGroupsMap = new Map([['A', []]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('run');
-      });
-
-      it('应该返回 run - 单组边中有 active 且无 waiting', () => {
-        const node = createNode('B', FlowNodeTypeEnum.pluginInput);
-        const edges = [createEdge('A', 'B', 'active')];
-        const nodeEdgeGroupsMap = new Map([['B', [edges]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('run');
-      });
-
-      it('应该返回 run - 单组边中有多个 active 且无 waiting', () => {
-        const node = createNode('C', FlowNodeTypeEnum.pluginInput);
-        const edges = [createEdge('A', 'C', 'active'), createEdge('B', 'C', 'active')];
-        const nodeEdgeGroupsMap = new Map([['C', [edges]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('run');
-      });
-
-      it('应该返回 run - 单组边中有 active 和 skipped，无 waiting', () => {
-        const node = createNode('C', FlowNodeTypeEnum.pluginInput);
-        const edges = [createEdge('A', 'C', 'active'), createEdge('B', 'C', 'skipped')];
-        const nodeEdgeGroupsMap = new Map([['C', [edges]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('run');
-      });
-
-      it('应该返回 run - 多组边中任意一组满足条件（有 active 无 waiting）', () => {
-        const node = createNode('D', FlowNodeTypeEnum.pluginInput);
-        const group1 = [createEdge('A', 'D', 'waiting')];
-        const group2 = [createEdge('B', 'D', 'active'), createEdge('C', 'D', 'skipped')];
-        const nodeEdgeGroupsMap = new Map([['D', [group1, group2]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('run');
-      });
-
-      it('应该返回 skip - 单组边全部为 skipped', () => {
-        const node = createNode('B', FlowNodeTypeEnum.pluginInput);
-        const edges = [createEdge('A', 'B', 'skipped')];
-        const nodeEdgeGroupsMap = new Map([['B', [edges]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('skip');
-      });
-
-      it('应该返回 skip - 单组边中多条边全部为 skipped', () => {
-        const node = createNode('C', FlowNodeTypeEnum.pluginInput);
-        const edges = [createEdge('A', 'C', 'skipped'), createEdge('B', 'C', 'skipped')];
-        const nodeEdgeGroupsMap = new Map([['C', [edges]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('skip');
-      });
-
-      it('应该返回 skip - 多组边中任意一组全部为 skipped', () => {
-        const node = createNode('D', FlowNodeTypeEnum.pluginInput);
-        const group1 = [createEdge('A', 'D', 'waiting')];
-        const group2 = [createEdge('B', 'D', 'skipped'), createEdge('C', 'D', 'skipped')];
-        const nodeEdgeGroupsMap = new Map([['D', [group1, group2]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('wait');
-      });
-
-      it('应该返回 wait - 单组边全部为 waiting', () => {
-        const node = createNode('B', FlowNodeTypeEnum.pluginInput);
-        const edges = [createEdge('A', 'B', 'waiting')];
-        const nodeEdgeGroupsMap = new Map([['B', [edges]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('wait');
-      });
-
-      it('应该返回 wait - 单组边中有 waiting 无 active', () => {
-        const node = createNode('C', FlowNodeTypeEnum.pluginInput);
-        const edges = [createEdge('A', 'C', 'waiting'), createEdge('B', 'C', 'skipped')];
-        const nodeEdgeGroupsMap = new Map([['C', [edges]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('wait');
-      });
-
-      it('应该返回 wait - 单组边中有 active 但也有 waiting', () => {
-        const node = createNode('C', FlowNodeTypeEnum.pluginInput);
-        const edges = [createEdge('A', 'C', 'active'), createEdge('B', 'C', 'waiting')];
-        const nodeEdgeGroupsMap = new Map([['C', [edges]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('wait');
-      });
-
-      it('应该返回 wait - 多组边都不满足 run 或 skip 条件', () => {
-        const node = createNode('D', FlowNodeTypeEnum.pluginInput);
-        const group1 = [createEdge('A', 'D', 'waiting')];
-        const group2 = [createEdge('B', 'D', 'waiting'), createEdge('C', 'D', 'skipped')];
-        const nodeEdgeGroupsMap = new Map([['D', [group1, group2]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('wait');
-      });
-
-      it('应该返回 wait - 多组边中有 active+waiting 组合', () => {
-        const node = createNode('D', FlowNodeTypeEnum.pluginInput);
-        const group1 = [createEdge('A', 'D', 'active'), createEdge('B', 'D', 'waiting')];
-        const group2 = [createEdge('C', 'D', 'waiting')];
-        const nodeEdgeGroupsMap = new Map([['D', [group1, group2]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        expect(result).toBe('wait');
-      });
-
-      it('边界情况 - 空边组应该返回 skip（空数组的 every 返回 true）', () => {
-        const node = createNode('A', FlowNodeTypeEnum.pluginInput);
-        const nodeEdgeGroupsMap = new Map([['A', [[]]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        // 空数组的 every() 总是返回 true，所以 group.every(edge => edge.status === 'skipped') 为 true
-        expect(result).toBe('skip');
-      });
-
-      it('复杂场景 - 三组边的优先级判断', () => {
-        const node = createNode('E', FlowNodeTypeEnum.pluginInput);
-        const group1 = [createEdge('A', 'E', 'waiting')]; // wait
-        const group2 = [createEdge('B', 'E', 'skipped'), createEdge('C', 'E', 'skipped')]; // skip
-        const group3 = [createEdge('D', 'E', 'active')]; // run
-        const nodeEdgeGroupsMap = new Map([['E', [group1, group2, group3]]]);
-
-        const result = WorkflowQueue.getNodeRunStatus({ node, nodeEdgeGroupsMap });
-
-        // 任意一组满足 run 条件即返回 run
-        expect(result).toBe('run');
       });
     });
   });
@@ -1638,7 +2374,15 @@ describe('Workflow runtime LLM token summary', () => {
       const publish = vi.fn(async (items: any[]) => items.map((item) => item.response));
       const node = createNode('summary-node', FlowNodeTypeEnum.textEditor);
       node.isEntry = true;
-      callbackMap[FlowNodeTypeEnum.textEditor] = async ({ nodeSummary }) => {
+      callbackMap[FlowNodeTypeEnum.textEditor] = async ({ nodeSummary, ...nodeProps }) => {
+        for (const key of [
+          'apiVersion',
+          'responseAllData',
+          'responseDetail',
+          'showSkillReferences'
+        ]) {
+          expect(nodeProps).not.toHaveProperty(key);
+        }
         nodeSummary.mergeNodeSummary({
           llmInputTokens: mode === 'throw' ? 10 : 30,
           llmOutputTokens: mode === 'throw' ? 3 : 7
@@ -1667,12 +2411,16 @@ describe('Workflow runtime LLM token summary', () => {
           chatConfig: {},
           runtimeNodes: [node],
           runtimeEdges: [],
-          variableState: createWorkflowVariableState(),
+          variableContext: createTestVariableContext(),
           externalProvider: {},
           workflowDispatchDeep: 0,
           maxRunTimes: 10,
-          checkIsStopping: () => false,
+
           isToolCall: mode === 'throw',
+          // 模拟旧调用方通过展开对象继续夹带入口字段，最终节点边界仍必须过滤。
+          responseAllData: true,
+          responseDetail: false,
+          showSkillReferences: true,
           nodeResponseSink: {
             publish
           }
@@ -1688,7 +2436,7 @@ describe('Workflow runtime LLM token summary', () => {
             expect.objectContaining({
               response: expect.objectContaining({
                 nodeId: 'summary-node',
-                error: 'after LLM'
+                errorText: 'after LLM'
               }),
               emit: true
             })
@@ -1753,7 +2501,7 @@ describe('Workflow runtime error summary', () => {
           chatConfig: {},
           runtimeNodes: nodes,
           runtimeEdges: [],
-          variableState: createWorkflowVariableState(),
+          variableContext: createTestVariableContext(),
           externalProvider: {},
           workflowDispatchDeep: 0,
           maxRunTimes: 10,
@@ -1774,7 +2522,8 @@ describe('Workflow runtime error summary', () => {
         expect(result.workflowRuntimeSummary).not.toHaveProperty('error');
         for (const call of publish.mock.calls) {
           for (const { response } of call[0]) {
-            expect(typeof (response.error ?? response.errorText)).toBe('string');
+            expect(typeof response.errorText).toBe('string');
+            expect(response.error).toBeUndefined();
             expect(JSON.stringify(response)).not.toContain('private-cause');
           }
         }
@@ -1785,6 +2534,95 @@ describe('Workflow runtime error summary', () => {
       }
     }
   );
+
+  const teamId = '654a4107c32f3bf5f998452f';
+  const tmbId = '65ab7007462ada7dbb899948';
+  const sourceId = '67e0d5535c02d1d5cdede721';
+  const errUser = { username: 'u', teamName: 't', memberName: 'm', contact: '', teamId, tmbId };
+  const errApp = { sourceType: ChatSourceTypeEnum.app, sourceId, name: 'e', teamId, tmbId };
+  const runSingleNodeForErrorNorm = (
+    node: RuntimeNodeItemType,
+    overrides: Partial<Parameters<typeof runWorkflow>[0]> = {}
+  ) =>
+    runWorkflow({
+      apiVersion: 'v2',
+      mode: 'chat',
+      timezone: 'Asia/Shanghai',
+      uid: tmbId,
+      chatId: 'error-norm-chat',
+      responseChatItemId: 'error-norm-resp',
+      stream: false,
+      runningAppInfo: errApp,
+      runningUserInfo: errUser,
+      histories: [],
+      query: [],
+      runtimeNodes: [node],
+      runtimeEdges: [],
+      externalProvider: {},
+      ...overrides
+    });
+
+  it('populates errorText when a node returns rawError without responseData', async () => {
+    const original = callbackMap[FlowNodeTypeEnum.textEditor];
+    const node = { ...createNode('raw-only-node', FlowNodeTypeEnum.textEditor), isEntry: true };
+    callbackMap[FlowNodeTypeEnum.textEditor] = vi.fn(async () => ({
+      rawError: new Error('Agent runtime crashed'),
+      error: { system_error_text: 'Agent runtime crashed' }
+    }));
+    const publish = vi.fn(async (items: WorkflowNodeResponse.WorkflowNodeResponseInput[]) =>
+      items.map((item) => item.response)
+    );
+    try {
+      const result = await runSingleNodeForErrorNorm(node, { nodeResponseSink: { publish } });
+      expect(result.workflowRuntimeSummary).toMatchObject({
+        errorCount: 1,
+        errorText: 'Agent runtime crashed'
+      });
+      expect(publish).toHaveBeenCalledWith([
+        expect.objectContaining({
+          response: expect.objectContaining({
+            nodeId: 'raw-only-node',
+            errorText: 'Agent runtime crashed'
+          })
+        })
+      ]);
+      expect(publish.mock.calls[0][0][0].response.error).toBeUndefined();
+    } finally {
+      callbackMap[FlowNodeTypeEnum.textEditor] = original;
+    }
+  });
+
+  it('skips empty toolRes shell on isToolCall moderation after a current-layer error response', async () => {
+    const original = callbackMap[FlowNodeTypeEnum.agent];
+    const node = { ...createNode('sub-flat-agent', FlowNodeTypeEnum.agent), isEntry: true };
+    const publish = vi.fn(async (items: WorkflowNodeResponse.WorkflowNodeResponseInput[]) =>
+      items.map((i) => i.response)
+    );
+    const msg = MODERATION_BLOCKED_ERROR_MESSAGE;
+    const response = {
+      id: 'master-mod',
+      nodeId: 'sub-flat-agent-main',
+      moduleName: 'chat:master_agent_call',
+      moduleType: FlowNodeTypeEnum.agent,
+      errorText: msg
+    };
+    callbackMap[FlowNodeTypeEnum.agent] = vi.fn(async () => {
+      await getWorkflowContext().nodeResponseSink.publish([{ response }]);
+      return { rawError: new UserError(msg), error: { [NodeOutputKeyEnum.errorText]: msg } };
+    });
+    try {
+      const res = await runSingleNodeForErrorNorm(node, {
+        isToolCall: true,
+        nodeResponseSink: { hasOutput: true, publish }
+      });
+      expect(res[DispatchNodeResponseKeyEnum.toolResponse]).toBe(MODERATION_BLOCKED_REPLACE_TEXT);
+      expect(res.workflowRuntimeSummary.hasModerationBlock).toBe(true);
+      const out = publish.mock.calls.flatMap(([i]) => i.map((x) => x.response));
+      expect(out).toMatchObject([{ id: 'master-mod', errorText: msg }]);
+    } finally {
+      callbackMap[FlowNodeTypeEnum.agent] = original;
+    }
+  });
 
   it.each(['error', 'errorText'] as const)(
     'does not log display-only responseData.%s',
@@ -1803,31 +2641,7 @@ describe('Workflow runtime error summary', () => {
       warn.mockClear();
 
       try {
-        const result = await runWorkflow({
-          apiVersion: 'v2',
-          mode: 'chat',
-          runningAppInfo: {
-            id: '67e0d5535c02d1d5cdede721',
-            name: 'node response error type',
-            teamId: '654a4107c32f3bf5f998452f',
-            tmbId: '65ab7007462ada7dbb899948'
-          },
-          runningUserInfo: {
-            teamId: '654a4107c32f3bf5f998452f',
-            tmbId: '65ab7007462ada7dbb899948'
-          },
-          histories: [],
-          query: [],
-          chatConfig: {},
-          runtimeNodes: [node],
-          runtimeEdges: [],
-          variableState: createWorkflowVariableState(),
-          externalProvider: {},
-          workflowDispatchDeep: 0,
-          maxRunTimes: 10,
-          checkIsStopping: () => false,
-          nodeResponseSink: { publish }
-        } as any);
+        const result = await runSingleNodeForErrorNorm(node, { nodeResponseSink: { publish } });
 
         expect(result.workflowRuntimeSummary).toMatchObject({
           errorCount: 1,
@@ -1863,31 +2677,7 @@ describe('Workflow runtime error summary', () => {
     warn.mockClear();
 
     try {
-      const result = await runWorkflow({
-        apiVersion: 'v2',
-        mode: 'chat',
-        runningAppInfo: {
-          id: '67e0d5535c02d1d5cdede721',
-          name: 'tool error summary',
-          teamId: '654a4107c32f3bf5f998452f',
-          tmbId: '65ab7007462ada7dbb899948'
-        },
-        runningUserInfo: {
-          teamId: '654a4107c32f3bf5f998452f',
-          tmbId: '65ab7007462ada7dbb899948'
-        },
-        histories: [],
-        query: [],
-        chatConfig: {},
-        runtimeNodes: [node],
-        isToolCall,
-        runtimeEdges: [],
-        variableState: createWorkflowVariableState(),
-        externalProvider: {},
-        workflowDispatchDeep: 0,
-        maxRunTimes: 10,
-        checkIsStopping: () => false
-      } as any);
+      const result = await runSingleNodeForErrorNorm(node, { isToolCall });
 
       expect(result.workflowRuntimeSummary).toMatchObject({
         errorCount: isToolCall ? 0 : 1
@@ -1958,7 +2748,7 @@ describe('Workflow raw error logging', () => {
             chatConfig: {},
             runtimeNodes: [parent],
             runtimeEdges: [],
-            variableState: createWorkflowVariableState(),
+            variableContext: createTestVariableContext(),
             externalProvider: {},
             workflowDispatchDeep: 0,
             maxRunTimes: 10,
@@ -1997,7 +2787,7 @@ describe('runWorkflow inline MCP discovery timing', () => {
           { name: 'search', description: 'Search', inputSchema: { type: 'object', properties: {} } }
         ]);
       const secrets = vi.spyOn(secretUtils, 'getSecretValue');
-      const variableState = createWorkflowVariableState({ token: 'stale-token' });
+      const variableContext = createTestVariableContext({ token: 'stale-token' });
       const login = createNode('login', FlowNodeTypeEnum.textEditor);
       login.isEntry = scenario !== 'resume';
       login.outputs = [
@@ -2024,37 +2814,48 @@ describe('runWorkflow inline MCP discovery timing', () => {
       };
       const runtimeNodes = [login, toolCall, toolSet];
       const runtimeEdges = [
-        createEdge('login', 'tool-call', scenario === 'resume' ? 'active' : 'waiting'),
-        createEdge(
-          'tool-call',
-          scenario === 'resume' ? 'mcp-set0' : 'mcp-set',
-          'waiting',
-          'selectedTools',
-          'selectedTools'
-        )
+        createEdge({
+          source: 'login',
+          target: 'tool-call',
+          status: scenario === 'resume' ? 'active' : 'waiting'
+        }),
+        createEdge({
+          source: 'tool-call',
+          target: scenario === 'resume' ? 'mcp-set0' : 'mcp-set',
+          status: 'waiting',
+          sourceHandle: 'selectedTools',
+          targetHandle: 'selectedTools'
+        })
       ];
       if (scenario === 'shared') {
         runtimeNodes.push(createNode('second-call', FlowNodeTypeEnum.toolCall));
         runtimeEdges.push(
-          createEdge('login', 'second-call'),
-          createEdge('second-call', 'mcp-set', 'waiting', 'selectedTools', 'selectedTools')
+          createEdge({ source: 'login', target: 'second-call' }),
+          createEdge({
+            source: 'second-call',
+            target: 'mcp-set',
+            status: 'waiting',
+            sourceHandle: 'selectedTools',
+            targetHandle: 'selectedTools'
+          })
         );
       }
       const executeLogin = vi
         .spyOn(callbackMap, FlowNodeTypeEnum.textEditor)
         .mockImplementation(async () => {
           expect(discovery).not.toHaveBeenCalled();
-          await variableState.set('token', 'current-token');
+          await variableContext.set('token', 'current-token');
           return { data: { token: 'current-token' } };
         });
       const executeToolCall = vi
         .spyOn(callbackMap, FlowNodeTypeEnum.toolCall)
         .mockImplementation(async (props) => {
           expect(discovery).toHaveBeenCalledOnce();
-          const searchTool = Array.from(props.runtimeNodesMap.values()).find((node) =>
-            node.toolConfig?.mcpTool && 'name' in node.toolConfig.mcpTool
-              ? node.toolConfig.mcpTool.name === 'search'
-              : false
+          const searchTool = Array.from<RuntimeNodeItemType>(props.runtimeNodesMap.values()).find(
+            (node) =>
+              node.toolConfig?.mcpTool && 'name' in node.toolConfig.mcpTool
+                ? node.toolConfig.mcpTool.name === 'search'
+                : false
           );
           expect(searchTool?.toolConfig?.mcpTool).toMatchObject({
             name: 'search',
@@ -2086,12 +2887,11 @@ describe('runWorkflow inline MCP discovery timing', () => {
         chatConfig: {},
         runtimeNodes,
         runtimeEdges,
-        variableState,
+        variableContext,
         externalProvider: {},
         workflowDispatchDeep: 0,
         maxRunTimes: 10,
-        stream: false,
-        checkIsStopping: () => false
+        stream: false
       } as any);
 
       expect(result.workflowRuntimeSummary.errorCount).toBe(0);
@@ -2101,4 +2901,358 @@ describe('runWorkflow inline MCP discovery timing', () => {
       expect(secrets.mock.results[0]?.value).toEqual({ Authorization: 'current-token' });
     }
   );
+});
+
+describe('Workflow stop grace period and orphan write fencing', () => {
+  const defaultTeamId = '654a4107c32f3bf5f998452f';
+  const defaultTmbId = '65ab7007462ada7dbb899948';
+  const defaultAppId = '67e0d5535c02d1d5cdede721';
+
+  const createStopRunProps = (
+    stopController: AbortController,
+    overrides: Record<string, any> = {}
+  ) =>
+    ({
+      apiVersion: 'v2',
+      mode: 'chat',
+      runningAppInfo: {
+        id: defaultAppId,
+        sourceType: ChatSourceTypeEnum.app,
+        sourceId: defaultAppId,
+        name: 'stop grace test',
+        teamId: defaultTeamId,
+        tmbId: defaultTmbId
+      },
+      runningUserInfo: {
+        teamId: defaultTeamId,
+        tmbId: defaultTmbId
+      },
+      histories: [],
+      query: [],
+      chatConfig: {},
+      runtimeNodes: [],
+      runtimeEdges: [],
+      variableContext: createTestVariableContext(),
+      externalProvider: {},
+      workflowDispatchDeep: 0,
+      maxRunTimes: 10,
+      checkIsStopping: () => stopController.signal.aborted,
+      stopSignal: stopController.signal,
+      ...overrides
+    }) as any;
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('preserves partial AI output on cooperative stop without activating downstream or catch edges', async () => {
+    const stopController = new AbortController();
+    const downstreamSpy = vi.spyOn(callbackMap, FlowNodeTypeEnum.textEditor).mockResolvedValue({
+      data: {}
+    });
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.chatNode).mockImplementation(async () => {
+      stopController.abort(new Error('Chat stopped'));
+      return {
+        data: { [NodeOutputKeyEnum.answerText]: 'partial answer' },
+        [DispatchNodeResponseKeyEnum.answerText]: 'partial answer',
+        [DispatchNodeResponseKeyEnum.assistantResponses]: [
+          { text: { content: 'partial answer' } } as any
+        ]
+      };
+    });
+
+    const chatNode = {
+      ...createNode('chat', FlowNodeTypeEnum.chatNode),
+      isEntry: true,
+      catchError: true
+    };
+    const nextNode = createNode('next', FlowNodeTypeEnum.textEditor);
+    const catchNode = createNode('catch', FlowNodeTypeEnum.textEditor);
+
+    const result = await runWorkflow(
+      createStopRunProps(stopController, {
+        runtimeNodes: [chatNode, nextNode, catchNode],
+        runtimeEdges: [
+          createEdge({ source: 'chat', target: 'next' }),
+          { ...createEdge({ source: 'chat', target: 'catch' }), sourceHandle: 'chat-source-catch' }
+        ]
+      })
+    );
+
+    expect(downstreamSpy).not.toHaveBeenCalled();
+    expect(result.workflowRuntimeSummary.errorCount).toBe(0);
+    expect(result[DispatchNodeResponseKeyEnum.assistantResponses]).toEqual([
+      expect.objectContaining({ text: { content: 'partial answer' } })
+    ]);
+  });
+
+  it('detaches hung leaf nodes after leafStopGraceMs, records finishReason=close, and blocks late orphan writes', async () => {
+    vi.spyOn(teamLimit, 'checkTeamAIPoints').mockResolvedValue(undefined);
+    const chatId = `stop-detach-chat-${Date.now()}`;
+    const stopTarget = { sourceType: ChatSourceTypeEnum.app, sourceId: defaultAppId, chatId };
+    const orphanGate = Promise.withResolvers<void>();
+    let orphanSettled = false;
+    const emittedEvents: unknown[] = [];
+
+    const downstreamSpy = vi.spyOn(callbackMap, FlowNodeTypeEnum.textEditor).mockResolvedValue({
+      data: {}
+    });
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.tool).mockImplementation(async () => {
+      const {
+        variableContext: currentVariableContext,
+        nodeResponseSink: currentNodeResponseSink,
+        workflowStreamResponse: currentStreamResponse
+      } = getWorkflowContext();
+      await setAgentRuntimeStop(stopTarget);
+      await orphanGate.promise;
+      orphanSettled = true;
+      await currentVariableContext.set('statusVar', 'late-mutation');
+      await currentNodeResponseSink.publish([
+        {
+          response: {
+            id: 'late-orphan-node',
+            nodeId: 'hung-tool',
+            moduleName: 'Hung Tool',
+            moduleType: FlowNodeTypeEnum.tool,
+            runningTime: 5
+          } as any
+        }
+      ]);
+      currentStreamResponse?.({ event: 'answer' as any, data: 'late chunk' });
+      return { data: {}, [DispatchNodeResponseKeyEnum.answerText]: 'late answer' };
+    });
+
+    try {
+      const hungNode = { ...createNode('hung-tool', FlowNodeTypeEnum.tool), isEntry: true };
+      const nextNode = createNode('next', FlowNodeTypeEnum.textEditor);
+
+      const startAt = Date.now();
+      const result = await waitWithTimeout(
+        dispatchWorkFlow({
+          apiVersion: 'v2',
+          mode: 'chat',
+          runningAppInfo: {
+            sourceType: ChatSourceTypeEnum.app,
+            sourceId: defaultAppId,
+            name: 'stop detach test',
+            teamId: defaultTeamId,
+            tmbId: defaultTmbId
+          },
+          runningUserInfo: {
+            username: 'test-user',
+            teamName: 'Test team',
+            memberName: 'Test member',
+            contact: '',
+            teamId: defaultTeamId,
+            tmbId: defaultTmbId,
+            externalProvider: {}
+          },
+          uid: 'stop-detach-uid',
+          chatId,
+          responseChatItemId: 'stop-detach-round',
+          histories: [],
+          query: [],
+          variables: { statusVar: 'initial' },
+          chatConfig: {
+            variables: [
+              {
+                id: 'v1',
+                key: 'statusVar',
+                label: 'statusVar',
+                type: VariableInputEnum.input
+              } as any
+            ]
+          },
+          runtimeNodes: [hungNode, nextNode],
+          runtimeEdges: [createEdge({ source: 'hung-tool', target: 'next' })],
+          stream: true,
+          workflowStreamResponse: (payload: unknown) => emittedEvents.push(payload),
+          maxFileAmount: 5,
+          maxBytesPerFile: 1024 * 1024,
+          resourceContext: { isRoot: false, resourceMap: new Map() },
+          nodeResponseWriteConfig: { persistToDb: false, retainInMemory: true },
+          leafStopGraceMs: 40
+        } as any),
+        800,
+        'hung workflow stop grace'
+      );
+      const elapsedMs = Date.now() - startAt;
+      const eventsBeforeOrphanSettle = emittedEvents.length;
+
+      expect(elapsedMs).toBeLessThan(600);
+      expect(orphanSettled).toBe(false);
+      expect(downstreamSpy).not.toHaveBeenCalled();
+      expect(result.workflowRuntimeSummary.errorCount).toBe(0);
+
+      orphanGate.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(orphanSettled).toBe(true);
+      expect(result[DispatchNodeResponseKeyEnum.newVariables]).toMatchObject({
+        statusVar: 'initial'
+      });
+      // 脱钩叶子仅补记一条 finishReason='close' 的轻量运行详情，迟到孤儿写入与 SSE 均被入口闸门拦截。
+      expect(result.flatNodeResponses).toEqual([
+        expect.objectContaining({ nodeId: 'hung-tool', finishReason: 'close' })
+      ]);
+      expect(emittedEvents.length).toBe(eventsBeforeOrphanSettle);
+    } finally {
+      orphanGate.resolve();
+    }
+  });
+
+  it('preserves fast sibling output while detaching only the hung parallel leaf node', async () => {
+    const stopController = new AbortController();
+    const hungGate = Promise.withResolvers<void>();
+
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.textEditor).mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return { data: {}, [DispatchNodeResponseKeyEnum.answerText]: 'fast sibling answer' };
+    });
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.tool).mockImplementation(async () => {
+      stopController.abort();
+      await hungGate.promise;
+      return { data: {}, [DispatchNodeResponseKeyEnum.answerText]: 'late hung answer' };
+    });
+
+    try {
+      const fastNode = {
+        ...createNode('fast-sibling', FlowNodeTypeEnum.textEditor),
+        isEntry: true
+      };
+      const hungNode = { ...createNode('hung-sibling', FlowNodeTypeEnum.tool), isEntry: true };
+      const result = await waitWithTimeout(
+        runWorkflow(
+          createStopRunProps(stopController, {
+            runtimeNodes: [fastNode, hungNode],
+            leafStopGraceMs: 40
+          })
+        ),
+        600,
+        'parallel sibling leaf stop'
+      );
+
+      expect(result.workflowRuntimeSummary.errorCount).toBe(0);
+      expect(result[DispatchNodeResponseKeyEnum.assistantResponses]).toEqual([
+        expect.objectContaining({ text: { content: 'fast sibling answer' } })
+      ]);
+    } finally {
+      hungGate.resolve();
+    }
+  });
+
+  it('dynamically defers outer detach while nested child workflow is active so inner outputs and usages return cleanly', async () => {
+    const stopController = new AbortController();
+    const innerOrphanGate = Promise.withResolvers<void>();
+
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.textEditor).mockImplementation(async (props) => {
+      props.usagePush([
+        {
+          moduleName: 'Inner Completed Step',
+          totalPoints: 7,
+          inputTokens: 10,
+          outputTokens: 5
+        } as any
+      ]);
+      return { data: {}, [DispatchNodeResponseKeyEnum.answerText]: 'inner partial output' };
+    });
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.tool).mockImplementation(async () => {
+      stopController.abort();
+      await innerOrphanGate.promise;
+      return { data: {} };
+    });
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.appModule).mockImplementation(async (props) => {
+      const innerDoneNode = {
+        ...createNode('inner-done', FlowNodeTypeEnum.textEditor),
+        isEntry: true
+      };
+      const innerHungNode = createNode('inner-hung', FlowNodeTypeEnum.tool);
+      const childRes = await runWorkflow({
+        ...props,
+        runtimeNodes: [innerDoneNode, innerHungNode],
+        runtimeEdges: [createEdge({ source: 'inner-done', target: 'inner-hung' })]
+      } as any);
+      props.usagePush(childRes.flowUsages);
+      return {
+        data: {},
+        [DispatchNodeResponseKeyEnum.assistantResponses]:
+          childRes[DispatchNodeResponseKeyEnum.assistantResponses]
+      };
+    });
+
+    try {
+      const parentAppNode = {
+        ...createNode('parent-child-app', FlowNodeTypeEnum.appModule),
+        isEntry: true
+      };
+      const result = await waitWithTimeout(
+        runWorkflow(
+          createStopRunProps(stopController, {
+            runtimeNodes: [parentAppNode],
+            leafStopGraceMs: 40
+          })
+        ),
+        800,
+        'nested child workflow stop grace'
+      );
+
+      expect(result.flowUsages).toEqual([
+        expect.objectContaining({ moduleName: 'Inner Completed Step', totalPoints: 7 })
+      ]);
+      expect(result[DispatchNodeResponseKeyEnum.assistantResponses]).toEqual([
+        expect.objectContaining({ text: { content: 'inner partial output' } })
+      ]);
+    } finally {
+      innerOrphanGate.resolve();
+    }
+  });
+
+  it('preserves moderation replacement in isToolCall workflow even when stop signal is aborted', async () => {
+    const stopController = new AbortController();
+    const node = { ...createNode('tool-mod-stop', FlowNodeTypeEnum.tool), isEntry: true };
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.tool).mockImplementation(async () => {
+      stopController.abort(new Error('Chat stopped'));
+      throw new UserError(MODERATION_BLOCKED_ERROR_MESSAGE);
+    });
+
+    const result = await runWorkflow(
+      createStopRunProps(stopController, {
+        runtimeNodes: [node],
+        isToolCall: true
+      })
+    );
+
+    expect(result.workflowRuntimeSummary.hasModerationBlock).toBe(true);
+    expect(result[DispatchNodeResponseKeyEnum.toolResponse]).toBe(MODERATION_BLOCKED_REPLACE_TEXT);
+    expect(result.workflowRuntimeSummary.errorCount).toBe(0);
+  });
+
+  it('suppresses interactive output and SSE event when workflow is stopping', async () => {
+    const stopController = new AbortController();
+    const node = { ...createNode('tool-interactive-stop', FlowNodeTypeEnum.tool), isEntry: true };
+    const emittedEvents: Array<{ event?: SseResponseEventEnum }> = [];
+
+    vi.spyOn(callbackMap, FlowNodeTypeEnum.tool).mockImplementation(async () => {
+      stopController.abort(new Error('Chat stopped'));
+      return {
+        [DispatchNodeResponseKeyEnum.interactive]: {
+          type: 'userSelect',
+          params: {
+            description: 'choose one',
+            userSelectOptions: [{ key: 'opt-1', value: 'Option 1' }]
+          }
+        }
+      } as any;
+    });
+
+    const result = await runWorkflow(
+      createStopRunProps(stopController, {
+        runtimeNodes: [node],
+        workflowStreamResponse: (event: any) => emittedEvents.push(event)
+      })
+    );
+
+    expect(result.workflowInteractiveResponse).toBeUndefined();
+    expect(emittedEvents.some((event) => event.event === SseResponseEventEnum.interactive)).toBe(
+      false
+    );
+  });
 });

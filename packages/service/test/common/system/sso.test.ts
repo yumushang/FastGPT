@@ -13,17 +13,17 @@ vi.mock('@fastgpt/service/thirdProvider/fastgptPro/plusRequest', () => ({ GET: m
 import { getSsoConfigured } from '@fastgpt/service/common/system/sso';
 
 describe('getSsoConfigured', () => {
-  let originalHandler: typeof global.getSsoConfiguredHandler;
+  let originalConfiguredHandler: typeof global.getSsoConfiguredHandler;
 
   beforeEach(() => {
-    originalHandler = global.getSsoConfiguredHandler;
+    originalConfiguredHandler = global.getSsoConfiguredHandler;
     global.getSsoConfiguredHandler = undefined;
     mocks.proUrl = 'http://pro.invalid/api';
     mocks.get.mockReset();
   });
 
   afterEach(() => {
-    global.getSsoConfiguredHandler = originalHandler;
+    global.getSsoConfiguredHandler = originalConfiguredHandler;
   });
 
   it('uses the Pro process resolver without a self request', async () => {
@@ -38,10 +38,22 @@ describe('getSsoConfigured', () => {
     expect(mocks.get).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])('validates the authenticated Pro response enabled=%s', async (enabled) => {
-    mocks.get.mockResolvedValue({ enabled });
-    await expect(getSsoConfigured()).resolves.toBe(enabled);
-    expect(mocks.get).toHaveBeenCalledWith('/common/system/sso/config', {}, { timeout: 1500 });
+  it.each([false, true])(
+    'queries Pro without includeProvider in getSsoConfigured so callers never trigger SSO probing (enabled=%s)',
+    async (enabled) => {
+      mocks.get.mockResolvedValueOnce({ enabled });
+      await expect(getSsoConfigured()).resolves.toBe(enabled);
+      expect(mocks.get).toHaveBeenCalledWith({
+        url: '/common/system/sso/config',
+        params: {},
+        config: { timeout: 1500 }
+      });
+    }
+  );
+
+  it('ignores extra future fields in Pro SSO config responses while validating enabled', async () => {
+    mocks.get.mockResolvedValueOnce({ enabled: true, futureProviderField: 'v420' });
+    await expect(getSsoConfigured()).resolves.toBe(true);
   });
 
   it('hides request details and rejects unreachable, malformed, or invalid local responses', async () => {
@@ -53,7 +65,7 @@ describe('getSsoConfigured', () => {
 
     mocks.get.mockResolvedValueOnce({ enabled: 'true' });
     await expect(getSsoConfigured()).rejects.toThrow('SSO configuration is unavailable');
-    global.getSsoConfiguredHandler = () => 'true' as unknown as boolean;
+    Reflect.set(global, 'getSsoConfiguredHandler', () => 'true');
     await expect(getSsoConfigured()).rejects.toThrow('SSO configuration is unavailable');
   });
 });

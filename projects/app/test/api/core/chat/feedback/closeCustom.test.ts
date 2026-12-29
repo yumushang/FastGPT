@@ -3,6 +3,7 @@ import {
   type CloseCustomFeedbackBodyType,
   type CloseCustomFeedbackResponseType
 } from '@fastgpt/global/openapi/core/chat/feedback/api';
+import { ChatErrEnum } from '@fastgpt/global/common/error/code/chat';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import {
   ChatRoleEnum,
@@ -10,12 +11,27 @@ import {
   ChatSourceTypeEnum
 } from '@fastgpt/global/core/chat/constants';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoChatItem } from '@fastgpt/service/core/chat/chatItemSchema';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
+import { insertAppDoc } from '@test/utils/appFixture';
+import {
+  clearChatItemCollection,
+  findChatItemDocById,
+  findOneChatItemDoc,
+  insertChatItemDoc
+} from '@test/utils/chatItemFixture';
+import { insertChatDoc, updateOneChatDoc } from '@test/utils/chatFixture';
+import { insertResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
 import { getUser } from '@test/datas/users';
 import { Call } from '@test/utils/request';
 import { describe, expect, it, beforeEach } from 'vitest';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { OutLinkRepoToken } from '@fastgpt/dal/db/repos/outLink/repo';
+import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
+import {
+  PerResourceTypeEnum,
+  ReadRoleVal,
+  WriteRoleVal
+} from '@fastgpt/global/support/permission/constant';
+import { AppReadChatLogRoleVal } from '@fastgpt/global/support/permission/app/constant';
 
 type EmptyQuery = Record<string, never>;
 
@@ -29,7 +45,7 @@ describe.sequential('closeCustom api test', () => {
     testUser = await getUser(`test-user-close-custom-${Math.random()}`);
 
     // Create test app
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       name: 'Test App',
       type: AppTypeEnum.simple,
       teamId: testUser.teamId,
@@ -41,7 +57,7 @@ describe.sequential('closeCustom api test', () => {
     dataId = getNanoid();
 
     // Create chat
-    await MongoChat.create({
+    await insertChatDoc({
       teamId: testUser.teamId,
       tmbId: testUser.tmbId,
       sourceType: ChatSourceTypeEnum.app,
@@ -51,7 +67,7 @@ describe.sequential('closeCustom api test', () => {
     });
 
     // Create chat item with custom feedbacks
-    await MongoChatItem.create({
+    await insertChatItemDoc({
       teamId: testUser.teamId,
       tmbId: testUser.tmbId,
       userId: testUser.userId,
@@ -91,15 +107,15 @@ describe.sequential('closeCustom api test', () => {
     expect(res.error).toBeUndefined();
 
     // Verify that custom feedback at index 1 was removed
-    const updatedChatItem = await MongoChatItem.findOne({
+    const updatedChatItem = await findOneChatItemDoc({
       appId,
       chatId,
       dataId
     });
 
     expect(updatedChatItem?.customFeedbacks).toHaveLength(2);
-    expect(updatedChatItem?.customFeedbacks?.[0]).toBe('feedback1');
-    expect(updatedChatItem?.customFeedbacks?.[1]).toBe('feedback3');
+    expect((updatedChatItem?.customFeedbacks as string[] | undefined)?.[0]).toBe('feedback1');
+    expect((updatedChatItem?.customFeedbacks as string[] | undefined)?.[1]).toBe('feedback3');
   });
 
   it('should fail when user does not have permission', async () => {
@@ -140,14 +156,14 @@ describe.sequential('closeCustom api test', () => {
 
     expect(res.code).toBe(200);
 
-    const updatedChatItem = await MongoChatItem.findOne({
+    const updatedChatItem = await findOneChatItemDoc({
       appId,
       chatId,
       dataId
     });
 
     expect(updatedChatItem?.customFeedbacks).toHaveLength(2);
-    expect(updatedChatItem?.customFeedbacks?.[0]).toBe('feedback2');
+    expect((updatedChatItem?.customFeedbacks as string[] | undefined)?.[0]).toBe('feedback2');
   });
 
   it('should handle closing last feedback', async () => {
@@ -167,37 +183,178 @@ describe.sequential('closeCustom api test', () => {
 
     expect(res.code).toBe(200);
 
-    const updatedChatItem = await MongoChatItem.findOne({
+    const updatedChatItem = await findOneChatItemDoc({
       appId,
       chatId,
       dataId
     });
 
     expect(updatedChatItem?.customFeedbacks).toHaveLength(2);
-    expect(updatedChatItem?.customFeedbacks?.[1]).toBe('feedback2');
+    expect((updatedChatItem?.customFeedbacks as string[] | undefined)?.[1]).toBe('feedback2');
   });
   it('only updates AI when Human and AI share the round dataId', async () => {
-    const original = await MongoChatItem.findOne({
+    const original = await findOneChatItemDoc({
       appId,
       chatId,
       dataId,
       obj: ChatRoleEnum.AI
-    }).lean();
-    await MongoChatItem.deleteOne({ _id: original!._id });
-    const human = await MongoChatItem.create({
-      ...original,
+    });
+    await clearChatItemCollection({ _id: original!._id });
+    const human = await insertChatItemDoc({
+      ...original!,
       _id: undefined,
       obj: ChatRoleEnum.Human,
       adminFeedback: undefined,
       customFeedbacks: ['human-keep']
     });
-    const ai = await MongoChatItem.create({ ...original, _id: undefined });
+    const ai = await insertChatItemDoc({ ...original!, _id: undefined });
     const res = await Call(handler, { auth: testUser, body: { appId, chatId, dataId, index: 0 } });
     expect(res.code).toBe(200);
-    const afterHuman = await MongoChatItem.findById(human._id).lean();
+    const afterHuman = await findChatItemDocById(human._id);
     expect(afterHuman?.adminFeedback).toBeUndefined();
     expect(afterHuman?.customFeedbacks).toEqual(['human-keep']);
-    expect((await MongoChatItem.findById(ai._id).lean())?.customFeedbacks).toEqual([
+    expect((await findChatItemDocById(ai._id))?.customFeedbacks).toEqual([
+      'feedback2',
+      'feedback3'
+    ]);
+  });
+
+  it('rejects outLink visitors and collaborators without readChatLog permission, and allows readChatLog collaborators', async () => {
+    const shareId = getNanoid();
+    const outLinkUid = 'visitor-close-custom';
+    const visitorChatId = getNanoid();
+    const visitorDataId = getNanoid();
+    const link = await injectRepo(OutLinkRepoToken).create({
+      data: {
+        shareId,
+        appId,
+        teamId: String(testUser.teamId),
+        tmbId: String(testUser.tmbId),
+        type: PublishChannelEnum.share,
+        name: 'Close Custom OutLink',
+        allowAnonymous: true
+      }
+    });
+    await insertChatDoc({
+      teamId: testUser.teamId,
+      tmbId: testUser.tmbId,
+      sourceType: ChatSourceTypeEnum.app,
+      appId,
+      chatId: visitorChatId,
+      source: ChatSourceEnum.share,
+      outLinkUid
+    });
+    await updateOneChatDoc(
+      { appId, chatId: visitorChatId },
+      { $set: { publishSource: { type: 'share', id: link._id }, outLinkUid } }
+    );
+    await insertChatItemDoc({
+      teamId: testUser.teamId,
+      tmbId: testUser.tmbId,
+      userId: testUser.userId,
+      sourceType: ChatSourceTypeEnum.app,
+      appId,
+      chatId: visitorChatId,
+      dataId: visitorDataId,
+      obj: ChatRoleEnum.AI,
+      value: [{ type: 'text', text: { content: 'Share response' } }],
+      customFeedbacks: ['f1', 'f2']
+    });
+
+    const outLinkRes = await Call(handler, {
+      body: {
+        appId,
+        chatId: visitorChatId,
+        dataId: visitorDataId,
+        index: 0,
+        outLinkAuthData: { shareId, outLinkUid }
+      }
+    });
+    expect(outLinkRes.code).toBe(500);
+    expect(outLinkRes.error).toBe(ChatErrEnum.unAuthChat);
+    expect(
+      (await findOneChatItemDoc({ appId, chatId: visitorChatId, dataId: visitorDataId }))
+        ?.customFeedbacks
+    ).toEqual(['f1', 'f2']);
+
+    const readMember = await getUser(`read-member-cc-${Math.random()}`, String(testUser.teamId));
+    const writeMember = await getUser(`write-member-cc-${Math.random()}`, String(testUser.teamId));
+    const logViewer = await getUser(`log-viewer-cc-${Math.random()}`, String(testUser.teamId));
+
+    await Promise.all([
+      insertResourcePermissionDoc({
+        teamId: testUser.teamId,
+        resourceType: PerResourceTypeEnum.app,
+        resourceId: appId,
+        tmbId: readMember.tmbId,
+        permission: ReadRoleVal
+      }),
+      insertResourcePermissionDoc({
+        teamId: testUser.teamId,
+        resourceType: PerResourceTypeEnum.app,
+        resourceId: appId,
+        tmbId: writeMember.tmbId,
+        permission: WriteRoleVal
+      }),
+      insertResourcePermissionDoc({
+        teamId: testUser.teamId,
+        resourceType: PerResourceTypeEnum.app,
+        resourceId: appId,
+        tmbId: logViewer.tmbId,
+        permission: AppReadChatLogRoleVal
+      })
+    ]);
+
+    for (const member of [readMember, writeMember]) {
+      const memberChatId = getNanoid();
+      const memberDataId = getNanoid();
+      await insertChatDoc({
+        teamId: testUser.teamId,
+        tmbId: member.tmbId,
+        sourceType: ChatSourceTypeEnum.app,
+        appId,
+        chatId: memberChatId,
+        source: ChatSourceEnum.online
+      });
+      await insertChatItemDoc({
+        teamId: testUser.teamId,
+        tmbId: member.tmbId,
+        userId: member.userId,
+        sourceType: ChatSourceTypeEnum.app,
+        appId,
+        chatId: memberChatId,
+        dataId: memberDataId,
+        obj: ChatRoleEnum.AI,
+        value: [{ type: 'text', text: { content: 'Member response' } }],
+        customFeedbacks: ['m1', 'm2']
+      });
+
+      const denied = await Call<
+        CloseCustomFeedbackBodyType,
+        EmptyQuery,
+        CloseCustomFeedbackResponseType
+      >(handler, {
+        auth: member,
+        body: { appId, chatId: memberChatId, dataId: memberDataId, index: 0 }
+      });
+      expect(denied.code).toBe(500);
+      expect(denied.error).toBe(ChatErrEnum.unAuthChat);
+      expect(
+        (await findOneChatItemDoc({ appId, chatId: memberChatId, dataId: memberDataId }))
+          ?.customFeedbacks
+      ).toEqual(['m1', 'm2']);
+    }
+
+    const allowed = await Call<
+      CloseCustomFeedbackBodyType,
+      EmptyQuery,
+      CloseCustomFeedbackResponseType
+    >(handler, {
+      auth: logViewer,
+      body: { appId, chatId, dataId, index: 0 }
+    });
+    expect(allowed.code).toBe(200);
+    expect((await findOneChatItemDoc({ appId, chatId, dataId }))?.customFeedbacks).toEqual([
       'feedback2',
       'feedback3'
     ]);

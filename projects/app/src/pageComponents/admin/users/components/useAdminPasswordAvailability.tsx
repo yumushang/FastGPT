@@ -1,25 +1,61 @@
 import { Box } from '@chakra-ui/react';
+import { useTranslation } from 'next-i18next';
 import { useSystemStore } from '@/web/common/system/useSystemStore';
-import { isPasswordAvailableForUsername } from '@fastgpt/global/support/user/account/password/utils';
+import type { PasswordAvailabilityReason } from '@fastgpt/global/support/user/account/password/type';
+import {
+  isSsoPasswordPolicyEnabled,
+  type SsoPasswordPolicyConfig
+} from '@fastgpt/global/support/user/account/password/utils';
+
+export type AdminEditPasswordAvailabilityInput = {
+  isSsoUser?: boolean;
+  passwordAvailability?: PasswordAvailabilityReason;
+};
 
 /**
- * 判断管理端用户表单当前是否允许维护平台密码。
- *
- * 传入**所有**会参与服务端判定的用户名：新增时只有待创建的用户名；编辑时服务端会同时
- * 校验原用户名和新用户名（改名并同时设密码的场景），因此两个都要传，否则前端放行了
- * 服务端仍会以 ssoPasswordUnavailable 拒绝，出现「能填但提交必失败」的错位。
- *
- * 必须跟着表单实时计算：编辑弹窗允许改名，改名会让账号进出 SSO 命名空间。
+ * 解析管理端「编辑用户」弹窗的平台密码可用性原因：
+ * - 仅消费服务端基于 `user_external_accounts` 返回的权威 `passwordAvailability`（或滚动升级窗口内未返回该字段时的 `isSsoUser`）；
+ * - 不再依据 `username` 前缀预判外部来源或企业微信归属。
  */
-export const useAdminPasswordAvailability = (usernames: (string | undefined)[]) => {
+export const resolveAdminEditPasswordAvailability = ({
+  isSsoUser,
+  passwordAvailability,
+  sso
+}: AdminEditPasswordAvailabilityInput & {
+  sso?: SsoPasswordPolicyConfig;
+}): PasswordAvailabilityReason => {
+  if (passwordAvailability !== undefined) {
+    return passwordAvailability;
+  }
+  if (isSsoUser && isSsoPasswordPolicyEnabled(sso)) {
+    return 'sso';
+  }
+  return 'available';
+};
+
+/** 管理端编辑用户弹窗：消费服务端基于外部身份绑定表返回的权威密码可用性。 */
+export const useAdminEditPasswordAvailability = (
+  input: AdminEditPasswordAvailabilityInput
+): PasswordAvailabilityReason => {
   const { feConfigs } = useSystemStore();
-  return usernames.every((username) => isPasswordAvailableForUsername(username, feConfigs?.sso));
+  return resolveAdminEditPasswordAvailability({
+    ...input,
+    sso: feConfigs?.sso
+  });
 };
 
 /** 策略命中时的说明文案，替代被禁用的密码输入框，避免管理员提交后才收到后端报错。 */
-export const SsoPasswordUnavailableTip = () => (
-  <Box fontSize="sm" color="myGray.500" lineHeight="20px">
-    当前已开启「禁止 SSO 用户使用密码」，该用户名属于 SSO 命名空间，无法设置或修改平台密码。
-    如需恢复，请在「用户设置 - 自定义用户系统配置」中关闭该开关。
-  </Box>
-);
+export const SsoPasswordUnavailableTip = ({
+  reason = 'sso'
+}: {
+  reason?: Exclude<PasswordAvailabilityReason, 'available'>;
+}) => {
+  const { t } = useTranslation();
+  return (
+    <Box fontSize="sm" color="myGray.500" lineHeight="20px">
+      {reason === 'wecom'
+        ? t('admin:password_unavailable_wecom_tip')
+        : t('admin:password_unavailable_sso_tip')}
+    </Box>
+  );
+};

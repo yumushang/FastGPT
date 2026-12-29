@@ -8,7 +8,7 @@ import { type ChatItemMiniType } from '@fastgpt/global/core/chat/type';
 import { getNodeErrResponse } from '../utils';
 import { parseFileContentFromUrls } from '../../../chat/fileContext';
 import { sliceStrStartEnd } from '@fastgpt/global/common/string/tools';
-import { getWorkflowFileContext, getWorkflowFileMaxAmount } from '../../utils/context';
+import { getWorkflowContext, isWorkflowStopping } from '../context';
 
 type Props = ModuleDispatchProps<{
   [NodeInputKeyEnum.fileUrlList]: string[];
@@ -46,23 +46,32 @@ export const dispatchReadFiles = async (props: Props): Promise<Response> => {
     params: { fileUrlList = [] },
     usageId
   } = props;
-  const maxFileAmount = getWorkflowFileMaxAmount();
+  const workflowContext = getWorkflowContext();
+  const { fileContext, stopSignal } = workflowContext;
+  const isStopping = () => isWorkflowStopping(workflowContext);
   const customPdfParse = chatConfig?.fileSelectConfig?.customPdfParse || false;
 
   // Get files from histories
   const filesFromHistories = version !== '489' ? [] : getHistoryFileLinks(histories);
 
   try {
+    if (isStopping()) {
+      return {};
+    }
     const readFilesResult = await parseFileContentFromUrls({
       // Concat fileUrlList and filesFromHistories; remove not supported files
       urls: [...fileUrlList, ...filesFromHistories],
-      maxFiles: maxFileAmount,
+      maxFiles: fileContext.limits.maxFileAmount,
       teamId,
       tmbId,
       customPdfParse,
       usageId,
-      fileContext: getWorkflowFileContext()
+      fileContext,
+      signal: stopSignal
     });
+    if (isStopping()) {
+      return {};
+    }
     const files = readFilesResult.map((item, index) => ({
       id: `${index}`,
       name: item.name,
@@ -72,7 +81,10 @@ export const dispatchReadFiles = async (props: Props): Promise<Response> => {
     const text = buildReadFilesOutputText(files);
 
     const getPreviewResponse = files
-      .map((item) => `## ${item.name}\n${sliceStrStartEnd(item.content, 1000, 1000)}`)
+      .map(
+        (item) =>
+          `## ${item.name}\n${sliceStrStartEnd({ str: item.content, start: 1000, end: 1000 })}`
+      )
       .join('\n\n');
 
     return {
@@ -95,6 +107,9 @@ export const dispatchReadFiles = async (props: Props): Promise<Response> => {
       [DispatchNodeResponseKeyEnum.toolResponse]: text
     };
   } catch (error) {
+    if (isStopping()) {
+      return {};
+    }
     return getNodeErrResponse({ error });
   }
 };

@@ -43,6 +43,7 @@ describe('Field permissions by edition', () => {
     expect(countPageVisibleFields(page, { edition: 'pro' })).toBeGreaterThan(0);
     for (const key of [
       'auth.passwordExpiredMonth',
+      'auth.allowMemberEditName',
       'security.passwordLoginMinuteLimitCount',
       'security.maxLoginSession'
     ]) {
@@ -51,16 +52,19 @@ describe('Field permissions by edition', () => {
     }
     const defaults = resolveSystemInstanceConfig({});
     expect(defaults.auth.passwordExpiredMonth).toBeNull();
+    expect(defaults.auth.allowMemberEditName).toBe(true);
     expect(defaults.security).toMatchObject({
       passwordLoginMinuteLimitCount: 10,
       maxLoginSession: 10
     });
   });
 
-  it('allows vector recall concurrency in all editions and reserves cooldown/evaluation limits for Pro', () => {
+  it('allows vector recall concurrency in all editions and reserves cooldown/evaluation/team-model limits for Pro', () => {
     for (const field of [
       'resource.exportDatasetLimitMinutes',
       'resource.websiteSyncLimitMinuted',
+      'resource.teamModel.maxModelsPerMember',
+      'resource.teamModel.maxChannelsPerMember',
       'performance.task.evalConcurrency'
     ]) {
       expect(isConfigFieldAllowed(field, 'community'), field).toBe(false);
@@ -112,9 +116,17 @@ describe('Field permissions by edition', () => {
       expect(isConfigFieldAllowed(field, 'community'), field).toBe(false);
       expect(isConfigFieldAllowed(field, 'pro'), field).toBe(true);
     }
-    expect(getDomainAllowedKeys('feature', 'community')).toEqual(
-      new Set(['agentEngine', 'multipleDataToBase64'])
-    );
+    expect(getDomainAllowedKeys('feature', 'community')).toEqual(new Set(['multipleDataToBase64']));
+    expect(isConfigFieldAllowed('feature.agentEngine', 'community')).toBe(false);
+    expect(isConfigFieldAllowed('feature.agentEngine', 'pro')).toBe(false);
+    expect(adminConfigPageFieldsMap['/admin/settings/core']).not.toContain('feature.agentEngine');
+    expect(
+      filterDomainDataByEdition({
+        domain: 'feature',
+        data: { agentEngine: 'piAgent', multipleDataToBase64: true },
+        edition: 'pro'
+      })
+    ).toEqual({ multipleDataToBase64: true });
   });
 
   it('restricts pro-only fields from the community edition', () => {

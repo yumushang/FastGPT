@@ -60,14 +60,18 @@ const SkillPageContent = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
     setIsBatchMode
   } = useContextSelector(SkillListContext, (v) => v);
   const maxFolderDepth = feConfigs?.limit?.maxFolderDepth ?? DEFAULT_MAX_FOLDER_DEPTH;
-  const canCreateFolder = canCreateSubFolder(parentId, paths, maxFolderDepth);
+  const canCreateFolder = canCreateSubFolder({
+    parentId,
+    pathsOrLength: paths,
+    maxFolderLevel: maxFolderDepth
+  });
   const folderDepthLimitTip = t('common:folder_depth_limit_tip');
 
   const { runAsync: onCreateFolder } = useRequest(postCreateSkillFolder, {
     onSuccess() {
       refreshSkills();
     },
-    errorToast: 'Error'
+    errorToast: 'common:Error'
   });
 
   const onNavigate = (targetParentId: ParentIdType) => {
@@ -103,6 +107,7 @@ const SkillPageContent = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
             {isPc && paths.length > 0 ? (
               <Box>
                 <FolderPath
+                  rootName={t('common:navbar.Skill')}
                   paths={paths}
                   hoverStyle={{ bg: 'myGray.200' }}
                   forbidLastClick
@@ -188,7 +193,12 @@ const SkillPageContent = ({ MenuIcon }: { MenuIcon: JSX.Element }) => {
             <Flex mt={3} direction={'column'} gap={3}>
               {paths.length > 0 && (
                 <Box overflowX={'auto'}>
-                  <FolderPath paths={paths} forbidLastClick onClick={onNavigate} />
+                  <FolderPath
+                    rootName={t('common:navbar.Skill')}
+                    paths={paths}
+                    forbidLastClick
+                    onClick={onNavigate}
+                  />
                 </Box>
               )}
               <SearchInput

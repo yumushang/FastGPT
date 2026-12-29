@@ -1,4 +1,8 @@
-import React from 'react';
+vi.mock('next/router', () => ({ useRouter: () => ({ query: {} }) }));
+import { JSDOM } from 'jsdom';
+import React, { act } from 'react';
+import { createPortal } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ChakraProvider, Table, Tbody } from '@chakra-ui/react';
 import { theme } from '@fastgpt/web/styles/theme';
@@ -6,10 +10,13 @@ import { theme } from '@fastgpt/web/styles/theme';
 const mocks = vi.hoisted(() => ({
   recover: vi.fn(),
   retry: vi.fn(),
+  listFailures: vi.fn(),
   buttons: [] as (() => void)[]
 }));
 vi.mock('@fastgpt/web/hooks/useSafeTranslation', () => ({
-  useSafeTranslation: () => ({ t: (key: string) => key })
+  useSafeTranslation: () => ({
+    t: (key: string, options?: { count: number }) => (options ? `${key}:${options.count}` : key)
+  })
 }));
 vi.mock('@fastgpt/web/hooks/useConfirm', () => ({
   useConfirm: () => ({ openConfirm: vi.fn(), ConfirmModal: () => null })
@@ -17,8 +24,14 @@ vi.mock('@fastgpt/web/hooks/useConfirm', () => ({
 vi.mock('@fastgpt/web/hooks/useRequest', () => ({
   useRequest: (request: unknown) => ({ runAsync: request })
 }));
+vi.mock('@fastgpt/web/components/v2/common/MyModal', () => ({
+  default: ({ children }: { children: React.ReactNode }) => createPortal(children, document.body)
+}));
+vi.mock('@fastgpt/web/components/common/Textarea/JsonEditor', () => ({
+  default: () => null
+}));
 vi.mock('@/web/admin/system/inform/api', () => ({
-  postListModelDeprecationFailures: vi.fn(),
+  postListModelDeprecationFailures: mocks.listFailures,
   postListModelDeprecationInforms: vi.fn(),
   postRecoverModelDeprecationInformRun: mocks.recover,
   postRetryModelDeprecationInformRun: mocks.retry,
@@ -35,7 +48,9 @@ vi.mock('@chakra-ui/react', async (importOriginal) => {
     }
   };
 });
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import {
+  ModelDeprecationInformChannelEnum,
   ModelDeprecationInformRunKindEnum,
   ModelDeprecationInformRunStatusEnum
 } from '@fastgpt/global/support/user/inform/constants';
@@ -58,6 +73,32 @@ const run = (
   failureCount: 0,
   ...(sourceRunIndex !== undefined && { sourceRunIndex })
 });
+
+const renderHistoryRow = (runs: React.ComponentProps<typeof HistoryRow>['item']['runs']) =>
+  React.createElement(
+    ChakraProvider,
+    { theme },
+    React.createElement(
+      Table,
+      null,
+      React.createElement(
+        Tbody,
+        null,
+        React.createElement(HistoryRow, {
+          item: {
+            id: 'plan',
+            models: [],
+            plannedDeprecationAt: '2026-12-31',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            runs
+          },
+          modelNames: new Map(),
+          channelLabels: { inApp: 'inApp', email: 'email', sms: 'sms' },
+          onRefresh: vi.fn()
+        })
+      )
+    )
+  );
 
 describe('getLatestModelDeprecationRuns', () => {
   it('keeps only the tail of each retry chain and all independent runs', () => {
@@ -95,35 +136,151 @@ describe('history recovery', () => {
       run(0, ModelDeprecationInformRunKindEnum.delivery, '2026-01-01T00:00:00.000Z'),
       { ...run(1, ModelDeprecationInformRunKindEnum.retry, '2026-01-02T00:00:00.000Z', 0), status }
     ];
-    renderToStaticMarkup(
-      React.createElement(
-        ChakraProvider,
-        { theme },
-        React.createElement(
-          Table,
-          null,
-          React.createElement(
-            Tbody,
-            null,
-            React.createElement(HistoryRow, {
-              item: {
-                id: 'plan',
-                models: [],
-                plannedDeprecationAt: '2026-12-31',
-                createdAt: '2026-01-01T00:00:00.000Z',
-                runs
-              },
-              modelNames: new Map(),
-              channelLabels: {} as any,
-              onRefresh: vi.fn()
-            })
-          )
-        )
-      )
-    );
+    renderToStaticMarkup(renderHistoryRow(runs));
     expect(mocks.buttons).toHaveLength(1);
     mocks.buttons[0]();
     expect(mocks.recover).toHaveBeenCalledWith({ campaignId: 'plan', runIndex: 1 });
     expect(mocks.retry).not.toHaveBeenCalled();
   });
+
+  it('renders unknown cross-version run status and channel safely and disables plan-level actions when any run has unknown enums', () => {
+    mocks.buttons.length = 0;
+    const unknownRunHtml = renderToStaticMarkup(
+      renderHistoryRow([
+        {
+          runIndex: 0,
+          kind: UNKNOWN_ENUM_VALUE,
+          scheduledAt: '2026-01-01T00:00:00.000Z',
+          channels: [ModelDeprecationInformChannelEnum.inApp, UNKNOWN_ENUM_VALUE],
+          status: UNKNOWN_ENUM_VALUE,
+          failureCount: 0
+        }
+      ])
+    );
+    expect(unknownRunHtml).toContain('common:UnKnow');
+    expect(unknownRunHtml).not.toContain('config_model:model_deprecation.terminate');
+    expect(mocks.buttons).toHaveLength(0);
+
+    // 1. 已排期轮次含未知渠道：隐藏终止按钮
+    const scheduledUnknownChannelHtml = renderToStaticMarkup(
+      renderHistoryRow([
+        {
+          runIndex: 0,
+          kind: ModelDeprecationInformRunKindEnum.delivery,
+          scheduledAt: '2026-01-01T00:00:00.000Z',
+          channels: [ModelDeprecationInformChannelEnum.inApp, UNKNOWN_ENUM_VALUE],
+          status: ModelDeprecationInformRunStatusEnum.scheduled,
+          failureCount: 0
+        }
+      ])
+    );
+    expect(scheduledUnknownChannelHtml).not.toContain('config_model:model_deprecation.terminate');
+    expect(scheduledUnknownChannelHtml).toContain('common:UnKnow');
+
+    // 2. 已完成且有失败记录的轮次含未知渠道：隐藏重发按钮，但保留失败计数查看入口
+    mocks.buttons.length = 0;
+    const completedUnknownChannelHtml = renderToStaticMarkup(
+      renderHistoryRow([
+        {
+          runIndex: 0,
+          kind: ModelDeprecationInformRunKindEnum.delivery,
+          scheduledAt: '2026-01-01T00:00:00.000Z',
+          channels: [ModelDeprecationInformChannelEnum.email, UNKNOWN_ENUM_VALUE],
+          status: ModelDeprecationInformRunStatusEnum.completed,
+          failureCount: 2
+        }
+      ])
+    );
+    expect(completedUnknownChannelHtml).toContain('config_model:model_deprecation.failure_count:2');
+    expect(mocks.buttons).toHaveLength(0);
+
+    // 3. 计划中另一轮次含未知类型：当前失败轮次同样隐藏恢复按钮（Pro findById 会整份计划严格校验）
+    mocks.buttons.length = 0;
+    const siblingUnknownKindHtml = renderToStaticMarkup(
+      renderHistoryRow([
+        {
+          runIndex: 0,
+          kind: UNKNOWN_ENUM_VALUE,
+          scheduledAt: '2026-01-01T00:00:00.000Z',
+          channels: [ModelDeprecationInformChannelEnum.inApp],
+          status: ModelDeprecationInformRunStatusEnum.completed,
+          failureCount: 0
+        },
+        {
+          runIndex: 1,
+          kind: ModelDeprecationInformRunKindEnum.delivery,
+          scheduledAt: '2026-01-02T00:00:00.000Z',
+          channels: [ModelDeprecationInformChannelEnum.email],
+          status: ModelDeprecationInformRunStatusEnum.failed,
+          failureCount: 1
+        }
+      ])
+    );
+    expect(siblingUnknownKindHtml).toContain('config_model:model_deprecation.failure_count:1');
+    expect(mocks.buttons).toHaveLength(0);
+  });
 });
+
+it.each([0, 2])(
+  'opens running details with %s failures and shows the count after completion',
+  async (failureCount) => {
+    const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+      pretendToBeVisual: true,
+      url: 'http://localhost'
+    });
+    vi.stubGlobal('window', dom.window);
+    vi.stubGlobal('document', dom.window.document);
+    vi.stubGlobal('HTMLElement', dom.window.HTMLElement);
+    vi.stubGlobal('localStorage', dom.window.localStorage);
+    vi.stubGlobal('requestAnimationFrame', dom.window.requestAnimationFrame.bind(dom.window));
+    vi.stubGlobal('cancelAnimationFrame', dom.window.cancelAnimationFrame.bind(dom.window));
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    mocks.listFailures.mockReset().mockResolvedValue({ list: [], total: failureCount });
+    const rootElement = document.createElement('div');
+    document.body.append(rootElement);
+    const root = createRoot(rootElement);
+    const delivery = run(0, ModelDeprecationInformRunKindEnum.delivery, '2026-01-01T00:00:00.000Z');
+    const runningLabel = 'config_model:model_deprecation.status_running';
+    const failureLabel = 'config_model:model_deprecation.failure_count';
+
+    try {
+      await act(async () => {
+        root.render(
+          renderHistoryRow([
+            {
+              ...delivery,
+              status: ModelDeprecationInformRunStatusEnum.running,
+              failureCount
+            }
+          ])
+        );
+      });
+      const running = Array.from(rootElement.querySelectorAll('button')).find(
+        (button) => button.textContent === runningLabel
+      );
+      expect(running).toBeDefined();
+      expect(rootElement.textContent).not.toContain(failureLabel);
+      await act(async () => running?.click());
+      expect(mocks.listFailures).toHaveBeenCalledWith(
+        {
+          campaignId: 'plan',
+          runIndex: 0,
+          offset: 0,
+          pageSize: 20
+        },
+        expect.any(AbortController)
+      );
+
+      await act(async () => {
+        root.render(renderHistoryRow([{ ...delivery, failureCount: 2 }]));
+      });
+      expect(rootElement.textContent).toContain(`${failureLabel}:2`);
+      expect(rootElement.textContent).not.toContain(runningLabel);
+    } finally {
+      await act(async () => root.unmount());
+      rootElement.remove();
+      dom.window.close();
+      vi.unstubAllGlobals();
+    }
+  }
+);

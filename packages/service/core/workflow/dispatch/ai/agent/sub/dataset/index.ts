@@ -1,10 +1,12 @@
 import { isProVersion } from '../../../../../../../common/system/constants';
+import { STOPPED_TOOL_RESPONSE_TEXT } from '../../../../../../../common/system/abort';
 import { getErrText } from '@fastgpt/global/common/error/utils';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import type { LLMModelDataType } from '@fastgpt/global/core/ai/model/schema';
 import type { AppFormEditFormType } from '@fastgpt/global/core/app/formEdit/type';
 import type { ChatHistoryItemResType } from '@fastgpt/global/core/chat/type';
 import { DatasetSearchModeEnum } from '@fastgpt/global/core/dataset/constants';
+import { toUniqueNormalizedIds } from '@fastgpt/global/common/string/entityId';
 import { formatCollectionFilterMatchParam } from '@fastgpt/global/core/dataset/search/tagFilter';
 import type { SearchDataResponseItemType } from '@fastgpt/global/core/dataset/type';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -17,16 +19,12 @@ import { resolveReadableCollectionIds } from '../../../../../../../support/permi
 import { formatModelChars2Points } from '../../../../../../../support/wallet/usage/utils';
 import { calculateCompressionThresholds } from '../../../../../../ai/llm/compress/constants';
 import { createLLMResponse } from '../../../../../../ai/llm/request';
-import { getTeamModelHandle } from '../../../../../../ai/model/catalog/service';
 import { parseJsonArgs } from '../../../../../../ai/utils';
 import { defaultSearchDatasetData } from '../../../../../../dataset/search';
 import type { DefaultSearchDatasetDataProps } from '../../../../../../dataset/search/type';
-import { getDatasetSearchVlmModel } from '../../../../../../dataset/search/vlm';
 import { filterDatasetsByTmbId } from '../../../../../../dataset/utils';
-import {
-  loadWorkflowDatasetResource,
-  loadWorkflowModelResource
-} from '../../../../../resource/service';
+import { loadWorkflowDatasetResources } from '../../../../../resource/service';
+import { resolveWorkflowDatasetSearchModels } from '../../../../dataset/models';
 import {
   createChunkSelectionChildNodeResponse,
   createImageCaptionChildNodeResponse,
@@ -43,10 +41,18 @@ type DatasetSearchParams = {
   appTeamId?: string;
   teamId: string;
   tmbId: string;
+  isAnonymousVisitor?: boolean;
   args: string;
   llmModel: LLMModelDataType;
   userKey?: OpenaiAccountType;
   datasetParams?: AppFormEditFormType['dataset'];
+  /**
+   * 用户原始问题（未经 LLM 改写）。Agent 生成的检索词往往已把别名换成标准词
+   * （例：问题「枕瓜排骨汤」→ 检索词「冬瓜排骨汤的做法」），同义词映射装饰需要
+   * 原始问题才能把「问题原词 → 标准词」对齐到命中分块。
+   */
+  userQuery?: string;
+  stopSignal?: AbortSignal;
 };
 
 /**
@@ -72,13 +78,15 @@ const selectRelevantChunksByLLM = async ({
   chunks,
   model,
   userKey,
-  teamId
+  teamId,
+  stopSignal
 }: {
   query: string;
   chunks: SearchDataResponseItemType[];
   model: LLMModelDataType;
   userKey?: OpenaiAccountType;
   teamId: string;
+  stopSignal?: AbortSignal;
 }): Promise<
   | {
       ids: string[];
@@ -90,10 +98,10 @@ const selectRelevantChunksByLLM = async ({
 > => {
   const threshold = calculateCompressionThresholds(model.config.maxContext).datasetSearchSelection;
   const searchResponseText = chunks.map((item) => `${item.q}\n${item.a || ''}`).join('\n');
-  const estimatedTokens = await countPromptTokens(searchResponseText);
+  const estimatedTokens = await countPromptTokens(searchResponseText, { source: 'dataset_recall' });
 
   // 超过一定阈值才进行裁切
-  if (estimatedTokens <= threshold) {
+  if (estimatedTokens <= threshold || stopSignal?.aborted) {
     return;
   }
 
@@ -128,12 +136,16 @@ ${chunkSummaries}
     const response = await createLLMResponse({
       userKey,
       teamId,
+      signal: stopSignal,
       body: {
         model,
         messages: [{ role: 'user', content: prompt }],
         stream: false
       }
     });
+    if (stopSignal?.aborted) {
+      return;
+    }
 
     const content = response.answerText || '';
     const ids = content
@@ -146,7 +158,9 @@ ${chunkSummaries}
     const { totalPoints } = formatModelChars2Points({
       model,
       inputTokens: response.usage.inputTokens,
-      outputTokens: response.usage.outputTokens
+      outputTokens: response.usage.outputTokens,
+      cacheReadTokens: response.usage.cacheReadTokens,
+      cacheCreationTokens: response.usage.cacheCreationTokens
     });
 
     const usage: ChatNodeUsageType = {
@@ -154,15 +168,19 @@ ${chunkSummaries}
       moduleName: i18nT('account_usage:dataset_chunk_selection'),
       modelId: model.modelId,
       inputTokens: response.usage.inputTokens,
-      outputTokens: response.usage.outputTokens
+      outputTokens: response.usage.outputTokens,
+      cacheReadTokens: response.usage.cacheReadTokens,
+      cacheCreationTokens: response.usage.cacheCreationTokens
     };
     const seconds = +((Date.now() - llmStartTime) / 1000).toFixed(2);
 
     return { ids, usage, requestId: response.requestId, seconds };
   } catch (error) {
-    getLogger(LogCategories.MODULE.AI.AGENT).error('[Agent Dataset Search] AI selection failed', {
-      error
-    });
+    if (!stopSignal?.aborted) {
+      getLogger(LogCategories.MODULE.AI.AGENT).error('[Agent Dataset Search] AI selection failed', {
+        error
+      });
+    }
     return;
   }
 };
@@ -173,9 +191,17 @@ export const dispatchAgentDatasetSearch = async ({
   appTeamId,
   teamId,
   tmbId,
+  isAnonymousVisitor,
   llmModel,
-  userKey
+  userKey,
+  userQuery,
+  stopSignal
 }: DatasetSearchParams): Promise<DispatchSubAppResponse> => {
+  if (stopSignal?.aborted) {
+    return {
+      response: STOPPED_TOOL_RESPONSE_TEXT
+    };
+  }
   if (!datasetParams || datasetParams.datasets.length === 0) {
     return {
       response: 'No dataset selected'
@@ -205,7 +231,9 @@ export const dispatchAgentDatasetSearch = async ({
 
   const nodeSummary = createNodeSummary();
   try {
-    const requestedDatasetIds = datasetParams.datasets.map((item) => item.datasetId);
+    const requestedDatasetIds = toUniqueNormalizedIds(
+      datasetParams.datasets.map((item) => item.datasetId)
+    );
     const datasetIds = datasetParams.authTmbId
       ? await filterDatasetsByTmbId({
           datasetIds: requestedDatasetIds,
@@ -220,6 +248,7 @@ export const dispatchAgentDatasetSearch = async ({
     }
 
     // Collection 级权限可读集合仅对真实成员鉴权生效；authTmbId 未设置时不做 collection 级过滤。
+    // 不传 ignoreTeamOwner：DISABLE_APIDATASET_SUPER_ADMIN 只作用于知识库管理侧，检索仍按团队 owner 短路。
     const readableCollectionIdList = datasetParams.authTmbId
       ? await resolveReadableCollectionIds({
           teamId,
@@ -229,65 +258,68 @@ export const dispatchAgentDatasetSearch = async ({
       : undefined;
 
     const effectiveAppTeamId = appTeamId || teamId;
-    const userInfo = { teamId, tmbId };
+    const userInfo = {
+      teamId,
+      tmbId,
+      ...(isAnonymousVisitor ? { isAnonymousVisitor: true } : {})
+    };
 
-    // Get vector model
-    const dataset = await loadWorkflowDatasetResource({
-      datasetId: datasetIds[0],
+    // 全量加载并鉴权所有目标知识库；检索模型按搜索模式解析（纯全文仅解析首库模型，语义/混合严格校验全部库）。
+    const resolvedDatasets = await loadWorkflowDatasetResources({
       datasetIds,
       tmbId
     });
-    const modelHandle = await getTeamModelHandle({ teamId: effectiveAppTeamId });
-    const vectorModel = modelHandle.getModelData(
-      {
-        modelId: dataset?.vectorModelId,
-        model: dataset?.vectorModel
-      },
-      { type: 'embedding' }
-    );
-    const vlmModelData = await getDatasetSearchVlmModel({
-      teamId: effectiveAppTeamId,
-      datasetIds,
-      modelHandle
+    if (resolvedDatasets.length === 0) {
+      return {
+        response: 'No authorized dataset selected'
+      };
+    }
+    const resolvedDatasetIds = resolvedDatasets.map((dataset) => String(dataset._id));
+    const {
+      vectorModel,
+      datasetModels,
+      uniqueVectorModels,
+      vlmModel: vlmModelData,
+      rerankModel: rerankModelData,
+      isAutoReRank,
+      effectiveUsingReRank,
+      effectiveRerankWeight,
+      effectiveRerankCandidateNum,
+      extensionModel: extensionModelData
+    } = await resolveWorkflowDatasetSearchModels({
+      appTeamId: effectiveAppTeamId,
+      userInfo,
+      datasets: resolvedDatasets,
+      searchMode: datasetParams.searchMode,
+      hasTextQueries: textQueries.length > 0,
+      usingReRank: datasetParams.usingReRank,
+      rerankModelId: datasetParams.rerankModelId,
+      rerankWeight: datasetParams.rerankWeight ?? 0.5,
+      rerankCandidateNum: datasetParams.rerankCandidateNum,
+      usingExtensionQuery: datasetParams.datasetSearchUsingExtensionQuery,
+      extensionModelId: datasetParams.datasetSearchExtensionModelId
     });
-    const rerankModelData = datasetParams.usingReRank
-      ? await loadWorkflowModelResource({
-          appTeamId: effectiveAppTeamId,
-          userInfo,
-          modelId: datasetParams.rerankModelId,
-          model: datasetParams.rerankModel,
-          type: 'rerank',
-          fallbackToDefault: true,
-          modelHandle
-        })
-      : undefined;
-    const extensionModelData = datasetParams.datasetSearchUsingExtensionQuery
-      ? await loadWorkflowModelResource({
-          appTeamId: effectiveAppTeamId,
-          userInfo,
-          modelId: datasetParams.datasetSearchExtensionModelId,
-          model: datasetParams.datasetSearchExtensionModel,
-          fallbackToDefault: true,
-          modelHandle
-        })
-      : undefined;
 
     const searchData: DefaultSearchDatasetDataProps = {
       histories: [],
       teamId,
       textQueries,
       imageQueries,
+      // 原始问题只参与同义词映射装饰（不参与召回/重排），理由见 userQuery 注释。
+      rawQueries: userQuery ? [userQuery] : undefined,
       model: vectorModel,
+      datasetModels,
       vlmModel: vlmModelData,
       similarity: datasetParams.similarity ?? 0.4,
       limit: datasetParams.limit || 5000,
-      datasetIds,
+      datasetIds: resolvedDatasetIds,
       searchMode: datasetParams.searchMode,
       embeddingWeight: datasetParams.embeddingWeight,
-      usingReRank: datasetParams.usingReRank,
+      usingReRank: effectiveUsingReRank,
+      isAutoReRank,
       rerankModel: rerankModelData,
-      rerankWeight: datasetParams.rerankWeight ?? 0.5,
-      rerankCandidateNum: datasetParams.rerankCandidateNum,
+      rerankWeight: effectiveRerankWeight,
+      rerankCandidateNum: effectiveRerankCandidateNum,
       datasetSearchUsingExtensionQuery: datasetParams.datasetSearchUsingExtensionQuery ?? false,
       datasetSearchExtensionModel: extensionModelData,
       datasetSearchExtensionBg: datasetParams.datasetSearchExtensionBg,
@@ -296,13 +328,15 @@ export const dispatchAgentDatasetSearch = async ({
       }),
       readableCollectionIdList,
       metadataFilterEnabled: isProVersion(),
-      userKey
+      userKey,
+      stopSignal
     };
     // retrievalResults：重排前的候选快照，由检索层在 usingReRank 成立且
     // RETRIEVAL_RESULTS_LIMIT > 0 时产出；此处只透出，不参与后续选块与提示词拼装。
     const {
       searchRes,
       embeddingTokens,
+      embeddingUsages,
       reRankInputTokens,
       usingSimilarityFilter,
       usingReRank: searchUsingReRank,
@@ -310,7 +344,9 @@ export const dispatchAgentDatasetSearch = async ({
       imageCaptionResult,
       retrievalResults
     } = await defaultSearchDatasetData(searchData);
-    pushTrack.datasetSearch({ datasetIds, teamId });
+    if (!stopSignal?.aborted) {
+      pushTrack.datasetSearch({ datasetIds: resolvedDatasetIds, teamId });
+    }
 
     // count bill results
     const usages: ChatNodeUsageType[] = [];
@@ -325,14 +361,18 @@ export const dispatchAgentDatasetSearch = async ({
         const { totalPoints } = formatModelChars2Points({
           model: extensionModelData!,
           inputTokens: queryExtensionResult.inputTokens,
-          outputTokens: queryExtensionResult.outputTokens
+          outputTokens: queryExtensionResult.outputTokens,
+          cacheReadTokens: queryExtensionResult.cacheReadTokens,
+          cacheCreationTokens: queryExtensionResult.cacheCreationTokens
         });
         const queryExtensionUsage: ChatNodeUsageType = {
           totalPoints: queryExtensionResult.usedUserOpenAIKey ? 0 : totalPoints,
           moduleName: i18nT('common:core.module.template.Query extension'),
           modelId: extensionModelData!.modelId,
           inputTokens: queryExtensionResult.inputTokens,
-          outputTokens: queryExtensionResult.outputTokens
+          outputTokens: queryExtensionResult.outputTokens,
+          cacheReadTokens: queryExtensionResult.cacheReadTokens,
+          cacheCreationTokens: queryExtensionResult.cacheCreationTokens
         };
         usages.push(queryExtensionUsage);
         childrenResponsePoints += queryExtensionUsage.totalPoints;
@@ -364,14 +404,18 @@ export const dispatchAgentDatasetSearch = async ({
         const { totalPoints } = formatModelChars2Points({
           model: vlmModelData!,
           inputTokens: imageCaptionResult.inputTokens,
-          outputTokens: imageCaptionResult.outputTokens
+          outputTokens: imageCaptionResult.outputTokens,
+          cacheReadTokens: imageCaptionResult.cacheReadTokens,
+          cacheCreationTokens: imageCaptionResult.cacheCreationTokens
         });
         const imageCaptionUsage: ChatNodeUsageType = {
           totalPoints: imageCaptionResult.usedUserOpenAIKey ? 0 : totalPoints,
           moduleName: i18nT('account_usage:image_parse'),
           modelId: vlmModelData!.modelId,
           inputTokens: imageCaptionResult.inputTokens,
-          outputTokens: imageCaptionResult.outputTokens
+          outputTokens: imageCaptionResult.outputTokens,
+          cacheReadTokens: imageCaptionResult.cacheReadTokens,
+          cacheCreationTokens: imageCaptionResult.cacheCreationTokens
         };
         usages.push(imageCaptionUsage);
         childrenResponsePoints += imageCaptionUsage.totalPoints;
@@ -388,30 +432,51 @@ export const dispatchAgentDatasetSearch = async ({
     }
 
     {
-      // 2. Search vector
-      const { totalPoints: embeddingTotalPoints } = formatModelChars2Points({
-        model: vectorModel,
-        inputTokens: embeddingTokens
-      });
-      usages.push({
-        totalPoints: embeddingTotalPoints,
-        moduleName: i18nT('account_usage:dataset_search'),
-        modelId: vectorModel.modelId,
-        inputTokens: embeddingTokens
-      });
+      // 2. Search vector（多 Embedding 模型按模型精确分账）
+      const resolvedEmbeddingUsages =
+        embeddingUsages && embeddingUsages.length > 0
+          ? embeddingUsages
+          : [{ model: vectorModel, inputTokens: embeddingTokens }];
+      for (const usage of resolvedEmbeddingUsages) {
+        const { totalPoints: embeddingTotalPoints } = formatModelChars2Points({
+          model: usage.model,
+          inputTokens: usage.inputTokens
+        });
+        usages.push({
+          totalPoints: embeddingTotalPoints,
+          moduleName: i18nT('account_usage:dataset_search'),
+          modelId: usage.model.modelId,
+          inputTokens: usage.inputTokens
+        });
+      }
       // 3. Rerank
-      if (searchUsingReRank) {
+      if (searchUsingReRank && rerankModelData) {
         const { totalPoints: reRankTotalPoints } = formatModelChars2Points({
-          model: rerankModelData!,
+          model: rerankModelData,
           inputTokens: reRankInputTokens
         });
         usages.push({
           totalPoints: reRankTotalPoints,
           moduleName: i18nT('account_usage:rerank'),
-          modelId: rerankModelData!.modelId,
+          modelId: rerankModelData.modelId,
           inputTokens: reRankInputTokens
         });
       }
+    }
+
+    const buildStoppedDatasetResult = () => {
+      const billableUsages = usages.filter(
+        (item) =>
+          (item.inputTokens ?? 0) > 0 || (item.outputTokens ?? 0) > 0 || item.totalPoints > 0
+      );
+      return {
+        response: STOPPED_TOOL_RESPONSE_TEXT,
+        ...(billableUsages.length > 0 ? { usages: billableUsages } : {})
+      };
+    };
+
+    if (stopSignal?.aborted) {
+      return buildStoppedDatasetResult();
     }
 
     // LLM Pick Chunks (compress search results if too long)
@@ -423,8 +488,12 @@ export const dispatchAgentDatasetSearch = async ({
       chunks: searchRes,
       model: llmModel,
       userKey,
-      teamId
+      teamId,
+      stopSignal
     });
+    if (stopSignal?.aborted) {
+      return buildStoppedDatasetResult();
+    }
     if (pickResults) {
       if (pickResults.ids.length > 0) {
         searchResults = searchResults.filter((item) => pickResults.ids.includes(item.id));
@@ -452,7 +521,7 @@ export const dispatchAgentDatasetSearch = async ({
       totalPoints:
         usages.reduce((sum, usage) => sum + usage.totalPoints, 0) - childrenResponsePoints,
       datasetQueries: [...textQueries, ...imageQueries],
-      embeddingModel: vectorModel.name,
+      embeddingModel: uniqueVectorModels.map((item) => item.name).join(', '),
       embeddingTokens,
       similarity: usingSimilarityFilter ? searchData.similarity : undefined,
       limit: searchData.limit,
@@ -464,7 +533,7 @@ export const dispatchAgentDatasetSearch = async ({
       // Rerank
       ...(searchUsingReRank && {
         rerankModel: rerankModelData?.name,
-        rerankWeight: searchData.rerankWeight,
+        rerankWeight: effectiveRerankWeight,
         reRankInputTokens
       }),
       searchUsingReRank,
@@ -483,6 +552,11 @@ export const dispatchAgentDatasetSearch = async ({
       nodeResponse
     };
   } catch (error) {
+    if (stopSignal?.aborted) {
+      return {
+        response: STOPPED_TOOL_RESPONSE_TEXT
+      };
+    }
     logger.error('[Agent Dataset Search] Failed', { error });
     const response = `Failed to search dataset: ${getErrText(error)}`;
     return {

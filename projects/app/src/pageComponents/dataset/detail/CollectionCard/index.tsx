@@ -1,3 +1,4 @@
+import Pagination from '@fastgpt/web/components/common/Pagination';
 import { FixedTableContainer } from '@fastgpt/web/components/common/FixedTable';
 import React, { useEffect, useState, useRef, useMemo } from 'react';
 import {
@@ -28,7 +29,7 @@ import {
   createBatchDownloadDatasetCollectionsSubmitter
 } from '@/web/core/dataset/api/collection';
 import { useConfirm } from '@fastgpt/web/hooks/useConfirm';
-import { useTranslation } from 'next-i18next';
+import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import {
@@ -42,19 +43,34 @@ import {
   DatasetCollectionTypeEnum,
   DatasetTypeEnum,
   DatasetStatusEnum,
-  DatasetCollectionSyncResultMap,
   DatasetCollectionDataProcessModeMap
 } from '@fastgpt/global/core/dataset/constants';
-import { getCollectionIcon } from '@fastgpt/global/core/dataset/utils';
+import {
+  getCollectionIcon,
+  getDatasetCollectionSyncResultLabel,
+  isApiDatasetType,
+  isKnownDatasetType
+} from '@fastgpt/global/core/dataset/utils';
+import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
+import {
+  canOpenCollectionItem,
+  canTagCollectionItem,
+  getDeletableBatchCollections,
+  getDownloadableBatchCollectionIds,
+  getSelectableCollections,
+  getWritableBatchCollections,
+  isCollectionItemOperable
+} from './collectionListUtils';
 import { TabEnum } from '../../../../pages/dataset/detail/index';
 import dynamic from 'next/dynamic';
 import SelectCollections from '@/web/core/dataset/components/SelectCollections';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
-import type { DatasetCollectionSyncResultEnum } from '@fastgpt/global/core/dataset/constants';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import { useContextSelector } from 'use-context-selector';
 import { CollectionPageContext } from './Context';
+import { defaultCollectionListSort } from './useCollectionList';
+import CollectionListHeaderMenu from './CollectionListHeaderMenu';
 import { DatasetPageContext } from '@/web/core/dataset/context/datasetPageContext';
 import { formatTime2YMDHM } from '@fastgpt/global/common/string/time';
 import MyTag from '@fastgpt/web/components/common/Tag/index';
@@ -70,7 +86,10 @@ import {
   getCollectionTrainingStatusText
 } from '@/web/core/dataset/trainingStatus';
 import TrainingErrorModal from './TrainingErrorModal';
-import type { DatasetCollectionsListItemType } from '@fastgpt/global/openapi/core/dataset/collection/api';
+import type {
+  DatasetCollectionsListItemType,
+  SyncCollectionResponseType
+} from '@fastgpt/global/openapi/core/dataset/collection/api';
 import type { DatasetCollectionItemType } from '@fastgpt/global/core/dataset/type';
 import { postEnableCollectionPermission } from '@/web/core/dataset/api';
 import { ReadRoleVal } from '@fastgpt/global/support/permission/constant';
@@ -88,12 +107,14 @@ const CollectionCard = () => {
   const BoxRef = useRef<HTMLDivElement>(null);
   const router = useRouter();
   const { toast } = useToast();
-  const { t } = useTranslation();
-  const { datasetDetail, loadDatasetDetail } = useContextSelector(DatasetPageContext, (v) => v);
+  const { t } = useSafeTranslation();
+  const { datasetDetail, loadDatasetDetail, permissionSwitch, runPermissionSwitch } =
+    useContextSelector(DatasetPageContext, (v) => v);
   const { feConfigs } = useSystemStore();
 
   const [trainingStatesCollection, setTrainingStatesCollection] = useState<{
     collectionId: string;
+    collectionType?: DatasetCollectionsListItemType['type'];
     permission: DatasetCollectionsListItemType['permission'];
   }>();
   const [isTrainingErrorModalOpen, setIsTrainingErrorModalOpen] = useState(false);
@@ -118,14 +139,19 @@ const CollectionCard = () => {
 
   const {
     collections,
-    Pagination,
+    paginationProps,
     total,
-    getData,
+    refreshCollections,
+    pollCollections,
     isInitialLoading,
-    pageNum,
     pageSize,
-    scrollContainerRef
+    scrollContainerRef,
+    headerSelection,
+    setHeaderSelection
   } = useContextSelector(CollectionPageContext, (v) => v);
+  const { sortBy, sortOrder } = { ...defaultCollectionListSort, ...headerSelection?.params };
+  const ariaSort = sortOrder === 'asc' ? 'ascending' : 'descending';
+  const headerMenuProps = { selection: headerSelection, onChange: setHeaderSelection };
 
   // Add file status icon
   const formatCollections = useMemo(
@@ -139,6 +165,8 @@ const CollectionCard = () => {
           ...collection,
           // 导航目录仅用于通往可读后代，没有真实权限，行内只展示名称
           isNavigableFolder: collection.folderAccessMode === 'navigate',
+          isOperable: isCollectionItemOperable(collection),
+          canOpen: canOpenCollectionItem(collection),
           icon,
           canOpenTrainingStates: canOpenCollectionTrainingStates(collection),
           statusText,
@@ -149,7 +177,7 @@ const CollectionCard = () => {
   );
 
   const selectableCollections = useMemo(
-    () => formatCollections.filter((collection) => !collection.isNavigableFolder),
+    () => getSelectableCollections(formatCollections),
     [formatCollections]
   );
 
@@ -194,11 +222,13 @@ const CollectionCard = () => {
     return trainingErrorRequest.deactivate;
   }, [trainingErrorRequest]);
 
+  const isApiDataset = isApiDatasetType(datasetDetail.type);
+
   const { runAsync: onUpdateCollection, loading: isUpdating } = useRequest(
     putDatasetCollectionById,
     {
       onSuccess() {
-        getData(pageNum);
+        refreshCollections();
       },
       successToast: t('common:update_success')
     }
@@ -216,8 +246,11 @@ const CollectionCard = () => {
     },
     {
       onSuccess() {
-        getData(pageNum);
+        refreshCollections();
         refreshDatasetTrainingError().catch(() => undefined);
+        if (isApiDataset) {
+          loadDatasetDetail(datasetDetail._id).catch(() => undefined);
+        }
       },
       successToast: t('common:delete_success'),
       errorToast: t('common:delete_failed')
@@ -228,11 +261,11 @@ const CollectionCard = () => {
     content: t('dataset:collection_sync_confirm_tip')
   });
   const { runAsync: onclickStartSync, loading: isSyncing } = useRequest(postLinkCollectionSync, {
-    onSuccess(res: DatasetCollectionSyncResultEnum) {
-      getData(pageNum);
+    onSuccess(res: SyncCollectionResponseType) {
+      refreshCollections();
       toast({
         status: 'success',
-        title: t(DatasetCollectionSyncResultMap[res]?.label as any)
+        title: t(getDatasetCollectionSyncResultLabel(res))
       });
     },
     errorToast: t('common:core.dataset.error.Start Sync Failed')
@@ -252,12 +285,13 @@ const CollectionCard = () => {
 
   /**
    * 开启数据集权限并打开配置窗：物化全部 collection 权限快照 → 刷新知识库详情（开关状态）→ 读取目标详情。
-   * 流程独立于确认框执行，失败由请求层提示，开关保持原值。
+   * 确认框关闭后继续执行。中断时由后台续跑，未完成前按知识库权限读取。
    */
   const { runAsync: enableCollectionPerAndOpen, loading: isEnablingCollectionPer } = useRequest(
     async (collectionId: string) => {
-      await postEnableCollectionPermission({ datasetId: datasetDetail._id });
-      await loadDatasetDetail(datasetDetail._id);
+      await runPermissionSwitch('enable', () =>
+        postEnableCollectionPermission({ datasetId: datasetDetail._id })
+      );
       await loadPermissionCollection(collectionId);
     }
   );
@@ -272,7 +306,7 @@ const CollectionCard = () => {
   /** 权限弹窗内写操作后刷新列表权限摘要与当前 collection 详情，避免继承态/owner 停留在旧值。 */
   const refreshPermissionCollection = async () => {
     if (!editPerCollection) return;
-    await getData(pageNum);
+    await refreshCollections();
     await loadPermissionCollection(editPerCollection._id);
   };
 
@@ -282,6 +316,7 @@ const CollectionCard = () => {
    * 已开启时直接读取详情并打开。确认框先关闭再执行异步流程，避免弹窗退出期间的状态刷新打断关闭动画。
    */
   const onOpenCollectionPer = (collectionId: string) => {
+    if (permissionSwitch) return;
     permissionTargetIdRef.current = collectionId;
 
     if (datasetDetail.collectionPermissionEnabled === true) {
@@ -301,28 +336,34 @@ const CollectionCard = () => {
     [formatCollections]
   );
 
-  // 批量标签操作看所选 Collection 自身的写权限，不依赖当前 Dataset 或父目录权限。
+  // 批量标签操作看所选 Collection 自身的写权限及可操作资格，不依赖当前 Dataset 或父目录权限。
   const writableSelectedCollections = useMemo(
-    () => selectedItems.filter((item) => item.permission.hasWritePer),
+    () => getWritableBatchCollections(selectedItems),
     [selectedItems]
   );
   const hasFilteredUnWritableItems = writableSelectedCollections.length < selectedItems.length;
 
-  // 删除是 owner 专属操作：批量删除仅作用于选中项中的 owner 项，其余项被过滤并提示。
+  // 删除是 owner 专属操作：批量删除仅作用于选中项中的可操作 owner 项，其余项被过滤并提示。
   const ownedSelectedItems = useMemo(
-    () => selectedItems.filter((item) => item.permission.isOwner),
+    () => getDeletableBatchCollections(selectedItems),
     [selectedItems]
   );
   const hasFilteredUnDeletableItems = ownedSelectedItems.length < selectedItems.length;
 
+  const pollingDatasetId = useRef<string>();
   useDatasetStatusPolling(
     async () => {
-      const isDatasetProcessing = datasetDetail.status !== DatasetStatusEnum.active;
+      // 列表由上层 Provider 首次加载。动态挂载的表格从第二轮开始轮询列表。
+      const pollList = pollingDatasetId.current === datasetDetail._id;
+      pollingDatasetId.current = datasetDetail._id;
+      const isDatasetProcessing =
+        datasetDetail.status !== DatasetStatusEnum.active &&
+        datasetDetail.status !== UNKNOWN_ENUM_VALUE;
       // 列表独立轮询，不依赖知识库任务状态或旧列表；其它页面启动的训练也能被发现。
       // 所有子请求都结束后，才能开始下一轮的等待；单个失败不能提前结束本轮。
       await Promise.allSettled([
         ...(isDatasetProcessing ? [loadDatasetDetail(datasetDetail._id)] : []),
-        getData(pageNum),
+        ...(pollList ? [pollCollections()] : []),
         ...(hasTrainingData || isDatasetProcessing ? [refreshDatasetTrainingError()] : [])
       ]);
     },
@@ -334,24 +375,38 @@ const CollectionCard = () => {
       bg: 'primary.100'
     },
     onDrop: async (dragId: string, targetId: string) => {
+      if (permissionSwitch) return;
+      const dragCollection = formatCollections.find((item) => item._id === dragId);
+      const targetCollection = formatCollections.find((item) => item._id === targetId);
+      if (
+        !dragCollection ||
+        !dragCollection.isOperable ||
+        !targetCollection ||
+        !targetCollection.isOperable ||
+        targetCollection.type !== DatasetCollectionTypeEnum.folder
+      ) {
+        return;
+      }
       try {
         await putDatasetCollectionById({
           id: dragId,
           parentId: targetId
         });
-        getData(pageNum);
+        refreshCollections();
       } catch {
         // Drag failures are handled by the request layer toast; keep the list state unchanged here.
       }
     }
   });
 
-  const isLoading = isUpdating || isSyncing || isDropping || isEnablingCollectionPer;
+  const isLoading = isUpdating || isSyncing || isDropping;
 
   const onBatchDownload = () => {
+    const downloadableIds = getDownloadableBatchCollectionIds(selectedItems);
+    if (downloadableIds.length === 0) return;
     batchDownloadSubmitterRef.current.submit({
       datasetId: datasetDetail._id,
-      collectionIds: selectedItems.map((item) => item._id),
+      collectionIds: downloadableIds,
       onSubmittingChange: setIsBatchDownloading,
       onError: (error) => {
         toast({
@@ -411,6 +466,7 @@ const CollectionCard = () => {
                       </Button>
                     )}
                     {writableSelectedCollections.length > 0 &&
+                      isKnownDatasetType(datasetDetail.type) &&
                       datasetDetail.type !== DatasetTypeEnum.websiteDataset &&
                       feConfigs?.isPlus && (
                         <Button variant={'whiteBase'} onClick={() => setIsBatchTagModalOpen(true)}>
@@ -440,7 +496,7 @@ const CollectionCard = () => {
               >
                 {total > pageSize && (
                   <Flex justifyContent={'center'}>
-                    <Pagination />
+                    <Pagination {...paginationProps} />
                   </Flex>
                 )}
               </FloatingActionBar>
@@ -450,15 +506,29 @@ const CollectionCard = () => {
           <Table variant={'simple'} draggable={false}>
             <Thead draggable={false}>
               <Tr>
-                <Th py={4}>
+                <Th py={4} aria-sort={sortBy === 'name' ? ariaSort : undefined}>
                   <HStack>
-                    <Checkbox isChecked={isSelecteAll} onChange={selectAllTrigger} />
-                    <Box>{t('common:Name')}</Box>
+                    <Checkbox
+                      isChecked={isSelecteAll}
+                      isDisabled={selectableCollections.length === 0}
+                      onChange={selectAllTrigger}
+                    />
+                    <CollectionListHeaderMenu
+                      column="name"
+                      title={t('common:Name')}
+                      {...headerMenuProps}
+                    />
                   </HStack>
                 </Th>
                 <Th py={4}>{t('dataset:collection.training_type')}</Th>
                 <Th py={4}>{t('dataset:collection_data_count')}</Th>
-                <Th py={4}>{t('dataset:collection.Create update time')}</Th>
+                <Th py={4} aria-sort={sortBy !== 'name' ? ariaSort : undefined}>
+                  <CollectionListHeaderMenu
+                    column="time"
+                    title={t('dataset:collection.Create update time')}
+                    {...headerMenuProps}
+                  />
+                </Th>
                 <Th py={4}>{t('common:Status')}</Th>
                 <Th py={4}>{t('dataset:Enable')}</Th>
                 <Th py={4} />
@@ -495,13 +565,15 @@ const CollectionCard = () => {
                   {...getBoxProps({
                     dataId: collection._id,
                     isFolder: collection.type === DatasetCollectionTypeEnum.folder,
-                    isDisabled: collection.isNavigableFolder
+                    isDisabled: !collection.isOperable
                   })}
                   draggable={false}
                   {...getRowSelectionProps(collection, {
-                    // 导航目录不能被多选切换，点击始终进入目录
+                    // 未知集合禁止点击下钻与切换选中；导航目录不能被多选切换，点击始终进入目录
+                    isDisabled: !collection.canOpen,
                     forceClick: collection.isNavigableFolder,
                     onClick: () => {
+                      if (!collection.canOpen) return;
                       if (collection.type === DatasetCollectionTypeEnum.folder) {
                         router.push({
                           query: {
@@ -524,12 +596,12 @@ const CollectionCard = () => {
                   <Td
                     minW={'150px'}
                     maxW={['200px', '300px']}
-                    draggable={!collection.isNavigableFolder}
+                    draggable={collection.isOperable}
                     py={2}
                   >
                     <HStack minW={0}>
                       <HStack onClick={(e) => e.stopPropagation()}>
-                        {collection.isNavigableFolder ? (
+                        {!collection.isOperable ? (
                           <MyTooltip label={t('common:no_operation_permission')}>
                             <Box display="inline-flex" cursor="not-allowed">
                               <Checkbox isChecked={false} isDisabled />
@@ -572,8 +644,8 @@ const CollectionCard = () => {
                     {!collection.isNavigableFolder &&
                       (collection.trainingType
                         ? t(
-                            (DatasetCollectionDataProcessModeMap[collection.trainingType]?.label ||
-                              '-') as any
+                            DatasetCollectionDataProcessModeMap[collection.trainingType]?.label ||
+                              '-'
                           )
                         : '-')}
                   </Td>
@@ -605,12 +677,13 @@ const CollectionCard = () => {
                           if (!collection.canOpenTrainingStates) return;
                           setTrainingStatesCollection({
                             collectionId: collection._id,
+                            collectionType: collection.type,
                             permission: collection.permission
                           });
                         }}
                       >
                         <Flex fontWeight={'medium'} alignItems={'center'} gap={1}>
-                          {t(collection.statusText as any)}
+                          {t(collection.statusText)}
                           {collection.canOpenTrainingStates && (
                             <MyIcon name={'common/maximize'} w={'10px'} h={'10px'} />
                           )}
@@ -622,18 +695,19 @@ const CollectionCard = () => {
                     <Switch
                       visibility={collection.isNavigableFolder ? 'hidden' : 'visible'}
                       isChecked={!collection.forbid}
-                      isDisabled={!collection.permission.hasWritePer}
+                      isDisabled={!collection.permission.hasWritePer || !collection.isOperable}
                       size={'sm'}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        if (!collection.isOperable) return;
                         onUpdateCollection({
                           id: collection._id,
                           forbid: !e.target.checked
-                        })
-                      }
+                        });
+                      }}
                     />
                   </Td>
                   <Td py={2} onClick={(e) => e.stopPropagation()}>
-                    {collection.permission.hasWritePer && !collection.isNavigableFolder && (
+                    {collection.permission.hasWritePer && collection.isOperable && (
                       <MyMenu
                         strategy="fixed"
                         placement="bottom-end"
@@ -681,6 +755,7 @@ const CollectionCard = () => {
                               {
                                 icon: 'common/file/move',
                                 label: t('common:Move'),
+                                disabled: Boolean(permissionSwitch),
                                 onClick: () =>
                                   setMoveCollectionData({ collectionId: collection._id })
                               },
@@ -702,13 +777,19 @@ const CollectionCard = () => {
                                     {
                                       icon: 'key',
                                       label: t('common:permission.Permission'),
-                                      disabled: isOpeningCollectionPer || isEnablingCollectionPer,
+                                      disabled:
+                                        Boolean(permissionSwitch) ||
+                                        isOpeningCollectionPer ||
+                                        isEnablingCollectionPer,
                                       onClick: () => onOpenCollectionPer(collection._id)
                                     }
                                   ]
                                 : []),
                               ...(feConfigs?.isPlus &&
-                              datasetDetail.type !== DatasetTypeEnum.websiteDataset
+                              canTagCollectionItem({
+                                datasetType: datasetDetail.type,
+                                collection
+                              })
                                 ? [
                                     {
                                       icon: 'core/dataset/tag',
@@ -765,18 +846,25 @@ const CollectionCard = () => {
             avatar={editPerCollection.dataset.avatar}
             name={editPerCollection.name}
             hasParent
+            readOnly={datasetDetail.apiDatasetServer?.permissionSync === true}
             isInheritPermission={editPerCollection.inheritPermission !== false}
             refetchResource={refreshPermissionCollection}
-            resumeInheritPermission={() =>
-              putResumeCollectionInheritPermission(editPerCollection._id).then(
-                refreshPermissionCollection
-              )
+            resumeInheritPermission={
+              datasetDetail.apiDatasetServer?.permissionSync === true
+                ? undefined
+                : () =>
+                    putResumeCollectionInheritPermission(editPerCollection._id).then(
+                      refreshPermissionCollection
+                    )
             }
-            onChangeOwner={(tmbId) =>
-              postChangeCollectionOwner({
-                collectionId: editPerCollection._id,
-                ownerId: tmbId
-              }).then(refreshPermissionCollection)
+            onChangeOwner={
+              datasetDetail.apiDatasetServer?.permissionSync === true
+                ? undefined
+                : (tmbId) =>
+                    postChangeCollectionOwner({
+                      collectionId: editPerCollection._id,
+                      ownerId: tmbId
+                    }).then(refreshPermissionCollection)
             }
             managePer={{
               defaultRole: ReadRoleVal,
@@ -799,7 +887,7 @@ const CollectionCard = () => {
             collection={tagSetCollection}
             onClose={() => setTagSetCollection(undefined)}
             onSuccess={() => {
-              getData(pageNum);
+              refreshCollections();
               setTagSetCollection(undefined);
             }}
           />
@@ -810,7 +898,7 @@ const CollectionCard = () => {
             collections={writableSelectedCollections}
             onClose={() => setIsBatchTagModalOpen(false)}
             onSuccess={() => {
-              getData(pageNum);
+              refreshCollections();
               setSelectedItems([]);
               setIsBatchTagModalOpen(false);
             }}
@@ -820,6 +908,7 @@ const CollectionCard = () => {
         {!!trainingStatesCollection && (
           <TrainingStates
             collectionId={trainingStatesCollection.collectionId}
+            collectionType={trainingStatesCollection.collectionType}
             permission={trainingStatesCollection.permission}
             onClose={() => setTrainingStatesCollection(undefined)}
           />
@@ -831,7 +920,7 @@ const CollectionCard = () => {
             permission={datasetDetail.permission}
             onClose={() => setIsTrainingErrorModalOpen(false)}
             onRefresh={() => {
-              getData(pageNum);
+              refreshCollections();
               refreshDatasetTrainingError().catch(() => undefined);
             }}
           />
@@ -848,7 +937,7 @@ const CollectionCard = () => {
                 id: moveCollectionData.collectionId,
                 parentId
               });
-              getData(pageNum);
+              refreshCollections();
               setMoveCollectionData(undefined);
               toast({
                 status: 'success',

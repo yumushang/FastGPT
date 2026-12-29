@@ -1,22 +1,18 @@
+import Pagination from '@fastgpt/web/components/common/Pagination';
 import React, { useState, useRef } from 'react';
 import { Button, Table, Thead, Tbody, Tr, Th, Td, Flex, Box } from '@chakra-ui/react';
-import {
-  getBills,
-  checkBalancePayResult,
-  cancelBill,
-  putUpdatePayment
-} from '@/web/support/wallet/bill/api';
+import { getBills, cancelBill } from '@/web/support/wallet/bill/api';
+import { refreshBillPayOrder } from '@/web/support/wallet/bill/utils';
 import dayjs from 'dayjs';
 import { formatStorePrice2Read } from '@fastgpt/global/support/wallet/usage/tools';
 import { useToast } from '@fastgpt/web/hooks/useToast';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
-import type { BillPayWayEnum } from '@fastgpt/global/support/wallet/bill/constants';
 import {
-  BillStatusEnum,
-  billStatusMap,
-  billTypeMap
-} from '@fastgpt/global/support/wallet/bill/constants';
+  canUpdateBillPayment,
+  getBillStatusLabel,
+  getBillTypeLabel
+} from '@fastgpt/global/support/wallet/bill/tools';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { usePagination } from '@fastgpt/web/hooks/usePagination';
@@ -41,63 +37,28 @@ const BillTable = ({ billType }: { billType?: GetBillListQueryType['type'] }) =>
   const {
     data: bills,
     isLoading,
-    Pagination,
+    paginationProps,
     getData,
     total,
     pageSize
   } = usePagination(getBills, {
-    defaultPageSize: 20,
     pageSizeCacheKey: 'account-bill-records',
     storeToQuery: true,
     params: {
       type: billType
     },
-    refreshDeps: [billType],
     scrollContainerRef
   });
 
   const { runAsync: handleRefreshPayOrder, loading: isRefreshing } = useRequest(
-    async (bill: BillItemType) => {
-      const { status, description } = await checkBalancePayResult(bill._id);
-      if (status === BillStatusEnum.SUCCESS) {
-        toast({
-          title: t('common:pay_success'),
-          status: 'success'
-        });
-      } else if (status === BillStatusEnum.NOTPAY) {
-        const payWay = bill.metadata?.payWay as BillPayWayEnum;
-        const paymentData = await putUpdatePayment({
-          billId: bill._id,
-          payWay
-        });
-
-        // 企微支付直接打开 URL
-        if (payWay === 'wecom' && paymentData.payUrl) {
-          toast({
-            title: t('account_bill:wecom_not_pay_tip'),
-            status: 'success'
-          });
-          window.open(paymentData.payUrl, '_blank');
-          return;
-        }
-
-        setQRPayData({
-          billId: bill._id,
-          readPrice: formatStorePrice2Read(bill.price),
-          payment: payWay,
-          ...paymentData
-        });
-      } else {
-        toast({
-          title: t(description as any),
-          status: 'warning'
-        });
-      }
-
-      if (status === BillStatusEnum.SUCCESS || status === BillStatusEnum.CLOSED) {
-        getData(1);
-      }
-    }
+    (bill: BillItemType) =>
+      refreshBillPayOrder({
+        bill,
+        t,
+        toast,
+        onOpenQrPay: setQRPayData,
+        onRefreshList: () => getData(1)
+      })
   );
 
   const { runAsync: handleCancelBill, loading: isCancelling } = useRequest(
@@ -166,16 +127,17 @@ const BillTable = ({ billType }: { billType?: GetBillListQueryType['type'] }) =>
                 {bills.map((item, i) => (
                   <Tr key={item._id}>
                     <Td>{i + 1}</Td>
-                    <Td>{t(billTypeMap[item.type]?.label as any)}</Td>
+                    <Td>{t(getBillTypeLabel(item.type))}</Td>
                     <Td>
                       {item.createTime ? dayjs(item.createTime).format('YYYY/MM/DD HH:mm:ss') : '-'}
                     </Td>
                     <Td>{t('account_bill:yuan', { amount: formatStorePrice2Read(item.price) })}</Td>
-                    <Td>{t(billStatusMap[item.status]?.label as any)}</Td>
+                    <Td>{t(getBillStatusLabel(item.status))}</Td>
                     <Td display={'flex'} justifyContent={'end'}>
                       {item.status === 'NOTPAY' && (
                         <>
                           <Button
+                            isDisabled={!canUpdateBillPayment(item)}
                             isLoading={isRefreshing}
                             mr={2}
                             onClick={() => handleRefreshPayOrder(item)}
@@ -231,7 +193,7 @@ const BillTable = ({ billType }: { billType?: GetBillListQueryType['type'] }) =>
         footer={
           total >= pageSize ? (
             <Flex mt={3} justifyContent={'center'}>
-              <Pagination />
+              <Pagination {...paginationProps} />
             </Flex>
           ) : undefined
         }

@@ -1,4 +1,13 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import type * as DalContainerModule from '@fastgpt/dal/db/container';
+import type { AppRepository } from '@fastgpt/dal/db/repos/app/repo.type';
+import type { AppVersionRepository } from '@fastgpt/dal/db/repos/appVersion/repo.type';
+import {
+  SystemPluginToolReadSchema,
+  type SystemPluginToolDTO,
+  type SystemPluginToolRepository
+} from '@fastgpt/dal/db/repos/systemPluginTool/repo.type';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import {
   SystemToolSecretMaskedValue,
   SystemToolSystemSecretStatusEnum
@@ -11,19 +20,31 @@ import {
 import { PluginStatusEnum, type PluginStatusType } from '@fastgpt/global/core/plugin/type';
 import { PluginErrEnum } from '@fastgpt/global/common/error/code/plugin';
 import { encryptSecret } from '@fastgpt/service/common/secret/aes256gcm';
+import { resetDalRepoOverrides } from '../../../../utils/dalRepoMock';
 
 const mocks = vi.hoisted(() => ({
   listTools: vi.fn(),
   listPluginVersions: vi.fn(),
   getTool: vi.fn(),
-  findSystemTools: vi.fn(),
-  findSystemTool: vi.fn(),
-  findAppVersions: vi.fn(),
-  findAppById: vi.fn(),
+  findByPluginId: vi.fn<SystemPluginToolRepository['findByPluginId']>(),
+  findByPluginIds: vi.fn<SystemPluginToolRepository['findByPluginIds']>(),
+  listAllSystemTools: vi.fn<SystemPluginToolRepository['listAll']>(),
+  listNonAutoSaveNamesByAppId: vi.fn<AppVersionRepository['listNonAutoSaveNamesByAppId']>(),
+  findAppById: vi.fn<AppRepository['findById']>(),
   getAppLatestVersion: vi.fn(),
   getAppVersionById: vi.fn(),
   checkIsLatestVersion: vi.fn()
 }));
+
+const { appOverrides, systemToolOverrides, appVersionOverrides } = vi.hoisted(
+  (): {
+    appOverrides: Partial<Pick<AppRepository, 'findById'>>;
+    systemToolOverrides: Partial<
+      Pick<SystemPluginToolRepository, 'findByPluginId' | 'findByPluginIds' | 'listAll'>
+    >;
+    appVersionOverrides: Partial<Pick<AppVersionRepository, 'listNonAutoSaveNamesByAppId'>>;
+  } => ({ appOverrides: {}, systemToolOverrides: {}, appVersionOverrides: {} })
+);
 
 vi.mock('@fastgpt/service/thirdProvider/fastgptPlugin', () => ({
   pluginClient: {
@@ -34,31 +55,32 @@ vi.mock('@fastgpt/service/thirdProvider/fastgptPlugin', () => ({
   withPluginClientLocale: (_lang: string | undefined, fn: () => Promise<unknown>) => fn()
 }));
 
-vi.mock('@fastgpt/service/core/plugin/tool/systemToolSchema', () => ({
-  MongoSystemTool: {
-    find: mocks.findSystemTools,
-    findOne: mocks.findSystemTool
-  }
-}));
-
-vi.mock('@fastgpt/service/core/app/schema', () => ({
-  AppCollectionName: 'apps',
-  chatConfigType: {},
-  MongoApp: {
-    findById: mocks.findAppById
-  }
-}));
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('../../../../utils/dalRepoMock'),
+    importOriginal<typeof DalContainerModule>()
+  ]);
+  const withApp = createDalRepoContainerMock({
+    actual,
+    tokenName: 'AppRepository',
+    overrides: appOverrides
+  });
+  const withSystemTool = createDalRepoContainerMock({
+    actual: withApp,
+    tokenName: 'SystemPluginToolRepository',
+    overrides: systemToolOverrides
+  });
+  return createDalRepoContainerMock({
+    actual: withSystemTool,
+    tokenName: 'AppVersionRepository',
+    overrides: appVersionOverrides
+  });
+});
 
 vi.mock('@fastgpt/service/core/app/version/controller', () => ({
   getAppLatestVersion: mocks.getAppLatestVersion,
   getAppVersionById: mocks.getAppVersionById,
   checkIsLatestVersion: mocks.checkIsLatestVersion
-}));
-
-vi.mock('@fastgpt/service/core/app/version/schema', () => ({
-  MongoAppVersion: {
-    find: mocks.findAppVersions
-  }
 }));
 
 import { SystemToolRepo } from '@fastgpt/service/core/app/tool/systemTool/systemTool.repo';
@@ -89,6 +111,18 @@ const createPluginTool = ({
   tags
 });
 
+const createSystemToolDto = (
+  overrides: Partial<SystemPluginToolDTO> & Pick<SystemPluginToolDTO, 'pluginId'>
+): SystemPluginToolDTO => ({
+  _id: createEntityId(),
+  status: PluginStatusEnum.Normal,
+  originCost: 0,
+  currentCost: 0,
+  hasTokenFee: false,
+  systemKeyCost: 0,
+  ...overrides
+});
+
 const createToolConfig = ({
   pluginId,
   pluginOrder,
@@ -101,20 +135,36 @@ const createToolConfig = ({
   tags: string[];
   secretsVal?: Record<string, unknown>;
   status?: PluginStatusType;
-}) => ({
-  pluginId: `systemTool-${pluginId}`,
-  pluginOrder,
-  status,
-  secretsVal,
-  customConfig: {
-    name: pluginId,
-    version: '1.0.0',
-    tags
-  }
-});
+}): SystemPluginToolDTO =>
+  createSystemToolDto({
+    pluginId: `systemTool-${pluginId}`,
+    pluginOrder,
+    status: status ?? PluginStatusEnum.Normal,
+    ...(secretsVal !== undefined ? { secretsVal } : {}),
+    customConfig: {
+      name: pluginId,
+      version: '1.0.0',
+      tags
+    }
+  });
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.findByPluginId.mockResolvedValue(null);
+  mocks.findByPluginIds.mockResolvedValue([]);
+  mocks.listAllSystemTools.mockResolvedValue([]);
+  mocks.listNonAutoSaveNamesByAppId.mockResolvedValue([]);
+  appOverrides.findById = mocks.findAppById;
+  systemToolOverrides.findByPluginId = mocks.findByPluginId;
+  systemToolOverrides.findByPluginIds = mocks.findByPluginIds;
+  systemToolOverrides.listAll = mocks.listAllSystemTools;
+  appVersionOverrides.listNonAutoSaveNamesByAppId = mocks.listNonAutoSaveNamesByAppId;
+});
+
+afterEach(() => {
+  resetDalRepoOverrides(appOverrides);
+  resetDalRepoOverrides(systemToolOverrides);
+  resetDalRepoOverrides(appVersionOverrides);
 });
 
 describe('SystemToolRepo.getSystemToolList', () => {
@@ -124,7 +174,7 @@ describe('SystemToolRepo.getSystemToolList', () => {
       createPluginTool({ pluginId: 'high-order-two-match', name: 'High order two match' }),
       createPluginTool({ pluginId: 'second-order-single-match', name: 'Second order single match' })
     ]);
-    mocks.findSystemTools.mockResolvedValue([
+    mocks.listAllSystemTools.mockResolvedValue([
       createToolConfig({
         pluginId: 'low-order-single-match',
         pluginOrder: 1,
@@ -161,7 +211,7 @@ describe('SystemToolRepo.getSystemToolList', () => {
   it('merges configured workflow tools with system tools', async () => {
     mocks.listTools.mockResolvedValue([createPluginTool({ pluginId: 'normal', name: 'Normal' })]);
     const workflowConfig = createToolConfig({ pluginId: 'workflow', pluginOrder: 0, tags: [] });
-    mocks.findSystemTools.mockResolvedValue([
+    mocks.listAllSystemTools.mockResolvedValue([
       {
         ...workflowConfig,
         customConfig: { ...workflowConfig.customConfig, associatedPluginId: 'app-1' }
@@ -185,7 +235,7 @@ describe('SystemToolRepo.getSystemToolList', () => {
         readmeUrls
       }
     ]);
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.listAllSystemTools.mockResolvedValue([]);
 
     const repo = SystemToolRepo.getInstance();
     const english = await repo.getSystemToolList({ lang: 'en' });
@@ -201,7 +251,7 @@ describe('SystemToolRepo.getSystemToolList', () => {
       createPluginTool({ pluginId: 'first', name: 'First' }),
       createPluginTool({ pluginId: 'second', name: 'Second' })
     ]);
-    mocks.findSystemTools.mockResolvedValue([
+    mocks.listAllSystemTools.mockResolvedValue([
       createToolConfig({ pluginId: 'third', pluginOrder: 3, tags: [] }),
       createToolConfig({ pluginId: 'first', pluginOrder: 1, tags: [] }),
       createToolConfig({ pluginId: 'second', pluginOrder: 2, tags: [] })
@@ -226,7 +276,7 @@ describe('SystemToolRepo.getSystemToolList', () => {
         hasSecret: true
       })
     ]);
-    mocks.findSystemTools.mockResolvedValue([
+    mocks.listAllSystemTools.mockResolvedValue([
       createToolConfig({ pluginId: 'no-secret', pluginOrder: 1, tags: [] }),
       createToolConfig({ pluginId: 'need-secret', pluginOrder: 2, tags: [] }),
       createToolConfig({
@@ -259,7 +309,7 @@ describe('SystemToolRepo.getSystemToolList', () => {
         source: 'debug:tmbId:tmb-1'
       })
     ]);
-    mocks.findSystemTools.mockResolvedValue([
+    mocks.listAllSystemTools.mockResolvedValue([
       createToolConfig({
         pluginId: 'getTime',
         pluginOrder: 1,
@@ -283,29 +333,58 @@ describe('SystemToolRepo.getSystemToolList', () => {
 });
 
 describe('SystemToolRepo.getSystemToolDetail', () => {
+  it('keeps the full child ID in detail and display lookups even if the first segment also exists', async () => {
+    const pluginId = 'systemTool-search/catalog/search';
+    const source = 'teamId:team-1';
+    const name = { en: 'Catalog search', 'zh-CN': '目录搜索' };
+    const toolset = {
+      ...createPluginTool({ pluginId: 'search', name: 'Search', source }),
+      isToolset: true,
+      children: [
+        { id: 'catalog', name: { en: 'Catalog' } },
+        { id: 'catalog/search', name }
+      ]
+    };
+    mocks.getTool.mockResolvedValueOnce(toolset);
+    mocks.listTools.mockResolvedValueOnce([toolset]);
+
+    const repo = SystemToolRepo.getInstance();
+    await expect(repo.getSystemToolDetail({ pluginId, source })).resolves.toMatchObject({
+      id: pluginId,
+      name,
+      isToolSet: false
+    });
+    await expect(repo.getSystemToolDisplayInfo({ pluginId, source })).resolves.toMatchObject({
+      id: pluginId,
+      name,
+      isToolSet: false
+    });
+    expect(mocks.getTool).toHaveBeenCalledWith(expect.objectContaining({ pluginId: 'search' }));
+  });
+
   it('returns app version id and label for workflow tools', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-workflow-tool',
-      status: 'Normal',
-      currentCost: 0,
-      hasTokenFee: true,
-      systemKeyCost: 0,
-      pluginOrder: 0,
-      originCost: 0,
-      customConfig: {
-        name: 'Workflow Tool',
-        avatar: 'configured-workflow-tool.svg',
-        intro: 'Workflow intro',
-        version: 'workflow-version',
-        tags: [],
-        associatedPluginId: 'app-id',
-        author: 'Custom Author',
-        userGuide: 'Guide'
-      }
-    });
-    mocks.findAppById.mockReturnValue({
-      lean: () => Promise.resolve({ _id: 'app-id', avatar: 'app.svg' })
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-workflow-tool',
+        status: 'Normal',
+        currentCost: 0,
+        hasTokenFee: true,
+        systemKeyCost: 0,
+        pluginOrder: 0,
+        originCost: 0,
+        customConfig: {
+          name: 'Workflow Tool',
+          avatar: 'configured-workflow-tool.svg',
+          intro: 'Workflow intro',
+          version: 'workflow-version',
+          tags: [],
+          associatedPluginId: 'app-id',
+          author: 'Custom Author',
+          userGuide: 'Guide'
+        }
+      })
+    );
+    mocks.findAppById.mockResolvedValue({ _id: 'app-id', avatar: 'app.svg' } as any);
     mocks.getAppLatestVersion.mockResolvedValue({
       versionId: 'latest-version',
       versionName: 'Latest Version',
@@ -433,15 +512,17 @@ describe('SystemToolRepo.getSystemToolDetail', () => {
       required: ['apiKey']
     };
 
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      status: 'Normal',
-      currentCost: 1,
-      hasTokenFee: false,
-      systemKeyCost: 2,
-      customConfig: {}
-    });
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        status: 'Normal',
+        currentCost: 1,
+        hasTokenFee: false,
+        systemKeyCost: 2,
+        customConfig: {}
+      })
+    );
+    mocks.findByPluginIds.mockResolvedValue([]);
     mocks.getTool.mockResolvedValue({
       source: 'system',
       isToolset: true,
@@ -488,14 +569,16 @@ describe('SystemToolRepo.getSystemToolDetail', () => {
     const childName = { en: 'Search pages', 'zh-CN': '搜索页面' };
     const childDescription = { en: 'Search page index', 'zh-CN': '搜索页面索引' };
     const readmeUrls = { en: 'https://example.com/en.md', 'zh-CN': 'https://example.com/zh.md' };
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-search',
-      currentCost: 0,
-      hasTokenFee: false,
-      systemKeyCost: 0,
-      customConfig: {}
-    });
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-search',
+        currentCost: 0,
+        hasTokenFee: false,
+        systemKeyCost: 0,
+        customConfig: {}
+      })
+    );
+    mocks.findByPluginIds.mockResolvedValue([]);
     mocks.getTool.mockResolvedValue({
       source: 'system',
       isToolset: true,
@@ -542,20 +625,24 @@ describe('SystemToolRepo.getSystemToolDetail', () => {
 
   it('uses the parent tool secret for toolset child details', async () => {
     const parentSecrets = { apiKey: 'parent-secret' };
-    mocks.findSystemTool
-      .mockResolvedValueOnce({
-        pluginId: 'systemTool-weather/forecast',
-        currentCost: 1,
-        systemKeyCost: 2,
-        secretsVal: { apiKey: 'stale-child-secret' },
-        customConfig: {}
-      })
-      .mockResolvedValueOnce({
-        pluginId: 'systemTool-weather',
-        secretsVal: parentSecrets,
-        customConfig: {}
-      });
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginId
+      .mockResolvedValueOnce(
+        createSystemToolDto({
+          pluginId: 'systemTool-weather/forecast',
+          currentCost: 1,
+          systemKeyCost: 2,
+          secretsVal: { apiKey: 'stale-child-secret' },
+          customConfig: {}
+        })
+      )
+      .mockResolvedValueOnce(
+        createSystemToolDto({
+          pluginId: 'systemTool-weather',
+          secretsVal: parentSecrets,
+          customConfig: {}
+        })
+      );
+    mocks.findByPluginIds.mockResolvedValue([]);
     mocks.getTool.mockResolvedValue({
       source: 'system',
       isToolset: true,
@@ -588,12 +675,14 @@ describe('SystemToolRepo.getSystemToolDetail', () => {
   });
 
   it('masks configured system secrets for administrator details', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      secretsVal: { apiKey: { secret: encryptSecret('production-secret') } },
-      customConfig: {}
-    });
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        secretsVal: { apiKey: { secret: encryptSecret('production-secret') } },
+        customConfig: {}
+      })
+    );
+    mocks.findByPluginIds.mockResolvedValue([]);
     mocks.getTool.mockResolvedValue({
       source: 'system',
       isToolset: false,
@@ -619,12 +708,14 @@ describe('SystemToolRepo.getSystemToolDetail', () => {
   });
 
   it('masks legacy inputListVal values without exposing the plaintext', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      inputListVal: { apiKey: 'legacy-secret' },
-      customConfig: {}
-    });
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        inputListVal: { apiKey: 'legacy-secret' },
+        customConfig: {}
+      })
+    );
+    mocks.findByPluginIds.mockResolvedValue([]);
     mocks.getTool.mockResolvedValue({
       source: 'system',
       isToolset: false,
@@ -650,18 +741,22 @@ describe('SystemToolRepo.getSystemToolDetail', () => {
   });
 
   it('treats an explicit null parent secret as disabled for toolset children', async () => {
-    mocks.findSystemTool
-      .mockResolvedValueOnce({
-        pluginId: 'systemTool-weather/forecast',
-        secretsVal: { apiKey: 'stale-child-secret' },
-        customConfig: {}
-      })
-      .mockResolvedValueOnce({
-        pluginId: 'systemTool-weather',
-        secretsVal: null,
-        customConfig: {}
-      });
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginId
+      .mockResolvedValueOnce(
+        createSystemToolDto({
+          pluginId: 'systemTool-weather/forecast',
+          secretsVal: { apiKey: 'stale-child-secret' },
+          customConfig: {}
+        })
+      )
+      .mockResolvedValueOnce(
+        createSystemToolDto({
+          pluginId: 'systemTool-weather',
+          secretsVal: null,
+          customConfig: {}
+        })
+      );
+    mocks.findByPluginIds.mockResolvedValue([]);
     mocks.getTool.mockResolvedValue({
       source: 'system',
       isToolset: true,
@@ -694,11 +789,13 @@ describe('SystemToolRepo.getSystemToolDetail', () => {
   });
 
   it('hides configured system secrets from debug details', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      secretsVal: { apiKey: 'production-secret' },
-      customConfig: {}
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        secretsVal: { apiKey: 'production-secret' },
+        customConfig: {}
+      })
+    );
     mocks.getTool.mockResolvedValue({
       source: 'debug:tmbId:tmb-1',
       isToolset: false,
@@ -726,15 +823,17 @@ describe('SystemToolRepo.getSystemToolDetail', () => {
   });
 
   it('omits null schemas returned by plugin client', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-perplexity',
-      status: 'Normal',
-      currentCost: 0,
-      hasTokenFee: false,
-      systemKeyCost: 0,
-      customConfig: {}
-    });
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-perplexity',
+        status: 'Normal',
+        currentCost: 0,
+        hasTokenFee: false,
+        systemKeyCost: 0,
+        customConfig: {}
+      })
+    );
+    mocks.findByPluginIds.mockResolvedValue([]);
     mocks.getTool.mockResolvedValue({
       source: 'system',
       isToolset: true,
@@ -772,16 +871,18 @@ describe('SystemToolRepo.getSystemToolDetail', () => {
 
 describe('SystemToolRepo.getSystemToolWorkflowRuntime', () => {
   it('rejects uninstalled workflow tools before loading app version', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'commercial-workflow-tool',
-      status: PluginStatusEnum.Offline,
-      currentCost: 2,
-      customConfig: {
-        name: 'Workflow Tool',
-        avatar: 'workflow.svg',
-        associatedPluginId: 'app-id'
-      }
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'commercial-workflow-tool',
+        status: PluginStatusEnum.Offline,
+        currentCost: 2,
+        customConfig: {
+          name: 'Workflow Tool',
+          avatar: 'workflow.svg',
+          associatedPluginId: 'app-id'
+        }
+      })
+    );
 
     await expect(
       SystemToolRepo.getInstance().getSystemToolWorkflowRuntime({
@@ -793,19 +894,39 @@ describe('SystemToolRepo.getSystemToolWorkflowRuntime', () => {
     expect(mocks.getAppVersionById).not.toHaveBeenCalled();
   });
 
+  it('keeps running a linked legacy workflow while its published version is being migrated', async () => {
+    const pluginId = 'commercial-legacy';
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId,
+        customConfig: { name: 'Legacy', associatedPluginId: 'app-id' }
+      })
+    );
+    const nodes = [
+      { nodeId: 'start', flowNodeType: FlowNodeTypeEnum.pluginInput, inputs: [], outputs: [] }
+    ];
+    mocks.getAppVersionById.mockResolvedValueOnce({ nodes, edges: [] });
+
+    const runtime = await SystemToolRepo.getInstance().getSystemToolWorkflowRuntime({ pluginId });
+    expect(runtime.nodes).toEqual(nodes);
+  });
+
   it('returns workflow app chatConfig for runtime variable initialization', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'commercial-workflow-tool',
-      currentCost: 2,
-      systemKeyCost: 3,
-      hasTokenFee: true,
-      customConfig: {
-        name: 'Workflow Tool',
-        avatar: 'workflow.svg',
-        associatedPluginId: 'app-id'
-      }
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'commercial-workflow-tool',
+        currentCost: 2,
+        systemKeyCost: 3,
+        hasTokenFee: true,
+        customConfig: {
+          name: 'Workflow Tool',
+          avatar: 'workflow.svg',
+          associatedPluginId: 'app-id'
+        }
+      })
+    );
     mocks.getAppVersionById.mockResolvedValue({
+      versionId: 'version-id',
       nodes: [],
       edges: [],
       chatConfig: {
@@ -851,27 +972,29 @@ describe('SystemToolRepo.getSystemToolWorkflowRuntime', () => {
 
 describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
   it('returns workflow tool display metadata without loading app version schemas', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-workflow-tool',
-      status: 'Normal',
-      currentCost: 3,
-      hasTokenFee: true,
-      systemKeyCost: 4,
-      pluginOrder: 5,
-      originCost: 6,
-      hideTags: ['hidden-user'],
-      promoteTags: ['vip'],
-      customConfig: {
-        name: 'Workflow Tool',
-        avatar: 'workflow.svg',
-        intro: 'Workflow intro',
-        version: 'workflow-version',
-        tags: ['workflow'],
-        associatedPluginId: 'app-id',
-        author: 'Custom Author',
-        userGuide: 'Guide'
-      }
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-workflow-tool',
+        status: 'Normal',
+        currentCost: 3,
+        hasTokenFee: true,
+        systemKeyCost: 4,
+        pluginOrder: 5,
+        originCost: 6,
+        hideTags: ['wecom'],
+        promoteTags: ['wecom'],
+        customConfig: {
+          name: 'Workflow Tool',
+          avatar: 'workflow.svg',
+          intro: 'Workflow intro',
+          version: 'workflow-version',
+          tags: ['workflow'],
+          associatedPluginId: 'app-id',
+          author: 'Custom Author',
+          userGuide: 'Guide'
+        }
+      })
+    );
 
     const tool = await SystemToolRepo.getInstance().getSystemToolDisplayInfo({
       pluginId: 'systemTool-workflow-tool'
@@ -910,7 +1033,7 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
       }
     };
 
-    mocks.findSystemTool.mockResolvedValue(undefined);
+    mocks.findByPluginId.mockResolvedValue(null);
     mocks.listTools.mockResolvedValue([
       {
         source: 'system',
@@ -934,8 +1057,8 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
         ]
       }
     ]);
-    mocks.findSystemTools.mockResolvedValue([
-      {
+    mocks.findByPluginIds.mockResolvedValue([
+      createSystemToolDto({
         pluginId: 'systemTool-weather/forecast',
         currentCost: 2,
         systemKeyCost: 1,
@@ -943,7 +1066,7 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
           name: 'Forecast',
           version: '1.0.0'
         }
-      }
+      })
     ]);
 
     const tool = await SystemToolRepo.getInstance().getSystemToolDisplayInfo({
@@ -978,7 +1101,7 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
       }
     };
 
-    mocks.findSystemTool.mockResolvedValue(undefined);
+    mocks.findByPluginId.mockResolvedValue(null);
     mocks.listTools.mockResolvedValue([
       {
         source: 'system',
@@ -1002,7 +1125,7 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
         ]
       }
     ]);
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginIds.mockResolvedValue([]);
 
     const tool = await SystemToolRepo.getInstance().getSystemToolDisplayInfo({
       pluginId: 'systemTool-weather'
@@ -1020,10 +1143,10 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
   });
 
   it('keeps debug tool display status normal when reading by raw plugin id', async () => {
-    mocks.findSystemTool.mockResolvedValue(undefined);
-    mocks.findSystemTools
+    mocks.findByPluginId.mockResolvedValue(null);
+    mocks.findByPluginIds
       .mockResolvedValueOnce([
-        {
+        createSystemToolDto({
           pluginId: 'systemTool-weather',
           status: PluginStatusEnum.Offline,
           currentCost: 2,
@@ -1031,7 +1154,7 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
           customConfig: {
             name: 'Configured Weather'
           }
-        }
+        })
       ])
       .mockResolvedValueOnce([]);
     mocks.listTools.mockResolvedValue([
@@ -1063,20 +1186,20 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
   });
 
   it('keeps debug toolset child display status normal when reading by raw plugin id', async () => {
-    const childConfig = {
+    const childConfig = createSystemToolDto({
       pluginId: 'systemTool-weather/forecast',
       status: PluginStatusEnum.Offline,
       currentCost: 3,
       systemKeyCost: 2,
       customConfig: {}
-    };
+    });
 
-    mocks.findSystemTools.mockResolvedValueOnce([childConfig]).mockResolvedValueOnce([
-      {
+    mocks.findByPluginIds.mockResolvedValueOnce([childConfig]).mockResolvedValueOnce([
+      createSystemToolDto({
         pluginId: 'systemTool-weather',
         status: PluginStatusEnum.Normal,
         customConfig: {}
-      },
+      }),
       childConfig
     ]);
     mocks.listTools.mockResolvedValue([
@@ -1116,7 +1239,7 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
   });
 
   it('keeps parent toolset display lightweight when list omits child icons', async () => {
-    mocks.findSystemTool.mockResolvedValue(undefined);
+    mocks.findByPluginId.mockResolvedValue(null);
     mocks.listTools.mockResolvedValue([
       {
         source: 'system',
@@ -1137,7 +1260,7 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
         ]
       }
     ]);
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginIds.mockResolvedValue([]);
 
     const tool = await SystemToolRepo.getInstance().getSystemToolDisplayInfo({
       pluginId: 'systemTool-weather'
@@ -1150,6 +1273,28 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
     expect(tool.children?.[0]).not.toHaveProperty('inputSchema');
     expect(tool.children?.[0]).not.toHaveProperty('outputSchema');
     expect(mocks.getTool).not.toHaveBeenCalled();
+  });
+
+  it('normalizes legacy null customConfig.avatar to undefined in getSystemToolDisplayInfo', async () => {
+    mocks.findByPluginId.mockResolvedValue(
+      SystemPluginToolReadSchema.parse({
+        _id: createEntityId(),
+        pluginId: 'commercial-legacy-tool',
+        status: 1,
+        customConfig: {
+          name: 'Legacy Workflow Tool',
+          avatar: null,
+          version: 'v1',
+          associatedPluginId: '507f1f77bcf86cd799439011'
+        }
+      })
+    );
+
+    const tool = await SystemToolRepo.getInstance().getSystemToolDisplayInfo({
+      pluginId: 'commercial-legacy-tool'
+    });
+
+    expect(tool.avatar).toBeUndefined();
   });
 
   it('fills parent toolset children icons from detail for expanded child templates', async () => {
@@ -1166,7 +1311,7 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
       }
     };
 
-    mocks.findSystemTool.mockResolvedValue(undefined);
+    mocks.findByPluginId.mockResolvedValue(null);
     mocks.listTools.mockResolvedValue([
       {
         source: 'system',
@@ -1208,7 +1353,7 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
         }
       ]
     });
-    mocks.findSystemTools.mockResolvedValue([]);
+    mocks.findByPluginIds.mockResolvedValue([]);
 
     const tool = await SystemToolRepo.getInstance().getSystemToolDisplayInfoWithChildIcons({
       pluginId: 'systemTool-weather'
@@ -1229,13 +1374,15 @@ describe('SystemToolRepo.getSystemToolDisplayInfo', () => {
 
 describe('SystemToolRepo.getSystemToolRuntime', () => {
   it('keeps hidden system tools runnable for existing applications', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      status: PluginStatusEnum.Hidden,
-      currentCost: 1,
-      systemKeyCost: 2,
-      customConfig: {}
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        status: PluginStatusEnum.Hidden,
+        currentCost: 1,
+        systemKeyCost: 2,
+        customConfig: {}
+      })
+    );
     mocks.getTool.mockResolvedValue({
       pluginId: 'weather',
       version: '1.0.0',
@@ -1261,13 +1408,15 @@ describe('SystemToolRepo.getSystemToolRuntime', () => {
   });
 
   it('rejects uninstalled system tools before calling plugin runtime', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      status: PluginStatusEnum.Offline,
-      currentCost: 1,
-      systemKeyCost: 2,
-      customConfig: {}
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        status: PluginStatusEnum.Offline,
+        currentCost: 1,
+        systemKeyCost: 2,
+        customConfig: {}
+      })
+    );
 
     await expect(
       SystemToolRepo.getInstance().getSystemToolRuntime({
@@ -1280,14 +1429,16 @@ describe('SystemToolRepo.getSystemToolRuntime', () => {
   });
 
   it('rejects toolset children when parent system tool is uninstalled', async () => {
-    mocks.findSystemTool.mockResolvedValueOnce(null).mockResolvedValueOnce({
-      pluginId: 'systemTool-toolset',
-      status: PluginStatusEnum.Offline,
-      currentCost: 1,
-      systemKeyCost: 2,
-      customConfig: {}
-    });
-    mocks.findSystemTools.mockResolvedValueOnce([]);
+    mocks.findByPluginId.mockResolvedValueOnce(null).mockResolvedValueOnce(
+      createSystemToolDto({
+        pluginId: 'systemTool-toolset',
+        status: PluginStatusEnum.Offline,
+        currentCost: 1,
+        systemKeyCost: 2,
+        customConfig: {}
+      })
+    );
+    mocks.findByPluginIds.mockResolvedValueOnce([]);
 
     await expect(
       SystemToolRepo.getInstance().getSystemToolRuntime({
@@ -1300,13 +1451,15 @@ describe('SystemToolRepo.getSystemToolRuntime', () => {
   });
 
   it('does not return configured system secrets for debug source', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      currentCost: 1,
-      systemKeyCost: 2,
-      secretsVal: { apiKey: 'prod-secret' },
-      customConfig: {}
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        currentCost: 1,
+        systemKeyCost: 2,
+        secretsVal: { apiKey: 'prod-secret' },
+        customConfig: {}
+      })
+    );
     mocks.getTool.mockResolvedValue({
       pluginId: 'weather',
       version: '1.0.0',
@@ -1328,13 +1481,15 @@ describe('SystemToolRepo.getSystemToolRuntime', () => {
   });
 
   it('keeps configured system secrets for production source', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      currentCost: 1,
-      systemKeyCost: 2,
-      secretsVal: { apiKey: 'prod-secret' },
-      customConfig: {}
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        currentCost: 1,
+        systemKeyCost: 2,
+        secretsVal: { apiKey: 'prod-secret' },
+        customConfig: {}
+      })
+    );
     mocks.getTool.mockResolvedValue({
       pluginId: 'weather',
       version: '1.0.0',
@@ -1350,13 +1505,15 @@ describe('SystemToolRepo.getSystemToolRuntime', () => {
   });
 
   it('decrypts encrypted system secrets before production runtime', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      currentCost: 1,
-      systemKeyCost: 2,
-      secretsVal: { apiKey: { secret: encryptSecret('encrypted-prod-secret') } },
-      customConfig: {}
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        currentCost: 1,
+        systemKeyCost: 2,
+        secretsVal: { apiKey: { secret: encryptSecret('encrypted-prod-secret') } },
+        customConfig: {}
+      })
+    );
     mocks.getTool.mockResolvedValue({
       pluginId: 'weather',
       version: '1.0.0',
@@ -1372,13 +1529,15 @@ describe('SystemToolRepo.getSystemToolRuntime', () => {
   });
 
   it('reads legacy inputListVal values for production runtime', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-weather',
-      currentCost: 1,
-      systemKeyCost: 2,
-      inputListVal: { apiKey: 'legacy-prod-secret' },
-      customConfig: {}
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-weather',
+        currentCost: 1,
+        systemKeyCost: 2,
+        inputListVal: { apiKey: 'legacy-prod-secret' },
+        customConfig: {}
+      })
+    );
     mocks.getTool.mockResolvedValue({
       pluginId: 'weather',
       version: '1.0.0',
@@ -1394,17 +1553,21 @@ describe('SystemToolRepo.getSystemToolRuntime', () => {
   });
 
   it('uses the parent system secret for toolset child runtime', async () => {
-    mocks.findSystemTool
-      .mockResolvedValueOnce({
-        pluginId: 'systemTool-weather/forecast',
-        secretsVal: { apiKey: 'stale-child-secret' },
-        customConfig: {}
-      })
-      .mockResolvedValueOnce({
-        pluginId: 'systemTool-weather',
-        secretsVal: { apiKey: 'parent-secret' },
-        customConfig: {}
-      });
+    mocks.findByPluginId
+      .mockResolvedValueOnce(
+        createSystemToolDto({
+          pluginId: 'systemTool-weather/forecast',
+          secretsVal: { apiKey: 'stale-child-secret' },
+          customConfig: {}
+        })
+      )
+      .mockResolvedValueOnce(
+        createSystemToolDto({
+          pluginId: 'systemTool-weather',
+          secretsVal: { apiKey: 'parent-secret' },
+          customConfig: {}
+        })
+      );
     mocks.getTool.mockResolvedValue({
       pluginId: 'weather',
       version: '1.0.0',
@@ -1420,13 +1583,15 @@ describe('SystemToolRepo.getSystemToolRuntime', () => {
   });
 
   it('keeps debug runtime fail-closed for workflow tool secrets', async () => {
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'systemTool-workflow-tool',
-      secretsVal: { apiKey: 'production-secret' },
-      customConfig: {
-        associatedPluginId: 'app-id'
-      }
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'systemTool-workflow-tool',
+        secretsVal: { apiKey: 'production-secret' },
+        customConfig: {
+          associatedPluginId: 'app-id'
+        }
+      })
+    );
 
     const tool = await SystemToolRepo.getInstance().getSystemToolRuntime({
       pluginId: 'systemTool-workflow-tool',
@@ -1449,17 +1614,16 @@ describe('SystemToolRepo.getVersions', () => {
         versionName: 'Workflow v1'
       }
     ];
-    const sortAppVersions = vi.fn().mockResolvedValue(sortedAppVersions);
 
-    mocks.findSystemTool.mockResolvedValue({
-      pluginId: 'commercial-workflow-tool',
-      customConfig: {
-        associatedPluginId: '507f1f77bcf86cd799439011'
-      }
-    });
-    mocks.findAppVersions.mockReturnValue({
-      sort: sortAppVersions
-    });
+    mocks.findByPluginId.mockResolvedValue(
+      createSystemToolDto({
+        pluginId: 'commercial-workflow-tool',
+        customConfig: {
+          associatedPluginId: '507f1f77bcf86cd799439011'
+        }
+      })
+    );
+    mocks.listNonAutoSaveNamesByAppId.mockResolvedValue(sortedAppVersions);
 
     const versions = await SystemToolRepo.getInstance().getVersions({
       pluginId: 'commercial-workflow-tool'
@@ -1475,11 +1639,13 @@ describe('SystemToolRepo.getVersions', () => {
         versionDescription: 'Workflow v1'
       }
     ]);
-    expect(sortAppVersions).toHaveBeenCalledWith({ time: -1, _id: -1 });
+    expect(mocks.listNonAutoSaveNamesByAppId).toHaveBeenCalledWith({
+      appId: '507f1f77bcf86cd799439011'
+    });
   });
 
   it('lists commercial plugin versions from commercial source', async () => {
-    mocks.findSystemTool.mockResolvedValue(undefined);
+    mocks.findByPluginId.mockResolvedValue(null);
     mocks.listPluginVersions.mockResolvedValue([
       { version: '2.0.0', versionDescription: { en: 'Release', 'zh-CN': '发布' } },
       { version: '1.0.0' }

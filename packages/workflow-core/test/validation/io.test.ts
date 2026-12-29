@@ -113,10 +113,10 @@ describe('validateNodeIO', () => {
         logic: DatasetTagFilterLogicEnum.OR,
         conditions: [
           {
-            tag: 'price',
-            op: '$gte',
+            tag: 'session',
+            op: '$eq',
             valueMode: DatasetTagFilterValueModeEnum.reference,
-            value: [VARIABLE_NODE_ID, 'price']
+            value: [VARIABLE_NODE_ID, 'chatId']
           }
         ]
       }
@@ -139,10 +139,38 @@ describe('validateNodeIO', () => {
     expect(node).toEqual(before);
   });
 
+  it('reports deleted variables in structured dataset tag references before formatting the filter', () => {
+    const input = makeInput({
+      key: NodeInputKeyEnum.collectionFilterMatch,
+      renderTypeList: [FlowNodeInputTypeEnum.datasetTagFilter],
+      value: {
+        logic: DatasetTagFilterLogicEnum.OR,
+        conditions: [
+          {
+            tag: 'price',
+            op: '$gte',
+            valueMode: DatasetTagFilterValueModeEnum.reference,
+            value: [VARIABLE_NODE_ID, 'price']
+          }
+        ]
+      }
+    });
+    expect(
+      check(makeNode({ flowNodeType: FlowNodeTypeEnum.datasetSearchNode, inputs: [input] }))
+    ).toEqual([
+      expect.objectContaining({
+        code: WorkflowDiagnosticCodeEnum.referenceOutputNotFound,
+        inputKey: input.key,
+        params: { sourceNodeId: VARIABLE_NODE_ID, outputKey: 'price' }
+      })
+    ]);
+  });
+
   it.each([
     { value: { logic: 'invalid', conditions: [] } },
     { value: { logic: DatasetTagFilterLogicEnum.AND, conditions: 'invalid' } },
-    { value: createEmptyTagFilterValue(), selectedType: FlowNodeInputTypeEnum.textarea }
+    { value: createEmptyTagFilterValue(), selectedType: FlowNodeInputTypeEnum.textarea },
+    { key: NodeInputKeyEnum.collectionFilterMatch, value: ['source', 'text'] }
   ])('retains type checks outside valid tag-filter storage: %j', (values) => {
     const node = makeNode({
       inputs: [
@@ -383,6 +411,31 @@ describe('validateNodeIO', () => {
       ]);
     }
   );
+
+  it('projects SelectedDatasetType objects to datasetId strings when validating tool selectDataset customJsonSchema', () => {
+    const node = makeNode({
+      flowNodeType: FlowNodeTypeEnum.tool,
+      inputs: [
+        makeInput({
+          key: 'datasetIds',
+          renderTypeList: [FlowNodeInputTypeEnum.selectDataset, FlowNodeInputTypeEnum.reference],
+          selectedType: FlowNodeInputTypeEnum.selectDataset,
+          valueType: WorkflowIOValueTypeEnum.selectDataset,
+          customJsonSchema: {
+            type: 'array',
+            items: { type: 'string', minLength: 1 },
+            minItems: 1,
+            format: 'datasetIds'
+          },
+          value: [
+            { datasetId: '507f1f77bcf86cd799439011', name: 'KB 1' },
+            '507f1f77bcf86cd799439012'
+          ]
+        })
+      ]
+    });
+    expect(check(node)).toEqual([]);
+  });
 
   it.each([LoopRunModeEnum.array, LoopRunModeEnum.conditional])(
     'requires the loop array only when its mode consumes it: %s',
@@ -767,7 +820,7 @@ describe('validateNodeIO', () => {
           key: 'type',
           renderTypeList: [FlowNodeInputTypeEnum.reference],
           value: ['source', 'text'],
-          valueType: WorkflowIOValueTypeEnum.number
+          valueType: WorkflowIOValueTypeEnum.boolean
         }),
         makeInput({
           key: 'array',
@@ -871,21 +924,32 @@ describe('validateNodeIO', () => {
         { type: 'system' },
         { type: 'system', value: { apiKey: { secret: '', value: '' } } },
         { type: 'system', value: { apiKey: { value: 'unused-manual-credential' } } },
+        { type: 'team', secretId: '68ad85a7463006c963799a10' },
+        {
+          type: 'team',
+          secretId: '68ad85a7463006c963799a10',
+          value: { apiKey: { secret: '', value: '' } }
+        },
         { type: 'manual', value: {} },
         { type: 'manual', value: { apiKey: { secret: 'existing-ciphertext', value: '' } } }
       ]) {
         input.value = value;
         expect(check(node, isTool)).toEqual([]);
       }
-      input.value = { type: 'manual', value: { apiKey: 'sensitive-invalid-value' } };
-      expect(check(node, isTool)).toEqual([
-        {
-          code: WorkflowDiagnosticCodeEnum.inputValueSchemaInvalid,
-          severity: 'error',
-          nodeId: node.nodeId,
-          inputKey: input.key
-        }
-      ]);
+      for (const invalidValue of [
+        { type: 'team', secretId: '' },
+        { type: 'manual', value: { apiKey: 'sensitive-invalid-value' } }
+      ]) {
+        input.value = invalidValue;
+        expect(check(node, isTool)).toEqual([
+          {
+            code: WorkflowDiagnosticCodeEnum.inputValueSchemaInvalid,
+            severity: 'error',
+            nodeId: node.nodeId,
+            inputKey: input.key
+          }
+        ]);
+      }
     }
   );
 
@@ -917,6 +981,20 @@ describe('validateNodeIO', () => {
     expect(check(node).map((item) => [item.inputKey, item.code])).toEqual([
       ['missing', WorkflowDiagnosticCodeEnum.codeInputIncomplete],
       ['label', WorkflowDiagnosticCodeEnum.codeInputIncomplete]
+    ]);
+  });
+
+  it('rejects different output keys sharing one runtime reference ID', () => {
+    const node = makeNode({
+      outputs: ['answer', 'reasoning'].map((key) => ({
+        id: 'same-id',
+        key,
+        label: key,
+        type: FlowNodeOutputTypeEnum.static
+      }))
+    });
+    expect(check(node)).toMatchObject([
+      { code: WorkflowDiagnosticCodeEnum.outputKeyDuplicated, params: { outputKey: 'reasoning' } }
     ]);
   });
 

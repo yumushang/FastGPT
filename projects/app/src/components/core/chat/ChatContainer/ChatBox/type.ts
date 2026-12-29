@@ -9,8 +9,10 @@ import type {
   ChatItemObjItemType,
   ResponseTagItemType
 } from '@fastgpt/global/core/chat/type';
-import type { WorkflowInteractiveResponseType } from '@fastgpt/global/core/workflow/template/system/interactive/type';
+import type { ClientInteractiveCard } from '@fastgpt/global/core/workflow/template/system/interactive/type';
+import type { WorkflowInterruptAnswerItem } from '@fastgpt/global/core/workflow/checkpoint/type';
 import type { UserChatSelectType } from '@fastgpt/global/core/chat/input/type';
+import type { ChatInputSubmission } from '@/web/core/chat/inputDraft/useChatInputDraft';
 
 export type UserInputFileItemType = {
   id: string;
@@ -37,7 +39,9 @@ export type ChatBoxInputFormType = {
 export type ChatBoxInputType = {
   text?: string;
   files?: UserInputFileItemType[];
-  interactive?: WorkflowInteractiveResponseType;
+  interactive?: ClientInteractiveCard;
+  interruptId?: string;
+  interruptAnswers?: WorkflowInterruptAnswerItem[];
   select?: UserChatSelectType;
   hideInUI?: boolean;
   /** 发送后是否清空输入框；默认不清空，只有主输入框确认发送等占用输入框内容的场景显式设为 true。 */
@@ -48,8 +52,10 @@ export type SendPromptFnType = (
   e: ChatBoxInputType & {
     autoTTSResponse?: boolean;
     history?: ChatSiteItemType[];
+    /** 异步取消未决交互前已提前捕获的输入快照，避免等待期间用户补充编辑被误清。 */
+    submittedInput?: ChatInputSubmission;
   }
-) => void;
+) => Promise<void> | void;
 
 export type ChatGenerateStatusChangePayload = {
   sourceTarget: ChatSourceTarget;
@@ -66,6 +72,11 @@ export type ChatGeneratingConflictRecovery = {
   responseChatItemId?: string;
   previousAiDataId?: string;
   canReusePreviousAi: boolean;
+};
+
+export type ChatStreamDisconnectRecovery = {
+  /** 断流瞬间对应的当前 AI 消息 ID，用于切往 `/resume` 后对齐并清泡重放。 */
+  responseChatItemId: string;
 };
 
 export type ComponentRef = {

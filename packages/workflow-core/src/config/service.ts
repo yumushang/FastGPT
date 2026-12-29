@@ -4,14 +4,26 @@ import {
   VariableItemTypeSchema,
   type VariableItemType
 } from '@fastgpt/global/core/app/variable/type';
-import { NodeOutputKeyEnum, VARIABLE_NODE_ID } from '@fastgpt/global/core/workflow/constants';
-import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import {
+  NodeOutputKeyEnum,
+  VariableInputEnum,
+  WorkflowIOValueTypeEnum
+} from '@fastgpt/global/core/workflow/constants';
+import {
+  FlowNodeTypeEnum,
+  workflowSystemVariables
+} from '@fastgpt/global/core/workflow/node/constant';
 import { userFilesInput } from '@fastgpt/global/core/workflow/template/output';
+import { getNanoid } from '@fastgpt/global/common/string/tools';
 import { areWorkflowValueTypesCompatible } from '@fastgpt/global/common/workflow/reference';
 import type { WorkflowDocument } from '@fastgpt/global/core/workflow/type/document';
 import { WorkflowCommandError } from '../domain/diagnostic';
-import { getWorkflowReferenceValues } from '../reference/service';
-import { CHAT_CONFIG_PATHS } from './type';
+import {
+  CHAT_CONFIG_PATHS,
+  type AddGlobalVariableInput,
+  type UpdateGlobalVariablePatch
+} from './type';
+import { getGlobalVariableReferences } from './variableReference';
 
 const assertConfigPath = (path: string) => {
   if (!(CHAT_CONFIG_PATHS as readonly string[]).includes(path)) {
@@ -148,43 +160,108 @@ export const unsetChatConfigValue = ({
 
 const getVariables = (document: WorkflowDocument) => document.chatConfig.variables ?? [];
 
-/** 收集引用指定全局变量的节点输入及其原始引用元组。 */
-const getGlobalVariableReferences = ({
-  document,
-  key
+/** 统一归一化可选变量 key，空白字符串视为未指定。 */
+export const normalizeOptionalVariableKey = (key?: string): string | undefined => {
+  const trimmedKey = key?.trim();
+  return trimmedKey !== undefined && trimmedKey !== '' ? trimmedKey : undefined;
+};
+
+const generateUniqueVariableKey = (variables: VariableItemType[]): string => {
+  const usedKeys = new Set([
+    ...variables.map((item) => item.key),
+    ...workflowSystemVariables.map((item) => item.key)
+  ]);
+  let candidate = getNanoid(8);
+  while (usedKeys.has(candidate)) {
+    candidate = getNanoid(8);
+  }
+  return candidate;
+};
+
+/**
+ * 解析写入路径中的原始 textarea 控件请求：
+ * - 非 textarea 请求保持原控件与值类型（保留普通 input 的 object / array* 等合法值类型）。
+ * - 原始 textarea 请求收敛为 input：缺失值类型时补齐 string；已存在或显式传入非 string 值类型时拒绝并提示显式指定 string。
+ */
+const resolveWritableVariableType = ({
+  key,
+  requestedType,
+  requestedValueType,
+  currentValueType
 }: {
-  document: WorkflowDocument;
   key: string;
-}) =>
-  document.nodes.flatMap((node) =>
-    node.inputs.flatMap((input) => {
-      const references = (getWorkflowReferenceValues(input.value) ?? []).filter(
-        ([sourceNodeId, outputKey]) => sourceNodeId === VARIABLE_NODE_ID && outputKey === key
-      );
-      return references.length > 0 ? [{ node, input, references }] : [];
-    })
-  );
+  requestedType: VariableInputEnum;
+  requestedValueType?: WorkflowIOValueTypeEnum;
+  currentValueType?: WorkflowIOValueTypeEnum;
+}): {
+  type: VariableInputEnum;
+  valueType?: WorkflowIOValueTypeEnum;
+} => {
+  if (requestedType !== VariableInputEnum.textarea) {
+    return {
+      type: requestedType,
+      valueType: requestedValueType
+    };
+  }
+
+  const effectiveValueType = requestedValueType ?? currentValueType;
+  if (effectiveValueType !== undefined && effectiveValueType !== WorkflowIOValueTypeEnum.string) {
+    throw new WorkflowCommandError([
+      {
+        code: WorkflowDiagnosticCodeEnum.variableTypeChangeIncompatible,
+        severity: 'error',
+        params: {
+          key,
+          type: VariableInputEnum.textarea,
+          valueType: effectiveValueType,
+          expectedValueType: WorkflowIOValueTypeEnum.string,
+          remediation:
+            'Variable type "textarea" normalizes to "input" with valueType "string". Explicitly set valueType to "string" when switching to textarea, or use type "input" for other supported text input value types.'
+        }
+      }
+    ]);
+  }
+
+  return {
+    type: VariableInputEnum.input,
+    valueType:
+      requestedValueType ??
+      (currentValueType === undefined ? WorkflowIOValueTypeEnum.string : undefined)
+  };
+};
 
 export const addGlobalVariable = ({
   document,
   variable
 }: {
   document: WorkflowDocument;
-  variable: VariableItemType;
+  variable: AddGlobalVariableInput;
 }) => {
-  if (getVariables(document).some((item) => item.key === variable.key)) {
+  const variables = getVariables(document);
+  const resolvedKey =
+    normalizeOptionalVariableKey(variable.key) ?? generateUniqueVariableKey(variables);
+  if (variables.some((item) => item.key === resolvedKey)) {
     throw new WorkflowCommandError([
       {
         code: WorkflowDiagnosticCodeEnum.variableKeyDuplicated,
         severity: 'error',
-        params: { key: variable.key }
+        params: { key: resolvedKey }
       }
     ]);
   }
-  document.chatConfig.variables = [
-    ...getVariables(document),
-    VariableItemTypeSchema.parse(variable)
-  ];
+  const resolvedType = resolveWritableVariableType({
+    key: resolvedKey,
+    requestedType: variable.type,
+    requestedValueType: variable.valueType
+  });
+  const parsedVariable = VariableItemTypeSchema.parse({
+    ...variable,
+    key: resolvedKey,
+    type: resolvedType.type,
+    ...(resolvedType.valueType !== undefined ? { valueType: resolvedType.valueType } : {})
+  });
+  document.chatConfig.variables = [...variables, parsedVariable];
+  return parsedVariable;
 };
 
 export const updateGlobalVariable = ({
@@ -194,7 +271,7 @@ export const updateGlobalVariable = ({
 }: {
   document: WorkflowDocument;
   key: string;
-  patch: Partial<VariableItemType>;
+  patch: UpdateGlobalVariablePatch;
 }) => {
   const variables = getVariables(document);
   const index = variables.findIndex((item) => item.key === key);
@@ -203,24 +280,37 @@ export const updateGlobalVariable = ({
       { code: WorkflowDiagnosticCodeEnum.variableNotFound, severity: 'error', params: { key } }
     ]);
   }
-  const nextKey = patch.key ?? key;
-  if (nextKey !== key && variables.some((item) => item.key === nextKey)) {
-    throw new WorkflowCommandError([
-      {
-        code: WorkflowDiagnosticCodeEnum.variableKeyDuplicated,
-        severity: 'error',
-        params: { key: nextKey }
-      }
-    ]);
+  const currentVariable = variables[index];
+  const normalizedPatch = structuredClone(patch);
+  if (normalizedPatch.valueType === undefined) {
+    delete normalizedPatch.valueType;
   }
-  const nextValueType = patch.valueType ?? variables[index].valueType;
+  if (normalizedPatch.type !== undefined) {
+    const resolvedType = resolveWritableVariableType({
+      key,
+      requestedType: normalizedPatch.type,
+      requestedValueType: normalizedPatch.valueType,
+      currentValueType: currentVariable.valueType
+    });
+    normalizedPatch.type = resolvedType.type;
+    if (resolvedType.valueType !== undefined) {
+      normalizedPatch.valueType = resolvedType.valueType;
+    }
+  } else {
+    // 未显式修改类型时移除 undefined 占位，保留历史变量的原控件类型（如 textarea）。
+    delete normalizedPatch.type;
+  }
+
+  const nextValueType = normalizedPatch.valueType ?? currentVariable.valueType;
   const references = getGlobalVariableReferences({ document, key });
-  const incompatibleReference = references.find(
-    ({ input }) =>
-      !areWorkflowValueTypesCompatible({
-        expected: input.valueType,
-        actual: nextValueType
-      })
+  const incompatibleReference = references.find(({ matches }) =>
+    matches.some(
+      ({ expectedValueType }) =>
+        !areWorkflowValueTypesCompatible({
+          expected: expectedValueType,
+          actual: nextValueType
+        })
+    )
   );
   if (incompatibleReference) {
     throw new WorkflowCommandError([
@@ -228,21 +318,21 @@ export const updateGlobalVariable = ({
         code: WorkflowDiagnosticCodeEnum.variableTypeChangeIncompatible,
         severity: 'error',
         nodeId: incompatibleReference.node.nodeId,
-        inputKey: incompatibleReference.input.key,
+        inputKey: incompatibleReference.inputKey,
         params: { key, valueType: nextValueType }
       }
     ]);
   }
+
   const next = [...variables];
-  next[index] = VariableItemTypeSchema.parse({ ...variables[index], ...structuredClone(patch) });
+  // 全局变量 key 创建后不可变，仅允许修改 label / valueType / 配置项等属性。
+  next[index] = VariableItemTypeSchema.parse({
+    ...currentVariable,
+    ...normalizedPatch,
+    key: currentVariable.key
+  });
   document.chatConfig.variables = next;
-  if (nextKey !== key) {
-    for (const { references: matchedReferences } of references) {
-      for (const reference of matchedReferences) {
-        reference[1] = nextKey;
-      }
-    }
-  }
+  return normalizedPatch;
 };
 
 export const removeGlobalVariable = ({
@@ -266,9 +356,9 @@ export const removeGlobalVariable = ({
         severity: 'error',
         params: {
           key,
-          references: references.map(({ node, input }) => ({
+          references: references.map(({ node, inputKey }) => ({
             nodeId: node.nodeId,
-            inputKey: input.key
+            inputKey
           }))
         }
       }

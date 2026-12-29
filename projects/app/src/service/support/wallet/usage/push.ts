@@ -1,115 +1,104 @@
 import { UsageItemTypeEnum, UsageSourceEnum } from '@fastgpt/global/support/wallet/usage/constants';
-import { createUsage, concatUsage } from '@fastgpt/service/support/wallet/usage/controller';
+import {
+  newUsageEvent,
+  submitUsage,
+  submitNewUsage
+} from '@fastgpt/service/support/wallet/usage/submit';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { formatModelChars2Points } from '@fastgpt/service/support/wallet/usage/utils';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
-import type { TTSModelDataType } from '@fastgpt/global/core/ai/model/schema';
-import type { AIModelDataType } from '@fastgpt/global/core/ai/model/schema';
+import type { TTSModelDataType, AIModelDataType } from '@fastgpt/global/core/ai/model/schema';
+import { calculateModelPrice, resolveTTSPricing } from '@fastgpt/global/core/ai/model/pricing';
+import {
+  TTSBillableUsageSchema,
+  type TTSBillableUsageType
+} from '@fastgpt/global/core/ai/audio/type';
 
-export const pushGenerateVectorUsage = ({
-  usageId,
+export type RecordVectorUsage = (tokens: number, tx: DbSession) => Promise<void>;
+
+/** 调用方显式选择计费。对账等后台修复不传回调，不登记消费。 */
+export const createVectorUsageRecorder = ({
   teamId,
   tmbId,
-  inputTokens,
+  usageId,
   model,
-  source = UsageSourceEnum.fastgpt,
-  extensionModel,
-  extensionInputTokens,
-  extensionOutputTokens
+  includeZero = false
 }: {
-  usageId?: string;
   teamId: string;
   tmbId: string;
-  inputTokens: number;
+  usageId?: string;
   model: AIModelDataType;
-  source?: UsageSourceEnum;
-
-  extensionModel?: AIModelDataType;
-  extensionInputTokens?: number;
-  extensionOutputTokens?: number;
-}) => {
-  const { totalPoints: totalVector, modelId: vectorModelId } = formatModelChars2Points({
-    model,
-    inputTokens
-  });
-
-  const { extensionTotalPoints, extensionModelId } = (() => {
-    if (!extensionModel || !extensionInputTokens)
-      return {
-        extensionTotalPoints: 0,
-        extensionModelId: undefined
-      };
-    const { totalPoints, modelId } = formatModelChars2Points({
-      model: extensionModel,
-      inputTokens: extensionInputTokens,
-      outputTokens: extensionOutputTokens
-    });
-    return {
-      extensionTotalPoints: totalPoints,
-      extensionModelId: modelId
-    };
-  })();
-  const totalPoints = totalVector + extensionTotalPoints;
-
-  // 插入 Bill 记录
-  if (usageId) {
-    concatUsage({
-      teamId,
-      totalPoints,
-      usageId,
-      inputTokens,
-      itemType: UsageItemTypeEnum.training_vector
-    });
-  } else {
-    createUsage({
-      teamId,
-      tmbId,
-      appName: i18nT('account_usage:embedding_index'),
-      totalPoints,
-      source,
-      list: [
+  includeZero?: boolean;
+}): RecordVectorUsage => {
+  const event = newUsageEvent();
+  return async (inputTokens, tx) => {
+    if (!includeZero && inputTokens === 0) return;
+    const { totalPoints, modelId } = formatModelChars2Points({ model, inputTokens });
+    if (usageId) {
+      await submitUsage(
         {
-          moduleName: i18nT('account_usage:embedding_index'),
-          amount: totalVector,
-          modelId: vectorModelId,
-          inputTokens
+          ...event,
+          teamId,
+          usageId,
+          detailMode: 'aggregate',
+          items: [
+            {
+              amount: totalPoints,
+              inputTokens,
+              modelId,
+              itemType: UsageItemTypeEnum.training_vector
+            }
+          ]
         },
-        ...(extensionModel !== undefined
-          ? [
-              {
-                moduleName: i18nT('common:core.module.template.Query extension'),
-                amount: extensionTotalPoints,
-                modelId: extensionModelId,
-                inputTokens: extensionInputTokens,
-                outputTokens: extensionOutputTokens
-              }
-            ]
-          : [])
-      ]
-    });
-  }
-  return { totalPoints };
+        { tx }
+      );
+    } else {
+      const name = i18nT('account_usage:embedding_index');
+      await submitUsage(
+        {
+          ...event,
+          teamId,
+          detailMode: 'create',
+          usage: {
+            tmbId,
+            appName: name,
+            totalPoints,
+            source: UsageSourceEnum.fastgpt,
+            list: [{ moduleName: name, amount: totalPoints, modelId, inputTokens }]
+          }
+        },
+        { tx }
+      );
+    }
+  };
 };
 
 export const pushQuestionGuideUsage = ({
   model,
   inputTokens,
   outputTokens,
+  cacheReadTokens,
+  cacheCreationTokens,
   teamId,
   tmbId
 }: {
   model: AIModelDataType;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
   teamId: string;
   tmbId: string;
 }) => {
   const { totalPoints, modelId } = formatModelChars2Points({
     inputTokens,
     outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
     model
   });
 
-  createUsage({
+  return submitNewUsage({
     teamId,
     tmbId,
     appName: i18nT('common:core.app.Question Guide'),
@@ -121,33 +110,41 @@ export const pushQuestionGuideUsage = ({
         amount: totalPoints,
         modelId,
         inputTokens,
-        outputTokens
+        outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens
       }
     ]
   });
 };
 
+/** 按 TTS 模型计费口径（字符或 Tokens）计算积分并记录对应明细字段。 */
 export const pushAudioSpeechUsage = ({
   appName = i18nT('common:support.wallet.usage.Audio Speech'),
   model,
-  charsLength,
+  usage,
   teamId,
   tmbId,
   source = UsageSourceEnum.fastgpt
 }: {
   appName?: string;
   model: TTSModelDataType;
-  charsLength: number;
+  usage: TTSBillableUsageType;
   teamId: string;
   tmbId: string;
   source: UsageSourceEnum;
 }) => {
-  const { totalPoints } = formatModelChars2Points({
-    model,
-    inputTokens: charsLength
+  const pricing = resolveTTSPricing(model.pricing);
+  const billableUsage = TTSBillableUsageSchema.parse(usage);
+  if (pricing.type !== billableUsage.type) {
+    throw new Error('TTS pricing and usage types do not match');
+  }
+  const { totalPoints } = calculateModelPrice({
+    config: model,
+    ttsUsage: billableUsage
   });
 
-  createUsage({
+  return submitNewUsage({
     teamId,
     tmbId,
     appName,
@@ -158,7 +155,9 @@ export const pushAudioSpeechUsage = ({
         moduleName: appName,
         amount: totalPoints,
         modelId: model.modelId,
-        charsLength
+        ...(billableUsage.type === 'characters'
+          ? { charsLength: billableUsage.charsLength }
+          : { inputTokens: billableUsage.inputTokens, outputTokens: billableUsage.outputTokens })
       }
     ]
   });

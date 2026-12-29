@@ -1,7 +1,16 @@
 import z from 'zod';
 import { nonNegativeInteger, positiveInteger } from './primitives';
 
+export const DEFAULT_OUT_LINK_MAX_COUNT = 100;
+export const TEAM_MODEL_MAX_MODELS_DEFAULT = 100;
+export const TEAM_MODEL_MAX_MODELS_LIMIT = 1000;
+export const TEAM_MODEL_MAX_CHANNELS_DEFAULT = 20;
+export const TEAM_MODEL_MAX_CHANNELS_LIMIT = 200;
+
 export const ResourceConfigSchema = z.strictObject({
+  outLinkMaxCount: positiveInteger(DEFAULT_OUT_LINK_MAX_COUNT).meta({
+    description: '每个应用在单个发布渠道下可创建的链接数量上限'
+  }),
   serviceRequestMaxContentLength: positiveInteger(10),
   serviceAxiosMaxContentLength: nonNegativeInteger(20).meta({
     description:
@@ -17,6 +26,28 @@ export const ResourceConfigSchema = z.strictObject({
   evaluationMaxRows: nonNegativeInteger(1000).meta({
     description: '单次评估任务最大数据行数，不含表头；0 表示禁止创建包含数据的评估任务'
   }),
+  teamModel: z
+    .object({
+      maxModelsPerMember: z
+        .number()
+        .int()
+        .min(1)
+        .max(TEAM_MODEL_MAX_MODELS_LIMIT)
+        .default(TEAM_MODEL_MAX_MODELS_DEFAULT)
+        .meta({
+          description: `单成员可安装的团队模型数量上限（默认 ${TEAM_MODEL_MAX_MODELS_DEFAULT}，最大 ${TEAM_MODEL_MAX_MODELS_LIMIT}）`
+        }),
+      maxChannelsPerMember: z
+        .number()
+        .int()
+        .min(1)
+        .max(TEAM_MODEL_MAX_CHANNELS_LIMIT)
+        .default(TEAM_MODEL_MAX_CHANNELS_DEFAULT)
+        .meta({
+          description: `单成员可创建的团队模型渠道数量上限（默认 ${TEAM_MODEL_MAX_CHANNELS_DEFAULT}，最大 ${TEAM_MODEL_MAX_CHANNELS_LIMIT}）`
+        })
+    })
+    .prefault({}),
   datasetArchive: z
     .strictObject({
       maxFiles: positiveInteger(2000).meta({

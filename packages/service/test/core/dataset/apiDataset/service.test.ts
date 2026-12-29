@@ -1,36 +1,85 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { RootCollectionId } from '@fastgpt/global/core/dataset/collection/constants';
-import { Types } from '@fastgpt/service/common/mongo';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DbConfigurationError } from '@fastgpt/dal/db/errors';
+import { closeDbRuntime, configureDbRuntime } from '@fastgpt/dal/db/runtime';
+import { createManagedDbSession } from '@fastgpt/dal/db/transaction';
+import type { DbSession } from '@fastgpt/dal/db/types';
+import { createMockOceanBaseKysely, getActiveTestDbDialect } from '@fastgpt/dal/testing';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
 
 const {
+  actualRunInTransaction,
   mockListFiles,
   mockCreateApiFileCollectionsBatch,
   mockBulkInsertFolderCollections,
   mockBulkMoveCollectionsParent,
-  mockCollectionFind,
-  mockMongoSessionRun,
-  mockLoggerWarn
+  mockListApiCollectionsForImport,
+  mockFindExistingIdsByApiFileIds,
+  mockUpdateSyncScope,
+  mockReEnableSyncFolders,
+  mockReEnableAllPausedApiFolders,
+  mockRunInTransaction,
+  mockEnqueueDatasetPermissionSync,
+  mockLoggerWarn,
+  mockLoggerError
 } = vi.hoisted(() => ({
+  actualRunInTransaction: {
+    current: undefined as typeof import('@fastgpt/dal/db/transaction').runInTransaction | undefined
+  },
   mockListFiles: vi.fn(),
   mockCreateApiFileCollectionsBatch: vi.fn(),
   mockBulkInsertFolderCollections: vi.fn(),
   mockBulkMoveCollectionsParent: vi.fn(),
-  mockCollectionFind: vi.fn(),
-  mockMongoSessionRun: vi.fn(),
-  mockLoggerWarn: vi.fn()
+  mockListApiCollectionsForImport: vi.fn(),
+  mockFindExistingIdsByApiFileIds: vi.fn(),
+  mockUpdateSyncScope: vi.fn(),
+  mockReEnableSyncFolders: vi.fn(),
+  mockReEnableAllPausedApiFolders: vi.fn(),
+  mockRunInTransaction: vi.fn(),
+  mockEnqueueDatasetPermissionSync: vi.fn(),
+  mockLoggerWarn: vi.fn(),
+  mockLoggerError: vi.fn()
 }));
+
+vi.mock('@fastgpt/dal/db/transaction', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fastgpt/dal/db/transaction')>();
+  actualRunInTransaction.current = actual.runInTransaction;
+  return {
+    ...actual,
+    runInTransaction: mockRunInTransaction
+  };
+});
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('../../../utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  const withDataset = createDalRepoContainerMock({
+    actual,
+    tokenName: 'DatasetRepository',
+    overrides: {
+      updateSyncScope: mockUpdateSyncScope
+    }
+  });
+  return createDalRepoContainerMock({
+    actual: withDataset,
+    tokenName: 'DatasetCollectionRepository',
+    overrides: {
+      listApiCollectionsForImport: mockListApiCollectionsForImport,
+      findExistingIdsByApiFileIds: mockFindExistingIdsByApiFileIds,
+      reEnableSyncFolders: mockReEnableSyncFolders,
+      reEnableAllPausedApiFolders: mockReEnableAllPausedApiFolders
+    }
+  });
+});
 
 vi.mock('@fastgpt/service/support/permission/teamLimit', () => ({
   checkDatasetIndexLimit: vi.fn()
 }));
 
-vi.mock('@fastgpt/service/common/logger', () => ({
-  LogCategories: { MODULE: { DATASET: 'dataset' } },
-  getLogger: () => ({ info: vi.fn(), warn: mockLoggerWarn, error: vi.fn() })
-}));
-
-vi.mock('@fastgpt/service/core/dataset/collection/schema', () => ({
-  MongoDatasetCollection: { find: mockCollectionFind }
+vi.mock('@fastgpt/service/common/logger', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@fastgpt/service/common/logger')>()),
+  getLogger: () => ({ info: vi.fn(), warn: mockLoggerWarn, error: mockLoggerError })
 }));
 
 vi.mock('@fastgpt/service/core/dataset/apiDataset', () => ({
@@ -39,25 +88,38 @@ vi.mock('@fastgpt/service/core/dataset/apiDataset', () => ({
   }))
 }));
 
-vi.mock('@fastgpt/service/common/mongo/sessionRun', () => ({
-  mongoSessionRun: mockMongoSessionRun
+vi.mock('@fastgpt/service/core/dataset/datasetPermissionSync', () => ({
+  enqueueDatasetPermissionSync: mockEnqueueDatasetPermissionSync
 }));
 
-vi.mock('@fastgpt/service/core/dataset/collection/controller', () => ({
-  createApiFileCollectionsBatch: mockCreateApiFileCollectionsBatch,
-  bulkInsertFolderCollections: mockBulkInsertFolderCollections,
-  bulkMoveCollectionsParent: mockBulkMoveCollectionsParent,
-  // 整批事务的提交上限；数值本身由 controller 的单测覆盖，这里只要求被显式传入
-  API_FILE_FILE_COMMIT_TIMEOUT_MS: 5 * 60 * 1000
+vi.mock('@fastgpt/service/core/dataset/collection/controller', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@fastgpt/service/core/dataset/collection/controller')>();
+  return {
+    COLLECTION_ASYNC_STAGING_BASE_TX_REPOS: actual.COLLECTION_ASYNC_STAGING_BASE_TX_REPOS,
+    cloneCollectionTagLabels: actual.cloneCollectionTagLabels,
+    resolveCollectionCreateTxRepos: actual.resolveCollectionCreateTxRepos,
+    createApiFileCollectionsBatch: mockCreateApiFileCollectionsBatch,
+    bulkInsertFolderCollections: mockBulkInsertFolderCollections,
+    bulkMoveCollectionsParent: mockBulkMoveCollectionsParent,
+    // 整批事务的提交上限；数值本身由 controller 的单测覆盖，这里只要求被显式传入
+    API_FILE_FILE_COMMIT_TIMEOUT_MS: 5 * 60 * 1000
+  };
+});
+
+vi.mock('@fastgpt/service/core/dataset/training/runtime', () => ({
+  enqueueDatasetTrainingBatch: vi.fn()
 }));
 
+import { COLLECTION_ASYNC_STAGING_BASE_TX_REPOS } from '@fastgpt/service/core/dataset/collection/controller';
 import { createApiDatasetCollection } from '@fastgpt/service/core/dataset/apiDataset/service';
 import { getApiDatasetRequest } from '@fastgpt/service/core/dataset/apiDataset';
+import { spyOnWithMongoCommitTimeout } from '@test/utils/dalTransactionSpy';
 
-/** 本地 collection 使用真实 ObjectId；别名只用于表达测试中的树关系。 */
+/** 本地 collection 使用规范化 24-hex EntityId；别名只用于表达测试中的树关系。 */
 const localIds = new Map<string, string>();
 const localId = (name: string): string => {
-  if (!localIds.has(name)) localIds.set(name, String(new Types.ObjectId()));
+  if (!localIds.has(name)) localIds.set(name, createEntityId());
   return localIds.get(name)!;
 };
 
@@ -113,10 +175,16 @@ const createdBatchFiles = () =>
 const correctionUpdates = () =>
   (mockBulkMoveCollectionsParent.mock.calls[0]?.[0] as any)?.items ?? [];
 
+let managedTxSessions: Array<ReturnType<typeof createManagedDbSession>> = [];
+let recordedTxSessions: DbSession[] = [];
+
 beforeEach(() => {
   vi.clearAllMocks();
+  managedTxSessions = [];
+  recordedTxSessions = [];
   mockListFiles.mockResolvedValue([]);
-  mockCollectionFind.mockReturnValue({ lean: vi.fn().mockResolvedValue([]) });
+  mockListApiCollectionsForImport.mockResolvedValue([]);
+  mockFindExistingIdsByApiFileIds.mockResolvedValue([]);
   mockBulkInsertFolderCollections.mockImplementation(async ({ docs }: any) => ({
     successApiFileIds: docs.map((d: any) => d.apiFileId),
     failedApiFileIds: []
@@ -126,22 +194,51 @@ beforeEach(() => {
     failedIds: [],
     matchedCount: items.length
   }));
-  mockMongoSessionRun.mockImplementation((fn: any) => fn('session'));
+  mockRunInTransaction.mockImplementation(async (cb: (tx: DbSession) => Promise<unknown>) => {
+    const managed = createManagedDbSession({
+      dialect: 'mongo',
+      datasource: 'main',
+      nativeTx: {}
+    });
+    managedTxSessions.push(managed);
+    recordedTxSessions.push(managed.session);
+    return cb(managed.session);
+  });
   mockCreateApiFileCollectionsBatch.mockResolvedValue({ collectionIds: [] });
+  mockUpdateSyncScope.mockResolvedValue(undefined);
+  mockReEnableSyncFolders.mockResolvedValue(undefined);
+  mockReEnableAllPausedApiFolders.mockResolvedValue(undefined);
+  mockEnqueueDatasetPermissionSync.mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  for (const managed of managedTxSessions) {
+    managed.dispose('aborted');
+  }
+  managedTxSessions = [];
+  recordedTxSessions = [];
 });
 
 describe('createApiDatasetCollection', () => {
   it.each([
-    ['yuque', { yuqueServer: { userId: 'yuque-user' } }],
-    ['dingtalk', { dingtalkServer: { appKey: 'ding-app', userId: 'user-id' } }]
-  ])('%s 未配置根路径时，全选从 provider 根枚举', async (_, apiDatasetServer) => {
+    ['custom 未配置根路径', { apiServer: {} }],
+    ['yuque 未配置根路径', { yuqueServer: { userId: 'yuque-user' } }],
+    ['feishu 未配置根路径', { feishuServer: { appId: 'feishu-app' } }],
+    ['dingtalk 未配置根路径', { dingtalkServer: { appKey: 'ding-app', userId: 'user-id' } }]
+  ])('%s 全选以 provider 根的直接子节点为种子', async (_, apiDatasetServer) => {
     await call({
-      apiFiles: [apiFile(RootCollectionId, 'folder', true, 'ROOT_FOLDER')],
+      syncAll: true,
+      apiFiles: [],
       dataset: createDataset(apiDatasetServer)
     });
 
     expect(mockListFiles).toHaveBeenCalledWith({ parentId: undefined });
-    expect(mockListFiles).not.toHaveBeenCalledWith({ parentId: RootCollectionId });
+    expect(mockUpdateSyncScope).toHaveBeenCalledWith({
+      teamId: 'team-id',
+      datasetId: 'dataset-id',
+      syncAll: true,
+      tx: recordedTxSessions[0]
+    });
   });
 
   it.each([
@@ -150,12 +247,12 @@ describe('createApiDatasetCollection', () => {
     ['feishu', { feishuServer: { folderToken: 'configured-root' } }]
   ])('%s 全选使用配置的根路径', async (_, apiDatasetServer) => {
     await call({
-      apiFiles: [apiFile(RootCollectionId, 'folder', true)],
+      syncAll: true,
+      apiFiles: [],
       dataset: createDataset(apiDatasetServer)
     });
     expect(mockListFiles).toHaveBeenCalledWith({ parentId: 'configured-root' });
   });
-
   it('四层层级：folder 逐层写 parentId，file 落在 L3 之下', async () => {
     setServerTree({
       l1: [apiFile('l2', 'folder', true)],
@@ -198,13 +295,9 @@ describe('createApiDatasetCollection', () => {
       l2: [apiFile('l3', 'folder', true)],
       l3: [apiFile('l4', 'file')]
     });
-    mockCollectionFind.mockReturnValue({
-      lean: vi
-        .fn()
-        .mockResolvedValue([
-          { _id: localId('existing-l2-id'), apiFileId: 'l2', apiFileParentId: null, parentId: null }
-        ])
-    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      { _id: localId('existing-l2-id'), apiFileId: 'l2', apiFileParentId: null, parentId: null }
+    ]);
 
     await call({ apiFiles: [apiFile('l1', 'folder', true)], parentId: 'KB_ROOT' });
 
@@ -228,12 +321,10 @@ describe('createApiDatasetCollection', () => {
       b: [apiFile('c', 'folder', true)],
       c: [apiFile('d', 'file')]
     });
-    mockCollectionFind.mockReturnValue({
-      lean: vi.fn().mockResolvedValue([
-        { _id: localId('C'), apiFileId: 'c', apiFileParentId: null, parentId: null },
-        { _id: localId('D'), apiFileId: 'd', apiFileParentId: 'c', parentId: localId('C') }
-      ])
-    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      { _id: localId('C'), apiFileId: 'c', apiFileParentId: null, parentId: null },
+      { _id: localId('D'), apiFileId: 'd', apiFileParentId: 'c', parentId: localId('C') }
+    ]);
 
     await call({ apiFiles: [apiFile('b', 'folder', true)] });
 
@@ -274,29 +365,27 @@ describe('createApiDatasetCollection', () => {
       l2: [apiFile('l3', 'folder', true)],
       l3: [apiFile('l4', 'file')]
     });
-    mockCollectionFind.mockReturnValue({
-      lean: vi.fn().mockResolvedValue([
-        { _id: localId('OID_L1'), apiFileId: 'l1', apiFileParentId: null, parentId: null },
-        {
-          _id: localId('OID_L2'),
-          apiFileId: 'l2',
-          apiFileParentId: 'l1',
-          parentId: localId('OID_L1')
-        },
-        {
-          _id: localId('OID_L3'),
-          apiFileId: 'l3',
-          apiFileParentId: 'l2',
-          parentId: localId('OID_L2')
-        },
-        {
-          _id: localId('OID_L4'),
-          apiFileId: 'l4',
-          apiFileParentId: 'l3',
-          parentId: localId('OID_L3')
-        }
-      ])
-    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      { _id: localId('OID_L1'), apiFileId: 'l1', apiFileParentId: null, parentId: null },
+      {
+        _id: localId('OID_L2'),
+        apiFileId: 'l2',
+        apiFileParentId: 'l1',
+        parentId: localId('OID_L1')
+      },
+      {
+        _id: localId('OID_L3'),
+        apiFileId: 'l3',
+        apiFileParentId: 'l2',
+        parentId: localId('OID_L2')
+      },
+      {
+        _id: localId('OID_L4'),
+        apiFileId: 'l4',
+        apiFileParentId: 'l3',
+        parentId: localId('OID_L3')
+      }
+    ]);
 
     const result = await call({ apiFiles: [apiFile('l1', 'folder', true)] });
 
@@ -317,9 +406,17 @@ describe('createApiDatasetCollection', () => {
 
     const result = await call({ apiFiles: files });
 
-    // 不再按 200 分批：一个 session、一次批量调用覆盖全部文件
-    expect(mockMongoSessionRun).toHaveBeenCalledTimes(1);
+    // 不再按 200 分批：一个事务、一次批量调用覆盖全部文件；MongoDB 额外沿用仅提交阶段超时作用域
+    expect(mockRunInTransaction).toHaveBeenCalledTimes(1);
+    expect(mockRunInTransaction).toHaveBeenCalledWith(expect.any(Function), {
+      repos: COLLECTION_ASYNC_STAGING_BASE_TX_REPOS,
+      timeoutMs: 5 * 60 * 1000,
+      ...(getActiveTestDbDialect() === 'mongo' ? { timeoutScope: 'commit' } : {})
+    });
     expect(mockCreateApiFileCollectionsBatch).toHaveBeenCalledTimes(1);
+    expect(mockCreateApiFileCollectionsBatch).toHaveBeenCalledWith(
+      expect.objectContaining({ tx: recordedTxSessions[0] })
+    );
     expect(createdBatchFiles()).toHaveLength(550);
     expect(createdBatchFiles()[0].apiFileId).toBe('f0');
     expect(result).toEqual({ successCount: 550, failedCount: 0 });
@@ -343,7 +440,7 @@ describe('createApiDatasetCollection', () => {
     await expect(call({ apiFiles: files })).rejects.toThrow('batch failed');
 
     // 超时/失败后无法判断批内哪些已落库，故全部计入失败（服务端整批回滚）
-    expect(mockMongoSessionRun).toHaveBeenCalledTimes(1);
+    expect(mockRunInTransaction).toHaveBeenCalledTimes(1);
     // 整批失败必须留下服务端信号，否则静默丢失
     expect(mockLoggerWarn).toHaveBeenCalledWith(
       'Create api file collection batch failed',
@@ -353,13 +450,9 @@ describe('createApiDatasetCollection', () => {
 
   it('ACL 层级迁移抛错时中止导入，不继续创建新文件', async () => {
     setServerTree({ p: [apiFile('old', 'file'), apiFile('new', 'file')] });
-    mockCollectionFind.mockReturnValue({
-      lean: vi
-        .fn()
-        .mockResolvedValue([
-          { _id: localId('old'), apiFileId: 'old', type: 'apiFile', parentId: null }
-        ])
-    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      { _id: localId('old'), apiFileId: 'old', type: 'apiFile', parentId: null }
+    ]);
     const error = new Error('Bulk move collection parent failed');
     mockBulkMoveCollectionsParent.mockRejectedValueOnce(error);
     await expect(call({ apiFiles: [apiFile('p', 'folder', true)] })).rejects.toBe(error);
@@ -378,21 +471,54 @@ describe('createApiDatasetCollection', () => {
     expect(mockCreateApiFileCollectionsBatch).not.toHaveBeenCalled();
   });
 
+  it('外部权限同步托管时跳过 collection 级鉴权：落位由 server 树推导，本地 ACL 不代表访问权', async () => {
+    setServerTree({ root: [apiFile('child', 'file')] });
+    const authorizeChanges = vi.fn();
+
+    const result = await call({
+      apiFiles: [apiFile('root', 'folder', true)],
+      authorizeChanges,
+      dataset: createDataset({ apiServer: {}, permissionSync: true })
+    });
+
+    expect(authorizeChanges).not.toHaveBeenCalled();
+    // 跳过鉴权不影响实际写入
+    expect(result.successCount).toBe(2);
+  });
+
+  it('外部权限同步托管且开启 syncAll 时仍校验 enableDatasetSyncAll（知识库 Manage 权限）', async () => {
+    setServerTree({ undefined: [apiFile('root', 'file')] });
+    const authorizeChanges = vi.fn();
+
+    await call({
+      syncAll: true,
+      apiFiles: [],
+      authorizeChanges,
+      dataset: createDataset({ apiServer: {}, permissionSync: true })
+    });
+
+    expect(authorizeChanges).toHaveBeenCalledTimes(1);
+    expect(authorizeChanges).toHaveBeenCalledWith({
+      creationParentIds: [],
+      newFolderIds: new Set(),
+      moves: [],
+      enableDatasetSyncAll: true
+    });
+  });
+
   it.each(['self', 'descendant'])('V1 重复导入在任何写入前拒绝目录环：%s', async (mode) => {
     const parent = localId('parent');
     const child = localId('child');
-    mockCollectionFind.mockReturnValue({
-      lean: async () => [
-        { _id: parent, apiFileId: 'parent', type: 'folder', parentId: null },
-        {
-          _id: child,
-          apiFileId: 'child',
-          type: 'folder',
-          parentId: parent,
-          apiFileParentId: 'parent'
-        }
-      ]
-    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      { _id: parent, apiFileId: 'parent', type: 'folder', parentId: null },
+      {
+        _id: child,
+        apiFileId: 'child',
+        type: 'folder',
+        parentId: parent,
+        apiFileParentId: 'parent'
+      }
+    ]);
     setServerTree({ parent: [apiFile('child', 'folder')] });
     await expect(
       call({
@@ -468,22 +594,20 @@ describe('createApiDatasetCollection', () => {
       q: [apiFile('ex-q', 'file')],
       n: [apiFile('ex-n', 'file')]
     });
-    mockCollectionFind.mockReturnValue({
-      lean: vi.fn().mockResolvedValue([
-        {
-          _id: localId('EXQ'),
-          apiFileId: 'ex-q',
-          apiFileParentId: 'q',
-          parentId: localId('STALE')
-        },
-        {
-          _id: localId('EXN'),
-          apiFileId: 'ex-n',
-          apiFileParentId: null,
-          parentId: localId('STALE')
-        }
-      ])
-    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      {
+        _id: localId('EXQ'),
+        apiFileId: 'ex-q',
+        apiFileParentId: 'q',
+        parentId: localId('STALE')
+      },
+      {
+        _id: localId('EXN'),
+        apiFileId: 'ex-n',
+        apiFileParentId: null,
+        parentId: localId('STALE')
+      }
+    ]);
     // 同层 folder 批：n 落库、q 失败
     mockBulkInsertFolderCollections.mockImplementation(async ({ docs }: any) => {
       const ids = docs.map((doc: any) => doc.apiFileId);
@@ -514,16 +638,14 @@ describe('createApiDatasetCollection', () => {
     setServerTree({
       p: [...fileIds.map((id) => apiFile(id, 'file')), apiFile('new-file', 'file')]
     });
-    mockCollectionFind.mockReturnValue({
-      lean: vi.fn().mockResolvedValue(
-        fileIds.map((apiFileId, i) => ({
-          _id: localId(`EX${i}`),
-          apiFileId,
-          apiFileParentId: 'p',
-          parentId: localId('STALE')
-        }))
-      )
-    });
+    mockListApiCollectionsForImport.mockResolvedValue(
+      fileIds.map((apiFileId, i) => ({
+        _id: localId(`EX${i}`),
+        apiFileId,
+        apiFileParentId: 'p',
+        parentId: localId('STALE')
+      }))
+    );
     mockBulkMoveCollectionsParent.mockImplementation(async ({ items }: any) => ({
       successIds: [],
       failedIds: items.map((u: any) => u._id),
@@ -557,7 +679,7 @@ describe('createApiDatasetCollection', () => {
   });
 
   it.each([undefined, false])(
-    '根哨兵保持层级且仅其自身使用权限标记 %s',
+    'syncAll=true 整库导入直接落知识库根，不创建哨兵且仅顶层节点继承权限标记 %s',
     async (inheritPermission) => {
       setServerTree({
         'dingtalk-root': [apiFile('root-folder', 'folder', true), apiFile('root-file', 'file')],
@@ -571,49 +693,297 @@ describe('createApiDatasetCollection', () => {
           rootNodeId: 'dingtalk-root'
         }
       });
+      const authorizeChanges = vi.fn();
 
-      await createApiDatasetCollection({
+      const result = await createApiDatasetCollection({
         datasetId: 'dataset-id',
-        apiFiles: [apiFile(RootCollectionId, 'folder', true, 'ROOT_FOLDER')],
+        syncAll: true,
+        apiFiles: [],
         customPdfParse: false,
         trainingType: 'chunk',
         teamId: 'team-id',
         tmbId: 'tmb-id',
         dataset,
-        inheritPermission
+        inheritPermission,
+        authorizeChanges
       } as any);
 
       expect(getApiDatasetRequest).toHaveBeenCalledWith(dataset.apiDatasetServer);
       expect(mockListFiles).toHaveBeenCalledWith({ parentId: 'dingtalk-root' });
-      const sentinel = findFolder(RootCollectionId);
-      expect(sentinel).toBeTruthy();
-      expect(sentinel.inheritPermission).toBe(inheritPermission);
-      expect(findFolder('root-folder').inheritPermission).toBeUndefined();
-      // 哨兵自身落在 dataset 根（没有请求体父级）
-      expect(sentinel.parentId).toBeNull();
-      // 哨兵不是真实 server 节点，没有 server 父级：同样落缺字段而不是 null
-      expect(sentinel.apiFileParentId).toBeUndefined();
+      expect(authorizeChanges).toHaveBeenCalledWith(
+        expect.objectContaining({ enableDatasetSyncAll: true })
+      );
+      expect(mockUpdateSyncScope).toHaveBeenCalledWith({
+        teamId: 'team-id',
+        datasetId: 'dataset-id',
+        syncAll: true,
+        tx: recordedTxSessions.at(-1)
+      });
+      expect(mockReEnableAllPausedApiFolders).toHaveBeenCalledWith({
+        teamId: 'team-id',
+        datasetId: 'dataset-id',
+        tx: recordedTxSessions.at(-1)
+      });
 
-      // server 根级 folder 挂在哨兵行之下，直系 server 父级记为哨兵 id
-      expect(String(findFolder('root-folder').parentId)).toBe(String(sentinel._id));
-      expect(findFolder('root-folder').apiFileParentId).toBe(RootCollectionId);
+      // 不创建任何哨兵节点，仅真实远端目录落库且直接挂在知识库根
+      expect(folderDocs().map((doc: any) => doc.apiFileId)).toEqual(['root-folder']);
+      expect(findFolder('root-folder').parentId).toBeNull();
+      expect(findFolder('root-folder').apiFileParentId).toBeUndefined();
+      expect(findFolder('root-folder').inheritPermission).toBe(inheritPermission);
 
-      // server 根级 file 同样挂在哨兵行之下，而不是 dataset 根
+      // server 根级 file 直接挂在知识库根（parentId/apiFileParentId 均为 undefined）
       const rootFileParams = createdFileParams().find(
         (params: any) => params.apiFileId === 'root-file'
       );
-      expect(rootFileParams.parentId).toBe(String(sentinel._id));
-      expect(rootFileParams.apiFileParentId).toBe(RootCollectionId);
-      expect(rootFileParams.inheritPermission).toBeUndefined();
-      // 子级 file 的父级是 root-folder 行
+      expect(rootFileParams.parentId).toBeUndefined();
+      expect(rootFileParams.apiFileParentId).toBeUndefined();
+      expect(rootFileParams.inheritPermission).toBe(inheritPermission);
+
+      // 子级 file 的父级是 root-folder 行，且保持继承态
       const deepFileParams = createdFileParams().find(
         (params: any) => params.apiFileId === 'deep-file'
       );
       expect(deepFileParams.parentId).toBe(String(findFolder('root-folder')._id));
       expect(deepFileParams.apiFileParentId).toBe('root-folder');
       expect(deepFileParams.inheritPermission).toBeUndefined();
+
+      // successCount 不再包含该合成节点
+      expect(result).toEqual({ successCount: 3, failedCount: 0 });
     }
   );
+
+  it('syncAll=true 整库导入忽略远端未知类型节点且不请求其子级，同时保留带子项的合法 file', async () => {
+    const unknownRoot = {
+      ...apiFile('future-parent', 'folder', true),
+      type: 'future'
+    };
+    setServerTree({
+      undefined: [unknownRoot, apiFile('doc-parent', 'file', true)],
+      'future-parent': [apiFile('leaked-file', 'file')],
+      'doc-parent': [apiFile('valid-child', 'file')]
+    });
+
+    const result = await call({
+      syncAll: true,
+      dataset: createDataset({
+        apiServer: {
+          baseUrl: 'https://api.example.com',
+          basePath: ''
+        }
+      })
+    });
+
+    expect(mockListFiles).not.toHaveBeenCalledWith({ parentId: 'future-parent' });
+    expect(folderDocs().map((doc: { apiFileId: string }) => doc.apiFileId)).toEqual([
+      'doc-parent#dir'
+    ]);
+    expect(createdFileParams().map((params: { apiFileId: string }) => params.apiFileId)).toEqual([
+      'doc-parent',
+      'valid-child'
+    ]);
+    expect(result).toEqual({ successCount: 3, failedCount: 0 });
+  });
+
+  it('混合 provider 配置下整库导入不透传失效 provider 的目录起点', async () => {
+    setServerTree({
+      null: [apiFile('root-file', 'file')]
+    });
+
+    const dataset = createDataset({
+      apiServer: {
+        baseUrl: 'https://api.example.com',
+        basePath: ''
+      },
+      feishuServer: {
+        appId: 'feishu-app',
+        appSecret: 'feishu-secret',
+        folderToken: 'stale-feishu-folder'
+      }
+    });
+
+    await createApiDatasetCollection({
+      datasetId: 'dataset-id',
+      syncAll: true,
+      apiFiles: [],
+      customPdfParse: false,
+      trainingType: 'chunk',
+      teamId: 'team-id',
+      tmbId: 'tmb-id',
+      dataset
+    } as any);
+
+    expect(mockListFiles).toHaveBeenCalledWith({ parentId: undefined });
+    expect(mockListFiles).not.toHaveBeenCalledWith({ parentId: 'stale-feishu-folder' });
+  });
+
+  it('dataset.syncAll 已为 true 但存在暂停目录时，整库导入仍校验 enableDatasetSyncAll 并在同一事务恢复', async () => {
+    mockListApiCollectionsForImport.mockResolvedValue([
+      {
+        _id: createEntityId(),
+        apiFileId: 'paused-dir',
+        type: 'folder',
+        syncChildren: false
+      }
+    ]);
+    mockListFiles.mockResolvedValueOnce([apiFile('other-file', 'file', false, 'Other File')]);
+    const authorizeChanges = vi.fn().mockResolvedValue(undefined);
+
+    await call({
+      syncAll: true,
+      apiFiles: [],
+      dataset: { ...createDataset(), syncAll: true },
+      authorizeChanges
+    });
+
+    expect(authorizeChanges).toHaveBeenCalledWith(
+      expect.objectContaining({ enableDatasetSyncAll: true })
+    );
+    expect(recordedTxSessions).toHaveLength(2);
+    expect(mockCreateApiFileCollectionsBatch).toHaveBeenCalledWith(
+      expect.objectContaining({ tx: recordedTxSessions[0] })
+    );
+    expect(mockUpdateSyncScope).toHaveBeenCalledWith({
+      teamId: 'team-id',
+      datasetId: 'dataset-id',
+      syncAll: true,
+      tx: recordedTxSessions[1]
+    });
+    expect(mockReEnableAllPausedApiFolders).toHaveBeenCalledWith({
+      teamId: 'team-id',
+      datasetId: 'dataset-id',
+      tx: recordedTxSessions[1]
+    });
+  });
+
+  it('局部导入带 ancestorPaths 时，服务端自顶向下核验并补建 syncChildren=false 祖先目录', async () => {
+    setServerTree({
+      '': [apiFile('dir-a', 'folder', true, 'Dir A'), apiFile('other', 'file')],
+      'dir-a': [apiFile('dir-b', 'folder', true, 'Dir B')],
+      'dir-b': [apiFile('target-file', 'file', false, 'Target File'), apiFile('sibling', 'file')]
+    });
+    mockListFiles.mockImplementation(async ({ parentId }: any) => {
+      if (parentId === undefined) {
+        return [apiFile('dir-a', 'folder', true, 'Dir A'), apiFile('other', 'file')];
+      }
+      if (parentId === 'dir-a') return [apiFile('dir-b', 'folder', true, 'Dir B')];
+      if (parentId === 'dir-b') {
+        return [apiFile('target-file', 'file', false, 'Target File'), apiFile('sibling', 'file')];
+      }
+      return [];
+    });
+
+    await call({
+      apiFiles: [apiFile('target-file', 'file', false, 'Target File')],
+      ancestorPaths: {
+        'target-file': ['dir-a', 'dir-b']
+      },
+      inheritPermission: false
+    });
+
+    // 仅创建了占位祖先 dir-a / dir-b（syncChildren=false），不展开兄弟节点 other / sibling
+    expect(
+      folderDocs().map((doc: any) => [doc.apiFileId, doc.syncChildren, doc.inheritPermission])
+    ).toEqual([
+      ['dir-a', false, undefined],
+      ['dir-b', false, undefined]
+    ]);
+    expect(String(findFolder('dir-b').parentId)).toBe(String(findFolder('dir-a')._id));
+    expect(createdFileParams().map((p: any) => p.apiFileId)).toEqual(['target-file']);
+    expect(createdFileParams()[0].parentId).toBe(String(findFolder('dir-b')._id));
+    expect(createdFileParams()[0].inheritPermission).toBe(false);
+  });
+
+  it('重新勾选已暂停的目录时触发 reEnableSyncFolderIds 鉴权、恢复 syncChildren=true 并补齐缺失子项', async () => {
+    setServerTree({
+      'paused-dir': [apiFile('existing-file', 'file'), apiFile('missing-file', 'file')]
+    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      {
+        _id: localId('PAUSED'),
+        apiFileId: 'paused-dir',
+        type: 'folder',
+        parentId: null,
+        syncChildren: false
+      },
+      {
+        _id: localId('EXISTING'),
+        apiFileId: 'existing-file',
+        type: 'apiFile',
+        parentId: localId('PAUSED'),
+        apiFileParentId: 'paused-dir'
+      }
+    ]);
+    const authorizeChanges = vi.fn();
+
+    await call({
+      apiFiles: [apiFile('paused-dir', 'folder', true)],
+      authorizeChanges
+    });
+
+    expect(authorizeChanges).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reEnableSyncFolderIds: [localId('PAUSED')]
+      })
+    );
+    expect(createdFileParams().map((p: any) => p.apiFileId)).toEqual(['missing-file']);
+    expect(mockUpdateSyncScope).toHaveBeenCalledWith({
+      teamId: 'team-id',
+      datasetId: 'dataset-id',
+      tx: recordedTxSessions.at(-1)
+    });
+    expect(mockReEnableSyncFolders).toHaveBeenCalledWith({
+      teamId: 'team-id',
+      datasetId: 'dataset-id',
+      folderIds: [localId('PAUSED')],
+      tx: recordedTxSessions.at(-1)
+    });
+  });
+
+  it('重新勾选已有正文的暂停派生目录时触发 reEnableSyncFolderIds 鉴权、恢复 syncChildren=true 并补齐缺失子项', async () => {
+    setServerTree({
+      'doc-1': [apiFile('child-1', 'file')]
+    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      {
+        _id: localId('DOC_DIR'),
+        apiFileId: 'doc-1#dir',
+        type: 'folder',
+        parentId: null,
+        syncChildren: false
+      },
+      {
+        _id: localId('DOC_BODY'),
+        apiFileId: 'doc-1',
+        type: 'apiFile',
+        parentId: localId('DOC_DIR'),
+        apiFileParentId: 'doc-1'
+      }
+    ]);
+    const authorizeChanges = vi.fn();
+
+    await call({
+      apiFiles: [apiFile('doc-1', 'file', true)],
+      authorizeChanges
+    });
+
+    expect(authorizeChanges).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reEnableSyncFolderIds: [localId('DOC_DIR')]
+      })
+    );
+    expect(createdFileParams().map((p: any) => p.apiFileId)).toEqual(['child-1']);
+    expect(mockUpdateSyncScope).toHaveBeenCalledWith({
+      teamId: 'team-id',
+      datasetId: 'dataset-id',
+      tx: recordedTxSessions.at(-1)
+    });
+    expect(mockReEnableSyncFolders).toHaveBeenCalledWith({
+      teamId: 'team-id',
+      datasetId: 'dataset-id',
+      folderIds: [localId('DOC_DIR')],
+      tx: recordedTxSessions.at(-1)
+    });
+  });
 
   /**
    * 回归场景：目录骨架整体漏传 inheritPermission —— 文件走 `...body` 落成请求指定的独立态，
@@ -675,18 +1045,16 @@ describe('createApiDatasetCollection', () => {
 
   it('V1 显式目标父级同时用于新增文件、目录和旧记录校正', async () => {
     const targetParentId = localId('target');
-    mockCollectionFind.mockReturnValue({
-      lean: vi.fn().mockResolvedValue([
-        { _id: targetParentId, type: 'folder', parentId: null },
-        { _id: localId('existing'), apiFileId: 'old', type: 'apiFile', parentId: null },
-        {
-          _id: localId('unchanged'),
-          apiFileId: 'unchanged',
-          type: 'apiFile',
-          parentId: targetParentId
-        }
-      ])
-    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      { _id: targetParentId, type: 'folder', parentId: null },
+      { _id: localId('existing'), apiFileId: 'old', type: 'apiFile', parentId: null },
+      {
+        _id: localId('unchanged'),
+        apiFileId: 'unchanged',
+        type: 'apiFile',
+        parentId: targetParentId
+      }
+    ]);
     await call({
       apiFiles: [
         apiFile('new', 'file'),
@@ -710,16 +1078,14 @@ describe('createApiDatasetCollection', () => {
 
   it('已有同 apiFileId 的正文记录不能被复用为派生目录', async () => {
     setServerTree({ doc: [apiFile('child', 'file')] });
-    mockCollectionFind.mockReturnValue({
-      lean: vi.fn().mockResolvedValue([
-        {
-          _id: localId('REAL_FILE'),
-          apiFileId: 'doc#dir',
-          type: 'apiFile',
-          parentId: null
-        }
-      ])
-    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      {
+        _id: localId('REAL_FILE'),
+        apiFileId: 'doc#dir',
+        type: 'apiFile',
+        parentId: null
+      }
+    ]);
 
     await expect(call({ apiFiles: [apiFile('doc', 'file', true)] })).rejects.toThrow(
       'Api file record type conflicts with existing collection: apiFileId=doc#dir'
@@ -730,16 +1096,14 @@ describe('createApiDatasetCollection', () => {
 
   it('当 matchedCount 小于 corrections 数量时触发未完全命中警告', async () => {
     setServerTree({ root: [apiFile('doc', 'file')] });
-    mockCollectionFind.mockReturnValue({
-      lean: vi.fn().mockResolvedValue([
-        {
-          _id: localId('DOC_1'),
-          apiFileId: 'doc',
-          parentId: localId('OLD'),
-          apiFileParentId: 'other'
-        }
-      ])
-    });
+    mockListApiCollectionsForImport.mockResolvedValue([
+      {
+        _id: localId('DOC_1'),
+        apiFileId: 'doc',
+        parentId: localId('OLD'),
+        apiFileParentId: 'other'
+      }
+    ]);
     mockBulkMoveCollectionsParent.mockResolvedValueOnce({
       successIds: [localId('DOC_1')],
       failedIds: [],
@@ -751,5 +1115,157 @@ describe('createApiDatasetCollection', () => {
       'Create api file collection parent correction not fully matched',
       expect.anything()
     );
+  });
+
+  describe('外部权限同步入队', () => {
+    /** 本地快照查询与根节点查询分别路由到独立仓储方法。 */
+    const setFindByRootQuery = (localRows: unknown[], rootIds: string[]) => {
+      mockListApiCollectionsForImport.mockResolvedValue(localRows);
+      mockFindExistingIdsByApiFileIds.mockResolvedValue(rootIds);
+    };
+    const syncDataset = () => createDataset({ apiServer: {}, permissionSync: true });
+    const rootQueryIds = () => {
+      const params = mockFindExistingIdsByApiFileIds.mock.calls.at(-1)?.[0] as
+        | { apiFileIds?: string[] }
+        | undefined;
+      return params?.apiFileIds;
+    };
+
+    it('只把本次选中的节点作为根入队，选中文件的 #dir 同为根', async () => {
+      setServerTree({ doc: [apiFile('sub', 'file')] });
+      const rootIds = [localId('ROOT_FOLDER'), localId('ROOT_DOC')];
+      setFindByRootQuery([], rootIds);
+
+      await call({
+        apiFiles: [apiFile('folderA', 'folder'), apiFile('doc', 'file', true)],
+        dataset: syncDataset()
+      });
+
+      // 只取请求里选中的节点，不扩到展开出的子节点
+      expect(new Set(rootQueryIds())).toEqual(new Set(['folderA', 'doc', 'doc#dir']));
+      expect(mockEnqueueDatasetPermissionSync).toHaveBeenCalledWith({
+        datasetId: 'dataset-id',
+        collectionIds: [localId('ROOT_FOLDER'), localId('ROOT_DOC')]
+      });
+    });
+
+    it('选中文件挂在存量目录下时只入队它自己', async () => {
+      setFindByRootQuery(
+        [
+          { _id: localId('PARENT'), apiFileId: 'parent', type: 'folder', parentId: null },
+          { _id: localId('DOC'), apiFileId: 'doc', type: 'apiFile', parentId: localId('PARENT') }
+        ],
+        [localId('DOC')]
+      );
+
+      await call({ apiFiles: [apiFile('doc', 'file')], dataset: syncDataset() });
+
+      expect(new Set(rootQueryIds())).toEqual(new Set(['doc', 'doc#dir']));
+      expect(mockEnqueueDatasetPermissionSync).toHaveBeenCalledWith({
+        datasetId: 'dataset-id',
+        collectionIds: [localId('DOC')]
+      });
+    });
+
+    it('根节点未落库时不入队', async () => {
+      setFindByRootQuery([], []);
+
+      await call({ apiFiles: [apiFile('doc', 'file')], dataset: syncDataset() });
+
+      expect(mockEnqueueDatasetPermissionSync).not.toHaveBeenCalled();
+    });
+
+    it('未开启 permissionSync 时不入队', async () => {
+      setFindByRootQuery([], [localId('DOC')]);
+
+      await call({ apiFiles: [apiFile('doc', 'file')] });
+
+      expect(mockEnqueueDatasetPermissionSync).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('混合模式事务 repos 声明与标签快照', () => {
+    it('混合模式下无标签与对象标签路由 OceanBase，旧版字符串标签因 Mongo-only 仓储在回调前 fail-closed', async () => {
+      const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
+      const oceanBaseTxSpy = vi.fn(async ({ execute }) => execute(mockOb.db));
+      const mongoTxSpy = vi.fn(async ({ execute }) => {
+        const managed = createManagedDbSession({
+          dialect: 'mongo',
+          datasource: 'main',
+          nativeTx: {}
+        });
+        try {
+          return await execute(managed.session);
+        } finally {
+          managed.dispose('committed');
+        }
+      });
+
+      const { calls: resolveCalls, restore: restoreResolveSpy } = spyOnWithMongoCommitTimeout();
+      try {
+        await closeDbRuntime();
+        configureDbRuntime({
+          dialect: 'oceanbase',
+          mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
+          oceanBaseExecutorResolver: () => mockOb.db,
+          transactionRunner: oceanBaseTxSpy,
+          fallbackMongo: {
+            mainWriteUrl: 'mongodb://127.0.0.1:27017/fastgpt',
+            transactionRunner: mongoTxSpy
+          }
+        });
+
+        await expect(call({ apiFiles: [apiFile('tagless-file', 'file')] })).resolves.toEqual({
+          successCount: 1,
+          failedCount: 0
+        });
+        expect(resolveCalls).toHaveLength(1);
+        expect(resolveCalls[0]!.repos).toEqual([...COLLECTION_ASYNC_STAGING_BASE_TX_REPOS]);
+        expect(resolveCalls[0]!.error).toBeUndefined();
+        expect(resolveCalls[0]!.result).toEqual({
+          repos: [...COLLECTION_ASYNC_STAGING_BASE_TX_REPOS]
+        });
+        expect(mockRunInTransaction).toHaveBeenCalledTimes(1);
+        expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+        expect(mongoTxSpy).not.toHaveBeenCalled();
+        expect(mockCreateApiFileCollectionsBatch).toHaveBeenCalledTimes(1);
+
+        const objectTags = [{ tag: 'category', value: ['alpha'] }];
+        await expect(
+          call({ apiFiles: [apiFile('tagged-v2-file', 'file')], tags: objectTags })
+        ).resolves.toEqual({ successCount: 1, failedCount: 0 });
+        expect(resolveCalls).toHaveLength(2);
+        expect(resolveCalls[1]!.repos).toEqual(
+          expect.arrayContaining([...COLLECTION_ASYNC_STAGING_BASE_TX_REPOS])
+        );
+        expect(resolveCalls[1]!.repos.length).toBeGreaterThan(
+          COLLECTION_ASYNC_STAGING_BASE_TX_REPOS.length
+        );
+        expect(resolveCalls[1]!.error).toBeUndefined();
+        expect(mockRunInTransaction).toHaveBeenCalledTimes(2);
+        expect(mockCreateApiFileCollectionsBatch).toHaveBeenCalledTimes(2);
+        expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+        expect(mongoTxSpy).not.toHaveBeenCalled();
+
+        await expect(
+          call({ apiFiles: [apiFile('tagged-v1-file', 'file')], tags: ['legacy-tag'] })
+        ).rejects.toThrow(DbConfigurationError);
+        expect(resolveCalls).toHaveLength(3);
+        expect(resolveCalls[2]!.repos).toEqual(
+          expect.arrayContaining([...COLLECTION_ASYNC_STAGING_BASE_TX_REPOS])
+        );
+        expect(resolveCalls[2]!.repos.length).toBeGreaterThan(
+          COLLECTION_ASYNC_STAGING_BASE_TX_REPOS.length
+        );
+        expect(resolveCalls[2]!.error).toBeInstanceOf(DbConfigurationError);
+        expect(mockRunInTransaction).toHaveBeenCalledTimes(2);
+        expect(mockCreateApiFileCollectionsBatch).toHaveBeenCalledTimes(2);
+        expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+        expect(mongoTxSpy).not.toHaveBeenCalled();
+      } finally {
+        restoreResolveSpy();
+        await closeDbRuntime();
+      }
+    });
   });
 });

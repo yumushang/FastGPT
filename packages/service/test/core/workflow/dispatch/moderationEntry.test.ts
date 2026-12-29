@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ChatRepository } from '@fastgpt/dal/db/repos/chat/repo.type';
+import type { ChatItemRepository } from '@fastgpt/dal/db/repos/chatItem/repo.type';
+import { resetDalRepoOverrides } from '@fastgpt/service/test/utils/dalRepoMock';
 import { getErrText, UserError } from '@fastgpt/global/common/error/utils';
 import {
   ChatEntryModerationError,
@@ -11,14 +14,39 @@ import {
 import * as checkerMod from '../../../../core/plugin/moderation/checker';
 import * as serviceMod from '../../../../core/plugin/moderation/service';
 import { dispatchWorkFlow } from '../../../../core/workflow/dispatch';
-import { ChatSourceTypeEnum, ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+import { createWorkflowResourceContext } from '../../../../core/workflow/dispatch/context/resource';
+import {
+  ChatGenerateStatusEnum,
+  ChatSourceTypeEnum,
+  ChatRoleEnum
+} from '@fastgpt/global/core/chat/constants';
 import { preChatRound } from '../../../../core/chat/utils/prepare';
-import { MongoChat } from '../../../../core/chat/chatSchema';
-import { MongoChatItem } from '../../../../core/chat/chatItemSchema';
+
+const chatRepoOverrides = vi.hoisted<Partial<ChatRepository>>(() => ({}));
+const chatItemRepoOverrides = vi.hoisted<Partial<ChatItemRepository>>(() => ({}));
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const [{ createDalRepoContainerMock }, actual] = await Promise.all([
+    import('@fastgpt/service/test/utils/dalRepoMock'),
+    importOriginal<typeof import('@fastgpt/dal/db/container')>()
+  ]);
+  const withChat = createDalRepoContainerMock({
+    actual,
+    tokenName: 'ChatRepository',
+    overrides: chatRepoOverrides
+  });
+  return createDalRepoContainerMock({
+    actual: withChat,
+    tokenName: 'ChatItemRepository',
+    overrides: chatItemRepoOverrides
+  });
+});
 
 describe('dispatchWorkFlow Entry Guard integration', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    resetDalRepoOverrides(chatRepoOverrides);
+    resetDalRepoOverrides(chatItemRepoOverrides);
   });
 
   it('rejects dispatchWorkFlow immediately when entry moderation fails and does not execute nodes', async () => {
@@ -56,7 +84,7 @@ describe('dispatchWorkFlow Entry Guard integration', () => {
         runtimeEdges: [],
         maxFileAmount: 5,
         maxBytesPerFile: 1024 * 1024,
-        maxRunTimes: 10,
+        resourceContext: createWorkflowResourceContext({ resources: [], teamId: 'team_1' }),
         usageSource: 'fastgpt' as any,
         usageId: 'usage_1',
         concatUsage: vi.fn(),
@@ -107,8 +135,12 @@ describe('dispatchWorkFlow Entry Guard integration', () => {
       text: '甲基苯丙胺'
     });
 
-    const chatCreateSpy = vi.spyOn(MongoChat, 'findOneAndUpdate');
-    const chatItemCreateSpy = vi.spyOn(MongoChatItem, 'create');
+    const chatCreateSpy = vi.fn();
+    chatRepoOverrides.findPublishSourceGuardBySourceChatId = chatCreateSpy;
+    chatRepoOverrides.createPublishSourceChat = chatCreateSpy;
+    chatRepoOverrides.compareAndSetPublishSource = chatCreateSpy;
+    const chatItemCreateSpy = vi.fn();
+    chatItemRepoOverrides.createMany = chatItemCreateSpy;
 
     let caughtError: unknown;
     try {
@@ -134,6 +166,14 @@ describe('dispatchWorkFlow Entry Guard integration', () => {
     expect(getErrText(caughtError)).toBe(MODERATION_BLOCKED_ERROR_MESSAGE);
     expect(chatCreateSpy).not.toHaveBeenCalled();
     expect(chatItemCreateSpy).not.toHaveBeenCalled();
+    // 入口审核拦截必须释放已获取的租约，允许用户修改输入后立即重试。
+    const { getChatGenerationStatuses } = await import('../../../../core/chat/generationLease');
+    const statuses = await getChatGenerationStatuses({
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: '67e0d5535c02d1d5cdede71f',
+      chatIds: ['blocked-chat-id']
+    });
+    expect(statuses.get('blocked-chat-id')).toBe(ChatGenerateStatusEnum.done);
   });
 
   it('still checks variables in dispatchWorkFlow when preChatRound omitted variables without re-checking query', async () => {
@@ -192,7 +232,10 @@ describe('dispatchWorkFlow Entry Guard integration', () => {
         runtimeEdges: [],
         maxFileAmount: 5,
         maxBytesPerFile: 1024 * 1024,
-        maxRunTimes: 10,
+        resourceContext: createWorkflowResourceContext({
+          resources: [],
+          teamId: '654a4107c32f3bf5f998452f'
+        }),
         usageSource: 'fastgpt' as any,
         usageId: 'usage_1',
         concatUsage: vi.fn(),

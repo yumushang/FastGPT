@@ -1,22 +1,40 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import {
+  clearSystemInstanceConfigCollection,
+  createSystemInstanceConfigContainerMock,
+  findOneSystemInstanceConfigDoc,
+  countSystemInstanceConfigDocs,
+  getSystemInstanceConfigCollection,
+  seedSystemInstanceConfigDocs
+} from '@test/utils/systemInstanceConfigFixture';
+
+vi.mock('@fastgpt/dal/db/container', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fastgpt/dal/db/container')>();
+  return createSystemInstanceConfigContainerMock(actual);
+});
+
+import {
   getDomainConfig,
+  getDomainConfigForAdmin,
   updateDomainConfig,
   batchUpdateDomainConfigs,
   getSystemInstanceConfigSnapshot,
   reloadSystemInstanceConfig
 } from '../../../../common/system/systemInstanceConfig/controller';
 import { getSystemInstanceConfig } from '../../../../common/system/systemInstanceConfig/runtime';
+import { systemInstanceConfig } from '../../../../common/system/systemInstanceConfig/service';
+import { validateFileUrlDomain } from '../../../../common/security/fileUrlValidator';
+import { SystemInstanceConfigRepoToken } from '@fastgpt/dal/db/repos/systemInstanceConfig/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import { connectionMongo } from '../../../../common/mongo';
-import { MongoSystemInstanceConfig } from '../../../../common/system/systemInstanceConfig/schema';
-import { MongoSystemConfigs } from '../../../../common/system/config/schema';
 import { getDomainDefaultConfig } from '@fastgpt/global/common/system/config/schema';
+import { GetSystemInitDataResponseSchema } from '@fastgpt/global/openapi/common/system/api';
 import { encryptSecret } from '@fastgpt/service/common/secret/aes256gcm';
 import { ApiRequestInputParseError } from '@fastgpt/service/common/zod/requestParseError';
 
 describe('systemInstanceConfig controller', () => {
   beforeEach(async () => {
-    await MongoSystemInstanceConfig.deleteMany({});
+    await clearSystemInstanceConfigCollection();
   });
 
   it('accepts an unset runtime URL but rejects empty and malformed administrative URL updates', async () => {
@@ -37,7 +55,7 @@ describe('systemInstanceConfig controller', () => {
         })
       ).rejects.toBeInstanceOf(ApiRequestInputParseError);
     }
-    expect(await MongoSystemInstanceConfig.findOne({ domain: 'site' })).toBeNull();
+    expect(await findOneSystemInstanceConfigDoc({ domain: 'site' })).toBeNull();
     const result = await updateDomainConfig({
       domain: 'site',
       expectedRevision: 0,
@@ -51,7 +69,7 @@ describe('systemInstanceConfig controller', () => {
     'rejects new external provider variables for a %s configuration before writing any scopes',
     async (state) => {
       if (state === 'empty') {
-        await MongoSystemInstanceConfig.create({
+        await seedSystemInstanceConfigDocs({
           domain: 'providers',
           revision: 1,
           overrides: { externalProviderWorkflowVariables: [] }
@@ -72,7 +90,7 @@ describe('systemInstanceConfig controller', () => {
           actor: { actor: 'admin' }
         })
       ).rejects.toMatchObject({ statusCode: 400 });
-      expect(await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean()).toBeNull();
+      expect(await findOneSystemInstanceConfigDoc({ domain: 'site' })).toBeNull();
       expect(
         (await getDomainConfig('providers')).effectiveConfig.externalProviderWorkflowVariables
       ).toEqual([]);
@@ -81,7 +99,7 @@ describe('systemInstanceConfig controller', () => {
 
   it('preserves and edits existing external variables but prevents reactivation after clearing', async () => {
     const entries = [{ name: 'Legacy', key: 'System_legacy', intro: '', isOpen: true, url: '' }];
-    await MongoSystemInstanceConfig.create({
+    await seedSystemInstanceConfigDocs({
       domain: 'providers',
       revision: 1,
       overrides: { externalProviderWorkflowVariables: entries }
@@ -127,7 +145,7 @@ describe('systemInstanceConfig controller', () => {
 
   it('stores the origins switch independently while retaining the legacy allowlist', async () => {
     const origins = ['https://legacy.example.com'];
-    await MongoSystemInstanceConfig.create({
+    await seedSystemInstanceConfigDocs({
       domain: 'security',
       revision: 1,
       overrides: { allowedOrigins: origins }
@@ -138,7 +156,7 @@ describe('systemInstanceConfig controller', () => {
       submittedOverrides: { allowedOriginsEnabled: false },
       actor: { actor: 'admin' }
     });
-    const stored = await MongoSystemInstanceConfig.findOne({ domain: 'security' }).lean();
+    const stored = await findOneSystemInstanceConfigDoc({ domain: 'security' });
     expect(stored?.overrides).toMatchObject({
       allowedOriginsEnabled: false,
       allowedOrigins: origins
@@ -163,7 +181,7 @@ describe('systemInstanceConfig controller', () => {
     'prevents creating deprecated fast-login entries with an existing empty scope: %s',
     async (existing) => {
       if (existing) {
-        await MongoSystemInstanceConfig.create({
+        await seedSystemInstanceConfigDocs({
           domain: 'auth',
           revision: 1,
           overrides: { fastLogin: [] }
@@ -183,7 +201,7 @@ describe('systemInstanceConfig controller', () => {
 
   it('keeps legacy fast login editable and preserves its clear intent without allowing reactivation', async () => {
     const legacy = [{ key: 'legacy', authUrl: 'https://legacy-login.test' }];
-    await MongoSystemInstanceConfig.create({
+    await seedSystemInstanceConfigDocs({
       domain: 'auth',
       revision: 1,
       overrides: { fastLogin: legacy }
@@ -202,7 +220,7 @@ describe('systemInstanceConfig controller', () => {
       actor: { actor: 'admin' }
     });
     expect(cleared.effectiveConfig.fastLogin).toEqual([]);
-    const stored = await MongoSystemInstanceConfig.findOne({ domain: 'auth' }).lean();
+    const stored = await findOneSystemInstanceConfigDoc({ domain: 'auth' });
     expect(stored?.explicitDefaultPaths).toContain('fastLogin');
     await expect(
       updateDomainConfig({
@@ -225,7 +243,7 @@ describe('systemInstanceConfig controller', () => {
     'prevents enabling deprecated OpenAI accounts from %s',
     async (value) => {
       if (value === false) {
-        await MongoSystemInstanceConfig.create({
+        await seedSystemInstanceConfigDocs({
           domain: 'feature',
           revision: 1,
           overrides: { showOpenaiAccount: false }
@@ -244,13 +262,13 @@ describe('systemInstanceConfig controller', () => {
           actor: { actor: 'admin' }
         })
       ).rejects.toMatchObject({ statusCode: 400 });
-      expect(await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean()).toBeNull();
+      expect(await findOneSystemInstanceConfigDoc({ domain: 'site' })).toBeNull();
       expect((await getDomainConfig('feature')).effectiveConfig.showOpenaiAccount).toBe(false);
     }
   );
 
   it('preserves an enabled legacy OpenAI account switch but never re-enables it after saving false', async () => {
-    await MongoSystemInstanceConfig.create({
+    await seedSystemInstanceConfigDocs({
       domain: 'feature',
       revision: 1,
       overrides: { showOpenaiAccount: true }
@@ -269,7 +287,7 @@ describe('systemInstanceConfig controller', () => {
       actor: { actor: 'admin' }
     });
     expect(closed.effectiveConfig.showOpenaiAccount).toBe(false);
-    const stored = await MongoSystemInstanceConfig.findOne({ domain: 'feature' }).lean();
+    const stored = await findOneSystemInstanceConfigDoc({ domain: 'feature' });
     expect(stored?.explicitDefaultPaths).toContain('showOpenaiAccount');
     await expect(
       updateDomainConfig({
@@ -289,14 +307,14 @@ describe('systemInstanceConfig controller', () => {
   });
 
   it('changes the runtime version when a scope is recreated with the same revision', async () => {
-    await MongoSystemInstanceConfig.create({
+    await seedSystemInstanceConfigDocs({
       domain: 'site',
       revision: 1,
       overrides: { name: 'Before' }
     });
     const before = await getSystemInstanceConfigSnapshot();
-    await MongoSystemInstanceConfig.deleteOne({ domain: 'site' });
-    await MongoSystemInstanceConfig.create({
+    await clearSystemInstanceConfigCollection({ domain: 'site' });
+    await seedSystemInstanceConfigDocs({
       domain: 'site',
       revision: 1,
       overrides: { name: 'After' }
@@ -317,7 +335,7 @@ describe('systemInstanceConfig controller', () => {
     });
 
     it('reads legacy plaintext and decrypts persisted ciphertext', async () => {
-      await MongoSystemInstanceConfig.create({
+      await seedSystemInstanceConfigDocs({
         domain: 'providers',
         revision: 1,
         overrides: {
@@ -357,7 +375,7 @@ describe('systemInstanceConfig controller', () => {
             expectedRevision: 0,
             submittedOverrides: {
               agentSandbox: {
-                provider: 'opensandbox',
+                enabled: true,
                 opensandbox: { baseUrl: 'https://sandbox.test' },
                 proxy
               }
@@ -365,7 +383,7 @@ describe('systemInstanceConfig controller', () => {
             actor: { actor: 'admin' }
           })
         ).rejects.toBeInstanceOf(ApiRequestInputParseError);
-        expect(await MongoSystemInstanceConfig.findOne({ domain: 'subservice' }).lean()).toBeNull();
+        expect(await findOneSystemInstanceConfigDoc({ domain: 'subservice' })).toBeNull();
       }
     );
 
@@ -376,8 +394,14 @@ describe('systemInstanceConfig controller', () => {
         expectedRevision: 0,
         submittedOverrides: {
           agentSandbox: {
-            provider: 'opensandbox',
-            opensandbox: { baseUrl: 'https://sandbox.test' },
+            enabled: true,
+            opensandbox: {
+              baseUrl: 'https://sandbox.test',
+              apiKey: 'sandbox-key',
+              image: 'fastgpt/sandbox:latest',
+              volumeManagerUrl: 'http://volume-manager.test',
+              volumeManagerToken: 'vm-token'
+            },
             proxy: { wsUrl: 'wss://proxy.test', previewUrl: 'https://proxy.test', secret }
           }
         },
@@ -550,7 +574,7 @@ describe('systemInstanceConfig controller', () => {
           actor: { actor: 'admin' }
         });
 
-        const firstDoc = await MongoSystemInstanceConfig.findOne({ domain: 'providers' }).lean();
+        const firstDoc = await findOneSystemInstanceConfigDoc({ domain: 'providers' });
         const firstStoredOverrides = firstDoc?.overrides;
         expect(storedKey(firstStoredOverrides)).toEqual({ secret: expect.any(String) });
         expect(JSON.stringify(firstDoc?.overrides)).not.toContain('original-secret-key');
@@ -561,17 +585,18 @@ describe('systemInstanceConfig controller', () => {
           submittedOverrides: {
             documentParse: {
               customPdf: {
-                url: 'https://pdf.new-domain.com'
+                timeoutSeconds: 900
               }
             }
           },
           actor: { actor: 'admin' }
         });
 
-        expect(updated.overrides.documentParse?.customPdf?.url).toBe('https://pdf.new-domain.com');
+        expect(updated.overrides.documentParse?.customPdf?.url).toBe('https://pdf.example.com');
+        expect(updated.overrides.documentParse?.customPdf?.timeoutSeconds).toBe(900);
         expect(updated.overrides.documentParse?.customPdf?.key).toBe('original-secret-key');
         expect(updated.effectiveConfig.documentParse.customPdf.key).toBe('original-secret-key');
-        const preserved = await MongoSystemInstanceConfig.findOne({ domain: 'providers' }).lean();
+        const preserved = await findOneSystemInstanceConfigDoc({ domain: 'providers' });
         expect(storedKey(preserved?.overrides)).toEqual(storedKey(firstStoredOverrides));
 
         const snapshot = await getSystemInstanceConfigSnapshot();
@@ -583,9 +608,9 @@ describe('systemInstanceConfig controller', () => {
           submittedOverrides: { documentParse: { customPdf: { key: 'replacement-key' } } },
           actor: { actor: 'admin' }
         });
-        const replacementDoc = await MongoSystemInstanceConfig.findOne({
+        const replacementDoc = await findOneSystemInstanceConfigDoc({
           domain: 'providers'
-        }).lean();
+        });
         expect(storedKey(replacementDoc?.overrides)).toEqual({ secret: expect.any(String) });
         expect(storedKey(replacementDoc?.overrides)).not.toEqual(storedKey(firstStoredOverrides));
         expect(
@@ -598,7 +623,7 @@ describe('systemInstanceConfig controller', () => {
           submittedOverrides: { documentParse: { customPdf: { key: '' } } },
           actor: { actor: 'admin' }
         });
-        const clearedDoc = await MongoSystemInstanceConfig.findOne({ domain: 'providers' }).lean();
+        const clearedDoc = await findOneSystemInstanceConfigDoc({ domain: 'providers' });
         expect(clearedDoc?.overrides).not.toHaveProperty('documentParse.customPdf.key');
         expect(clearedDoc?.explicitDefaultPaths).toContain('documentParse.customPdf.key');
         expect(
@@ -648,7 +673,7 @@ describe('systemInstanceConfig controller', () => {
         expect(cleared.overrides.name).toBe('Keep Me');
         expect(cleared.overrides.docUrl).toBe('https://custom-doc.example.com');
 
-        let doc = await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean();
+        let doc = await findOneSystemInstanceConfigDoc({ domain: 'site' });
         expect(doc?.explicitDefaultPaths).toContain('scripts');
 
         // 后续局部保存不能丢掉此前“明确清空”的意图
@@ -659,10 +684,11 @@ describe('systemInstanceConfig controller', () => {
           actor: { actor: 'admin' }
         });
 
-        doc = await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean();
-        expect(doc?.overrides.scripts).toBeUndefined();
+        doc = await findOneSystemInstanceConfigDoc({ domain: 'site' });
+        const docOverrides = doc?.overrides as Record<string, unknown> | undefined;
+        expect(docOverrides?.scripts).toBeUndefined();
         expect(doc?.explicitDefaultPaths).toContain('scripts');
-        expect(doc?.overrides.name).toBe('Keep Me Too');
+        expect(docOverrides?.name).toBe('Keep Me Too');
       });
 
       it('leaves existing overrides unchanged when submitting an empty object', async () => {
@@ -686,7 +712,7 @@ describe('systemInstanceConfig controller', () => {
       });
 
       it('drops deprecated existing fields without blocking a partial save', async () => {
-        await MongoSystemInstanceConfig.collection.insertOne({
+        await getSystemInstanceConfigCollection().insertOne({
           domain: 'site',
           schemaVersion: 1,
           revision: 1,
@@ -713,7 +739,7 @@ describe('systemInstanceConfig controller', () => {
   });
 
   describe('getSystemInstanceConfigSnapshot', () => {
-    it('does not publish any new scope when stored ciphertext cannot be authenticated', async () => {
+    it('publishes other scopes while retaining a damaged credential for repair', async () => {
       await batchUpdateDomainConfigs({
         items: [
           { domain: 'site', expectedRevision: 0, overrides: { name: 'Published site' } },
@@ -729,11 +755,11 @@ describe('systemInstanceConfig controller', () => {
       const frontend = global.feConfigs;
       const version = global.systemInitBufferId;
 
-      await MongoSystemInstanceConfig.collection.updateOne(
+      await getSystemInstanceConfigCollection().updateOne(
         { domain: 'site' },
         { $set: { 'overrides.name': 'Unpublished site' }, $inc: { revision: 1 } }
       );
-      await MongoSystemInstanceConfig.collection.updateOne(
+      await getSystemInstanceConfigCollection().updateOne(
         { domain: 'providers' },
         {
           $set: {
@@ -745,28 +771,29 @@ describe('systemInstanceConfig controller', () => {
         }
       );
 
-      await expect(reloadSystemInstanceConfig()).rejects.toThrow(
-        'Unable to decrypt configuration secret: providers.documentParse.customPdf.key'
-      );
-      expect(getSystemInstanceConfig()).toBe(published);
-      expect(getSystemInstanceConfig().site.name).toBe('Published site');
-      expect(getSystemInstanceConfig().providers.documentParse.customPdf.key).toBe('valid-key');
-      expect(global.feConfigs).toBe(frontend);
-      expect(global.systemInitBufferId).toBe(version);
+      await expect(reloadSystemInstanceConfig()).resolves.toBeDefined();
+      expect(getSystemInstanceConfig()).not.toBe(published);
+      expect(getSystemInstanceConfig().site.name).toBe('Unpublished site');
+      expect(getSystemInstanceConfig().providers.documentParse.customPdf.key).toEqual({
+        secret: `${'0'.repeat(32)}:00:${'0'.repeat(32)}`
+      });
+      expect(global.feConfigs).not.toBe(frontend);
+      expect(global.systemInitBufferId).not.toBe(version);
     });
 
     it.each([undefined, { readPreference: 'primary' as const }])(
       'uses the primary for a snapshot with options %j',
       async (options) => {
-        const read = vi.fn().mockReturnThis();
-        const lean = vi.fn().mockResolvedValue([]);
-        const find = vi
-          .spyOn(MongoSystemInstanceConfig, 'find')
-          .mockReturnValue({ read, lean, session: vi.fn().mockReturnThis() } as any);
+        const find = vi.spyOn(Object.getPrototypeOf(getSystemInstanceConfigCollection()), 'find');
 
         try {
           await getSystemInstanceConfigSnapshot(options);
-          expect(read).toHaveBeenCalledExactlyOnceWith('primary');
+          const instanceConfigCall = find.mock.calls.find(
+            (call) => typeof call[0] === 'object' && call[0] !== null && 'domain' in call[0]
+          );
+          expect(instanceConfigCall).toBeDefined();
+          const preference = instanceConfigCall?.[1]?.readPreference;
+          expect(typeof preference === 'string' ? preference : preference?.mode).toBe('primary');
         } finally {
           find.mockRestore();
         }
@@ -792,7 +819,7 @@ describe('systemInstanceConfig controller', () => {
       expect(snapshot.site.name).toBe('Snapshot Site');
       expect(snapshot.performance.workflow.maxRunTimes).toBe(999);
       expect(snapshot.security.csrfEnabled).toBe(true); // default
-      expect(snapshot.subservice.agentSandbox.provider).toBe('none'); // default
+      expect(snapshot.subservice.agentSandbox.enabled).toBe(false); // default
     });
   });
 
@@ -809,7 +836,7 @@ describe('systemInstanceConfig controller', () => {
         ],
         actor: { actor: 'admin' }
       });
-      const before = await MongoSystemInstanceConfig.findOne({ domain: 'providers' }).lean();
+      const before = await findOneSystemInstanceConfigDoc({ domain: 'providers' });
       const ciphertext = { secret: encryptSecret('injected-key') };
 
       await expect(
@@ -826,11 +853,11 @@ describe('systemInstanceConfig controller', () => {
         })
       ).rejects.toBeInstanceOf(ApiRequestInputParseError);
 
-      expect(await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean()).toMatchObject({
+      expect(await findOneSystemInstanceConfigDoc({ domain: 'site' })).toMatchObject({
         revision: 1,
         overrides: { name: 'Before' }
       });
-      const after = await MongoSystemInstanceConfig.findOne({ domain: 'providers' }).lean();
+      const after = await findOneSystemInstanceConfigDoc({ domain: 'providers' });
       expect(after?.revision).toBe(1);
       expect(after?.overrides).toEqual(before?.overrides);
       expect((await getDomainConfig('providers')).effectiveConfig.documentParse.customPdf.key).toBe(
@@ -850,12 +877,11 @@ describe('systemInstanceConfig controller', () => {
         ],
         actor: { actor: 'admin' }
       });
-      const before = await MongoSystemInstanceConfig.findOne({ domain: 'providers' }).lean();
-      const session = await connectionMongo.startSession();
-      try {
-        // 两次 site 都以 revision 1 预检；第二次写入时第一个 site 更新已使 revision 变为 2。
-        await expect(
-          session.withTransaction(() =>
+      const before = await findOneSystemInstanceConfigDoc({ domain: 'providers' });
+      // 两次 site 都以 revision 1 预检；第二次写入时第一个 site 更新已使 revision 变为 2。
+      await expect(
+        runInTransaction(
+          (tx) =>
             batchUpdateDomainConfigs(
               {
                 items: [
@@ -869,19 +895,17 @@ describe('systemInstanceConfig controller', () => {
                 ],
                 actor: { actor: 'admin' }
               },
-              session
-            )
-          )
-        ).rejects.toThrow(/Revision conflict/);
-      } finally {
-        await session.endSession();
-      }
+              tx
+            ),
+          { repos: [SystemInstanceConfigRepoToken] }
+        )
+      ).rejects.toThrow(/Revision conflict/);
 
-      expect(await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean()).toMatchObject({
+      expect(await findOneSystemInstanceConfigDoc({ domain: 'site' })).toMatchObject({
         revision: 1,
         overrides: { name: 'Before' }
       });
-      const after = await MongoSystemInstanceConfig.findOne({ domain: 'providers' }).lean();
+      const after = await findOneSystemInstanceConfigDoc({ domain: 'providers' });
       expect(after?.revision).toBe(1);
       expect(after?.overrides).toEqual(before?.overrides);
       expect((await getDomainConfig('providers')).effectiveConfig.documentParse.customPdf.key).toBe(
@@ -910,12 +934,14 @@ describe('systemInstanceConfig controller', () => {
       expect(updated.map((result) => result.revision)).toEqual([1, 1]);
       expect(updated[0].effectiveConfig).toMatchObject({ name: 'Batch Site' });
 
-      const siteDoc = await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean();
-      const authDoc = await MongoSystemInstanceConfig.findOne({ domain: 'auth' }).lean();
+      const siteDoc = await findOneSystemInstanceConfigDoc({ domain: 'site' });
+      const authDoc = await findOneSystemInstanceConfigDoc({ domain: 'auth' });
 
-      expect(siteDoc?.overrides.name).toBe('Batch Site');
+      expect((siteDoc?.overrides as { name?: unknown } | undefined)?.name).toBe('Batch Site');
       expect(siteDoc?.revision).toBe(1);
-      expect(authDoc?.overrides.openApiKeyMaxCount).toBe(88);
+      expect(
+        (authDoc?.overrides as { openApiKeyMaxCount?: unknown } | undefined)?.openApiKeyMaxCount
+      ).toBe(88);
       expect(authDoc?.revision).toBe(1);
     });
 
@@ -980,39 +1006,125 @@ describe('systemInstanceConfig controller', () => {
           })
         ).rejects.toBeInstanceOf(ApiRequestInputParseError);
 
-        expect(await MongoSystemInstanceConfig.findOne({ domain })).toBeNull();
+        expect(await findOneSystemInstanceConfigDoc({ domain })).toBeNull();
       }
     );
 
-    it('keeps database-originated invalid values as internal errors', async () => {
-      // 直接写 collection 模拟历史坏记录，绕过当前 Schema 的写入校验。
-      await MongoSystemInstanceConfig.collection.insertOne({
+    it('reads an invalid historical value without throwing, reports its save error, and allows a repair even alongside retired keys', async () => {
+      await getSystemInstanceConfigCollection().insertOne({
         domain: 'performance',
         schemaVersion: 1,
         revision: 1,
-        overrides: { task: { evalConcurrency: 0 } },
-        updatedBy: { actor: 'system' },
-        createdAt: new Date(),
-        updatedAt: new Date()
+        overrides: {
+          streamResume: { ttlSeconds: 10 },
+          tracking: { batchUpdateTime: 5 },
+          workflow: { maxLoopTimes: -1 }
+        }
       });
-
+      expect((await getDomainConfig('performance')).effectiveConfig.workflow.maxLoopTimes).toBe(-1);
       await expect(
         batchUpdateDomainConfigs({
           items: [
             {
               domain: 'performance',
               expectedRevision: 1,
-              overrides: { workflow: { maxLoopTimes: 2 } }
+              overrides: { dataset: { documentMaxProcess: 3 } }
             }
           ],
           actor: { actor: 'admin' }
         })
-      ).rejects.not.toBeInstanceOf(ApiRequestInputParseError);
+      ).rejects.toMatchObject({
+        name: 'ApiRequestInputParseError',
+        cause: {
+          issues: expect.arrayContaining([
+            expect.objectContaining({ path: ['performance', 'workflow', 'maxLoopTimes'] })
+          ])
+        }
+      });
+      const [repaired] = await batchUpdateDomainConfigs({
+        items: [
+          {
+            domain: 'performance',
+            expectedRevision: 1,
+            overrides: { workflow: { maxLoopTimes: 100 } }
+          }
+        ],
+        actor: { actor: 'admin' }
+      });
+      expect(repaired.effectiveConfig.workflow.maxLoopTimes).toBe(100);
+      expect(repaired.overrides).not.toHaveProperty('streamResume');
+      expect(repaired.overrides.tracking).toBeUndefined();
+    });
+
+    it('rejects external file URLs when security root overrides are corrupted and allows administrator repair', async () => {
+      for (const corrupted of ['invalid-domain', ['unexpected'], null]) {
+        await clearSystemInstanceConfigCollection();
+        await getSystemInstanceConfigCollection().insertOne({
+          domain: 'security',
+          schemaVersion: 1,
+          revision: 2,
+          overrides: corrupted
+        });
+
+        await reloadSystemInstanceConfig();
+        expect(validateFileUrlDomain('https://untrusted.example.com/file.txt')).toBe(false);
+
+        const adminView = await getDomainConfigForAdmin('security');
+        expect(adminView.revision).toBe(2);
+        expect(adminView.overrides).toEqual({});
+      }
+
+      const saved = await updateDomainConfig({
+        domain: 'security',
+        expectedRevision: 2,
+        submittedOverrides: { checkExternalFile: false, fileUrlWhitelist: [] },
+        actor: { actor: 'admin' }
+      });
+      expect(saved.revision).toBe(3);
+      await reloadSystemInstanceConfig();
+      expect(validateFileUrlDomain('https://untrusted.example.com/file.txt')).toBe(true);
+    });
+
+    it('preserves array element defaults across sparse save, re-read, refresh, and public projection', async () => {
+      const saved = await updateDomainConfig({
+        domain: 'site',
+        expectedRevision: 0,
+        submittedOverrides: {
+          navbarItems: [
+            {
+              id: 'nav-1',
+              name: 'Docs',
+              avatar: '',
+              url: 'https://docs.example.test'
+            }
+          ]
+        },
+        actor: { actor: 'admin' }
+      });
+      expect(saved.effectiveConfig.navbarItems).toEqual([
+        {
+          id: 'nav-1',
+          name: 'Docs',
+          avatar: '',
+          url: 'https://docs.example.test',
+          isActive: true
+        }
+      ]);
+
+      const reread = await getDomainConfig('site');
+      expect(reread.effectiveConfig.navbarItems).toEqual(saved.effectiveConfig.navbarItems);
+
+      const refreshed = await reloadSystemInstanceConfig();
+      expect(refreshed.site.navbarItems).toEqual(saved.effectiveConfig.navbarItems);
+      expect(
+        GetSystemInitDataResponseSchema.parse({ feConfigs: global.feConfigs }).feConfigs
+          ?.navbarItems
+      ).toEqual(saved.effectiveConfig.navbarItems);
     });
 
     it('rolls back completely if any domain in the batch encounters a revision conflict', async () => {
       // 预先建立 site 文档 revision=1
-      await MongoSystemInstanceConfig.create({
+      await seedSystemInstanceConfigDocs({
         domain: 'site',
         revision: 1,
         overrides: { name: 'Existing Site' },
@@ -1039,17 +1151,17 @@ describe('systemInstanceConfig controller', () => {
       ).rejects.toThrow(/Revision conflict/);
 
       // 确认事务全部回滚：auth 没有被创建，site 没有被修改
-      const authDoc = await MongoSystemInstanceConfig.findOne({ domain: 'auth' }).lean();
+      const authDoc = await findOneSystemInstanceConfigDoc({ domain: 'auth' });
       expect(authDoc).toBeNull();
 
-      const siteDoc = await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean();
-      expect(siteDoc?.overrides.name).toBe('Existing Site');
+      const siteDoc = await findOneSystemInstanceConfigDoc({ domain: 'site' });
+      expect((siteDoc?.overrides as { name?: unknown } | undefined)?.name).toBe('Existing Site');
       expect(siteDoc?.revision).toBe(1);
     });
 
     describe('subPlans 归一化', () => {
       it('preserves plans while saving payment settings and clears plans by replacing only their subtree', async () => {
-        await MongoSystemInstanceConfig.create({
+        await seedSystemInstanceConfigDocs({
           domain: 'commercial',
           revision: 1,
           overrides: { showCoupon: true, subPlans: { extraDatasetSize: { price: 7 } } }
@@ -1065,8 +1177,11 @@ describe('systemInstanceConfig controller', () => {
           actor: { actor: 'admin' }
         });
         expect(
-          (await MongoSystemInstanceConfig.findOne({ domain: 'commercial' }).lean())?.overrides
-            .subPlans
+          (
+            (await findOneSystemInstanceConfigDoc({ domain: 'commercial' }))?.overrides as
+              | { subPlans?: unknown }
+              | undefined
+          )?.subPlans
         ).toEqual({ extraDatasetSize: { price: 7 } });
         await batchUpdateDomainConfigs({
           items: [],
@@ -1074,13 +1189,11 @@ describe('systemInstanceConfig controller', () => {
           subPlansExpectedRevision: 2,
           actor: { actor: 'admin' }
         });
-        expect(
-          await MongoSystemInstanceConfig.findOne({ domain: 'commercial' }).lean()
-        ).toMatchObject({
+        expect(await findOneSystemInstanceConfigDoc({ domain: 'commercial' })).toMatchObject({
           revision: 3,
           overrides: { subPlans: {}, showCoupon: true, payFormUrl: 'https://pay.example.test' }
         });
-        expect(await MongoSystemInstanceConfig.countDocuments({ domain: 'subPlans' })).toBe(0);
+        expect(await countSystemInstanceConfigDocs({ domain: 'subPlans' })).toBe(0);
       });
       it('rejects plans submitted through a generic commercial patch', async () => {
         await expect(
@@ -1092,7 +1205,7 @@ describe('systemInstanceConfig controller', () => {
       });
 
       beforeEach(async () => {
-        await MongoSystemConfigs.deleteMany({});
+        await connectionMongo.connection.collection('systemconfigs').deleteMany({});
       });
 
       it('normalizes flat form keys into nested storage shape before persisting', async () => {
@@ -1108,8 +1221,9 @@ describe('systemInstanceConfig controller', () => {
           actor: { actor: 'admin' }
         });
 
-        const doc = await MongoSystemInstanceConfig.findOne({ domain: 'commercial' }).lean();
-        const subPlans = doc?.overrides?.subPlans as Record<string, any>;
+        const doc = await findOneSystemInstanceConfigDoc({ domain: 'commercial' });
+        const subPlans = (doc?.overrides as { subPlans?: Record<string, any> } | undefined)
+          ?.subPlans as Record<string, any>;
 
         // 扁平键不应残留，计费字段必须是嵌套存储形状
         expect(subPlans.extraDatasetSizePrice).toBeUndefined();
@@ -1134,8 +1248,9 @@ describe('systemInstanceConfig controller', () => {
           actor: { actor: 'admin' }
         });
 
-        const doc = await MongoSystemInstanceConfig.findOne({ domain: 'commercial' }).lean();
-        const subPlans = doc?.overrides?.subPlans as Record<string, any>;
+        const doc = await findOneSystemInstanceConfigDoc({ domain: 'commercial' });
+        const subPlans = (doc?.overrides as { subPlans?: Record<string, any> } | undefined)
+          ?.subPlans as Record<string, any>;
         expect(subPlans.extraDatasetSize).toEqual({ price: 9 });
       });
 
@@ -1152,7 +1267,7 @@ describe('systemInstanceConfig controller', () => {
           })
         ).rejects.toThrow();
 
-        const siteDoc = await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean();
+        const siteDoc = await findOneSystemInstanceConfigDoc({ domain: 'site' });
         expect(siteDoc).toBeNull();
       });
 
@@ -1165,12 +1280,10 @@ describe('systemInstanceConfig controller', () => {
           actor: { actor: 'admin' }
         });
 
-        const doc = await MongoSystemInstanceConfig.findOne({ domain: 'commercial' }).lean();
+        const doc = await findOneSystemInstanceConfigDoc({ domain: 'commercial' });
         // 保存成功即验证 NaN 不再阻断整表校验；嵌套计费字段应保持缺省
-        const subPlans = ((doc?.overrides?.subPlans as Record<string, any>) ?? {}) as Record<
-          string,
-          any
-        >;
+        const docOverrides = doc?.overrides as { subPlans?: Record<string, any> } | undefined;
+        const subPlans = (docOverrides?.subPlans ?? {}) as Record<string, any>;
         expect(subPlans.extraDatasetSize).toBeUndefined();
         expect(subPlans.extraPoints).toBeUndefined();
       });
@@ -1205,7 +1318,7 @@ describe('systemInstanceConfig controller', () => {
       });
 
       it('rejects a plan save when the commercial item revision differs', async () => {
-        await MongoSystemInstanceConfig.create({
+        await seedSystemInstanceConfigDocs({
           domain: 'commercial',
           revision: 1,
           overrides: { showCoupon: true },
@@ -1222,16 +1335,16 @@ describe('systemInstanceConfig controller', () => {
         ).rejects.toThrow(/Revision conflict for subPlans/);
 
         expect(
-          (await MongoSystemInstanceConfig.findOne({ domain: 'commercial' }).lean())?.overrides
+          (await findOneSystemInstanceConfigDoc({ domain: 'commercial' }))?.overrides
         ).not.toHaveProperty('subPlans');
-        const commercialDoc = await MongoSystemInstanceConfig.findOne({
+        const commercialDoc = await findOneSystemInstanceConfigDoc({
           domain: 'commercial'
-        }).lean();
+        });
         expect(commercialDoc?.revision).toBe(1);
       });
 
       it('saves plans with a matching commercial revision and preserves commercial overrides', async () => {
-        await MongoSystemInstanceConfig.create({
+        await seedSystemInstanceConfigDocs({
           domain: 'commercial',
           revision: 1,
           overrides: { showCoupon: true },
@@ -1254,9 +1367,9 @@ describe('systemInstanceConfig controller', () => {
         expect(results).toHaveLength(1);
         expect(results[0]).toMatchObject({ domain: 'commercial', revision: 2 });
 
-        const commercialDoc = await MongoSystemInstanceConfig.findOne({
+        const commercialDoc = await findOneSystemInstanceConfigDoc({
           domain: 'commercial'
-        }).lean();
+        });
         expect(commercialDoc).toMatchObject({
           revision: 2,
           overrides: {
@@ -1265,15 +1378,17 @@ describe('systemInstanceConfig controller', () => {
           }
         });
 
-        const planDoc = await MongoSystemInstanceConfig.findOne({ domain: 'commercial' })
-          .sort({ createTime: -1 })
-          .lean();
+        const planDoc = await findOneSystemInstanceConfigDoc({ domain: 'commercial' });
         expect(planDoc?.overrides).toMatchObject({ subPlans: { extraDatasetSize: { price: 5 } } });
-        expect(await MongoSystemConfigs.countDocuments({ type: 'fastgpt' })).toBe(0);
+        expect(
+          await connectionMongo.connection
+            .collection('systemconfigs')
+            .countDocuments({ type: 'fastgpt' })
+        ).toBe(0);
       });
 
       it('synthesizes a commercial revision bump for plan-only saves and rejects stale retries', async () => {
-        await MongoSystemInstanceConfig.create({
+        await seedSystemInstanceConfigDocs({
           domain: 'commercial',
           revision: 2,
           overrides: { showCoupon: true },
@@ -1289,17 +1404,15 @@ describe('systemInstanceConfig controller', () => {
 
         // 自动补充的 commercial 更新只用于加锁，不出现在返回结果中
         expect(results).toEqual([]);
-        const commercialDoc = await MongoSystemInstanceConfig.findOne({
+        const commercialDoc = await findOneSystemInstanceConfigDoc({
           domain: 'commercial'
-        }).lean();
+        });
         expect(commercialDoc).toMatchObject({
           revision: 3,
           overrides: { showCoupon: true }
         });
 
-        const firstPlan = await MongoSystemInstanceConfig.findOne({ domain: 'commercial' })
-          .sort({ createTime: -1 })
-          .lean();
+        const firstPlan = await findOneSystemInstanceConfigDoc({ domain: 'commercial' });
         expect(firstPlan?.overrides).toMatchObject({
           subPlans: { extraDatasetSize: { price: 7 } }
         });
@@ -1313,9 +1426,7 @@ describe('systemInstanceConfig controller', () => {
           })
         ).rejects.toThrow(/Revision conflict/);
 
-        const latestPlan = await MongoSystemInstanceConfig.findOne({ domain: 'commercial' })
-          .sort({ createTime: -1 })
-          .lean();
+        const latestPlan = await findOneSystemInstanceConfigDoc({ domain: 'commercial' });
         expect(latestPlan?.overrides).toMatchObject({
           subPlans: { extraDatasetSize: { price: 7 } }
         });
@@ -1324,7 +1435,7 @@ describe('systemInstanceConfig controller', () => {
 
     it('preserves newly saved explicit default markers even when existing explicitDefaultPaths has 200+ entries', async () => {
       const legacyMarkers = Array.from({ length: 205 }, (_, i) => `legacy.marker.${i}`);
-      await MongoSystemInstanceConfig.create({
+      await seedSystemInstanceConfigDocs({
         domain: 'site',
         schemaVersion: 1,
         revision: 1,
@@ -1340,10 +1451,152 @@ describe('systemInstanceConfig controller', () => {
         actor: { actor: 'admin' }
       });
 
-      const siteDoc = await MongoSystemInstanceConfig.findOne({ domain: 'site' }).lean();
+      const siteDoc = await findOneSystemInstanceConfigDoc({ domain: 'site' });
       expect(siteDoc?.overrides).toEqual({});
       expect(siteDoc?.explicitDefaultPaths).toHaveLength(206);
       expect(siteDoc?.explicitDefaultPaths).toContain('description');
+    });
+
+    it('normalizes legacy fractional storageSizeGi on admin read and save while rejecting explicit decimals', async () => {
+      await getSystemInstanceConfigCollection().insertOne({
+        domain: 'subservice',
+        schemaVersion: 1,
+        revision: 1,
+        overrides: { agentSandbox: { common: { storageSizeGi: 1.5, devStorageSizeGi: 0.5 } } }
+      });
+      const admin = await getDomainConfigForAdmin('subservice');
+      const norm = { agentSandbox: { common: { storageSizeGi: 2, devStorageSizeGi: 1 } } };
+      expect(admin).toMatchObject({ overrides: norm, effectiveConfig: norm });
+      const save = (expectedRevision: number, submittedOverrides: Record<string, unknown>) =>
+        updateDomainConfig({
+          domain: 'subservice',
+          expectedRevision,
+          submittedOverrides,
+          actor: { actor: 'admin' }
+        });
+      await expect(
+        save(1, { agentSandbox: { common: { storageSizeGi: 1.5 } } })
+      ).rejects.toBeInstanceOf(ApiRequestInputParseError);
+      const saved = await save(1, { mcp: { enabled: true } });
+      expect(saved.effectiveConfig).toMatchObject({ ...norm, mcp: { enabled: true } });
+      const resent = await save(2, { ...admin.overrides, mcp: { enabled: false } });
+      expect(resent.effectiveConfig).toMatchObject({ ...norm, mcp: { enabled: false } });
+    });
+
+    it('reads and saves legacy site config with string explicitDefaultPaths while preserving revision', async () => {
+      await getSystemInstanceConfigCollection().insertOne({
+        domain: 'site',
+        schemaVersion: 1,
+        revision: 4,
+        overrides: { publicUrl: 'https://legacy-site.test', name: 'Legacy Site' },
+        explicitDefaultPaths: 'legacy-corrupted-string'
+      });
+
+      const form = await systemInstanceConfig.readForEdit('site');
+      expect(form.revision).toBe(4);
+      expect(form.overrides).toMatchObject({ publicUrl: 'https://legacy-site.test' });
+      expect(form.effectiveConfig).toMatchObject({ publicUrl: 'https://legacy-site.test' });
+
+      const saved = await updateDomainConfig({
+        domain: 'site',
+        expectedRevision: form.revision,
+        submittedOverrides: { publicUrl: 'https://updated-site.test' },
+        actor: { actor: 'admin' }
+      });
+      expect(saved.revision).toBe(5);
+      expect(saved.overrides).toMatchObject({
+        publicUrl: 'https://updated-site.test',
+        name: 'Legacy Site'
+      });
+
+      const stored = await findOneSystemInstanceConfigDoc({ domain: 'site' });
+      expect(stored).toMatchObject({
+        domain: 'site',
+        revision: 5,
+        overrides: { publicUrl: 'https://updated-site.test', name: 'Legacy Site' }
+      });
+      expect(Array.isArray(stored?.explicitDefaultPaths)).toBe(true);
+    });
+
+    it('rejects explicit writes to read-only deprecated fields while preserving existing DB values when updating active fields', async () => {
+      await seedSystemInstanceConfigDocs([
+        {
+          domain: 'auth',
+          schemaVersion: 1,
+          revision: 1,
+          overrides: {
+            teamMode: 'multi',
+            loginProviders: { sms: { register: { zh: 'LEGACY_REG' } } }
+          },
+          updatedBy: { actor: 'system' }
+        },
+        {
+          domain: 'performance',
+          schemaVersion: 1,
+          revision: 1,
+          overrides: { dataset: { parseMaxProcess: 7 } },
+          updatedBy: { actor: 'system' }
+        }
+      ]);
+
+      for (const item of [
+        { domain: 'auth' as const, overrides: { teamMode: 'single' } },
+        {
+          domain: 'auth' as const,
+          overrides: { loginProviders: { sms: { register: { zh: 'NEW_REG' } } } }
+        },
+        { domain: 'performance' as const, overrides: { dataset: { parseMaxProcess: 3 } } }
+      ]) {
+        await expect(
+          batchUpdateDomainConfigs({
+            items: [{ domain: item.domain, expectedRevision: 1, overrides: item.overrides }],
+            actor: { actor: 'admin' }
+          })
+        ).rejects.toMatchObject({ name: 'ApiRequestInputParseError' });
+      }
+
+      const updatedResults = await batchUpdateDomainConfigs({
+        items: [
+          { domain: 'auth', expectedRevision: 1, overrides: { openApiKeyMaxCount: 250 } },
+          {
+            domain: 'performance',
+            expectedRevision: 1,
+            overrides: { dataset: { documentMaxProcess: 6 } }
+          }
+        ],
+        actor: { actor: 'admin' }
+      });
+      expect(updatedResults).toEqual([
+        expect.objectContaining({
+          domain: 'auth',
+          effectiveConfig: expect.objectContaining({
+            openApiKeyMaxCount: 250,
+            teamMode: 'multi',
+            loginProviders: expect.objectContaining({
+              sms: expect.objectContaining({
+                register: expect.objectContaining({ zh: 'LEGACY_REG' })
+              })
+            })
+          })
+        }),
+        expect.objectContaining({
+          domain: 'performance',
+          effectiveConfig: expect.objectContaining({
+            dataset: expect.objectContaining({
+              documentMaxProcess: 6,
+              parseMaxProcess: 7
+            })
+          })
+        })
+      ]);
+
+      const persistedAuth = await getDomainConfig('auth');
+      const persistedPerf = await getDomainConfig('performance');
+      expect(persistedAuth.effectiveConfig.openApiKeyMaxCount).toBe(250);
+      expect(persistedAuth.effectiveConfig.teamMode).toBe('multi');
+      expect(persistedAuth.effectiveConfig.loginProviders.sms.register.zh).toBe('LEGACY_REG');
+      expect(persistedPerf.effectiveConfig.dataset.documentMaxProcess).toBe(6);
+      expect(persistedPerf.effectiveConfig.dataset.parseMaxProcess).toBe(7);
     });
   });
 });

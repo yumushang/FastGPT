@@ -1,3 +1,4 @@
+import { connectionMongo } from '@fastgpt/service/common/mongo';
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import updateHandler from '@/pages/api/core/ai/skill/update';
 import moveHandler from '@/pages/api/core/ai/skill/batch/move';
@@ -9,14 +10,20 @@ import {
 } from '@fastgpt/global/support/permission/constant';
 import { TeamSkillCreatePermissionVal } from '@fastgpt/global/support/permission/user/constant';
 import { SkillErrEnum } from '@fastgpt/global/common/error/code/skill';
-import { MongoAgentSkills } from '@fastgpt/service/core/ai/skill/model/schema';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
-import { mongoSessionRun } from '@fastgpt/service/common/mongo/sessionRun';
+import { agentSkillTreePermissionAdapter } from '@fastgpt/service/core/ai/skill/manage/permissionAdapter';
+import {
+  clearAgentSkillCollection,
+  findAgentSkillById,
+  insertAgentSkillDoc,
+  updateOneAgentSkillDoc
+} from '@test/utils/agentSkillFixture';
+import { insertResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import {
   createResourceDefaultCollaborators,
   getResourceOwnedClbs
 } from '@fastgpt/service/support/permission/controller';
-import { updateResourceCollaborators } from '@fastgpt/service/support/permission/resourcePermissionService';
+import { resourcePermissionService } from '@fastgpt/service/support/permission/resourcePermissionService';
 import { getFakeUsers } from '@test/datas/users';
 import { Call } from '@test/utils/request';
 import { describe, it, expect, beforeEach } from 'vitest';
@@ -40,14 +47,14 @@ const createSkillWithOwnerSnapshot = async ({
   name: string;
   type: AgentSkillTypeEnum;
 }) => {
-  const skill = await MongoAgentSkills.create({
+  const skill = await insertAgentSkillDoc({
     teamId,
     tmbId,
     name,
     type,
     source: AgentSkillSourceEnum.personal
   });
-  await mongoSessionRun((session) =>
+  await runInTransaction((tx) =>
     createResourceDefaultCollaborators({
       resource: {
         _id: String(skill._id),
@@ -56,7 +63,7 @@ const createSkillWithOwnerSnapshot = async ({
       },
       resourceType: PerResourceTypeEnum.agentSkill,
       tmbId: String(skill.tmbId),
-      session
+      tx
     })
   );
   return skill;
@@ -73,26 +80,26 @@ const setSkillCollaborators = async ({
   type: string;
   collaborators: { tmbId: string; permission: number }[];
 }) => {
-  await mongoSessionRun(async (session) => {
-    await updateResourceCollaborators({
+  await runInTransaction(async (tx) => {
+    await resourcePermissionService.updateResourceCollaborators({
       resource: { _id: skillId, type, teamId },
-      resourceModel: MongoAgentSkills,
+      resourceTreeAdapter: agentSkillTreePermissionAdapter,
       resourceType: PerResourceTypeEnum.agentSkill,
       oldCollaborators: await getResourceOwnedClbs({
         teamId,
         resourceId: skillId,
         resourceType: PerResourceTypeEnum.agentSkill,
-        session
+        tx
       }),
       newCollaborators: collaborators,
-      session
+      tx
     });
   });
 };
 
 describe('move skill', () => {
   beforeEach(async () => {
-    await MongoAgentSkills.deleteMany({});
+    await clearAgentSkillCollection();
   });
 
   it('keeps an independent skill isolated when moved into a shared folder', async () => {
@@ -122,7 +129,10 @@ describe('move skill', () => {
       name: 'independent-skill',
       type: AgentSkillTypeEnum.skill
     });
-    await MongoAgentSkills.updateOne({ _id: skill._id }, { inheritPermission: false });
+    await updateOneAgentSkillDoc({
+      filter: { _id: skill._id },
+      update: { inheritPermission: false }
+    });
 
     const res = await Call(updateHandler, {
       auth: owner,
@@ -132,7 +142,7 @@ describe('move skill', () => {
     expect(res.error).toBeUndefined();
     expect(res.code).toBe(200);
 
-    const updated = await MongoAgentSkills.findById(skill._id).lean();
+    const updated = await findAgentSkillById(skill._id);
     expect(String(updated?.parentId)).toBe(String(target._id));
     expect(updated?.inheritPermission).toBe(false);
 
@@ -183,7 +193,7 @@ describe('move skill', () => {
     expect(res.error).toBeUndefined();
     expect(res.code).toBe(200);
 
-    const updated = await MongoAgentSkills.findById(skill._id).lean();
+    const updated = await findAgentSkillById(skill._id);
     expect(String(updated?.parentId)).toBe(String(target._id));
     expect(updated?.inheritPermission).toBe(true);
 
@@ -238,10 +248,10 @@ describe('move skill', () => {
           { tmbId: String(member.tmbId), permission: ReadRoleVal }
         ]
       });
-      await MongoAgentSkills.updateOne(
-        { _id: skill._id },
-        { parentId: String(folder._id), inheritPermission: false }
-      );
+      await updateOneAgentSkillDoc({
+        filter: { _id: skill._id },
+        update: { parentId: String(folder._id), inheritPermission: false }
+      });
 
       const denied = await Call(updateHandler, {
         auth: member,
@@ -257,7 +267,7 @@ describe('move skill', () => {
       expect(res.error).toBeUndefined();
       expect(res.code).toBe(200);
 
-      const updated = await MongoAgentSkills.findById(skill._id).lean();
+      const updated = await findAgentSkillById(skill._id);
       expect(updated?.parentId ?? null).toBeNull();
       expect(updated?.inheritPermission).toBe(false);
 
@@ -303,7 +313,10 @@ describe('move skill', () => {
       name: 'independent-skill',
       type: AgentSkillTypeEnum.skill
     });
-    await MongoAgentSkills.updateOne({ _id: independentSkill._id }, { inheritPermission: false });
+    await updateOneAgentSkillDoc({
+      filter: { _id: independentSkill._id },
+      update: { inheritPermission: false }
+    });
 
     const inheritingSkill = await createSkillWithOwnerSnapshot({
       teamId,
@@ -326,7 +339,7 @@ describe('move skill', () => {
       expect.arrayContaining([String(independentSkill._id), String(inheritingSkill._id)])
     );
 
-    const updatedIndependent = await MongoAgentSkills.findById(independentSkill._id).lean();
+    const updatedIndependent = await findAgentSkillById(independentSkill._id);
     expect(String(updatedIndependent?.parentId)).toBe(String(target._id));
     expect(updatedIndependent?.inheritPermission).toBe(false);
     await expect(
@@ -339,7 +352,7 @@ describe('move skill', () => {
       toPermissionRows([{ tmbId: String(owner.tmbId), permission: OwnerRoleVal }])
     );
 
-    const updatedInheriting = await MongoAgentSkills.findById(inheritingSkill._id).lean();
+    const updatedInheriting = await findAgentSkillById(inheritingSkill._id);
     expect(String(updatedInheriting?.parentId)).toBe(String(target._id));
     expect(updatedInheriting?.inheritPermission).toBe(true);
     await expect(
@@ -361,7 +374,7 @@ describe('move skill', () => {
     const member = members[0];
     const teamId = String(owner.teamId);
 
-    await MongoResourcePermission.create({
+    await insertResourcePermissionDoc({
       resourceType: PerResourceTypeEnum.team,
       teamId,
       resourceId: null,
@@ -400,7 +413,7 @@ describe('move skill', () => {
     expect(res.code).toBe(500);
     expect(res.error).toBe(SkillErrEnum.unAuthSkill);
 
-    const unchanged = await MongoAgentSkills.findById(skill._id).lean();
+    const unchanged = await findAgentSkillById(skill._id);
     expect(unchanged?.parentId ?? null).toBeNull();
   });
 });
@@ -413,12 +426,46 @@ it('rejects moving a leaf beneath another leaf without changing its parent', asy
     type: AgentSkillTypeEnum.skill,
     source: AgentSkillSourceEnum.personal
   };
-  const target = await MongoAgentSkills.create({ ...props, name: 'leaf-target' });
-  const source = await MongoAgentSkills.create({ ...props, name: 'source' });
+  const target = await insertAgentSkillDoc({ ...props, name: 'leaf-target' });
+  const source = await insertAgentSkillDoc({ ...props, name: 'source' });
   const res = await Call(updateHandler, {
     auth: owner,
     body: { skillId: String(source._id), parentId: String(target._id) }
   });
   expect(res.error).toBe(CommonErrEnum.invalidParams);
-  expect((await MongoAgentSkills.findById(source._id).lean())?.parentId).toBeNull();
+  expect((await findAgentSkillById(source._id))?.parentId).toBeNull();
+});
+
+it('rejects moving an unknown-type node even when it resides in a manageable folder', async () => {
+  const { owner } = await getFakeUsers(1);
+  const folder = await createSkillWithOwnerSnapshot({
+    teamId: owner.teamId,
+    tmbId: owner.tmbId,
+    name: 'parent-folder',
+    type: AgentSkillTypeEnum.folder
+  });
+  const targetFolder = await createSkillWithOwnerSnapshot({
+    teamId: owner.teamId,
+    tmbId: owner.tmbId,
+    name: 'target-folder',
+    type: AgentSkillTypeEnum.folder
+  });
+  const unknownNode = await insertAgentSkillDoc({
+    teamId: owner.teamId,
+    tmbId: owner.tmbId,
+    parentId: folder._id,
+    name: 'future-node',
+    type: AgentSkillTypeEnum.skill,
+    source: AgentSkillSourceEnum.personal
+  });
+  await connectionMongo.connection
+    .db!.collection('agent_skills')
+    .updateOne({ _id: unknownNode._id }, { $set: { type: 'bundle_v2' } });
+
+  const res = await Call(updateHandler, {
+    auth: owner,
+    body: { skillId: String(unknownNode._id), parentId: String(targetFolder._id) }
+  });
+  expect(res.error).toBe(SkillErrEnum.unAuthSkill);
+  expect(String((await findAgentSkillById(unknownNode._id))?.parentId)).toBe(String(folder._id));
 });

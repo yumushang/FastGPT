@@ -1,9 +1,10 @@
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
-import { putUpdateTemplate, type AdminUpdateTemplateBodyType } from '@/web/admin/app/templates/api';
+import { putUpdateTemplate } from '@/web/admin/app/templates/api';
+import type { UpdateTemplateBodyType } from '@fastgpt/global/openapi/admin/app/templates/api';
 import { Box, Checkbox, Flex, Switch, Td, Tr } from '@chakra-ui/react';
 import { AppTemplateTypeEnum } from '@fastgpt/global/core/app/constants';
 import { AppToolSourceEnum } from '@fastgpt/global/core/app/tool/constants';
-import type { AppTemplateSchemaType } from '@fastgpt/global/core/app/type';
+import { isKnownAppType, type AppTemplateSchemaType } from '@fastgpt/global/core/app/type';
 import Avatar from '@fastgpt/web/components/common/Avatar';
 import type {
   DraggableProvided,
@@ -39,28 +40,8 @@ const TemplateCard = ({
     ? template.isPromoted === true
     : template.tags.includes('recommendation');
 
-  const getTemplateUpdateBody = (
-    patch: Partial<Omit<AdminUpdateTemplateBodyType, 'templateId'>>
-  ): AdminUpdateTemplateBodyType => {
-    if (isPluginSystemTemplate) {
-      return {
-        templateId: template.templateId,
-        isActive: patch.isActive,
-        isPromoted: patch.isPromoted,
-        promoteTags: patch.promoteTags,
-        hideTags: patch.hideTags,
-        recommendText: patch.recommendText
-      };
-    }
-
-    return {
-      ...template,
-      ...patch
-    };
-  };
-
   const { runAsync: updateSystemTemplate, loading } = useRequest(
-    async (e: AdminUpdateTemplateBodyType) => {
+    async (e: UpdateTemplateBodyType) => {
       return putUpdateTemplate(e);
     },
     {
@@ -152,7 +133,7 @@ const TemplateCard = ({
       </Td>
       <Td px={0}>
         <Box as={'span'} bg={'myGray.100'} px={2} py={1} color={'myGray.700'} borderRadius={'8px'}>
-          {t(property as any) || '-'}
+          {t(property) || '-'}
         </Box>
       </Td>
       <Td px={0}>
@@ -168,10 +149,10 @@ const TemplateCard = ({
           onClick={(e: React.MouseEvent) => {
             e.stopPropagation();
             e.preventDefault();
-            const newTemplate = getTemplateUpdateBody({
+            updateSystemTemplate({
+              templateId: template.templateId,
               isActive: !template?.isActive
             });
-            updateSystemTemplate(newTemplate);
           }}
         >
           <Switch isChecked={template.isActive} />
@@ -179,7 +160,7 @@ const TemplateCard = ({
       </Td>
       <Td px={0} pl={3}>
         <Box as={'span'} fontWeight={'medium'} color={'myGray.600'}>
-          {appTypeMap[template?.type as keyof typeof appTypeMap]}
+          {isKnownAppType(template?.type) ? appTypeMap[template.type] : t('app:type.Unknown')}
         </Box>
       </Td>
       <Td px={0} pl={3}>
@@ -188,14 +169,19 @@ const TemplateCard = ({
           onClick={(e) => {
             e.stopPropagation();
             e.preventDefault();
-            const newTemplate = isPluginSystemTemplate
-              ? getTemplateUpdateBody({ isPromoted: !isRecommend })
-              : getTemplateUpdateBody({
-                  tags: isRecommend
-                    ? template.tags.filter((tag) => tag !== AppTemplateTypeEnum.recommendation)
-                    : [...template.tags, AppTemplateTypeEnum.recommendation]
-                });
-            updateSystemTemplate(newTemplate);
+            updateSystemTemplate(
+              isPluginSystemTemplate
+                ? {
+                    templateId: template.templateId,
+                    isPromoted: !isRecommend
+                  }
+                : {
+                    templateId: template.templateId,
+                    tags: isRecommend
+                      ? template.tags.filter((tag) => tag !== AppTemplateTypeEnum.recommendation)
+                      : [...template.tags, AppTemplateTypeEnum.recommendation]
+                  }
+            );
           }}
         >
           <Checkbox isChecked={isRecommend} size={'lg'} />

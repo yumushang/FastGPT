@@ -1,31 +1,70 @@
+import {
+  createTestWorkflowDispatch,
+  captureTestWorkflowContext,
+  getCapturedTestWorkflowContext
+} from '@fastgpt/service/test/core/workflow/dispatch/context/fixtures';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createContainerVariableProbe } from '../utils/containerVariableProbe';
 import { createDefaultInstanceConfig } from '@test/utils/instanceConfigSnapshot';
 import {
+  FlowNodeInputTypeEnum,
   FlowNodeOutputTypeEnum,
-  FlowNodeTypeEnum
+  FlowNodeTypeEnum,
+  LoopRunModeEnum
 } from '@fastgpt/global/core/workflow/node/constant';
 import { NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
-import { LoopRunModeEnum } from '@fastgpt/global/core/workflow/node/constant';
 import type { RuntimeNodeItemType } from '@fastgpt/global/core/workflow/runtime/type';
-import type { WorkflowVariableStateLike } from '@fastgpt/service/core/workflow/types/runtime';
+import type { WorkflowVariableStateLike } from '@fastgpt/service/core/workflow/dispatch/context/variables';
 import type { FlowNodeInputItemType } from '@fastgpt/global/core/workflow/type/io';
 import type { ChatHistoryItemResType } from '@fastgpt/global/core/chat/type';
+import { ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import type { DispatchFlowResponse } from '@fastgpt/service/core/workflow/dispatch/type';
 import {
   createNodeSummary,
   createWorkflowRuntimeSummary,
   summarizeRuntimeNodeResponses
 } from '@fastgpt/service/core/workflow/dispatch/utils/summary';
+import { createEdge, createNode } from '../../utils';
+import { createWorkflowCheckpointContext } from '@fastgpt/service/core/workflow/checkpoint/context';
+import type { PendingInterruptEntry } from '@fastgpt/global/core/workflow/checkpoint/type';
+
+const makeLoopBodyInterrupt = (nodeId = 'userSelectNode'): PendingInterruptEntry => ({
+  interruptId: `int_${nodeId}`,
+  scopePath: 'root/body',
+  rootEntryNodeId: 'loopNode',
+  sourceNodeId: nodeId,
+  priority: 1,
+  prompt: {
+    type: 'userSelect',
+    params: { description: 'Choose', userSelectOptions: [] }
+  }
+});
+
+const makeLoopResumeCheckpointContext = (nodeState: Record<string, unknown>) => {
+  const interrupt = makeLoopBodyInterrupt();
+  return createWorkflowCheckpointContext({
+    checkpoint: {
+      scopes: {
+        root: { nodeState }
+      },
+      pendingInterrupts: [interrupt]
+    },
+    answeringInterrupt: interrupt
+  });
+};
 
 const runWorkflowMock = vi.fn();
 
 vi.mock('@fastgpt/service/core/workflow/dispatch', () => ({
-  runWorkflow: (args: any) => runWorkflowMock(args)
+  runWorkflow: (args: any) => runWorkflowMock(captureTestWorkflowContext(args))
 }));
 
 // Import after mocks so runLoopRun pulls the mocked modules.
-import { dispatchLoopRun } from '@fastgpt/service/core/workflow/dispatch/loopRun/runLoopRun';
+import { dispatchLoopRun as dispatchLoopRunWithoutContext } from '@fastgpt/service/core/workflow/dispatch/loopRun/runLoopRun';
+import { createTestWorkflowFileContext, runWithTestWorkflowContext } from '../context/fixtures';
+
+const dispatchLoopRun = createTestWorkflowDispatch(dispatchLoopRunWithoutContext);
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
@@ -196,11 +235,9 @@ const makeProps = (
     runtimeNodes,
     runtimeNodesMap: new Map(runtimeNodes.map((n) => [n.nodeId, n])),
     runtimeEdges: [],
-    variableState: makeVariableState(),
+    variableContext: makeVariableState(),
     usagePush: vi.fn(),
-    nodeSummary: createNodeSummary(),
-    lastInteractive: undefined,
-    checkIsStopping: () => false
+    nodeSummary: createNodeSummary()
   } as any;
 };
 
@@ -220,6 +257,89 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
+
+  it('从 WorkflowContext 读取停止检查，不执行后续循环', async () => {
+    let stopping = false;
+    const checkIsStopping = vi.fn(() => stopping);
+    const fileContext = await createTestWorkflowFileContext();
+    runWorkflowMock.mockImplementation(async () => {
+      stopping = true;
+      return makeDispatchFlowResponse();
+    });
+    const props = makeProps({
+      [NodeInputKeyEnum.loopRunMode]: LoopRunModeEnum.array,
+      [NodeInputKeyEnum.loopRunInputArray]: ['a', 'b']
+    });
+
+    await runWithTestWorkflowContext({ checkIsStopping, mcpClientMemory: {}, fileContext }, () =>
+      dispatchLoopRunWithoutContext(props)
+    );
+
+    expect(runWorkflowMock).toHaveBeenCalledTimes(1);
+    expect(checkIsStopping).toHaveReturnedWith(true);
+    expect(props).not.toHaveProperty('checkIsStopping');
+  });
+
+  it.each([
+    [FlowNodeTypeEnum.classifyQuestion, 'removed', undefined],
+    [FlowNodeTypeEnum.classifyQuestion, 'kept', 'previous result'],
+    [FlowNodeTypeEnum.ifElseNode, 'removed', undefined],
+    [FlowNodeTypeEnum.ifElseNode, 'kept', 'previous result'],
+    [FlowNodeTypeEnum.ifElseNode, 'ELSE IF 1', 'previous result'],
+    [FlowNodeTypeEnum.ifElseNode, 'ELSE', 'previous result']
+  ] as const)(
+    'captures LoopRun outputs from %s via %s in a restored graph',
+    async (type, branch, value) => {
+      const props = makeProps({
+        [NodeInputKeyEnum.loopRunMode]: LoopRunModeEnum.array,
+        [NodeInputKeyEnum.loopRunInputArray]: ['first']
+      });
+      const node = makeLoopRunNode([{ key: 'result', ref: ['source', 'result'] }]);
+      node.inputs.at(-1)!.renderTypeList = [FlowNodeInputTypeEnum.reference];
+      props.node = props.runtimeNodes[0] = node;
+
+      const source = createNode('source', type);
+      source.inputs = [
+        type === FlowNodeTypeEnum.ifElseNode
+          ? makeInput({
+              key: NodeInputKeyEnum.ifElseList,
+              value: [
+                { branchId: 'kept', condition: 'AND', list: [] },
+                { condition: 'AND', list: [] }
+              ]
+            })
+          : makeInput({ key: NodeInputKeyEnum.agents, value: [{ key: 'kept', value: 'Kept' }] })
+      ];
+      source.outputs = [
+        {
+          id: 'result',
+          key: 'result',
+          type: FlowNodeOutputTypeEnum.static,
+          value: 'previous result'
+        }
+      ];
+      props.runtimeNodes.push(source);
+      props.runtimeNodesMap.set(source.nodeId, source);
+      props.runtimeNodesMap.set(node.nodeId, node);
+      props.runtimeEdges = [
+        createEdge({
+          source: 'source',
+          target: node.nodeId,
+          status: 'active',
+          sourceHandle: `source-source-${branch}`
+        })
+      ];
+      props.checkpointContext = makeLoopResumeCheckpointContext({
+        iteration: 1,
+        loopHistory: []
+      });
+      runWorkflowMock.mockResolvedValue(makeDispatchFlowResponse());
+
+      const result = await dispatchLoopRun(props);
+
+      expect(result.data).toStrictEqual({ result: value });
+    }
+  );
 
   it('array mode 数组正常跑完 → loopHistory 全 success, data 含最后一轮快照', async () => {
     // Each iteration returns a clean response that writes a new value to chatNode
@@ -260,11 +380,9 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
       runtimeNodes,
       runtimeNodesMap: new Map(runtimeNodes.map((n) => [n.nodeId, n])),
       runtimeEdges: [],
-      variableState: makeVariableState(),
+      variableContext: makeVariableState(),
       usagePush: vi.fn(),
-      nodeSummary: createNodeSummary(),
-      lastInteractive: undefined,
-      checkIsStopping: () => false
+      nodeSummary: createNodeSummary()
     } as any;
 
     const result: any = await dispatchLoopRun(props);
@@ -285,7 +403,7 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
 
   it('子运行返回的 newVariables 不再透出到 loopRun 节点结果', async () => {
     runWorkflowMock.mockImplementation((args: any) => {
-      void args.variableState.set('runtimeOnly', 'runtime-value');
+      void getCapturedTestWorkflowContext(args).variableContext.set('runtimeOnly', 'runtime-value');
       return Promise.resolve(
         makeDispatchFlowResponse({
           [DispatchNodeResponseKeyEnum.newVariables]: {
@@ -313,13 +431,13 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
 
     runWorkflowMock.mockImplementation(async (args: any) => {
       iteration++;
-      expect(args.variableState).not.toBe(parentVariableState);
+      expect(getCapturedTestWorkflowContext(args).variableContext).not.toBe(parentVariableState);
       if (iteration === 1) {
-        expect(args.variableState.get('count')).toBe(0);
-        await args.variableState.set('count', 1);
+        expect(getCapturedTestWorkflowContext(args).variableContext.get('count')).toBe(0);
+        await getCapturedTestWorkflowContext(args).variableContext.set('count', 1);
       } else {
-        expect(args.variableState.get('count')).toBe(1);
-        await args.variableState.set('count', 2);
+        expect(getCapturedTestWorkflowContext(args).variableContext.get('count')).toBe(1);
+        await getCapturedTestWorkflowContext(args).variableContext.set('count', 2);
       }
 
       return makeDispatchFlowResponse({
@@ -331,7 +449,7 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
       [NodeInputKeyEnum.loopRunMode]: LoopRunModeEnum.array,
       [NodeInputKeyEnum.loopRunInputArray]: ['first', 'second']
     });
-    props.variableState = parentVariableState;
+    props.variableContext = parentVariableState;
 
     await dispatchLoopRun(props);
 
@@ -459,10 +577,12 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
   it('失败轮不会把 clone 中的全局变量和外部节点 output 提交回父状态', async () => {
     const parentVariableState = makeVariableState({ count: 0 });
 
+    const probe = createContainerVariableProbe(parentVariableState);
     runWorkflowMock.mockImplementation(async (args: any) => {
       const externalNode = args.runtimeNodes.find((node: any) => node.nodeId === 'externalText');
       externalNode.outputs[0].value = 'failed-update';
-      await args.variableState.set('count', 1);
+      await probe.writeCount(args, 1);
+      expect(getCapturedTestWorkflowContext(args).variableContext.get('count')).toBe(1);
 
       return makeDispatchFlowResponse({
         nodeResponses: [makeResponseItem('startNode', { error: 'boom' })]
@@ -473,7 +593,9 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
       [NodeInputKeyEnum.loopRunMode]: LoopRunModeEnum.array,
       [NodeInputKeyEnum.loopRunInputArray]: ['first']
     });
-    props.variableState = parentVariableState;
+    props.variableContext = parentVariableState;
+    props.runningAppInfo = { isChildApp: false };
+    props.workflowStreamResponse = probe.writer;
     props.params[NodeInputKeyEnum.childrenNodeIdList] = [
       'startNode',
       'chatNode',
@@ -516,8 +638,10 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
     const externalNode = props.runtimeNodes.find(
       (node: RuntimeNodeItemType) => node.nodeId === 'externalText'
     );
+    expect(runWorkflowMock).toHaveBeenCalledTimes(1);
     expect(externalNode?.outputs[0].value).toBe('before-loop');
     expect(parentVariableState.get('count')).toBe(0);
+    expect(probe.updates).toEqual([]);
   });
 
   it('array mode 第 2 轮节点出错 → 本轮 success:false, 失败轮快照对未跑节点返回 undefined', async () => {
@@ -555,11 +679,9 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
       runtimeNodes,
       runtimeNodesMap: new Map(runtimeNodes.map((n) => [n.nodeId, n])),
       runtimeEdges: [],
-      variableState: makeVariableState(),
+      variableContext: makeVariableState(),
       usagePush: vi.fn(),
-      nodeSummary: createNodeSummary(),
-      lastInteractive: undefined,
-      checkIsStopping: () => false
+      nodeSummary: createNodeSummary()
     } as any;
 
     const result: any = await dispatchLoopRun(props);
@@ -690,7 +812,7 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
     expect(publishedResponses).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          error: 'Invalid MCP URL'
+          errorText: 'Invalid MCP URL'
         })
       ])
     );
@@ -762,40 +884,59 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
     expect(nodeResponse.loopRunHistory.every((h: any) => h.success)).toBe(true);
   });
 
-  it('interactive 响应 → 返回 loopInteractive 状态, 不 push 失败 history', async () => {
-    const interactivePayload: any = {
-      entryNodeIds: ['userSelectNode'],
-      memoryEdges: [],
-      nodeOutputs: [],
-      interactive: { type: 'userSelect', params: {} }
-    };
+  it('interactive 响应 → 返回 suspended 状态、写入 checkpoint nodeState 与本轮 wrapper, 不 push 失败 history', async () => {
+    const childInterrupt = makeLoopBodyInterrupt('userSelectNode');
     runWorkflowMock.mockImplementation(() =>
       Promise.resolve(
         makeDispatchFlowResponse({
           nodeResponses: [makeResponseItem('startNode')],
-          workflowInteractiveResponse: interactivePayload
+          workflowSuspendResult: {
+            scopes: {},
+            pendingInterrupts: [childInterrupt],
+            clientCard: {
+              ...childInterrupt.prompt,
+              interruptId: childInterrupt.interruptId,
+              status: 'pending'
+            }
+          }
         })
       )
     );
 
-    const props = makeProps({
-      [NodeInputKeyEnum.loopRunMode]: LoopRunModeEnum.array,
-      [NodeInputKeyEnum.loopRunInputArray]: ['a', 'b'],
-      [NodeInputKeyEnum.childrenNodeIdList]: ['startNode', 'chatNode']
-    });
+    const checkpointContext = createWorkflowCheckpointContext();
+    const nodeResponseSink = createNodeResponseSinkMock();
+    const props = {
+      ...makeProps({
+        [NodeInputKeyEnum.loopRunMode]: LoopRunModeEnum.array,
+        [NodeInputKeyEnum.loopRunInputArray]: ['a', 'b'],
+        [NodeInputKeyEnum.childrenNodeIdList]: ['startNode', 'chatNode']
+      }),
+      checkpointContext,
+      nodeResponseSink,
+      nodeResponseParentId: 'loop-parent-response'
+    };
 
     const result: any = await dispatchLoopRun(props);
     const interactive = result[DispatchNodeResponseKeyEnum.interactive];
     const nodeResponse = result[DispatchNodeResponseKeyEnum.nodeResponse];
-    expect(interactive).toBeDefined();
-    expect(interactive.type).toBe('loopRunInteractive');
-    expect(interactive.params.childrenResponse).toBe(interactivePayload);
-    expect(interactive.params.iteration).toBe(1);
-    expect(interactive.params.loopHistory).toEqual([]);
+    expect(interactive).toEqual({
+      type: 'suspended',
+      pendingInterrupts: [childInterrupt]
+    });
+    expect(checkpointContext.snapshotScopes().root?.nodeState).toMatchObject({
+      iteration: 1,
+      loopHistory: []
+    });
     expect(nodeResponse.loopRunHistory).toEqual([]);
     expect(nodeResponse.loopRunDetail).toBeUndefined();
     expect(nodeResponse.childResponseCount).toBe(2);
     expect(nodeResponse.childTotalPoints).toBeUndefined();
+    expect(nodeResponseSink.publish).toHaveBeenCalledTimes(1);
+    expect(nodeResponseSink.publish.mock.calls[0][0][0].response).toMatchObject({
+      id: 'loop-parent-response:iter:1',
+      parentId: 'loop-parent-response',
+      childResponseCount: 1
+    });
   });
 
   it.each([false, true])(
@@ -812,21 +953,17 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
         [NodeInputKeyEnum.loopRunInputArray]: ['a'],
         [NodeInputKeyEnum.childrenNodeIdList]: ['startNode', 'chatNode']
       });
-      props.lastInteractive = {
-        type: 'loopRunInteractive',
-        params: {
-          loopHistory: [],
-          iteration: 1,
-          childrenResponse: { entryNodeIds: ['chatNode'] },
-          pendingIterationSummary: {
-            ...createWorkflowRuntimeSummary(),
-            finishedNodeIds: ['startNode'],
-            errorText: 'previous round failure',
-            errorCount: 1,
-            llmInputTokens: 10
-          }
+      props.checkpointContext = makeLoopResumeCheckpointContext({
+        loopHistory: [],
+        iteration: 1,
+        pendingIterationSummary: {
+          ...createWorkflowRuntimeSummary(),
+          finishedNodeIds: ['startNode'],
+          errorText: 'previous round failure',
+          errorCount: 1,
+          llmInputTokens: 10
         }
-      };
+      });
       const result = await dispatchLoopRun(props);
       const history = result.responseData?.loopRunHistory;
       expect(history?.[0].success).toBe(!failsNow);
@@ -836,7 +973,7 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
     }
   );
 
-  it('lastInteractive 恢复 → 从中断轮次续跑, 保留已累积 loopHistory', async () => {
+  it('checkpoint 恢复 → 从中断轮次续跑, 保留已累积 loopHistory', async () => {
     // Resume at iteration 2 (0-based index 1). Prior history has 1 success entry.
     // The mocked runWorkflow returns success with break for iteration 2.
     runWorkflowMock.mockImplementationOnce(() =>
@@ -864,18 +1001,13 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
       runtimeNodes,
       runtimeNodesMap: new Map(runtimeNodes.map((n) => [n.nodeId, n])),
       runtimeEdges: [],
-      variableState: makeVariableState(),
+      variableContext: makeVariableState(),
       usagePush: vi.fn(),
       nodeSummary: createNodeSummary(),
-      lastInteractive: {
-        type: 'loopRunInteractive',
-        params: {
-          loopHistory: priorHistory,
-          iteration: 2,
-          childrenResponse: { entryNodeIds: ['userSelectNode'] }
-        }
-      },
-      checkIsStopping: () => false
+      checkpointContext: makeLoopResumeCheckpointContext({
+        loopHistory: priorHistory,
+        iteration: 2
+      })
     } as any;
 
     const result: any = await dispatchLoopRun(props);
@@ -888,7 +1020,7 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
     expect(history[1]).toMatchObject({ iteration: 2, success: true });
   });
 
-  it('lastInteractive 恢复 → 完成时只写入恢复后的 wrapper 增量统计', async () => {
+  it('checkpoint 恢复 → 完成时只写入恢复后的 wrapper 增量统计', async () => {
     const nodeResponseSink = createNodeResponseSinkMock();
     runWorkflowMock.mockImplementationOnce(() =>
       Promise.resolve(
@@ -932,21 +1064,16 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
       runtimeNodes,
       runtimeNodesMap: new Map(runtimeNodes.map((n) => [n.nodeId, n])),
       runtimeEdges: [],
-      variableState: makeVariableState(),
+      variableContext: makeVariableState(),
       usagePush: vi.fn(),
       nodeSummary: createNodeSummary(),
-      lastInteractive: {
-        type: 'loopRunInteractive',
-        params: {
-          loopHistory: [],
-          iteration: 1,
-          childrenResponse: { entryNodeIds: ['userSelectNode'] },
-          pendingIterationSummary: preInterruptSummary
-        }
-      },
+      checkpointContext: makeLoopResumeCheckpointContext({
+        loopHistory: [],
+        iteration: 1,
+        pendingIterationSummary: preInterruptSummary
+      }),
       nodeResponseSink,
-      nodeResponseParentId: 'loop-parent-response',
-      checkIsStopping: () => false
+      nodeResponseParentId: 'loop-parent-response'
     } as any;
 
     const result: any = await dispatchLoopRun(props);
@@ -968,21 +1095,21 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
     expect(nodeResponseSink.publish.mock.calls[0][0][0].response.totalPoints).toBeUndefined();
   });
 
-  it('lastInteractive 恢复后续跑多轮 → 恢复后非终止轮不应再携带 lastInteractive', async () => {
-    // Regression guard: resume state must be cleared after its own iteration.
-    const interactivePayload: any = {
-      entryNodeIds: ['userSelectNode'],
-      memoryEdges: [{ source: 'a', target: 'b', status: 'active' }],
-      nodeOutputs: []
-    };
-
-    runWorkflowMock.mockImplementation(() =>
-      Promise.resolve(
+  it('checkpoint 恢复后续跑多轮 → 恢复轮隔离 startNode.isEntry，后续轮不再进入恢复路径且重设入口', async () => {
+    const onResumeFlags: boolean[] = [];
+    const startEntryPerCall: boolean[] = [];
+    runWorkflowMock.mockImplementation((args: any) => {
+      onResumeFlags.push(
+        Boolean(getCapturedTestWorkflowContext(args).checkpointContext?.isOnResumePath())
+      );
+      const startNode = args.runtimeNodes.find((n: any) => n.nodeId === 'startNode');
+      startEntryPerCall.push(!!startNode?.isEntry);
+      return Promise.resolve(
         makeDispatchFlowResponse({
           nodeResponses: [makeResponseItem('startNode'), makeResponseItem('chatNode')]
         })
-      )
-    );
+      );
+    });
 
     const priorHistory = [{ iteration: 1, customOutputs: {}, success: true }];
     const runtimeNodes = makeRuntimeNodes();
@@ -997,29 +1124,22 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
       runtimeNodes,
       runtimeNodesMap: new Map(runtimeNodes.map((n) => [n.nodeId, n])),
       runtimeEdges: [],
-      variableState: makeVariableState(),
+      variableContext: makeVariableState(),
       usagePush: vi.fn(),
       nodeSummary: createNodeSummary(),
-      lastInteractive: {
-        type: 'loopRunInteractive',
-        params: {
-          loopHistory: priorHistory,
-          iteration: 2,
-          childrenResponse: interactivePayload
-        }
-      },
-      checkIsStopping: () => false
+      checkpointContext: makeLoopResumeCheckpointContext({
+        loopHistory: priorHistory,
+        iteration: 2
+      })
     } as any;
 
     await dispatchLoopRun(props);
 
     expect(runWorkflowMock).toHaveBeenCalledTimes(2);
-
-    const resumeCall = runWorkflowMock.mock.calls[0][0];
-    expect(resumeCall.lastInteractive).toBe(interactivePayload);
+    expect(onResumeFlags).toEqual([true, false]);
+    expect(startEntryPerCall).toEqual([false, true]);
 
     const nextCall = runWorkflowMock.mock.calls[1][0];
-    expect(nextCall.lastInteractive).toBeUndefined();
     expect(nextCall.runtimeEdges).toEqual([]);
   });
 
@@ -1084,11 +1204,9 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
       runtimeNodes,
       runtimeNodesMap: new Map(runtimeNodes.map((n) => [n.nodeId, n])),
       runtimeEdges: [],
-      variableState: makeVariableState(),
+      variableContext: makeVariableState(),
       usagePush: vi.fn(),
-      nodeSummary: createNodeSummary(),
-      lastInteractive: undefined,
-      checkIsStopping: () => false
+      nodeSummary: createNodeSummary()
     } as any;
 
     const result: any = await dispatchLoopRun(props);
@@ -1155,7 +1273,9 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
       'loop-parent-response:iter:1'
     );
     expect(nodeResponseSink.publish).toHaveBeenCalledTimes(1);
-    expect(nodeResponseSink.publish.mock.calls[0][0][0].parentId).toBe('loop-parent-response');
+    expect(nodeResponseSink.publish.mock.calls[0][0][0].response.parentId).toBe(
+      'loop-parent-response'
+    );
     expect(nodeResponseSink.publish.mock.calls[0][0][0].response).toMatchObject({
       id: 'loop-parent-response:iter:1',
       childResponseCount: 2
@@ -1233,45 +1353,6 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
     });
   });
 
-  it('interactive 中断轮：写入本轮 wrapper，确保已写 child 可挂到 loop 下', async () => {
-    const interactivePayload: any = {
-      entryNodeIds: ['userSelectNode'],
-      memoryEdges: [],
-      nodeOutputs: [],
-      interactive: { type: 'userSelect', params: {} }
-    };
-    runWorkflowMock.mockImplementation(() =>
-      Promise.resolve(
-        makeDispatchFlowResponse({
-          nodeResponses: [makeResponseItem('startNode')],
-          workflowInteractiveResponse: interactivePayload
-        })
-      )
-    );
-    const nodeResponseSink = createNodeResponseSinkMock();
-
-    const props = {
-      ...makeProps({
-        [NodeInputKeyEnum.loopRunMode]: LoopRunModeEnum.array,
-        [NodeInputKeyEnum.loopRunInputArray]: ['a', 'b'],
-        [NodeInputKeyEnum.childrenNodeIdList]: ['startNode', 'chatNode']
-      }),
-      nodeResponseSink,
-      nodeResponseParentId: 'loop-parent-response'
-    };
-
-    const result: any = await dispatchLoopRun(props);
-    const nodeResponse = result[DispatchNodeResponseKeyEnum.nodeResponse];
-    expect(nodeResponse.loopRunDetail).toBeUndefined();
-    expect(nodeResponse.childResponseCount).toBe(2);
-    expect(nodeResponseSink.publish).toHaveBeenCalledTimes(1);
-    expect(nodeResponseSink.publish.mock.calls[0][0][0].parentId).toBe('loop-parent-response');
-    expect(nodeResponseSink.publish.mock.calls[0][0][0].response).toMatchObject({
-      id: 'loop-parent-response:iter:1',
-      childResponseCount: 1
-    });
-  });
-
   it('array mode 数组长度 === max → 跑满且不报超限（回归：== max 不算超限）', async () => {
     runWorkflowMock.mockImplementation(() =>
       Promise.resolve(
@@ -1296,71 +1377,19 @@ describe('runLoopRun (integration with mocked runWorkflow)', () => {
     expect(nodeResponse.errorText).toBeUndefined();
   });
 
-  it('resume 后续迭代：childrenResponse.entryNodeIds 标的节点 isEntry 不应泄漏到下一轮', async () => {
-    const interactivePayload: any = {
-      entryNodeIds: ['chatNode'],
-      memoryEdges: [],
-      nodeOutputs: []
-    };
-    // Snapshot chatNode.isEntry when runWorkflow is invoked — isolatedNodes is a
-    // single array reused across iterations, so reading it after the run would
-    // always see the post-reset state.
-    const chatEntryPerCall: boolean[] = [];
-    runWorkflowMock.mockImplementation((args: any) => {
-      const chatNode = args.runtimeNodes.find((n: any) => n.nodeId === 'chatNode');
-      chatEntryPerCall.push(!!chatNode?.isEntry);
-      return Promise.resolve(
-        makeDispatchFlowResponse({
-          nodeResponses: [makeResponseItem('startNode'), makeResponseItem('chatNode')]
-        })
-      );
-    });
-
-    const runtimeNodes = makeRuntimeNodes();
-    const node = runtimeNodes[0];
-    const props = {
-      params: {
-        [NodeInputKeyEnum.loopRunMode]: LoopRunModeEnum.array,
-        [NodeInputKeyEnum.loopRunInputArray]: ['a', 'b', 'c'],
-        [NodeInputKeyEnum.childrenNodeIdList]: ['startNode', 'chatNode']
-      },
-      node,
-      runtimeNodes,
-      runtimeNodesMap: new Map(runtimeNodes.map((n) => [n.nodeId, n])),
-      runtimeEdges: [],
-      variableState: makeVariableState(),
-      usagePush: vi.fn(),
-      nodeSummary: createNodeSummary(),
-      checkIsStopping: () => false,
-      lastInteractive: {
-        type: 'loopRunInteractive',
-        params: {
-          loopHistory: [{ iteration: 1, customOutputs: {}, success: true }],
-          iteration: 2,
-          childrenResponse: interactivePayload
-        }
-      }
-    } as any;
-
-    await dispatchLoopRun(props);
-    expect(runWorkflowMock).toHaveBeenCalledTimes(2);
-    expect(chatEntryPerCall[0]).toBe(true);
-    expect(chatEntryPerCall[1]).toBe(false);
-  });
-
   it('每轮成功迭代将 system_memories 累积到下一轮，失败轮不提交，最终透出累积 delta', async () => {
     let iter = 0;
     const seenMemoriesPerIter: unknown[] = [];
 
     runWorkflowMock.mockImplementation((args: any) => {
       iter++;
-      const key = args.memoryState.getNodeMemoryKey({
-        runningAppInfo: { sourceType: 'app', sourceId: 'app_1' },
+      const key = getCapturedTestWorkflowContext(args).memoryContext.getNodeMemoryKey({
+        runningAppInfo: { sourceType: ChatSourceTypeEnum.app, sourceId: 'app_1' },
         nodeId: 'extract1'
       });
       seenMemoriesPerIter.push(
-        args.memoryState.readNodeMemory({
-          runningAppInfo: { sourceType: 'app', sourceId: 'app_1' },
+        getCapturedTestWorkflowContext(args).memoryContext.readNodeMemory({
+          runningAppInfo: { sourceType: ChatSourceTypeEnum.app, sourceId: 'app_1' },
           nodeId: 'extract1'
         })
       );

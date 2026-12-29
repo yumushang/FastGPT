@@ -4,7 +4,8 @@ import type {
   PushTrackUserType,
   WorkflowBuilderTrackData
 } from '@fastgpt/global/common/middle/tracks/type';
-import { TrackModel } from './schema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { TrackRepoToken } from '@fastgpt/dal/db/repos/track/repo';
 import { TrackEnum } from '@fastgpt/global/common/middle/tracks/constants';
 import type { OAuthEnum } from '@fastgpt/global/support/user/constant';
 import type { AppTypeEnum } from '@fastgpt/global/core/app/constants';
@@ -16,12 +17,14 @@ import { getLogger, LogCategories } from '../../logger';
 import { DailyActiveDedupeCache } from '@fastgpt/dal/redis/caches';
 import type {
   TeamEnterpriseAuthStatusEnum,
-  TeamEnterpriseAuthTaskStatusEnum
+  TeamEnterpriseAuthStatusReadType,
+  TeamEnterpriseAuthTaskStatusReadType
 } from '@fastgpt/global/support/user/team/enterpriseAuth/constant';
 import type { StandardSubLevelEnum } from '@fastgpt/global/support/wallet/sub/constants';
 
 const logger = getLogger(LogCategories.EVENT.TRACK);
 const dailyActiveDedupeCache = new DailyActiveDedupeCache({ logger });
+const trackRepo = injectRepo(TrackRepoToken);
 
 type AccountCancellationTrackData = PushTrackUserType & {
   userId: string;
@@ -48,23 +51,34 @@ const createTrack = ({ event, data }: { event: TrackEnum; data: Record<string, a
 
   const { uid, teamId, tmbId, ...props } = data;
 
-  return TrackModel.create({
-    event,
-    ...(uid !== undefined ? { uid } : { teamId, tmbId }),
-    data: props
+  return trackRepo.create({
+    data: {
+      event,
+      ...(uid !== undefined ? { uid } : { teamId, tmbId }),
+      data: props
+    }
   });
 };
 
+type CountTrackEntry =
+  | {
+      event: typeof TrackEnum.workflowBuilderClick;
+      key: string;
+      data: { createTime: Date };
+    }
+  | {
+      event: typeof TrackEnum.datasetSearch;
+      key: string;
+      data: { teamId: string; datasetId: string };
+    }
+  | {
+      event: typeof TrackEnum.teamChatQPM;
+      key: string;
+      data: { teamId: string };
+    };
+
 // Run times
-const pushCountTrack = ({
-  event,
-  key,
-  data
-}: {
-  event: TrackEnum;
-  key: string;
-  data: Record<string, any>;
-}) => {
+const pushCountTrack = ({ event, key, data }: CountTrackEntry) => {
   if (!isProVersion()) return;
   logger.debug('Enqueue track counter event', {
     event,
@@ -116,7 +130,7 @@ export const pushTrack = {
       });
     }
   },
-  login: (data: PushTrackUserType & { type: `${OAuthEnum}` | 'password' }) => {
+  login: (data: PushTrackUserType & { type: `${OAuthEnum}` | 'password' | 'code' }) => {
     return createTrack({
       event: TrackEnum.login,
       data
@@ -186,33 +200,37 @@ export const pushTrack = {
     });
   },
   datasetSearch: (data: { teamId: string; datasetIds: string[] }) => {
-    if (!data.teamId) return;
-    data.datasetIds.forEach((datasetId) => {
+    const teamId = data.teamId.trim();
+    if (!teamId) return;
+    data.datasetIds.forEach((rawDatasetId) => {
+      const datasetId = rawDatasetId.trim();
+      if (!datasetId) return;
       pushCountTrack({
         event: TrackEnum.datasetSearch,
         key: `${TrackEnum.datasetSearch}_${datasetId}`,
         data: {
-          teamId: data.teamId,
+          teamId,
           datasetId
         }
       });
     });
   },
   teamChatQPM: (data: { teamId: string }) => {
-    if (!data.teamId) return;
+    const teamId = data.teamId.trim();
+    if (!teamId) return;
     pushCountTrack({
       event: TrackEnum.teamChatQPM,
-      key: `${TrackEnum.teamChatQPM}_${data.teamId}`,
+      key: `${TrackEnum.teamChatQPM}_${teamId}`,
       data: {
-        teamId: data.teamId
+        teamId
       }
     });
   },
   enterpriseAuthStart: (
     data: PushTrackTeamType & {
       result: 'success' | 'failed';
-      status?: `${TeamEnterpriseAuthStatusEnum}`;
-      taskStatus?: `${TeamEnterpriseAuthTaskStatusEnum}`;
+      status?: TeamEnterpriseAuthStatusReadType;
+      taskStatus?: TeamEnterpriseAuthTaskStatusReadType;
       errorCode?: string;
       hasCurrentTask?: boolean;
     }
@@ -279,7 +297,7 @@ export const pushTrack = {
     subscriptionType: string;
     totalPoints: number;
     usedPoints: number;
-    startTime: Date;
+    startTime?: Date | null;
     expiredTime: Date;
   }) => {
     return createTrack({
@@ -289,7 +307,7 @@ export const pushTrack = {
         subscriptionType: data.subscriptionType,
         totalPoints: data.totalPoints,
         usedPoints: data.usedPoints,
-        activeDays: differenceInDays(data.expiredTime, data.startTime)
+        activeDays: data.startTime ? differenceInDays(data.expiredTime, data.startTime) : Number.NaN
       }
     });
   },
@@ -318,57 +336,6 @@ export const pushTrack = {
         teamId: data.teamId,
         retentionDays: data.retentionDays
       }
-    });
-  },
-  /** @deprecated Legacy Sandbox archive event. Use userSandboxMigration instead. */
-  sandboxArchive: (data: {
-    provider: string;
-    sandboxId: string;
-    reason: string;
-    source?: string;
-  }) => {
-    return createTrack({
-      event: TrackEnum.sandboxArchive,
-      data
-    });
-  },
-  userSandboxMigration: (
-    data: {
-      runId: string;
-      dryRun: boolean;
-    } & (
-      | { phase: 'started' }
-      | {
-          phase: 'failure';
-          sandboxId: string;
-          step:
-            | 'prepare_app_target'
-            | 'archive_legacy'
-            | 'archive_workspace'
-            | 'mark_archive_deleting'
-            | 'migrate_skill'
-            | 'migrate_app'
-            | 'delete_sandbox'
-            | 'delete_volume'
-            | 'verify_archive'
-            | 'complete_legacy_record'
-            | 'complete_legacy_archive'
-            | 'delete_archive'
-            | 'delete_legacy_record'
-            | 'stop_failed_legacy';
-          error: string;
-        }
-      | {
-          phase: 'completed';
-          successCount: number;
-          failureCount: number;
-          durationMs: number;
-        }
-    )
-  ) => {
-    return createTrack({
-      event: TrackEnum.userSandboxMigration,
-      data
     });
   }
 };

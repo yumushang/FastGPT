@@ -13,13 +13,13 @@ import { createLLMResponse } from '../../../ai/llm/request';
 import type { DispatchNodeResultType, ModuleDispatchProps } from '../../types/runtime';
 import { loadWorkflowModelResource } from '../../resource/service';
 import { getHistories } from '../utils';
-import { getWorkflowNodeMemoryKey, readWorkflowNodeMemory } from '../../memory/state';
+import { getWorkflowNodeMemoryKey, readWorkflowNodeMemory } from '../context/memory';
+import { getWorkflowContext, isWorkflowStopping } from '../context';
 
 const logger = getLogger(LogCategories.MODULE.WORKFLOW.AI);
 
 type Props = ModuleDispatchProps<{
   [NodeInputKeyEnum.aiModelId]?: string;
-  [NodeInputKeyEnum.aiModel]?: string;
   [NodeInputKeyEnum.aiSystemPrompt]?: string;
   [NodeInputKeyEnum.history]?: ChatItemMiniType[] | number;
   [NodeInputKeyEnum.userChatInput]: string;
@@ -40,7 +40,7 @@ export const dispatchClassifyQuestion = async (props: Props): Promise<CQResponse
     runningUserInfo,
     node: { nodeId, name },
     histories,
-    params: { modelId, model, history = 6, agents, userChatInput }
+    params: { modelId, history = 6, agents, userChatInput }
   } = props as Props;
 
   if (!userChatInput) {
@@ -49,46 +49,63 @@ export const dispatchClassifyQuestion = async (props: Props): Promise<CQResponse
   const cqModel = await loadWorkflowModelResource({
     appTeamId: runningAppInfo.teamId,
     userInfo: runningUserInfo,
-    modelId,
-    model
+    modelId
   });
 
+  const workflowContext = getWorkflowContext();
+  const { memoryContext } = workflowContext;
   const chatHistories = getHistories(history, histories);
   const memoryKey = getWorkflowNodeMemoryKey({
-    memoryState: props.memoryState,
+    memoryContext,
     runningAppInfo,
     nodeId
   });
   const lastMemory = readWorkflowNodeMemory<ClassifyQuestionAgentItemType>({
-    memoryState: props.memoryState,
+    memoryContext,
     runningAppInfo,
     nodeId,
     history,
     histories
   });
 
-  const { arg, inputTokens, outputTokens, usedUserOpenAIKey } = await completions({
+  const {
+    arg,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    usedUserOpenAIKey
+  } = await completions({
     ...props,
     lastMemory,
     histories: chatHistories,
     cqModel
   });
-  const result = agents.find((item) => item.key === arg?.type) || agents[agents.length - 1];
-
   const { totalPoints } = formatModelChars2Points({
     model: cqModel,
     inputTokens: inputTokens,
-    outputTokens: outputTokens
+    outputTokens: outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens
   });
-  props.usagePush([
-    {
-      moduleName: name,
-      totalPoints: usedUserOpenAIKey ? 0 : totalPoints,
-      modelId: cqModel.modelId,
-      inputTokens: inputTokens,
-      outputTokens: outputTokens
+  const usage = {
+    moduleName: name,
+    totalPoints: usedUserOpenAIKey ? 0 : totalPoints,
+    modelId: cqModel.modelId,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens
+  };
+  if (isWorkflowStopping(workflowContext)) {
+    if (inputTokens > 0 || outputTokens > 0) {
+      props.usagePush([usage]);
     }
-  ]);
+    return {};
+  }
+  const result = agents.find((item) => item.key === arg?.type) || agents[agents.length - 1];
+
+  props.usagePush([usage]);
 
   return {
     data: {
@@ -97,7 +114,7 @@ export const dispatchClassifyQuestion = async (props: Props): Promise<CQResponse
     [DispatchNodeResponseKeyEnum.toolResponse]: result.value,
     [DispatchNodeResponseKeyEnum.skipHandleId]: agents
       .filter((item) => item.key !== result.key)
-      .map((item) => getHandleId(nodeId, 'source', item.key)),
+      .map((item) => getHandleId({ nodeId, type: 'source', key: item.key })),
     [DispatchNodeResponseKeyEnum.memories]: {
       [memoryKey]: result
     },
@@ -107,6 +124,8 @@ export const dispatchClassifyQuestion = async (props: Props): Promise<CQResponse
       query: userChatInput,
       inputTokens: inputTokens,
       outputTokens: outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
       cqList: agents,
       cqResult: result.value,
       contextTotalLen: chatHistories.length + 2
@@ -122,6 +141,7 @@ const completions = async ({
   lastMemory,
   params: { agents, systemPrompt = '', userChatInput }
 }: ActionProps) => {
+  const { checkIsStopping, stopSignal } = getWorkflowContext();
   const messages: ChatItemMiniType[] = [
     {
       obj: ChatRoleEnum.System,
@@ -154,7 +174,7 @@ const completions = async ({
 
   const {
     answerText: answer,
-    usage: { inputTokens, outputTokens, usedUserOpenAIKey }
+    usage: { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, usedUserOpenAIKey }
   } = await createLLMResponse({
     body: {
       model: cqModel,
@@ -162,7 +182,9 @@ const completions = async ({
       stream: true
     },
     userKey: externalProvider.openaiAccount,
-    teamId: runningUserInfo.teamId
+    teamId: runningUserInfo.teamId,
+    isAborted: checkIsStopping,
+    signal: stopSignal
   });
 
   // console.log(JSON.stringify(chats2GPTMessages({ messages, reserveId: false }), null, 2));
@@ -179,6 +201,8 @@ const completions = async ({
   return {
     inputTokens,
     outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
     usedUserOpenAIKey,
     arg: { type: id }
   };

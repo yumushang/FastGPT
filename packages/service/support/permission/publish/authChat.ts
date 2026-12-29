@@ -2,17 +2,16 @@ import { ChatSourceEnum } from '@fastgpt/global/core/chat/constants';
 import type { AuthOutLinkChatProps } from '@fastgpt/global/support/outLink/api';
 import { type ShareChatAuthProps } from '@fastgpt/global/support/permission/chat';
 import { authOutLinkValid } from './authLink';
-import { AuthUserTypeEnum } from '@fastgpt/global/support/permission/constant';
+import { AuthUserTypeEnum, ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import { OutLinkErrEnum } from '@fastgpt/global/common/error/code/outLink';
 import { type ShareOutLinkSchemaType } from '@fastgpt/global/support/outLink/type';
 import { authOutLinkInit, authOutLinkLimit } from '../../outLink/runtime/auth';
 import { isProVersion } from '../../../common/system/constants';
 import { authAppByTmbId } from '../app/auth';
-import { ReadPermissionVal } from '@fastgpt/global/support/permission/constant';
 import type { NodeHttpRequest } from '../../../types/http';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
 import { parseHeaderCert } from '../auth/common';
-import { MongoTeamMember } from '../../user/team/teamMemberSchema';
-import { notLeaveStatus } from '@fastgpt/global/support/user/team/constant';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
 
 /** 受保护外链按链接所属团队解析登录成员，并校验应用读取权限。 */
@@ -36,17 +35,15 @@ const authOutLinkAppAccess = async ({
       per: ReadPermissionVal,
       isRoot
     });
-    return { tmbId };
+    return { tmbId, isRoot: true };
   }
 
-  const member = await MongoTeamMember.findOne({
-    userId,
-    teamId: outLinkConfig.teamId,
-    status: notLeaveStatus
-  }).lean();
-  if (!member) throw AppErrEnum.unAuthApp;
+  const memberTmbId = await injectRepo(TeamMemberRepoToken).findActiveIdByTeamAndUser({
+    teamId: String(outLinkConfig.teamId),
+    userId: String(userId)
+  });
+  if (!memberTmbId) throw AppErrEnum.unAuthApp;
 
-  const memberTmbId = String(member._id);
   await authAppByTmbId({
     tmbId: memberTmbId,
     appId: outLinkConfig.appId,
@@ -54,7 +51,7 @@ const authOutLinkAppAccess = async ({
     isRoot
   });
 
-  return { tmbId: memberTmbId };
+  return { tmbId: memberTmbId, isRoot: false };
 };
 
 /** 校验外链及应用访问资格，再通过发布配置中的身份钩子解析可信会话 UID。 */
@@ -84,32 +81,65 @@ export const authOutLink = async ({
   };
 };
 
+/** 外链对话鉴权后延迟构造脱敏 question 的可信上下文（供 /shareAuth/start Hook 共用）。 */
+type OutLinkChatQuestionContext = {
+  appId: string;
+  teamId: string;
+  publishSource: { type: ChatSourceEnum.share; id: string };
+  outLinkUid: string;
+  hasVerifiedMember: boolean;
+};
+
+export type ResolveOutLinkChatQuestionFn = (ctx: OutLinkChatQuestionContext) => Promise<string>;
+
 /** 校验外链聊天请求并返回后续聊天鉴权所需的发布配置。 */
 export async function authOutLinkChatStart({
   shareId,
   outLinkUid,
   question,
+  resolveQuestion,
   req
 }: AuthOutLinkChatProps & {
   shareId: string;
+  /** 可选：仅在过期/配额/QPM 校验通过且配置了 hookUrl 时，按可信外链上下文延迟构造脱敏 question。 */
+  resolveQuestion?: ResolveOutLinkChatQuestionFn;
   req: NodeHttpRequest;
 }) {
   // get outLink and app
   const { outLinkConfig, appId } = await authOutLinkValid({ shareId });
   const appAccess = await authOutLinkAppAccess({ req, outLinkConfig });
+  const publishSource = { type: ChatSourceEnum.share, id: String(outLinkConfig._id) } as const;
 
   // 社区版保持历史行为；商业版校验改为本地执行，不再依赖 Pro HTTP 接口。
   const { uid } = isProVersion()
-    ? await authOutLinkLimit({ outLink: outLinkConfig, outLinkUid, question })
+    ? await authOutLinkLimit({
+        outLink: outLinkConfig,
+        outLinkUid,
+        question,
+        ...(resolveQuestion
+          ? {
+              resolveQuestion: () =>
+                resolveQuestion({
+                  appId: String(appId),
+                  teamId: String(outLinkConfig.teamId),
+                  publishSource,
+                  outLinkUid: appAccess?.tmbId ?? outLinkUid,
+                  hasVerifiedMember: Boolean(appAccess?.tmbId)
+                })
+            }
+          : {})
+      })
     : { uid: outLinkUid };
 
   // 需登录链接下 appAccess.tmbId 是校验过的访客，运行身份（runningUserInfo）与存档
-  // 归属都取访客；免登录链接 appAccess 为 undefined，回退发布者。
+  // 归属都取访客；免登录链接 appAccess 为 undefined，回退发布者但显式标记未校验成员身份。
   return {
-    publishSource: { type: ChatSourceEnum.share, id: String(outLinkConfig._id) },
+    publishSource,
     sourceName: outLinkConfig.name,
     teamId: outLinkConfig.teamId,
     tmbId: appAccess?.tmbId ?? outLinkConfig.tmbId,
+    hasVerifiedMember: Boolean(appAccess?.tmbId),
+    isRoot: Boolean(appAccess?.isRoot),
     authType: AuthUserTypeEnum.token,
     showCite: outLinkConfig.showCite,
     showRunningStatus: outLinkConfig.showRunningStatus,

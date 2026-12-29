@@ -1,14 +1,19 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import * as getUsers from '@/pages/api/core/app/logs/getUsers';
 import * as listApi from '@/pages/api/core/app/logs/list';
-import { MongoApp } from '@fastgpt/service/core/app/schema';
-import { MongoAppChatLog } from '@fastgpt/service/core/app/logs/chatLogsSchema';
-import { MongoChat } from '@fastgpt/service/core/chat/chatSchema';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
+import { insertAppDoc } from '@test/utils/appFixture';
+import { insertAppChatLogDocs, updateOneAppChatLogDoc } from '@test/utils/appChatLogFixture';
+import { insertChatDoc } from '@test/utils/chatFixture';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
-import { MongoTeamMember } from '@fastgpt/service/support/user/team/teamMemberSchema';
-import { MongoTeam } from '@fastgpt/service/support/user/team/teamSchema';
-import { MongoUser } from '@fastgpt/service/support/user/schema';
-import { TeamMemberRoleEnum } from '@fastgpt/global/support/user/team/constant';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
+import { buildTeamMemberNameSortKey } from '@fastgpt/service/support/user/team/sortKey';
+import {
+  TeamMemberRoleEnum,
+  TeamMemberStatusEnum
+} from '@fastgpt/global/support/user/team/constant';
 import { Call } from '@test/utils/request';
 import type {
   GetLogUsersBody,
@@ -33,7 +38,7 @@ describe('getUsers API', () => {
   let authUser: any;
 
   const createAppChatLogs = (logs: TestChatLog[], updateTime: Date) =>
-    MongoAppChatLog.create(
+    insertAppChatLogDocs(
       logs.map((log) => ({
         ...log,
         appId: testAppId,
@@ -45,36 +50,42 @@ describe('getUsers API', () => {
 
   beforeEach(async () => {
     // Create test user
-    const user = await MongoUser.create({
-      username: 'test-user-logs',
-      password: 'test-password'
+    const user = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'test-user-logs',
+        password: 'test-password'
+      }
     });
     testUserId = String(user._id);
 
     // Create test team
-    const team = await MongoTeam.create({
-      name: 'Test Team Logs',
-      ownerId: user._id,
-      avatar: 'test-avatar',
-      createTime: new Date(),
-      balance: 0
+    const team = await injectRepo(TeamRepoToken).create({
+      data: {
+        name: 'Test Team Logs',
+        ownerId: user._id,
+        avatar: 'test-avatar',
+        createTime: new Date(),
+        balance: 0
+      }
     });
     testTeamId = String(team._id);
 
     // Create team member
-    const teamMember = await MongoTeamMember.create({
-      teamId: team._id,
-      userId: user._id,
-      name: 'Test Member Logs',
-      role: TeamMemberRoleEnum.owner,
-      status: 'active',
-      createTime: new Date(),
-      defaultTeam: true
+    const teamMember = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(team._id),
+        userId: String(user._id),
+        name: 'Test Member Logs',
+        nameSortKey: buildTeamMemberNameSortKey('Test Member Logs'),
+        role: TeamMemberRoleEnum.owner,
+        status: TeamMemberStatusEnum.active,
+        createTime: new Date()
+      }
     });
     testTmbId = String(teamMember._id);
 
     // Create a test app
-    const app = await MongoApp.create({
+    const app = await insertAppDoc({
       name: 'Test App Logs',
       type: AppTypeEnum.simple,
       teamId: team._id,
@@ -162,17 +173,21 @@ describe('getUsers API', () => {
   });
 
   it('returns a protected share visitor as an out-link filter that finds their chat', async () => {
-    const visitor = await MongoUser.create({
-      username: 'protected-share-visitor',
-      password: 'test-password'
+    const visitor = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'protected-share-visitor',
+        password: 'test-password'
+      }
     });
-    const visitorMember = await MongoTeamMember.create({
-      teamId: testTeamId,
-      userId: visitor._id,
-      name: 'Protected Share Visitor',
-      status: 'active',
-      createTime: new Date(),
-      defaultTeam: false
+    const visitorMember = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: testTeamId,
+        userId: String(visitor._id),
+        name: 'Protected Share Visitor',
+        nameSortKey: buildTeamMemberNameSortKey('Protected Share Visitor'),
+        status: TeamMemberStatusEnum.active,
+        createTime: new Date()
+      }
     });
     const visitorTmbId = String(visitorMember._id);
     const now = new Date();
@@ -186,7 +201,7 @@ describe('getUsers API', () => {
       ],
       now
     );
-    await MongoChat.create({
+    await insertChatDoc({
       chatId: 'protected-share-chat',
       appId: testAppId,
       teamId: testTeamId,
@@ -230,25 +245,31 @@ describe('getUsers API', () => {
   });
 
   it('does not resolve an out-link UID to a member from another team', async () => {
-    const foreignUser = await MongoUser.create({
-      username: 'foreign-user-logs',
-      password: 'test-password'
+    const foreignUser = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'foreign-user-logs',
+        password: 'test-password'
+      }
     });
-    const foreignTeam = await MongoTeam.create({
-      name: 'Foreign Team Logs',
-      ownerId: foreignUser._id,
-      avatar: 'foreign-avatar',
-      createTime: new Date(),
-      balance: 0
+    const foreignTeam = await injectRepo(TeamRepoToken).create({
+      data: {
+        name: 'Foreign Team Logs',
+        ownerId: foreignUser._id,
+        avatar: 'foreign-avatar',
+        createTime: new Date(),
+        balance: 0
+      }
     });
-    const foreignMember = await MongoTeamMember.create({
-      teamId: foreignTeam._id,
-      userId: foreignUser._id,
-      name: 'Foreign Member',
-      role: TeamMemberRoleEnum.owner,
-      status: 'active',
-      createTime: new Date(),
-      defaultTeam: true
+    const foreignMember = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(foreignTeam._id),
+        userId: String(foreignUser._id),
+        name: 'Foreign Member',
+        nameSortKey: buildTeamMemberNameSortKey('Foreign Member'),
+        role: TeamMemberRoleEnum.owner,
+        status: TeamMemberStatusEnum.active,
+        createTime: new Date()
+      }
     });
     const now = new Date();
     const foreignTmbId = String(foreignMember._id);
@@ -279,18 +300,22 @@ describe('getUsers API', () => {
     const now = new Date();
 
     // Create another team member
-    const user2 = await MongoUser.create({
-      username: 'john-doe',
-      password: 'test-password'
+    const user2 = await injectRepo(UserRepoToken).create({
+      data: {
+        username: 'john-doe',
+        password: 'test-password'
+      }
     });
-    const teamMember2 = await MongoTeamMember.create({
-      teamId: testTeamId,
-      userId: user2._id,
-      name: 'John Doe',
-      role: TeamMemberRoleEnum.owner,
-      status: 'active',
-      createTime: new Date(),
-      defaultTeam: false
+    const teamMember2 = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: testTeamId,
+        userId: String(user2._id),
+        name: 'John Doe',
+        nameSortKey: buildTeamMemberNameSortKey('John Doe'),
+        role: TeamMemberRoleEnum.owner,
+        status: TeamMemberStatusEnum.active,
+        createTime: new Date()
+      }
     });
 
     // Create chats
@@ -470,6 +495,22 @@ describe('getUsers API', () => {
     // Should not find share-user
     const shareUser2 = res2.data.list.find((u) => u.outLinkUid === 'share-user');
     expect(shareUser2).toBeUndefined();
+
+    // Preserves published v4.18.1 string[] contract for sources: mixed known + future channel passes validation and matches known source
+    const resMixed = await Call<GetLogUsersBody, EmptyQuery, GetLogUsersResponse>(
+      getUsers.default,
+      {
+        auth: authUser,
+        body: {
+          appId: testAppId,
+          dateStart,
+          dateEnd,
+          sources: ['online', 'future_channel']
+        }
+      }
+    );
+    expect(resMixed.code).toBe(200);
+    expect(resMixed.data.list.map((u) => u.outLinkUid)).toEqual(['online-user']);
   });
 
   it('should paginate users and search beyond the first 100 users', async () => {
@@ -542,5 +583,41 @@ describe('getUsers API', () => {
     expect(searched.code).toBe(200);
     expect(searched.data.total).toBe(1);
     expect(searched.data.list[0].outLinkUid).toBe('search-target-user');
+  });
+
+  it('includes records with malformed array publishSource.type when filtering unknown source so list matches total', async () => {
+    const now = new Date();
+    await createAppChatLogs(
+      [
+        {
+          chatId: 'malformed-array-source',
+          userId: 'malformed-source-user',
+          source: ChatSourceEnum.api
+        }
+      ],
+      now
+    );
+    await updateOneAppChatLogDoc(
+      { appId: testAppId, chatId: 'malformed-array-source' },
+      { $set: { 'publishSource.type': ['api'] } }
+    );
+
+    const res = await Call<GetLogUsersBody, EmptyQuery, GetLogUsersResponse>(getUsers.default, {
+      auth: authUser,
+      body: {
+        appId: testAppId,
+        dateStart: new Date(now.getTime() - 1000).toISOString(),
+        dateEnd: new Date(now.getTime() + 1000).toISOString(),
+        sources: [ChatSourceEnum.unknown]
+      }
+    });
+
+    expect(res.code).toBe(200);
+    expect(res.data.total).toBe(1);
+    expect(res.data.list).toHaveLength(1);
+    expect(res.data.list[0]).toMatchObject({
+      outLinkUid: 'malformed-source-user',
+      count: 1
+    });
   });
 });

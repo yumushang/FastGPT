@@ -1,7 +1,7 @@
-import { TeamMemberStatusEnum } from '@fastgpt/global/support/user/team/constant';
-import { MongoTeamMember } from './teamMemberSchema';
-import { MongoTeam } from './teamSchema';
-import type { ClientSession } from '../../../common/mongo';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
+import type { DbSession } from '@fastgpt/dal/db/types';
 
 /**
  * 找到用户可继续使用的团队，排除已删除团队和无效成员关系。
@@ -9,68 +9,52 @@ import type { ClientSession } from '../../../common/mongo';
 export const getUserFallbackTeam = async ({
   userId,
   excludedTeamId,
-  session
+  tx
 }: {
   userId: string;
   excludedTeamId?: string;
-  session?: ClientSession;
+  tx?: DbSession;
 }) => {
-  const ownerTeamQuery = MongoTeam.findOne(
-    {
-      ownerId: userId,
-      ...(excludedTeamId ? { _id: { $ne: excludedTeamId } } : {}),
-      $or: [{ deleteTime: { $exists: false } }, { deleteTime: null }]
-    },
-    { _id: 1 }
-  ).sort({ createTime: 1 });
-  if (session) ownerTeamQuery.session(session);
-  const ownerTeam = await ownerTeamQuery.lean();
+  const teamRepo = injectRepo(TeamRepoToken);
+  const teamMemberRepo = injectRepo(TeamMemberRepoToken);
+  const normalizedUserId = String(userId);
+  const normalizedExcludedTeamId = excludedTeamId ? String(excludedTeamId) : undefined;
 
-  if (ownerTeam) {
-    const ownerMemberQuery = MongoTeamMember.findOne(
-      {
-        teamId: ownerTeam._id,
-        userId,
-        status: TeamMemberStatusEnum.active
-      },
-      { _id: 1 }
-    );
-    if (session) ownerMemberQuery.session(session);
+  const ownerTeamId = await teamRepo.findOldestActiveIdByOwner({
+    ownerId: normalizedUserId,
+    ...(normalizedExcludedTeamId ? { excludeTeamId: normalizedExcludedTeamId } : {}),
+    sortBy: 'createTime',
+    tx
+  });
 
-    const ownerMember = await ownerMemberQuery.lean();
-    if (ownerMember) {
-      return { teamId: String(ownerTeam._id), tmbId: String(ownerMember._id) };
+  if (ownerTeamId) {
+    const ownerTmbId = await teamMemberRepo.findActiveIdByTeamAndUser({
+      teamId: ownerTeamId,
+      userId: normalizedUserId,
+      tx
+    });
+    if (ownerTmbId) {
+      return { teamId: ownerTeamId, tmbId: ownerTmbId };
     }
   }
 
-  const memberQuery = MongoTeamMember.find(
-    {
-      userId,
-      status: TeamMemberStatusEnum.active,
-      ...(excludedTeamId ? { teamId: { $ne: excludedTeamId } } : {})
-    },
-    { _id: 1, teamId: 1 }
-  ).sort({ createTime: 1 });
-  if (session) memberQuery.session(session);
-  const members = await memberQuery.lean();
+  const members = await teamMemberRepo.listActiveTeamIdsByUser({
+    userId: normalizedUserId,
+    excludeTeamId: normalizedExcludedTeamId,
+    tx
+  });
 
   if (members.length === 0) return null;
 
-  const teamQuery = MongoTeam.find(
-    {
-      _id: { $in: members.map((member) => member.teamId) },
-      $or: [{ deleteTime: { $exists: false } }, { deleteTime: null }]
-    },
-    { _id: 1, ownerId: 1 }
-  );
-  if (session) teamQuery.session(session);
-  const teams = await teamQuery.lean();
-  if (teams.length === 0) return null;
+  const activeTeamIds = await teamRepo.listActiveIdsByIds({
+    ids: members.map((member) => member.teamId),
+    tx
+  });
+  if (activeTeamIds.length === 0) return null;
 
-  const validTeams = new Map(teams.map((team) => [String(team._id), team]));
+  const validTeams = new Set(activeTeamIds);
   const candidates = members.flatMap((member) => {
-    const teamId = String(member.teamId);
-    return validTeams.has(teamId) ? [{ teamId, tmbId: String(member._id) }] : [];
+    return validTeams.has(member.teamId) ? [{ teamId: member.teamId, tmbId: member._id }] : [];
   });
 
   return candidates[0] ?? null;

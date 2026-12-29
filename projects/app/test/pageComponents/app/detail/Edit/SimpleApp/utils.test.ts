@@ -1,4 +1,14 @@
 import { getDefaultAppForm } from '@fastgpt/global/core/app/utils';
+import {
+  AiChatQuoteRole,
+  AiChatQuotePrompt,
+  AiChatQuoteTemplate
+} from '@fastgpt/global/core/workflow/template/system/aiChat';
+import {
+  mergeAiSettingsFromModal,
+  serializeAppFormForExport
+} from '@fastgpt/global/core/app/formEdit/utils';
+import { PublishAppBodySchema } from '@fastgpt/global/openapi/core/app/version/api';
 import { NodeInputKeyEnum } from '@fastgpt/global/core/workflow/constants';
 import {
   appWorkflow2Form,
@@ -8,6 +18,7 @@ import { describe, expect, it } from 'vitest';
 import { RunAppNode } from '@fastgpt/global/core/workflow/template/system/runApp';
 import { Input_Template_Stream_MODE } from '@fastgpt/global/core/workflow/template/input';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import type { StoreNodeItemType } from '@fastgpt/global/core/workflow/type/node';
 
 const getModelInputs = ({ modelId, model }: { modelId?: string; model?: string }) => {
   const form = getDefaultAppForm();
@@ -250,5 +261,204 @@ describe('form2AppWorkflow model reference', () => {
     expect(savedTools.map((node) => node.metadataLocale)).toEqual(['en', 'zh-CN']);
     expect(form.selectedTools[1].name).toBe('Snapshot Name 2');
     expect(form.selectedTools[1].avatar).toBe('snapshot/avatar/2');
+  });
+
+  it('defaults new simple apps to user quote role and preserves saved system role on edit round-trip', () => {
+    const newWorkflow = form2AppWorkflow(getFormWithDataset(), (key: string) => key);
+    const newChatNode = newWorkflow.nodes.find(
+      (node) => node.flowNodeType === FlowNodeTypeEnum.chatNode
+    );
+    expect(
+      newChatNode?.inputs.find((input) => input.key === NodeInputKeyEnum.aiChatQuoteRole)
+    ).toBeUndefined();
+    expect(
+      newChatNode?.inputs.some(
+        (input) => input.key === 'quoteTemplate' || input.key === 'quotePrompt'
+      )
+    ).toBe(false);
+    expect(newChatNode?.inputs.find((input) => input.key === 'aiChatQuoteSettings')?.value).toEqual(
+      { replyLanguage: '与问题相同的语言', showCite: true }
+    );
+
+    // 模拟存量 v4.17.5 简易应用保存了 aiChatQuoteRole: 'system'，编辑温度后重新发布。
+    const legacyNodes = newWorkflow.nodes.map((node) =>
+      node.flowNodeType === FlowNodeTypeEnum.chatNode
+        ? {
+            ...node,
+            inputs: [
+              ...node.inputs.filter((input) => input.key !== 'aiChatQuoteSettings'),
+              { ...AiChatQuoteRole, value: 'system' },
+              { ...AiChatQuoteTemplate, value: '{{q}}' },
+              { ...AiChatQuotePrompt, value: '资料：{{quote}}' }
+            ]
+          }
+        : node
+    );
+    const restoredForm = appWorkflow2Form({ nodes: legacyNodes, chatConfig: {} });
+    expect(restoredForm.aiSettings.aiChatQuoteRole).toBe('system');
+
+    expect(
+      restoredForm.aiSettings.rawQuoteInputs?.some((input) => input.key === AiChatQuoteRole.key)
+    ).toBe(false);
+    expect(serializeAppFormForExport(restoredForm).aiSettings).not.toHaveProperty('rawQuoteInputs');
+    restoredForm.aiSettings.temperature = 0.7;
+    const republishedWorkflow = form2AppWorkflow(restoredForm, (key: string) => key);
+    const republishedChatNode = republishedWorkflow.nodes.find(
+      (node) => node.flowNodeType === FlowNodeTypeEnum.chatNode
+    );
+    expect(
+      republishedChatNode?.inputs.find((input) => input.key === NodeInputKeyEnum.aiChatQuoteRole)
+        ?.value
+    ).toBe('system');
+    expect(republishedChatNode?.inputs.find((input) => input.key === 'quotePrompt')?.value).toBe(
+      '资料：{{quote}}'
+    );
+    expect(republishedChatNode?.inputs.find((input) => input.key === 'quoteTemplate')?.value).toBe(
+      '{{q}}'
+    );
+    expect(republishedChatNode?.inputs.some((input) => input.key === 'aiChatQuoteSettings')).toBe(
+      false
+    );
+    expect(
+      republishedChatNode?.inputs.find((input) => input.key === NodeInputKeyEnum.aiChatTemperature)
+        ?.value
+    ).toBe(0.7);
+  });
+
+  it.each(['', 'invalid', null, undefined])(
+    'falls back to default user quote role when form2AppWorkflow receives invalid or missing value (%s)',
+    (invalidRole) => {
+      const form = getFormWithDataset();
+      (form.aiSettings as Record<string, unknown>).aiChatQuoteRole = invalidRole;
+
+      const workflow = form2AppWorkflow(form, (key: string) => key);
+      const chatNode = workflow.nodes.find(
+        (node) => node.flowNodeType === FlowNodeTypeEnum.chatNode
+      );
+      expect(
+        chatNode?.inputs.find((input) => input.key === NodeInputKeyEnum.aiChatQuoteRole)
+      ).toBeUndefined();
+    }
+  );
+
+  it('separates UI display value from preserved unknown reasoningEffort and keeps it across unrelated edits', () => {
+    const baseWorkflow = form2AppWorkflow(getFormWithDataset(), (key: string) => key);
+    const withReasoningEffort = (value: unknown) =>
+      baseWorkflow.nodes.map((node) =>
+        node.flowNodeType === FlowNodeTypeEnum.chatNode
+          ? {
+              ...node,
+              inputs: node.inputs.map((input) =>
+                input.key === NodeInputKeyEnum.aiChatReasoningEffort ? { ...input, value } : input
+              )
+            }
+          : node
+      );
+
+    expect(
+      appWorkflow2Form({ nodes: withReasoningEffort('medium'), chatConfig: {} }).aiSettings
+    ).toMatchObject({ aiChatReasoningEffort: 'medium' });
+    expect(
+      appWorkflow2Form({ nodes: withReasoningEffort('medium'), chatConfig: {} }).aiSettings
+        .rawAiChatReasoningEffort
+    ).toBeUndefined();
+    expect(
+      appWorkflow2Form({ nodes: withReasoningEffort(null), chatConfig: {} }).aiSettings
+        .aiChatReasoningEffort
+    ).toBeNull();
+
+    // 1. 未来等级 'max' 在 UI 展示位降级为 undefined，同时单独保留原始持久化值
+    const restoredForm = appWorkflow2Form({ nodes: withReasoningEffort('max'), chatConfig: {} });
+    expect(restoredForm.aiSettings.aiChatReasoningEffort).toBeUndefined();
+    expect(restoredForm.aiSettings.rawAiChatReasoningEffort).toBe('max');
+
+    // 2. 只编辑系统提示词并保存（含 JSON 序列化与 PublishAppBodySchema 写校验），保留原 'max'
+    const editedPromptForm = {
+      ...restoredForm,
+      aiSettings: {
+        ...restoredForm.aiSettings,
+        systemPrompt: 'Updated prompt only'
+      }
+    };
+    const savedWorkflow = form2AppWorkflow(editedPromptForm, (key: string) => key);
+    const serialized = JSON.parse(
+      JSON.stringify({
+        nodes: savedWorkflow.nodes,
+        edges: savedWorkflow.edges,
+        chatConfig: savedWorkflow.chatConfig
+      })
+    );
+    const parsedPublishBody = PublishAppBodySchema.parse(serialized);
+    const publishedChatNode = parsedPublishBody.nodes?.find(
+      (node) => node.flowNodeType === FlowNodeTypeEnum.chatNode
+    );
+    expect(
+      publishedChatNode?.inputs.find((input) => input.key === NodeInputKeyEnum.aiSystemPrompt)
+        ?.value
+    ).toBe('Updated prompt only');
+    expect(
+      publishedChatNode?.inputs.find(
+        (input) => input.key === NodeInputKeyEnum.aiChatReasoningEffort
+      )?.value
+    ).toBe('max');
+
+    // 2b. 切换到工具调用分支（useAgentSandbox）且未改动思考等级时同样保留原 'max'
+    const sandboxWorkflow = form2AppWorkflow(
+      {
+        ...editedPromptForm,
+        aiSettings: { ...editedPromptForm.aiSettings, useAgentSandbox: true }
+      },
+      (key: string) => key
+    );
+    const toolCallNode = sandboxWorkflow.nodes.find(
+      (node) => node.flowNodeType === FlowNodeTypeEnum.toolCall
+    );
+    expect(
+      toolCallNode?.inputs.find((input) => input.key === NodeInputKeyEnum.aiChatReasoningEffort)
+        ?.value
+    ).toBe('max');
+
+    // 3. 在模型参数弹窗仅修改 temperature（未触碰思考等级）时继续保留原 'max'
+    const modalTempOnlyForm = {
+      ...restoredForm,
+      aiSettings: mergeAiSettingsFromModal(restoredForm.aiSettings, {
+        temperature: 0.6,
+        aiChatReasoningEffort: undefined
+      })
+    };
+    expect(modalTempOnlyForm.aiSettings.rawAiChatReasoningEffort).toBe('max');
+
+    // 4. 用户显式修改思考等级为 'high'（或显式选 null 跟随模型默认）时替换原值并清除保留字段
+    const editedEffortForm = {
+      ...restoredForm,
+      aiSettings: mergeAiSettingsFromModal(restoredForm.aiSettings, {
+        aiChatReasoningEffort: 'high'
+      })
+    };
+    expect(editedEffortForm.aiSettings.rawAiChatReasoningEffort).toBeUndefined();
+    const publishedHigh = PublishAppBodySchema.parse(
+      JSON.parse(JSON.stringify(form2AppWorkflow(editedEffortForm, (key: string) => key)))
+    );
+    expect(
+      publishedHigh.nodes
+        ?.find((node) => node.flowNodeType === FlowNodeTypeEnum.chatNode)
+        ?.inputs.find((input) => input.key === NodeInputKeyEnum.aiChatReasoningEffort)?.value
+    ).toBe('high');
+
+    const editedDefaultForm = {
+      ...restoredForm,
+      aiSettings: mergeAiSettingsFromModal(restoredForm.aiSettings, {
+        aiChatReasoningEffort: null
+      })
+    };
+    expect(editedDefaultForm.aiSettings.rawAiChatReasoningEffort).toBeUndefined();
+    const publishedDefault = PublishAppBodySchema.parse(
+      JSON.parse(JSON.stringify(form2AppWorkflow(editedDefaultForm, (key: string) => key)))
+    );
+    expect(
+      publishedDefault.nodes
+        ?.find((node) => node.flowNodeType === FlowNodeTypeEnum.chatNode)
+        ?.inputs.find((input) => input.key === NodeInputKeyEnum.aiChatReasoningEffort)?.value
+    ).toBeNull();
   });
 });

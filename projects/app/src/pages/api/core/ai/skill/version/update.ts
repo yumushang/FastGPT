@@ -1,8 +1,10 @@
 import { NextAPI } from '@/service/middleware/entry';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { AgentSkillsVersionRepoToken } from '@fastgpt/dal/db/repos/agentSkillsVersion/repo';
 import { authSkill } from '@fastgpt/service/support/permission/skill/auth';
 import { WritePermissionVal } from '@fastgpt/global/support/permission/constant';
+import { isDeployableAgentSkill } from '@fastgpt/global/core/ai/skill/utils';
 import { type ApiRequestProps } from '@fastgpt/next/type';
-import { MongoAgentSkillsVersion } from '@fastgpt/service/core/ai/skill/version/schema';
 import {
   UpdateSkillVersionBodySchema,
   type UpdateSkillVersionBody,
@@ -20,13 +22,23 @@ async function handler(
     req,
     bodySchema: UpdateSkillVersionBodySchema
   }).body;
-  await authSkill({ skillId, req, per: WritePermissionVal, authToken: true, authApiKey: true });
+  const { skill } = await authSkill({
+    skillId,
+    req,
+    per: WritePermissionVal,
+    authToken: true,
+    authApiKey: true
+  });
+  if (!isDeployableAgentSkill(skill)) {
+    return Promise.reject(skill.creationError || SkillErrEnum.noStorage);
+  }
 
-  const result = await MongoAgentSkillsVersion.updateOne(
-    { _id: versionId, skillId },
-    { $set: { versionName } }
-  );
-  if (result.matchedCount === 0) {
+  const updated = await injectRepo(AgentSkillsVersionRepoToken).updateVersionNameByIdAndSkillId({
+    id: versionId,
+    skillId,
+    versionName
+  });
+  if (!updated) {
     return Promise.reject(SkillErrEnum.invalidSkillId);
   }
 

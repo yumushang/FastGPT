@@ -1,5 +1,9 @@
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { isDbTransactionOutcomeUnknownError } from '@fastgpt/dal/db/errors';
+import { OutLinkRepoToken } from '@fastgpt/dal/db/repos/outLink/repo';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { axios } from '../../common/api/axios';
-import { MongoOutLink } from './schema';
+import { getSafeHttpErrorLog } from '../../common/api/httpError';
 import { FastGPTProUrl } from '../../common/system/constants';
 import {
   type ChatHistoryItemResType,
@@ -177,22 +181,27 @@ export const uploadOutLinkFile = async ({
   }
 };
 
-export const addOutLinkUsage = ({
+export const addOutLinkUsage = async ({
   shareId,
-  totalPoints
+  totalPoints,
+  tx
 }: {
   shareId: string;
   totalPoints: number;
+  tx?: DbSession;
 }) => {
-  return MongoOutLink.findOneAndUpdate(
-    { shareId },
-    {
-      $inc: { usagePoints: totalPoints },
-      lastTime: new Date()
+  try {
+    await injectRepo(OutLinkRepoToken).incrementUsagePointsByShareId({
+      shareId,
+      delta: totalPoints,
+      tx
+    });
+  } catch (err) {
+    logger.error('Failed to update outlink usage', { error: err });
+    if (tx !== undefined || isDbTransactionOutcomeUnknownError(err)) {
+      throw err;
     }
-  ).catch((err) => {
-    logger.error('Failed to update outlink usage', { shareId, error: err });
-  });
+  }
 };
 
 export const pushResult2Remote = async ({
@@ -210,14 +219,14 @@ export const pushResult2Remote = async ({
 }) => {
   if (!shareId || !outLinkUid || !FastGPTProUrl) return;
   try {
-    const outLink = await MongoOutLink.findOne({
+    const hookUrl = await injectRepo(OutLinkRepoToken).findHookUrlByShareId({
       shareId
     });
-    if (!outLink?.limit?.hookUrl) return;
+    if (!hookUrl) return;
 
-    axios({
+    await axios({
       method: 'post',
-      baseURL: outLink.limit.hookUrl,
+      baseURL: hookUrl,
       url: '/shareAuth/finish',
       data: {
         token: outLinkUid,
@@ -227,6 +236,10 @@ export const pushResult2Remote = async ({
       }
     });
   } catch (error) {
-    logger.error('Failed to push outlink result to remote hook', { shareId, error });
+    // 原始 AxiosError 会携带回调 token、工作流响应和上游头/正文，日志仅记录脱敏后的 HTTP 诊断摘要
+    logger.error('Failed to push outlink result to remote hook', {
+      shareId,
+      error: getSafeHttpErrorLog(error)
+    });
   }
 };

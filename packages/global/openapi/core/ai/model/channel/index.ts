@@ -33,7 +33,7 @@ export const ChannelPath: OpenAPIPath = {
     get: {
       summary: '渠道列表',
       description:
-        'team 返回当前登录成员本人渠道视图；root 带 channelType=system 时返回系统渠道视图。每条含关联模型数与可公开的聊天上游协议配置。',
+        'team 返回当前登录成员本人渠道视图；root 带 channelType=system 时返回系统渠道视图。每条含关联模型数与可公开的聊天上游协议配置。offset 必须为 pageSize 的整数倍，否则返回 400。',
       tags: [DevApiTagsMap.model],
       requestParams: { query: ListChannelsQuerySchema },
       responses: {
@@ -65,7 +65,7 @@ export const ChannelPath: OpenAPIPath = {
     put: {
       summary: '更新渠道',
       description:
-        '按指定 system/team 作用域校验渠道归属，成员仅本人渠道；未传入的字段保持原值，configs 与已有渠道配置合并，避免只修改协议时覆盖高级配置。Key 轮换即时生效。',
+        '按指定 system/team 作用域校验渠道归属，成员仅本人渠道；未传入的字段保持原值，configs 与已有渠道配置合并，模型列表与映射支持按增删差异在单渠道写锁内基于最新快照合并。Key 轮换即时生效。',
       tags: [DevApiTagsMap.model],
       requestBody: {
         content: { 'application/json': { schema: UpdateChannelBodySchema } }
@@ -172,7 +172,7 @@ export const ChannelPath: OpenAPIPath = {
     get: {
       summary: '查询渠道调用日志',
       description:
-        'system 仅 root 查询全局系统渠道日志；team 查询当前登录成员私有 group-channel 日志。groupId 由服务端推导，channelId 会先校验归属。',
+        'system 仅 root 查询全局系统渠道日志（FastGPT 入参跨度上限 31 天，实际返回范围仍受上游 AI Proxy 保留与裁剪策略限制）；team 查询当前登录成员私有 group-channel 日志（FastGPT 入参跨度上限 7 天）。时间范围须为 13 位 Unix 毫秒整数，groupId 由服务端推导，channelId 会先校验归属。offset 必须为 pageSize 的整数倍，否则返回 400。',
       tags: [DevApiTagsMap.model],
       requestParams: { query: GetChannelLogsQuerySchema },
       responses: {
@@ -202,7 +202,7 @@ export const ChannelPath: OpenAPIPath = {
     get: {
       summary: '查询渠道监控数据',
       description:
-        'system 仅 root 查询全局系统渠道监控；team 查询当前登录成员私有 group-channel 监控。groupId 由服务端推导，channelId 会先校验归属。',
+        'system 仅 root 查询全局系统渠道监控；team 查询当前登录成员私有 group-channel 监控。team 作用域或 minute 粒度须提供成对 13 位 Unix 毫秒整数时间范围（FastGPT 入参上限：minute<=2天、hour<=8天、day<=team 90天/system 366天，实际返回范围仍受上游 AI Proxy 保留与裁剪策略限制），groupId 由服务端推导，channelId 会先校验归属。',
       tags: [DevApiTagsMap.model],
       requestParams: { query: GetChannelDashboardQuerySchema },
       responses: {

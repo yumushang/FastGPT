@@ -1,13 +1,13 @@
 import { Box, Flex, type FlexProps } from '@chakra-ui/react';
-import type { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
+import type { DatasetTypeRead } from '@fastgpt/global/core/dataset/type';
+import { getDatasetTypeMeta } from '@fastgpt/global/core/dataset/utils';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import React from 'react';
-import { DatasetTypeMap } from '@fastgpt/global/core/dataset/constants';
-import { useTranslation } from 'next-i18next';
+import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 
-const DatasetTypeTag = ({ type, ...props }: { type: `${DatasetTypeEnum}` } & FlexProps) => {
-  const { t } = useTranslation();
-  const item = DatasetTypeMap[type] || DatasetTypeMap['dataset'];
+const DatasetTypeTag = ({ type, ...props }: { type: DatasetTypeRead } & FlexProps) => {
+  const { t } = useSafeTranslation();
+  const item = getDatasetTypeMeta(type);
 
   return (
     <Flex
@@ -23,7 +23,7 @@ const DatasetTypeTag = ({ type, ...props }: { type: `${DatasetTypeEnum}` } & Fle
       {...props}
     >
       <MyIcon name={item.icon as any} w={'16px'} mr={2} color={'myGray.400'} />
-      <Box>{t(item.label as any)}</Box>
+      <Box>{t(item.label)}</Box>
     </Flex>
   );
 };

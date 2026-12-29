@@ -1,12 +1,18 @@
 import type openai from 'openai';
+import type { CompletionUsage as OpenAICompletionUsage } from 'openai/resources';
 import type { Stream } from 'openai/streaming';
 import { audioFileType } from '../../../common/file/constants';
+import { isInlineImageDataUri } from '../../../common/file/image/utils';
 import z from 'zod';
+import { optionalFallbackEnum, strictEnum } from '../../../common/zod/enum';
 import { OpenObjectOpenApiMeta } from '../../../common/zod/openapi';
 import { UserChatSelectSchema } from '../../chat/input/type';
 import { ChatFileTypeEnum } from '../../chat/constants';
 
 /* 通用类型 */
+/** 模型响应内部过滤模式。调用方禁止引用时为 false，节点仅关闭角标时保留音视频。 */
+export type DatasetCiteMode = boolean | 'mediaOnly';
+
 export const ChatCompletionContentPartTextSchema = z.object({
   type: z.literal('text'),
   text: z.string(),
@@ -51,25 +57,57 @@ export type ChatCompletionSystemMessageParam = z.infer<
  *     MyCustomPartSchema
  *   ])
  */
+const IMAGE_DETAIL_VALUES = ['auto', 'low', 'high'] as const;
+const AUDIO_FORMAT_VALUES = audioFileType
+  .split(',')
+  .map((item) => item.trim().replace(/^\./, ''))
+  .filter(Boolean) as [string, ...string[]];
+const NON_IMAGE_CHAT_FILE_TYPES = [
+  ChatFileTypeEnum.audio,
+  ChatFileTypeEnum.video,
+  ChatFileTypeEnum.document,
+  ChatFileTypeEnum.unknown,
+  ChatFileTypeEnum.file
+] as const;
+const COMPLETION_FINISH_REASONS = [
+  'error',
+  'close',
+  'abnormal_close',
+  'stop',
+  'length',
+  'tool_calls',
+  'content_filter',
+  'function_call'
+] as const;
+
 export const ChatCompletionContentPartImageSchema = z.object({
   type: z.literal('image_url'),
   image_url: z.object({
     url: z.string(),
-    detail: z.enum(['auto', 'low', 'high']).optional()
+    detail: strictEnum(IMAGE_DETAIL_VALUES, {
+      reason:
+        '实时聊天与工具图片识别协议强校验，拒绝非法 detail 混入出站视觉请求或误将普通 JSON 识别为工具图片'
+    }).optional()
   }),
   key: z.string().optional()
 });
+/** 工具图片只接受可发送的 http(s) URL 或非空图片 data URI。 */
+const ChatCompletionToolImageUrlSchema = z.string().refine((url) => {
+  if (isInlineImageDataUri(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}, 'Tool image url must be an http(s) URL or base64 image data URI');
 export const ChatCompletionContentPartInputAudioSchema = z.object({
   type: z.literal('input_audio'),
   input_audio: z.object({
     data: z.string(),
-    format: z
-      .enum(
-        audioFileType
-          .split(',')
-          .map((item) => item.trim().replace(/^\./, ''))
-          .filter(Boolean) as [string, ...string[]]
-      )
+    format: strictEnum(AUDIO_FORMAT_VALUES, {
+      reason: '实时聊天音频入参协议强校验，拒绝不支持的音频格式静默降级后被后续转换丢弃'
+    })
       .optional()
       .meta({ description: '已知音频格式；未知时省略，由模型接口处理音频内容' })
   }),
@@ -98,7 +136,9 @@ export const ChatCompletionContentPartFileTypeSchema = z.object({
   type: z.literal('file_url'),
   name: z.string().optional(),
   url: z.string(),
-  fileType: z.enum(ChatFileTypeEnum).exclude([ChatFileTypeEnum.image]).optional(),
+  fileType: strictEnum(NON_IMAGE_CHAT_FILE_TYPES, {
+    reason: '实时外链文件入参协议强校验，拒绝 image 或未知类型冒充非图片文件分片'
+  }).optional(),
   key: z.string().optional()
 });
 /** FastGPT 结构化问答传输；模型请求适配时会转换为文本或工具结果。 */
@@ -130,12 +170,32 @@ export type ChatCompletionUserMessageParam = z.infer<typeof ChatCompletionUserMe
 /* ========= User end ===== */
 
 /**
- * Tool message: 对齐 openai SDK 的 ChatCompletionToolMessageParam，新增可选 `name`
- * SDK content 仅允许纯文本 part
+ * Tool message content part: FastGPT 内部扩展契约。
+ *
+ * 模型供应商的 tool message content 只接受字符串或文本 parts，openai SDK 的类型同样是
+ * `string | ChatCompletionContentPartText[]`，不接受 image_url。这里允许 image_url
+ * 是为了让工具能在内部链路里声明“取到的图片”，出站前由 loadRequestMessages 把图片
+ * 拆成这一轮 tool 结果之后的 user 视觉消息，不会把图片直接发给供应商。
+ */
+export const ChatCompletionToolMessageContentPartSchema = z.union([
+  ChatCompletionContentPartTextSchema,
+  ChatCompletionContentPartImageSchema.extend({
+    image_url: ChatCompletionContentPartImageSchema.shape.image_url.extend({
+      url: ChatCompletionToolImageUrlSchema
+    })
+  })
+]);
+export type ChatCompletionToolMessageContentPart = z.infer<
+  typeof ChatCompletionToolMessageContentPartSchema
+>;
+
+/**
+ * Tool message: 对齐 openai SDK 的 ChatCompletionToolMessageParam，新增可选 `name`。
+ * content 在内部允许带 image_url part（见上），出站时会转换；供应商只认字符串或文本 parts。
  */
 export const ChatCompletionToolMessageParamSchema = z.object({
   role: z.literal('tool'),
-  content: z.union([z.string(), z.array(ChatCompletionContentPartTextSchema)]),
+  content: z.union([z.string(), z.array(ChatCompletionToolMessageContentPartSchema)]),
   tool_call_id: z.string(),
   name: z.string().optional()
 });
@@ -196,14 +256,14 @@ export const ChatCompletionAssistantMessageParamSchema = z.object({
   tool_calls: z.array(ChatCompletionMessageToolCallSchema).optional().meta({
     description: '工具调用'
   }),
-  // FastGPT 自定义扩展。为避免与 workflow/interactive 形成循环依赖，此处用 z.any() 占位，
-  // 真实类型见 packages/global/core/workflow/template/system/interactive/type.ts:WorkflowInteractiveResponseType
+  // 已弃用：服务端断点由 chat_checkpoints 独占管理，入站 messages[].interactive 会被统一忽略。
   interactive: z
     .any()
     .optional()
     .meta({
       ...OpenObjectOpenApiMeta,
-      description: '交互式响应（FastGPT 自定义扩展）'
+      deprecated: true,
+      description: '已弃用：客户端入站交互载荷不再用于恢复工作流断点，服务端会统一忽略该字段'
     }),
   // 下面的几个，目前系统没用到
   audio: z.object({ id: z.string() }).nullish(),
@@ -252,38 +312,99 @@ export const ChatCompletionMessageParamSchema = z.discriminatedUnion('role', [
 ]);
 export type ChatCompletionMessageParam = z.infer<typeof ChatCompletionMessageParamSchema>;
 
+/* ---------- 持久化历史读契约（宽出降级） ----------
+ * 实时 API 请求与工具结构化识别继续使用上方严格 Schema；持久化历史消息读取
+ * （inputContext / toolResponses / tools[].content / contextCheckpointTail）使用下方 ReadSchema，
+ * 避免跨版本或历史未知的多模态细分枚举阻断历史记录读取。
+ */
+const ChatCompletionContentPartImageReadSchema = ChatCompletionContentPartImageSchema.extend({
+  image_url: ChatCompletionContentPartImageSchema.shape.image_url.extend({
+    detail: optionalFallbackEnum(IMAGE_DETAIL_VALUES)
+  })
+});
+const ChatCompletionContentPartInputAudioReadSchema =
+  ChatCompletionContentPartInputAudioSchema.extend({
+    input_audio: ChatCompletionContentPartInputAudioSchema.shape.input_audio.extend({
+      format: optionalFallbackEnum(AUDIO_FORMAT_VALUES).meta({
+        description: '已知音频格式；未知时省略，由模型接口处理音频内容'
+      })
+    })
+  });
+const ChatCompletionContentPartFileTypeReadSchema = ChatCompletionContentPartFileTypeSchema.extend({
+  fileType: optionalFallbackEnum(NON_IMAGE_CHAT_FILE_TYPES)
+});
+const ChatCompletionContentPartReadSchema = z.discriminatedUnion('type', [
+  ChatCompletionContentPartSelectSchema,
+  ChatCompletionContentPartTextSchema,
+  ChatCompletionContentPartImageReadSchema,
+  ChatCompletionContentPartInputAudioReadSchema,
+  ChatCompletionContentPartVideoSchema,
+  ChatCompletionContentPartFileSchema,
+  ChatCompletionContentPartFileTypeReadSchema
+]);
+
+/** 持久化历史读取专用用户消息契约：未知多模态细分枚举安全降级为 `undefined`。 */
+export const ChatCompletionUserMessageParamReadSchema = ChatCompletionUserMessageParamSchema.extend(
+  {
+    content: z.union([z.string(), z.array(ChatCompletionContentPartReadSchema)])
+  }
+);
+
+/** 持久化历史读取专用工具结构化内容分片契约：未知 `image_url.detail` 安全降级为 `undefined`。 */
+export const ChatCompletionToolMessageContentPartReadSchema = z.union([
+  ChatCompletionContentPartTextSchema,
+  ChatCompletionContentPartImageReadSchema.extend({
+    image_url: ChatCompletionContentPartImageReadSchema.shape.image_url.extend({
+      url: ChatCompletionToolImageUrlSchema
+    })
+  })
+]);
+
+const ChatCompletionToolMessageParamReadSchema = ChatCompletionToolMessageParamSchema.extend({
+  content: z.union([z.string(), z.array(ChatCompletionToolMessageContentPartReadSchema)])
+});
+
+/** 持久化历史读取专用完整消息契约（如 `contextCheckpointTail`）：未知多模态细分枚举安全降级为 `undefined`。 */
+export const ChatCompletionMessageParamReadSchema = z.discriminatedUnion('role', [
+  ChatCompletionSystemMessageParamSchema.extend(messageParamExtraFields),
+  ChatCompletionDeveloperMessageParamSchema.extend(messageParamExtraFields),
+  ChatCompletionUserMessageParamReadSchema.extend(messageParamExtraFields),
+  ChatCompletionAssistantMessageParamSchema.extend(messageParamExtraFields),
+  ChatCompletionToolMessageParamReadSchema.extend(messageParamExtraFields),
+  ChatCompletionFunctionMessageParamSchema.extend(messageParamExtraFields)
+]);
+
 /* ========= Message end ===== */
 
 /* ===== 一些自定义扩展类型 ===== */
-// Stream response
-export type StreamResponseType = Stream<
-  openai.Chat.Completions.ChatCompletionChunk & { error?: any }
->;
-export type UnStreamResponseType = openai.Chat.Completions.ChatCompletion & {
-  error?: any;
+/** OpenAI 兼容渠道的缓存扩展；prompt_tokens 包含缓存读取与创建。 */
+export type LLMCompletionUsage = OpenAICompletionUsage & {
+  cache_creation_tokens?: number;
+  prompt_cache_hit_tokens?: number;
+  prompt_tokens_details?: OpenAICompletionUsage['prompt_tokens_details'] & {
+    cache_read_tokens?: number;
+    cache_write_tokens?: number;
+    cache_creation_tokens?: number;
+  };
 };
 
+// Stream response
+export type StreamResponseType = Stream<
+  Omit<openai.Chat.Completions.ChatCompletionChunk, 'usage'> & {
+    error?: any;
+    usage?: LLMCompletionUsage | null;
+  }
+>;
+export type UnStreamResponseType = Omit<openai.Chat.Completions.ChatCompletion, 'usage'> & {
+  error?: any;
+  usage?: LLMCompletionUsage;
+};
+
+// `z.literal(null)` 必须位于 `optionalFallbackEnum` 之前，确保显式 `null` 保持为 `null`，不被 `.catch(undefined)` 吞成 `undefined`。
 export const CompletionFinishReasonSchema = z
-  .union([
-    z.enum([
-      'error',
-      'close',
-      'abnormal_close',
-      'stop',
-      'length',
-      'tool_calls',
-      'content_filter',
-      'function_call'
-    ]),
-    z.literal(null),
-    z.undefined()
-  ])
+  .union([z.literal(null), optionalFallbackEnum(COMPLETION_FINISH_REASONS)])
   .meta({ description: '模型完成原因' });
 export type CompletionFinishReason = z.infer<typeof CompletionFinishReasonSchema>;
-
-// export type { Stream };
-export * from 'openai';
-export * from 'openai/resources';
 
 // openai v6 把 ChatCompletionTool 拆成 function | custom 联合，FastGPT 内部仅产/消费 function
 import type {

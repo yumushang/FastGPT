@@ -1,3 +1,4 @@
+import { answerGraph } from '#fastgpt/app/test/utils/workflowFixture';
 import handler from '@/pages/api/core/app/detail';
 import { onCreateApp } from '@/pages/api/core/app/create';
 import publishHandler from '@/pages/api/core/app/version/publish';
@@ -17,16 +18,18 @@ import {
   PerResourceTypeEnum,
   ReadPermissionVal
 } from '@fastgpt/global/support/permission/constant';
-import { MongoResourcePermission } from '@fastgpt/service/support/permission/schema';
-import { MongoAppVersion } from '@fastgpt/service/core/app/version/schema';
-import { MongoDataset } from '@fastgpt/service/core/dataset/schema';
+import { insertAppDoc } from '@test/utils/appFixture';
+import { insertResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
+import { findOneAppVersionDoc, updateManyAppVersionDocs } from '@test/utils/appVersionFixture';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { getFakeUsers, getUser } from '@test/datas/users';
 import { getModelTestDefaults } from '@test/modelCache';
 import { Call } from '@test/utils/request';
 import { describe, expect, it } from 'vitest';
 
 describe('get app detail api', () => {
-  it('returns draft workflow as nodes', async () => {
+  it('returns the draft by default and the current release when requested', async () => {
     const [owner] = (await getFakeUsers(1)).members;
     const appId = await onCreateApp({
       name: 'detail nodes app',
@@ -34,24 +37,27 @@ describe('get app detail api', () => {
       type: AppTypeEnum.workflow,
       teamId: owner.teamId,
       tmbId: owner.tmbId,
-      nodes: [
-        {
-          nodeId: 'start-1',
-          flowNodeType: 'workflowStart',
-          name: 'Start',
-          inputs: [
-            {
-              key: 'query',
-              label: 'Query',
-              renderTypeList: [FlowNodeInputTypeEnum.input]
-            }
-          ],
-          outputs: []
-        }
-      ],
-      edges: [],
+      ...answerGraph(),
       chatConfig: { welcomeText: 'hello' }
     });
+    const draft = await Call<PublishAppBodyType>(publishHandler, {
+      auth: owner,
+      query: { appId },
+      body: {
+        autoSave: true,
+        nodes: [
+          {
+            nodeId: 'draft-start',
+            flowNodeType: FlowNodeTypeEnum.workflowStart,
+            name: 'Draft',
+            inputs: [],
+            outputs: []
+          }
+        ],
+        chatConfig: { welcomeText: 'draft' }
+      }
+    });
+    expect(draft.code).toBe(200);
 
     const res = await Call<Record<string, never>, GetAppDetailQueryType, GetAppDetailResponseType>(
       handler,
@@ -63,8 +69,17 @@ describe('get app detail api', () => {
     );
 
     expect(res.code).toBe(200);
-    expect(res.data.nodes.map((node) => node.nodeId)).toEqual(['start-1']);
+    expect(res.data.nodes.map((node) => node.nodeId)).toEqual(['draft-start']);
     expect(res.data).not.toHaveProperty('modules');
+
+    const published = await Call<
+      Record<string, never>,
+      GetAppDetailQueryType,
+      GetAppDetailResponseType
+    >(handler, { auth: owner, query: { appId, version: 'published' } });
+    expect(published.code).toBe(200);
+    expect(published.data.nodes.map(({ nodeId }) => nodeId)).toEqual(['start', 'answer']);
+    expect(published.data.chatConfig.welcomeText).toBe('hello');
   });
 
   it.each([
@@ -79,13 +94,17 @@ describe('get app detail api', () => {
     async ({ flowNodeType, inputKey }) => {
       const owner = await getUser(`detail-dataset-${getNanoid(6)}`);
       const embeddingModel = getModelTestDefaults().embedding;
-      const dataset = await MongoDataset.create({
-        name: 'Dataset before rename',
-        avatar: '/icon/old-dataset.svg',
-        vectorModelId: embeddingModel.modelId,
-        vectorModel: embeddingModel.model,
-        teamId: owner.teamId,
-        tmbId: owner.tmbId
+      if (!embeddingModel) throw new Error('Missing test embedding model');
+      const datasetRepo = injectRepo(DatasetRepoToken);
+      const dataset = await datasetRepo.create({
+        data: {
+          name: 'Dataset before rename',
+          avatar: '/icon/old-dataset.svg',
+          vectorModelId: embeddingModel.modelId,
+          vectorModel: embeddingModel.model,
+          teamId: String(owner.teamId),
+          tmbId: String(owner.tmbId)
+        }
       });
       const datasetId = String(dataset._id);
       const appId = await onCreateApp({
@@ -134,15 +153,15 @@ describe('get app detail api', () => {
       });
       expect(saved.code, JSON.stringify(saved)).toBe(200);
 
-      const version = await MongoAppVersion.findOne({ appId }).sort({ time: -1, _id: -1 }).lean();
+      const version = await findOneAppVersionDoc({ appId }, { sort: { time: -1, _id: -1 } });
       expect(version?.nodes[0].inputs.find((input) => input.key === inputKey)?.value).toEqual(
         isDatasetParams ? { datasets: [{ datasetId }], similarity: 0.5, limit: 5 } : [{ datasetId }]
       );
 
-      await MongoDataset.updateOne(
-        { _id: dataset._id },
-        { $set: { name: 'Current dataset name', avatar: '/icon/current-dataset.svg' } }
-      );
+      await datasetRepo.updateConfigById({
+        id: datasetId,
+        data: { name: 'Current dataset name', avatar: '/icon/current-dataset.svg' }
+      });
       const detail = await Call<
         Record<string, never>,
         GetAppDetailQueryType,
@@ -166,54 +185,193 @@ describe('get app detail api', () => {
     }
   );
 
-  it('does not expose workflow configuration to a read-only collaborator', async () => {
-    const owner = await getUser(`detail-owner-${getNanoid(6)}`);
-    const reader = await getUser(`detail-reader-${getNanoid(6)}`, owner.teamId);
+  it.each([undefined, 'published'] as const)(
+    'does not expose %s workflow configuration to a read-only collaborator',
+    async (version) => {
+      const owner = await getUser(`detail-owner-${getNanoid(6)}`);
+      const reader = await getUser(`detail-reader-${getNanoid(6)}`, owner.teamId);
+      const appId = await onCreateApp({
+        name: 'private workflow config',
+        intro: '',
+        type: AppTypeEnum.workflow,
+        teamId: owner.teamId,
+        tmbId: owner.tmbId,
+        nodes: [
+          {
+            nodeId: 'start-1',
+            flowNodeType: 'workflowStart',
+            name: 'Start',
+            inputs: [],
+            outputs: []
+          }
+        ],
+        edges: [],
+        chatConfig: {
+          instruction: 'private instruction',
+          scheduledTriggerConfig: {
+            cronString: '0 9 * * *',
+            timezone: 'Asia/Shanghai',
+            defaultPrompt: 'private prompt'
+          }
+        }
+      });
+      await insertResourcePermissionDoc({
+        resourceType: PerResourceTypeEnum.app,
+        teamId: owner.teamId,
+        resourceId: appId,
+        tmbId: reader.tmbId,
+        permission: ReadPermissionVal
+      });
+
+      const res = await Call<
+        Record<string, never>,
+        GetAppDetailQueryType,
+        GetAppDetailResponseType
+      >(handler, {
+        auth: reader,
+        headers: {},
+        query: { appId, version }
+      });
+
+      expect(res.code).toBe(200);
+      expect(res.data.nodes).toEqual([]);
+      expect(res.data.edges).toEqual([]);
+      expect(res.data.chatConfig).toEqual({});
+    }
+  );
+
+  it('falls back unrecognized node and Agent tool metadataLocale to en across detail and auto-save', async () => {
+    const owner = await getUser(`detail-locale-${getNanoid(6)}`);
     const appId = await onCreateApp({
-      name: 'private workflow config',
-      intro: '',
+      name: 'Agent metadataLocale fallback',
       type: AppTypeEnum.workflow,
       teamId: owner.teamId,
       tmbId: owner.tmbId,
       nodes: [
         {
           nodeId: 'start-1',
-          flowNodeType: 'workflowStart',
+          flowNodeType: FlowNodeTypeEnum.workflowStart,
           name: 'Start',
           inputs: [],
           outputs: []
+        },
+        {
+          nodeId: 'tool-1',
+          flowNodeType: FlowNodeTypeEnum.tool,
+          name: 'Tool',
+          pluginId: 'systemTool-missing-locale-node',
+          metadataLocale: 'zh-CN',
+          inputs: [],
+          outputs: []
+        },
+        {
+          nodeId: 'agent-1',
+          flowNodeType: FlowNodeTypeEnum.agent,
+          name: 'Agent',
+          inputs: [
+            {
+              key: NodeInputKeyEnum.selectedTools,
+              label: 'Selected tools',
+              renderTypeList: [FlowNodeInputTypeEnum.hidden],
+              value: [
+                {
+                  id: 'systemTool-missing-locale-tool',
+                  metadataLocale: 'zh-CN',
+                  config: {}
+                }
+              ]
+            }
+          ],
+          outputs: []
         }
       ],
-      edges: [],
-      chatConfig: {
-        instruction: 'private instruction',
-        scheduledTriggerConfig: {
-          cronString: '0 9 * * *',
-          timezone: 'Asia/Shanghai',
-          defaultPrompt: 'private prompt'
+      edges: []
+    });
+    const updated = await updateManyAppVersionDocs(
+      { appId },
+      {
+        $set: {
+          'nodes.1.metadataLocale': 'ja-JP',
+          'nodes.2.inputs.0.value.0.metadataLocale': 'ja-JP'
         }
       }
+    );
+    expect(updated.modifiedCount).toBeGreaterThan(0);
+
+    const detailRes = await Call<
+      Record<string, never>,
+      GetAppDetailQueryType,
+      GetAppDetailResponseType
+    >(handler, {
+      auth: owner,
+      headers: {},
+      query: { appId }
     });
-    await MongoResourcePermission.create({
-      resourceType: PerResourceTypeEnum.app,
+
+    expect(detailRes.code).toBe(200);
+    expect(detailRes.data.nodes.find((node) => node.nodeId === 'tool-1')?.metadataLocale).toBe(
+      'en'
+    );
+    const detailTools = detailRes.data.nodes
+      .find((node) => node.nodeId === 'agent-1')
+      ?.inputs.find((input) => input.key === NodeInputKeyEnum.selectedTools)?.value;
+    expect(detailTools).toMatchObject([
+      {
+        id: 'systemTool-missing-locale-tool',
+        metadataLocale: 'en'
+      }
+    ]);
+
+    const editedNodes = detailRes.data.nodes.map((node) =>
+      node.nodeId === 'start-1' ? { ...node, name: 'Start renamed' } : node
+    );
+    const saveRes = await Call<PublishAppBodyType>(publishHandler, {
+      auth: owner,
+      query: { appId },
+      body: {
+        isPublish: false,
+        autoSave: true,
+        nodes: editedNodes,
+        edges: detailRes.data.edges,
+        chatConfig: detailRes.data.chatConfig
+      }
+    });
+
+    expect(saveRes.code).toBe(200);
+    const draft = await findOneAppVersionDoc({ appId, isAutoSave: true });
+    expect(draft?.nodes.find((node) => node.nodeId === 'tool-1')?.metadataLocale).toBe('en');
+    const savedTools = draft?.nodes
+      .find((node) => node.nodeId === 'agent-1')
+      ?.inputs.find((input) => input.key === NodeInputKeyEnum.selectedTools)?.value;
+    expect(savedTools).toMatchObject([
+      {
+        id: 'systemTool-missing-locale-tool',
+        metadataLocale: 'en'
+      }
+    ]);
+  });
+
+  it('succeeds when a legacy app document persists updateTime as null', async () => {
+    const owner = await getUser(`detail-null-update-${getNanoid(6)}`);
+    const legacyApp = await insertAppDoc({
+      name: 'Legacy Null UpdateTime Detail App',
+      type: AppTypeEnum.workflow,
       teamId: owner.teamId,
-      resourceId: appId,
-      tmbId: reader.tmbId,
-      permission: ReadPermissionVal
+      tmbId: owner.tmbId,
+      updateTime: null
     });
 
     const res = await Call<Record<string, never>, GetAppDetailQueryType, GetAppDetailResponseType>(
       handler,
       {
-        auth: reader,
+        auth: owner,
         headers: {},
-        query: { appId }
+        query: { appId: String(legacyApp._id) }
       }
     );
 
     expect(res.code).toBe(200);
-    expect(res.data.nodes).toEqual([]);
-    expect(res.data.edges).toEqual([]);
-    expect(res.data.chatConfig).toEqual({});
+    expect(res.data._id).toBe(String(legacyApp._id));
+    expect(res.data.updateTime).toEqual(new Date(0));
   });
 });

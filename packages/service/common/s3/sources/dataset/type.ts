@@ -1,3 +1,4 @@
+import { strictEnum } from '@fastgpt/global/common/zod/enum';
 import { ObjectIdSchema } from '@fastgpt/global/common/type/mongo';
 import { sangforFileParseConfigSchema } from '@fastgpt/global/core/dataset/type';
 import { ReadStream } from 'fs';
@@ -7,7 +8,10 @@ export const CreateUploadDatasetFileParamsSchema = z.object({
   filename: z.string().nonempty(),
   datasetId: ObjectIdSchema,
   maxFileSize: z.number().positive().optional(),
-  size: z.number().int().positive().optional()
+  size: z.number().int().positive().optional(),
+  fileCategory: strictEnum(['document', 'audio', 'video'], {
+    reason: '文件上传预签名写路径分类校验'
+  }).optional()
 });
 export type CreateUploadDatasetFileParams = z.infer<typeof CreateUploadDatasetFileParamsSchema>;
 
@@ -20,13 +24,6 @@ export const CreateGetDatasetFileURLParamsSchema = z.object({
   external: z.boolean().optional()
 });
 export type CreateGetDatasetFileURLParams = z.infer<typeof CreateGetDatasetFileURLParamsSchema>;
-
-export const DeleteDatasetFilesByPrefixParamsSchema = z.object({
-  datasetId: ObjectIdSchema.optional()
-});
-export type DeleteDatasetFilesByPrefixParams = z.infer<
-  typeof DeleteDatasetFilesByPrefixParamsSchema
->;
 
 export const GetDatasetFileContentParamsSchema = z.object({
   teamId: ObjectIdSchema,

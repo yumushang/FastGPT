@@ -1,7 +1,32 @@
 import z from 'zod';
-import type { ClientSession } from '../mongo';
 import { DatasetVectorSearchDataSchema } from '@fastgpt/global/core/dataset/vectorData/type';
+import {
+  HNSW_EF_SEARCH_MIN,
+  HNSW_EF_SEARCH_MAX
+} from '@fastgpt/global/core/dataset/vectorData/constants';
 import { IntSchema } from '@fastgpt/global/common/zod';
+
+/** 已向存储发出不可幂等的请求，无法确认完整回执时只允许显式恢复。 */
+export class VectorInsertOutcomeUnknownError extends Error {
+  constructor(cause: unknown) {
+    super('Vector insert outcome unknown', { cause });
+    this.name = 'VectorInsertOutcomeUnknownError';
+  }
+}
+
+/** SQL 与 Milvus 主键必须是正整数的规范十进制表示，避免隐式转换命中别的行。 */
+export const assertNumericVectorIds = (ids: readonly string[]) => {
+  if (
+    !ids.length ||
+    ids.some(
+      (id) =>
+        typeof id !== 'string' ||
+        !/^[1-9]\d{0,18}$/.test(id) ||
+        BigInt(id) > BigInt('9223372036854775807')
+    )
+  )
+    throw new Error('Invalid numeric vector ID');
+};
 
 // Embedding recall item schema
 export const EmbeddingRecallItemSchema = z.object({
@@ -17,7 +42,7 @@ export const InsertVectorControllerPropsSchema = z.object({
   datasetId: z.string(),
   collectionId: z.string(),
   vectors: z.array(z.array(z.number())),
-  // 全文文本,与 vectors 一一对应(provider=milvus 时写 modeldata_v2 的 text;其他向量库忽略)
+  // 全文原文与 vectors 一一对应；Milvus 写入 text 字段，SQL provider 写库前经外置分析器切词后写入全文列。
   texts: z.array(z.string()).optional()
 });
 export type InsertVectorControllerPropsType = z.infer<typeof InsertVectorControllerPropsSchema>;
@@ -28,44 +53,29 @@ export const InsertVectorResponseSchema = z.object({
 });
 export type InsertVectorResponseType = z.infer<typeof InsertVectorResponseSchema>;
 
-/** 业务删除入参：按 id 或 idList 删除时，必须提供知识库上下文以失效计数缓存。 */
-export const DelDatasetVectorCtrlPropsSchema = z.union([
-  z.object({
-    teamId: z.string(),
-    id: z.string(),
-    // 仅用于删除后的知识库缓存失效，不参与删除范围。
-    datasetId: z.string(),
-    retry: z.number().optional()
+/* 清理任务的完整归属不能被宽松的联合分支剥离。其余分支供存储工具直接调用。 */
+export const DeleteVectorControllerPropsSchema = z.union([
+  z.strictObject({
+    teamId: z.string().min(1),
+    datasetId: z.string().min(1),
+    collectionId: z.string().min(1),
+    idList: z.array(z.string().min(1)).min(1)
   }),
-  z.object({
+  z.strictObject({ teamId: z.string(), id: z.string() }),
+  z.strictObject({
     teamId: z.string(),
     datasetIds: z.array(z.string()),
-    collectionIds: z.array(z.string()).optional(),
-    retry: z.number().optional()
+    collectionIds: z.array(z.string()).optional()
   }),
-  z.object({
-    teamId: z.string(),
-    idList: z.array(z.string()),
-    datasetId: z.string(),
-    retry: z.number().optional()
-  })
-]);
-export type DelDatasetVectorCtrlPropsType = z.infer<typeof DelDatasetVectorCtrlPropsSchema>;
-
-/** 向量适配器只接收物理删除参数，缓存失效用的单库上下文由控制层剥离。 */
-export const DeleteVectorControllerPropsSchema = z.union([
-  DelDatasetVectorCtrlPropsSchema.options[0].omit({ datasetId: true }),
-  DelDatasetVectorCtrlPropsSchema.options[1],
-  DelDatasetVectorCtrlPropsSchema.options[2].omit({ datasetId: true })
+  z.strictObject({ teamId: z.string(), idList: z.array(z.string()) })
 ]);
 export type DeleteVectorControllerPropsType = z.infer<typeof DeleteVectorControllerPropsSchema>;
 
-/** 刷新待替换向量的清理扫描时间；已不存在的向量无需补建。 */
-export const RefreshVectorCreateTimePropsSchema = z.object({
-  teamId: z.string(),
-  idList: z.array(z.string())
-});
-export type RefreshVectorCreateTimeProps = z.infer<typeof RefreshVectorCreateTimePropsSchema>;
+export type VectorCollectionScope = { teamId: string; datasetId: string; collectionId: string };
+
+/** 仅投影物理主键和归属。按 ID 核验引用，或按主键遍历指定时间之前的存量。 */
+export type VectorRow = VectorCollectionScope & { id: string };
+export type VectorRowQuery = { ids: string[] } | { after?: string; limit: number; before: Date };
 
 // Embedding recall props schema
 export const EmbeddingRecallCtrlPropsSchema = z.object({
@@ -74,7 +84,7 @@ export const EmbeddingRecallCtrlPropsSchema = z.object({
   datasetVectorData: z.array(DatasetVectorSearchDataSchema).optional(),
   vector: z.array(z.number()),
   limit: z.number(),
-  hnswEfSearch: IntSchema.min(100).max(1000).meta({
+  hnswEfSearch: IntSchema.min(HNSW_EF_SEARCH_MIN).max(HNSW_EF_SEARCH_MAX).meta({
     description: '本次 HNSW 搜索宽度，由召回入口统一限制在 100～1000 后传入'
   }),
   forbidCollectionIdList: z.array(z.string()),
@@ -88,16 +98,6 @@ export const EmbeddingRecallResponseSchema = z.object({
   results: z.array(EmbeddingRecallItemSchema)
 });
 export type EmbeddingRecallResponseType = z.infer<typeof EmbeddingRecallResponseSchema>;
-
-// Get vector data by time response schema
-export const GetVectorDataByTimeResponseSchema = z.array(
-  z.object({
-    id: z.string(),
-    teamId: z.string(),
-    datasetId: z.string()
-  })
-);
-export type GetVectorDataByTimeResponseType = z.infer<typeof GetVectorDataByTimeResponseSchema>;
 
 // Get vector count props schema
 export const GetVectorCountPropsSchema = z.object({
@@ -113,24 +113,30 @@ export type VectorStoreHooks = {
 };
 
 // ==================== Vector Controller Interface ====================
-export interface VectorControllerType {
+export type VectorControllerType = {
   /**
-   * Initialize vector database (create tables, indexes, etc.)
+   * Initialize vector database (create tables, indexes, etc.).
+   * Returning `false` signals a degraded initialization failure so callers skip follow-up index preparation.
    */
-  init(): Promise<void>;
+  init(): Promise<boolean | void>;
 
-  /**
-   * Insert vectors into the database
-   */
-  insert(props: InsertVectorControllerPropsType): Promise<InsertVectorResponseType>;
+  /** 业务写入在准备完成、首条写请求发出前等待登记，每批仅一次。独立探测可省略。 */
+  insert(
+    props: InsertVectorControllerPropsType,
+    beforeInsert?: () => Promise<void>
+  ): Promise<InsertVectorResponseType>;
 
   /**
    * Delete vectors from the database
    */
   delete(props: DeleteVectorControllerPropsType): Promise<void>;
 
-  /** 保留原向量内容，只刷新 createTime，使替换后的孤儿向量能重新进入 cron 扫描窗口。 */
-  refreshCreateTime(props: RefreshVectorCreateTimeProps): Promise<void>;
+  listVectorRows(props: VectorRowQuery): Promise<VectorRow[]>;
+
+  /** 按物理主键续查单个集合，仅用于超时写入恢复。 */
+  listVectorIds(
+    props: VectorCollectionScope & { after?: string; limit: number }
+  ): Promise<string[]>;
 
   /**
    * Embedding recall/search vectors
@@ -138,15 +144,16 @@ export interface VectorControllerType {
   embRecall(props: EmbeddingRecallCtrlPropsType): Promise<EmbeddingRecallResponseType>;
 
   /**
-   * Get vector data by time range
+   * Full-text recall/search within the vector store, returning vector-row IDs and scores.
+   * Ownership verification and chunk deduplication are handled uniformly by the business recall layer.
    */
-  getVectorDataByTime(start: Date, end: Date): Promise<GetVectorDataByTimeResponseType>;
+  fullTextRecall(props: FullTextSearchProps): Promise<FullTextRecallResponseType>;
 
   /**
    * Get vector count by filters
    */
   getVectorCount(props: GetVectorCountPropsType): Promise<number>;
-}
+};
 
 // ==================== 全文检索共享类型 ====================
 export type FullTextSearchProps = {
@@ -158,36 +165,10 @@ export type FullTextSearchProps = {
   filterCollectionIdList?: string[];
 };
 
+export type FullTextRecallResponseType = EmbeddingRecallResponseType;
+
 export type FullTextSearchItem = {
-  dataId: string; // dataset_data._id,由引擎各自归一化返回(milvus 按向量 id 反查)
+  dataId: string; // dataset_datas._id，原生全文命中按有效向量引用反查为业务 ID
   collectionId: string;
   score: number;
 };
-
-export type FullTextWriteProps = {
-  dataId: string;
-  teamId: string;
-  datasetId: string;
-  collectionId: string;
-  fullText: string;
-};
-
-/**
- * 全文检索统一接口。
- * 写/删契约:mongo 实现真实落库;milvus 实现为空(milvus 写/删由向量 insert/update/delete 通道承载,
- * 单表方案全文行即向量行)。
- * 写/删方法均支持可选 session,供 data 层事务内与主数据一并提交(milvus 空实现忽略 session)。
- */
-export interface FullTextStore {
-  search(props: FullTextSearchProps): Promise<FullTextSearchItem[]>;
-  write(props: FullTextWriteProps[], session?: ClientSession): Promise<void>;
-  deleteByDataId(dataId: string, session?: ClientSession): Promise<void>;
-  deleteByDatasetIds(
-    props: { teamId: string; datasetIds: string[] },
-    session?: ClientSession
-  ): Promise<void>;
-  deleteByCollectionIds(
-    props: { teamId: string; datasetIds: string[]; collectionIds: string[] },
-    session?: ClientSession
-  ): Promise<void>;
-}

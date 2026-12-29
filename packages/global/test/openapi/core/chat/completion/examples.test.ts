@@ -1,13 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { getChatCompletionResponseExamples } from '../../../../../openapi/core/chat/completion/examples';
 import { openAPIDocument } from '../../../../../openapi/provider/devapi';
-import {
-  AgentPlanSchema,
-  AgentPlanStatusSchema,
-  AgentPlanStepStatusSchema
-} from '../../../../../core/ai/agent/type';
-import { InteractiveNodeResponseTypeSchema } from '../../../../../core/workflow/template/system/interactive/type';
+import { AgentPlanSchema, AgentPlanStepStatusSchema } from '../../../../../core/ai/agent/type';
+import { ClientInteractiveCardSchema } from '../../../../../core/workflow/template/system/interactive/type';
 import { SseResponseEventEnum } from '../../../../../core/workflow/runtime/constants';
+import { SUB_AGENT_INNER_SSE_EVENT_SET } from '../../../../../core/workflow/runtime/sse';
 import {
   ChatHistoryItemResSchema,
   ToolModuleResponseItemSchema,
@@ -81,10 +78,18 @@ describe.each(['v1', 'v2'] as const)('completion response examples %s', (version
     expect(
       trace.some(({ event }) => event === (version === 'v1' ? 'flowResponses' : 'flowNodeResponse'))
     ).toBe(true);
+    expect(events.has('planStatus')).toBe(false);
     for (const data of events.get('plan')!)
       expect(AgentPlanSchema.safeParse(data.plan).success).toBe(true);
-    for (const data of events.get('planStatus')!)
-      expect(AgentPlanStatusSchema.safeParse(data.planStatus).success).toBe(true);
+    for (const data of events.get('subAgentEvent')!) {
+      expect(Array.isArray(data.toolCallPath) && data.toolCallPath.length > 0).toBe(true);
+      expect(SUB_AGENT_INNER_SSE_EVENT_SET.has(data.event)).toBe(true);
+      if (data.event === 'toolCall') {
+        expect(ToolModuleResponseItemSchema.safeParse(data.data.tool).success).toBe(true);
+      } else if (data.event === 'plan') {
+        expect(AgentPlanSchema.safeParse(data.data.plan).success).toBe(true);
+      }
+    }
     for (const data of events.get('toolCall')!)
       expect(ToolModuleResponseItemSchema.safeParse(data.tool).success).toBe(true);
     for (const name of ['toolParams', 'toolResponse']) {
@@ -96,7 +101,7 @@ describe.each(['v1', 'v2'] as const)('completion response examples %s', (version
     for (const data of events.get('skillCall')!)
       expect(SkillModuleResponseItemSchema.safeParse(data.skill).success).toBe(true);
     for (const data of events.get('interactive')!)
-      expect(InteractiveNodeResponseTypeSchema.safeParse(data.interactive).success).toBe(true);
+      expect(ClientInteractiveCardSchema.safeParse(data.interactive).success).toBe(true);
     if (version === 'v2')
       for (const data of events.get('flowNodeResponse')!)
         expect(ChatHistoryItemResSchema.safeParse(data).success).toBe(true);
@@ -117,23 +122,12 @@ describe.each(['v1', 'v2'] as const)('completion response examples %s', (version
       frames('interactive')
         .map(({ data }) => data.interactive.type)
         .sort()
-    ).toEqual(
-      [
-        'userSelect',
-        'userInput',
-        'agentAsk',
-        'paymentPause',
-        'childrenInteractive',
-        'toolChildrenInteractive',
-        'loopInteractive',
-        'loopRunInteractive'
-      ].sort()
-    );
+    ).toEqual(['userSelect', 'userInput', 'agentAsk', 'paymentPause'].sort());
     expect(
-      frames('planStatus')
-        .map(({ data }) => data.planStatus.status)
+      frames('subAgentEvent')
+        .map(({ data }) => data.event)
         .sort()
-    ).toEqual([...AgentPlanStatusSchema.shape.status.options].sort());
+    ).toEqual(['answer', 'plan', 'toolCall']);
     expect(
       frames('plan')
         .flatMap(({ data }) => data.plan.steps.map((step: { status: string }) => step.status))
@@ -144,7 +138,7 @@ describe.each(['v1', 'v2'] as const)('completion response examples %s', (version
       '导演：新海诚',
       null
     ]);
-    expect(frames('error').some(({ data }) => data.code === 510003 && data.statusText)).toBe(true);
+    expect(frames('error').some(({ data }) => data.code === 511001 && data.statusText)).toBe(true);
     for (const key of ['interactiveUserSelect', 'interactiveUserInput'] as const) {
       expect(parseFrames(examples.sse[key].value)).toHaveLength(2);
     }
@@ -157,8 +151,17 @@ describe.each(['v1', 'v2'] as const)('completion response examples %s', (version
     for (const key of ['interactiveUserSelect', 'interactiveUserInput'] as const) {
       const json = examples.json[key].value.choices[0].message.content[0];
       const interactive = parseFrames(examples.sse[key].value)[0].data.interactive;
-      expect(interactive).toEqual(json.interactive);
-      expect(Object.keys(interactive).sort()).toEqual(['params', 'type']);
+      expect(interactive.type).toBe(json.interactive.type);
+      expect(interactive.params).toEqual(json.interactive.params);
+      expect(ClientInteractiveCardSchema.safeParse(json.interactive).success).toBe(true);
+      expect(Object.keys(json.interactive).sort()).toEqual([
+        'interruptId',
+        'params',
+        'status',
+        'type'
+      ]);
+      expect(Object.keys(interactive).sort()).toEqual(['interruptId', 'params', 'status', 'type']);
+      expect('parentToolCallId' in json.interactive).toBe(false);
       expect('type' in json).toBe(version === 'v1');
     }
   });

@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BullMQBinding } from '@fastgpt/dal/redis/bullmq';
 import {
   AppDeleteMQService,
   appDeleteMQService
@@ -12,6 +11,7 @@ import {
 import { CollectionUpdateMQService } from '@fastgpt/dal/redis/bullmq/services/collectionUpdate';
 import { S3FileDeleteMQService } from '@fastgpt/dal/redis/bullmq/services/s3FileDelete';
 import { SkillDeleteMQService } from '@fastgpt/dal/redis/bullmq/services/skillDelete';
+import { createBinding, createLogger } from './bullmqTestHelpers';
 
 describe('BullMQ business services', () => {
   beforeEach(() => {
@@ -28,11 +28,7 @@ describe('BullMQ business services', () => {
       add: vi.fn().mockResolvedValue({ id: 'job-1' }),
       getJob: vi.fn().mockResolvedValue(null)
     };
-    const binding = {
-      getQueue: vi.fn(() => queue),
-      getWorker: vi.fn(),
-      getLogger: vi.fn(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }))
-    } as unknown as BullMQBinding;
+    const binding = createBinding({ queue });
     const service = new AppDeleteMQService(binding);
     const data = { teamId: 'team-1', appId: 'app-1' };
 
@@ -55,16 +51,93 @@ describe('BullMQ business services', () => {
     expect(queue.getJob).toHaveBeenCalledWith('team-1-app-1');
   });
 
+  it('keeps older pending repeat slots during backoff without blocking the next slot or manual jobs', async () => {
+    const queue = {
+      getJob: vi.fn(),
+      getRanges: vi
+        .fn()
+        .mockResolvedValue([
+          '123',
+          'repeat:daily:86400000',
+          'repeat:daily:172800000',
+          'repeat:future:172800000'
+        ])
+    };
+    const service = new DatasetSyncMQService(createBinding({ queue }));
+    const next = new Date(172800005);
+    expect(
+      await service.getPendingScheduleIds(
+        new Map([
+          ['daily', next],
+          ['future', next],
+          ['manual', undefined]
+        ])
+      )
+    ).toEqual(new Set(['daily']));
+    expect(queue.getRanges).toHaveBeenCalledWith(
+      expect.arrayContaining(['active', 'wait', 'delayed']),
+      0,
+      99,
+      true
+    );
+    expect(queue.getJob).not.toHaveBeenCalled();
+  });
+
+  it('batches scheduler and job reads, preserving slots across missing jobs and per-job errors', async () => {
+    const failure = new Error('unavailable');
+    const opts = JSON.stringify({ repeat: { offset: 3600000 } });
+    const pipeline = {
+      zscore: vi.fn(),
+      hget: vi.fn(),
+      exec: vi
+        .fn()
+        .mockResolvedValueOnce([
+          [null, '86400000'],
+          [null, null],
+          [null, '86400000'],
+          [null, '86400000']
+        ])
+        .mockResolvedValueOnce([
+          [failure, null],
+          [null, null],
+          [null, opts]
+        ])
+        .mockResolvedValueOnce([[null, '86400000']])
+        .mockResolvedValueOnce([[null, opts]])
+    };
+    const client = { pipeline: () => pipeline, zrange: vi.fn().mockResolvedValue(['a', 'c', 'd']) };
+    const queue = {
+      client: Promise.resolve(client),
+      keys: { repeat: 'schedules' },
+      toKey: (key: string) => key,
+      getJob: vi.fn(),
+      getJobSchedulersCount: vi.fn().mockResolvedValue(3)
+    };
+    const service = new DatasetSyncMQService(createBinding({ queue }));
+    await expect(service.getScheduledTimes(['a', 'b', 'c', 'd'])).resolves.toEqual([
+      { status: 'rejected', reason: failure },
+      { status: 'fulfilled', value: undefined },
+      { status: 'fulfilled', value: undefined },
+      { status: 'fulfilled', value: new Date(90000000) }
+    ]);
+    expect(pipeline.exec).toHaveBeenCalledTimes(2);
+    expect(pipeline.hget.mock.calls.map(([key]) => key)).toEqual([
+      'repeat:a:86400000',
+      'repeat:c:86400000',
+      'repeat:d:86400000'
+    ]);
+    expect(queue.getJob).not.toHaveBeenCalled();
+    await expect(service.getScheduledTime('d')).resolves.toEqual(new Date(90000000));
+    expect(await Array.fromAsync(service.iterateSchedulerIds())).toEqual([['a', 'c', 'd']]);
+    expect(client.zrange).toHaveBeenCalledWith('schedules', 0, 2);
+  });
+
   it('uses failed-job recovery for Dataset deletion jobs', async () => {
     const queue = {
       add: vi.fn().mockResolvedValue({ id: 'job-2' }),
       getJob: vi.fn().mockResolvedValue(null)
     };
-    const binding = {
-      getQueue: vi.fn(() => queue),
-      getWorker: vi.fn(),
-      getLogger: vi.fn(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }))
-    } as unknown as BullMQBinding;
+    const binding = createBinding({ queue });
     const service = new DatasetDeleteMQService(binding);
     const data = { teamId: 'team-1', datasetId: 'dataset-1' };
 
@@ -86,11 +159,7 @@ describe('BullMQ business services', () => {
       add: vi.fn().mockResolvedValue({ id: 'job-2' }),
       getJob: vi.fn().mockResolvedValue(terminalJob)
     };
-    const binding = {
-      getQueue: vi.fn(() => queue),
-      getWorker: vi.fn(),
-      getLogger: vi.fn(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }))
-    } as unknown as BullMQBinding;
+    const binding = createBinding({ queue });
     const service = new CollectionUpdateMQService(binding);
     const data = { teamId: 'team-1', datasetId: 'dataset-1', collectionId: 'collection-1' };
 
@@ -113,11 +182,7 @@ describe('BullMQ business services', () => {
 
   it('forces terminal failure cleanup on the collection update worker', () => {
     const worker = { name: 'collectionUpdate' };
-    const binding = {
-      getQueue: vi.fn(),
-      getWorker: vi.fn(() => worker),
-      getLogger: vi.fn()
-    } as unknown as BullMQBinding;
+    const binding = createBinding({ worker });
     const service = new CollectionUpdateMQService(binding);
     const processor = vi.fn();
 
@@ -134,11 +199,7 @@ describe('BullMQ business services', () => {
       add: vi.fn().mockResolvedValue({ id: 'job-skill-delete' }),
       getJob: vi.fn().mockResolvedValue(null)
     };
-    const binding = {
-      getQueue: vi.fn(() => queue),
-      getWorker: vi.fn(),
-      getLogger: vi.fn(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }))
-    } as unknown as BullMQBinding;
+    const binding = createBinding({ queue });
     const service = new SkillDeleteMQService(binding);
     const data = { teamId: 'team-1', skillId: 'skill-1' };
 
@@ -157,12 +218,8 @@ describe('BullMQ business services', () => {
       add: vi.fn().mockRejectedValue(error),
       getJob: vi.fn().mockResolvedValue(null)
     };
-    const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn() };
-    const binding = {
-      getQueue: vi.fn(() => queue),
-      getWorker: vi.fn(),
-      getLogger: vi.fn(() => logger)
-    } as unknown as BullMQBinding;
+    const logger = createLogger();
+    const binding = createBinding({ queue, logger });
     const service = new CollectionUpdateMQService(binding);
 
     await expect(
@@ -187,12 +244,8 @@ describe('BullMQ business services', () => {
       add: vi.fn().mockRejectedValue(new Error('Job already exists')),
       getJob: vi.fn().mockResolvedValueOnce(terminalJob).mockResolvedValueOnce(activeJob)
     };
-    const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn() };
-    const binding = {
-      getQueue: vi.fn(() => queue),
-      getWorker: vi.fn(),
-      getLogger: vi.fn(() => logger)
-    } as unknown as BullMQBinding;
+    const logger = createLogger();
+    const binding = createBinding({ queue, logger });
     const service = new CollectionUpdateMQService(binding);
 
     await expect(
@@ -205,52 +258,29 @@ describe('BullMQ business services', () => {
     });
   });
 
-  it('uses bucket-qualified encoded job IDs for S3 object and prefix deletions', async () => {
+  it('deduplicates S3 deletes by bucket and TTL record, including independent jobs for the same prefix', async () => {
     const queue = {
       add: vi.fn().mockResolvedValue({ id: 'job-3' }),
       getJob: vi.fn().mockResolvedValue(null)
     };
-    const binding = {
-      getQueue: vi.fn(() => queue),
-      getWorker: vi.fn()
-    } as unknown as BullMQBinding;
-    const service = new S3FileDeleteMQService(binding);
+    const service = new S3FileDeleteMQService(createBinding({ queue }));
+    const jobs = [
+      { bucketName: 'bucket-a', key: 'folder/a:b.txt', ttlId: '1' },
+      { bucketName: 'bucket-a', keys: ['k1', 'k2'], ttlId: '2' },
+      { bucketName: 'bucket-a', prefix: 'folder/a:b/', ttlId: '3' },
+      { bucketName: 'bucket-a', prefix: 'folder/a:b/', ttlId: '4' }
+    ];
 
-    await service.addJob({ bucketName: 'bucket-a', key: 'folder/a:b.txt' });
-    await service.addJob({ bucketName: 'bucket-b', key: 'folder/a:b.txt' });
-    await service.addJob({ bucketName: 'bucket-a', prefix: 'folder/a:b/' });
-    await service.addJob({ bucketName: 'a-b', key: 'c' });
-    await service.addJob({ bucketName: 'a', key: 'b-c' });
-
-    expect(queue.add).toHaveBeenNthCalledWith(
-      1,
-      'delete-s3-files',
-      { bucketName: 'bucket-a', key: 'folder/a:b.txt' },
-      expect.objectContaining({ jobId: 's3-key-bucket-a|folder%2Fa%3Ab.txt' })
-    );
-    expect(queue.add).toHaveBeenNthCalledWith(
-      2,
-      'delete-s3-files',
-      { bucketName: 'bucket-b', key: 'folder/a:b.txt' },
-      expect.objectContaining({ jobId: 's3-key-bucket-b|folder%2Fa%3Ab.txt' })
-    );
-    expect(queue.add).toHaveBeenNthCalledWith(
-      3,
-      'delete-s3-files',
-      { bucketName: 'bucket-a', prefix: 'folder/a:b/' },
-      expect.objectContaining({ jobId: 's3-prefix-bucket-a|folder%2Fa%3Ab%2F' })
-    );
-    expect(queue.add).toHaveBeenNthCalledWith(
-      4,
-      'delete-s3-files',
-      { bucketName: 'a-b', key: 'c' },
-      expect.objectContaining({ jobId: 's3-key-a-b|c' })
-    );
-    expect(queue.add).toHaveBeenNthCalledWith(
-      5,
-      'delete-s3-files',
-      { bucketName: 'a', key: 'b-c' },
-      expect.objectContaining({ jobId: 's3-key-a|b-c' })
-    );
+    for (const job of jobs) {
+      await service.addJob(job);
+      expect(queue.add).toHaveBeenLastCalledWith(
+        'delete-s3-files',
+        job,
+        expect.objectContaining({ jobId: `s3-ttl-bucket-a|${job.ttlId}` })
+      );
+    }
+    queue.getJob.mockResolvedValue({ getState: async () => 'active' });
+    await service.addJob(jobs[0]);
+    expect(queue.add).toHaveBeenCalledTimes(jobs.length);
   });
 });

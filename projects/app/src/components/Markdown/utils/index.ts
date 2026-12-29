@@ -1,9 +1,9 @@
+import { findIncompleteMediaCiteTagTailStart } from '@fastgpt/global/core/dataset/mediaCitation';
+
 export * from './plugins';
 export * from './hooks';
 export * from './runtimeContext';
 export * from './rehypeImageCitations';
-
-import remend, { type RemendOptions } from 'remend';
 
 export enum CodeClassNameEnum {
   guide = 'guide',
@@ -38,21 +38,6 @@ const streamingIncompleteTextMarkdownTailMarkers = ['**', '__', '~~'] as const;
 const streamingIncompleteItalicMarkdownTailMarkers = ['*', '_'] as const;
 const STREAMING_INCOMPLETE_MEDIA_MARKDOWN_TAIL_MAX_HIDE_LENGTH = 100;
 const STREAMING_INCOMPLETE_TEXT_MARKDOWN_TAIL_MAX_HIDE_LENGTH = 50;
-const streamingRemendOptions = {
-  bold: false,
-  boldItalic: false,
-  comparisonOperators: false,
-  htmlTags: false,
-  images: false,
-  inlineCode: false,
-  inlineKatex: false,
-  italic: false,
-  katex: true,
-  links: false,
-  setextHeadings: false,
-  singleTilde: false,
-  strikethrough: false
-} satisfies RemendOptions;
 
 const streamingBlockControlTailPattern =
   /(^|\n)[ \t]{0,3}(?:(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]?\]?|[*_]{1,3}|~~|`{1,2}|\${1,2})|#{1,6}|>+|\+|\d{1,9}[.)]?|[-*_]+|=+|~~|`{1,2}|\${1,2})[ \t]*$/;
@@ -419,6 +404,15 @@ export const hideStreamingIncompleteMarkdownTail = (
 
   if (!text || isInsideOpenCodeFence(text)) return text;
 
+  const mediaCiteTailStart = findIncompleteMediaCiteTagTailStart(text);
+  if (
+    mediaCiteTailStart !== -1 &&
+    !isEscapedAt(text, mediaCiteTailStart) &&
+    !isInsideInlineCode(text, mediaCiteTailStart)
+  ) {
+    return text.slice(0, mediaCiteTailStart);
+  }
+
   for (const pattern of streamingIncompleteMarkdownTailPatterns) {
     const match = text.match(pattern);
     const startIndex = match?.index;
@@ -447,10 +441,38 @@ export const hideStreamingIncompleteMarkdownTail = (
 /**
  * 为流式 Markdown 提供稳定的解析输入。
  *
- * 图片、链接和引用仍延迟到语法完整后再显示，避免请求半截 URL；粗体、斜体、删除线和
- * 行内代码则临时补齐尾部标记，使同一段文本从首次出现起就保持一致的 AST 结构。
+ * 图片、链接和引用仍延迟到语法完整后再显示，避免请求半截 URL；粗体、斜体、删除线、
+ * 行内代码和块级公式 `$$` 则临时补齐尾部标记，使同一段文本从首次出现起就保持一致的 AST 结构。
+ * 内置块级公式补齐逻辑替代 remend，避免 remend@1.3.0 模块顶层后行断言与 `.at(-1)` 在低版本 iOS Safari 报错。
  */
 export const prepareStreamingMarkdown = (text: string) => {
+  const isPartOfCodeFence = (source: string, index: number) =>
+    (index >= 2 && source.substring(index - 2, index + 1) === '```') ||
+    (index >= 1 && source.substring(index - 1, index + 2) === '```') ||
+    (index <= source.length - 3 && source.substring(index, index + 3) === '```');
+
+  const closeStreamingBlockKatex = (source: string) => {
+    let delimiterCount = 0;
+    let inInlineCode = false;
+    for (let i = 0; i < source.length - 1; i += 1) {
+      if (source[i] === '`' && !isPartOfCodeFence(source, i)) {
+        inInlineCode = !inInlineCode;
+      }
+      if (!inInlineCode && source[i] === '$' && source[i + 1] === '$') {
+        delimiterCount += 1;
+        i += 1;
+      }
+    }
+    if (delimiterCount % 2 === 0) return source;
+    if (source.endsWith('$') && !source.endsWith('$$')) return `${source}$`;
+    const firstOpenIndex = source.indexOf('$$');
+    return firstOpenIndex !== -1 &&
+      source.indexOf('\n', firstOpenIndex) !== -1 &&
+      !source.endsWith('\n')
+      ? `${source}\n$$`
+      : `${source}$$`;
+  };
+
   const sourceWithoutIncompleteMedia = hideStreamingIncompleteMarkdownTail(text, {
     hideTextFormatting: false
   });
@@ -467,31 +489,25 @@ export const prepareStreamingMarkdown = (text: string) => {
       ? sourceWithoutBlockControlTail.slice(0, -1)
       : sourceWithoutBlockControlTail;
     const sourceWithCompletedEmphasis = completeStreamingEmphasis(sourceForRepair);
-    const repairedSource = remend(sourceWithCompletedEmphasis, streamingRemendOptions);
+    const repairedSource = closeStreamingBlockKatex(sourceWithCompletedEmphasis);
 
-    // remend 会移除单个尾随空格。放回闭合标记外，避免列表 marker 退化或空格进入强调。
+    // 临时剥离的单个尾随空格放回闭合标记外，避免列表 marker 退化或空格进入强调。
     return shouldRestoreTrailingSpace ? `${repairedSource} ` : repairedSource;
   };
 
   if (openCodeFenceStart === undefined) return repairSource(sourceWithoutIncompleteMedia);
-  return `${repairSource(sourceWithoutIncompleteMedia.slice(0, openCodeFenceStart))}${sourceWithoutIncompleteMedia.slice(openCodeFenceStart)}`;
+  const openFenceTail = sourceWithoutIncompleteMedia.slice(openCodeFenceStart);
+  return `${repairSource(sourceWithoutIncompleteMedia.slice(0, openCodeFenceStart))}${openFenceTail}`;
 };
 
 export const mdTextFormat = (text: string) => {
-  // 处理 Windows 文件路径中的反斜杠，防止被 Markdown 转义：C:\path\file 或 c:\path\file
-  text = text.replace(/([A-Za-z]:\\[^\s`\[\]()]*)/g, (match) => {
-    return match.replace(/\\/g, '\\\\');
-  });
-
-  // Format latex to $$
-  const pattern = /(```[\s\S]*?```|`.*?`)|\\\[([\s\S]*?[^\\])\\\]|\\\((.*?)\\\)/g;
-  text = text.replace(pattern, (match, codeBlock, squareBracket, roundBracket) => {
+  // Format block latex \[...\] to $$; 显式行内公式 \(...\) 交由 Remark 插件原生解析，避免降级为单 $ 后与货币规则冲突
+  const pattern = /(```[\s\S]*?```|`.*?`)|\\\[([\s\S]*?[^\\])\\\]/g;
+  text = text.replace(pattern, (match, codeBlock, squareBracket) => {
     if (codeBlock) {
       return codeBlock;
     } else if (squareBracket) {
       return `$$${squareBracket}$$`;
-    } else if (roundBracket) {
-      return `$${roundBracket}$`;
     }
     return match;
   });
@@ -513,9 +529,6 @@ export const mdTextFormat = (text: string) => {
     /(https?:\/\/[^\s，。！？；：、\[\]]+?)(?=\[([a-f0-9]{24})\]\(CITE\))/g,
     '$1 '
   );
-
-  // 处理链接后的中文标点符号，增加空格
-  text = text.replace(/(https?:\/\/[^\s，。！？；：、]+)([，。！？；：、])/g, '$1 $2');
 
   return text;
 };

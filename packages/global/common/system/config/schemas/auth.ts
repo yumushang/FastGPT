@@ -1,4 +1,5 @@
 import z from 'zod';
+import { FastGPTTeamModeSchema } from '../../types';
 import { positiveInteger, textWithDefault, urlWithDefault } from './primitives';
 
 /** 短信模板仅保存中文模板 ID。 */
@@ -8,7 +9,11 @@ const SmsTemplateConfigSchema = z.strictObject({
 
 const LoginSmsConfigSchema = z.strictObject({
   login: SmsTemplateConfigSchema.prefault({}),
-  register: SmsTemplateConfigSchema.prefault({}),
+  // 已弃用：旧手机号注册短信模板，保留字段标记弃用（运行时仅使用 login 模板，不再开放配置写入）。
+  register: SmsTemplateConfigSchema.prefault({}).meta({
+    deprecated: true,
+    description: '已弃用；旧手机号注册短信模板，保留字段标记弃用，运行时不再使用'
+  }),
   resetPassword: SmsTemplateConfigSchema.prefault({}),
   changePassword: SmsTemplateConfigSchema.prefault({}),
   bindNotification: SmsTemplateConfigSchema.prefault({}),
@@ -71,11 +76,12 @@ const AccountCancellationConfigSchema = z.strictObject({
 export const AuthConfigSchema = z.strictObject({
   openApiKeyMaxCount: positiveInteger(100),
   passwordExpiredMonth: z.number().int().positive().nullable().default(null),
-  // 仅兼容历史实例文档和已发布迁移；运行时由 Pro TEAM_MODE 决定，不再开放配置写入。
-  teamMode: z
-    .enum(['multi', 'single', 'sync'])
-    .default('single')
-    .meta({ deprecated: true, description: '历史团队模式，现由 Pro TEAM_MODE 环境变量控制' }),
+  allowMemberEditName: z.boolean().default(true),
+  // 已弃用：历史团队模式字段，现由 Pro TEAM_MODE 环境变量控制，保留字段标记弃用（不再开放配置写入）。
+  teamMode: FastGPTTeamModeSchema.default('single').meta({
+    deprecated: true,
+    description: '已弃用；历史团队模式，现由 Pro TEAM_MODE 环境变量控制'
+  }),
   loginProviders: z
     .strictObject({
       email: EmailLoginConfigSchema.prefault({}),

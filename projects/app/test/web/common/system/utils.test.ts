@@ -1,12 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FastGPTFeConfigsType } from '@fastgpt/global/common/system/types';
-import { downloadFetch, getIsMemberSyncMode, getRegisterMethods } from '@/web/common/system/utils';
+import { downloadFetch, getIsMemberSyncMode, getLoginMethods } from '@/web/common/system/utils';
 import { getErrText } from '@fastgpt/global/common/error/utils';
 import {
   FASTGPT_WEB_REQUEST_HEADER,
   FASTGPT_WEB_REQUEST_VALUE
 } from '@fastgpt/global/common/system/constants';
+
+// 下载错误与保存逻辑单测隔离认证传输；续约和重试由共享 Session 模块专项覆盖。
+const fetchWithSessionSpy = vi.hoisted(() =>
+  vi.fn((...args: Parameters<typeof fetch>) => fetch(...args))
+);
+vi.mock('@fastgpt/web/common/auth/session', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@fastgpt/web/common/auth/session')>()),
+  fetchWithSession: fetchWithSessionSpy
+}));
 
 const createFeConfigs = (overrides: Partial<FastGPTFeConfigsType>): FastGPTFeConfigsType => ({
   limit: { uploadFileMaxAmount: 10, uploadFileMaxSize: 100 },
@@ -52,6 +61,7 @@ describe('downloadFetch', () => {
 
     expect(error).toBeInstanceOf(Error);
     expect(getErrText(error)).toBe('common:error.too_many_request');
+    expect(fetchWithSessionSpy).toHaveBeenCalledOnce();
     expect(createObjectURL).not.toHaveBeenCalled();
     expect(createElement).not.toHaveBeenCalled();
   });
@@ -86,10 +96,10 @@ describe('downloadFetch', () => {
       expect.stringContaining('/api/core/app/logs/exportLogs'),
       {
         method: 'POST',
-        headers: {
+        headers: expect.objectContaining({
           'Content-Type': 'application/json',
           [FASTGPT_WEB_REQUEST_HEADER]: FASTGPT_WEB_REQUEST_VALUE
-        },
+        }),
         body: JSON.stringify({ appId: 'app-id' })
       }
     );
@@ -100,32 +110,89 @@ describe('downloadFetch', () => {
     expect(removeChild).toHaveBeenCalledWith(anchor);
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:download');
   });
+
+  it('resolves filename from Content-Disposition when omitted and preserves explicit empty filename', async () => {
+    const encoded = encodeURIComponent('（测试文件）.xlsx');
+    fetchMock.mockResolvedValueOnce(
+      new Response('binary', {
+        status: 200,
+        headers: {
+          'Content-Disposition': `attachment; filename="${encoded}"; filename*=UTF-8''${encoded}`
+        }
+      })
+    );
+
+    await downloadFetch({
+      url: '/api/core/ai/sandbox/download',
+      body: { skillId: 'skill-1', chatId: 'edit-debug', path: '（测试文件）.xlsx' },
+      fallbackFilename: 'fallback.zip'
+    });
+    expect(anchor.download).toBe('（测试文件）.xlsx');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response('binary', {
+        status: 200,
+        headers: { 'Content-Disposition': 'attachment; filename="server.txt"' }
+      })
+    );
+    await downloadFetch({ url: '/api/export', filename: '', fallbackFilename: 'fallback.txt' });
+    expect(anchor.download).toBe('');
+
+    anchor.download = 'sentinel';
+    await downloadFetch({ url: 'https://example.com/file.txt', filename: '' });
+    expect(anchor.download).toBe('');
+  });
 });
 
 describe('system fe config utils', () => {
-  it('filters legacy sync from register methods', () => {
-    expect(getRegisterMethods(createFeConfigs({ register_method: ['sync'] }))).toEqual([]);
-    expect(
-      getRegisterMethods(createFeConfigs({ register_method: ['email', 'sync', 'phone'] }))
-    ).toEqual(['email', 'phone']);
+  it('detects member sync mode from authoritative teamMode', () => {
+    expect(getIsMemberSyncMode(createFeConfigs({ teamMode: 'sync' }))).toBe(true);
+    expect(getIsMemberSyncMode(createFeConfigs({ teamMode: 'single' }))).toBe(false);
+    expect(getIsMemberSyncMode(createFeConfigs({ teamMode: 'multi' }))).toBe(false);
+    expect(getIsMemberSyncMode(createFeConfigs({}))).toBe(false);
   });
 
-  it('detects member sync mode from new teamMode and legacy register_method', () => {
-    expect(getIsMemberSyncMode(createFeConfigs({ teamMode: 'sync', register_method: [] }))).toBe(
-      true
-    );
-    expect(getIsMemberSyncMode(createFeConfigs({ register_method: ['sync'] }))).toBe(true);
+  it('reads login_method while excluding sync mode and community edition', () => {
     expect(
-      getIsMemberSyncMode(createFeConfigs({ teamMode: 'single', register_method: ['sync'] }))
-    ).toBe(false);
+      getLoginMethods(
+        createFeConfigs({
+          isPlus: true,
+          login_method: ['email', 'phone']
+        })
+      )
+    ).toEqual(['email', 'phone']);
     expect(
-      getIsMemberSyncMode(createFeConfigs({ teamMode: 'multi', register_method: ['sync'] }))
-    ).toBe(false);
+      getLoginMethods(
+        createFeConfigs({
+          isPlus: true,
+          login_method: ['email']
+        })
+      )
+    ).toEqual(['email']);
     expect(
-      getIsMemberSyncMode(createFeConfigs({ teamMode: 'multi', register_method: ['phone'] }))
-    ).toBe(false);
-    expect(getIsMemberSyncMode(createFeConfigs({ teamMode: 'single', register_method: [] }))).toBe(
-      false
-    );
+      getLoginMethods(
+        createFeConfigs({
+          isPlus: true,
+          login_method: []
+        })
+      )
+    ).toEqual([]);
+    expect(
+      getLoginMethods(
+        createFeConfigs({
+          isPlus: true,
+          teamMode: 'sync',
+          login_method: ['email']
+        })
+      )
+    ).toEqual([]);
+    expect(
+      getLoginMethods(
+        createFeConfigs({
+          isPlus: false,
+          login_method: ['email', 'phone']
+        })
+      )
+    ).toEqual([]);
   });
 });

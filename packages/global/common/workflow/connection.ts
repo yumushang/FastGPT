@@ -1,5 +1,127 @@
 import { NodeOutputKeyEnum } from '../../core/workflow/constants';
-import { FlowNodeTypeEnum } from '../../core/workflow/node/constant';
+import {
+  FlowNodeOutputTypeEnum,
+  FlowNodeTypeEnum,
+  workflowBranchInputKeys
+} from '../../core/workflow/node/constant';
+import type { StoreEdgeItemType } from '../../core/workflow/type/edge';
+import type { StoreNodeItemType } from '../../core/workflow/type/node';
+import { i18nT } from '../i18n/utils';
+import { UserConfigError } from '../error/utils';
+import { getHandleId } from './reference';
+
+/** 只有声明该分支配置的节点类型才会用输入值生成连接端口。 */
+export const getWorkflowBranchInputKey = (nodeType: FlowNodeTypeEnum) =>
+  workflowBranchInputKeys.get(nodeType);
+
+/** 模板按 key 合并端口，运行时还按 ID 解析输出引用。合并前后都必须能唯一定位。 */
+export const getDuplicateWorkflowPortKeys = (ports: readonly { key: string; id?: string }[]) => {
+  const duplicates: string[] = [];
+  const keys = new Set<string>();
+  const ids = new Set<string>();
+  for (const { key, id } of ports) {
+    if (keys.has(key) || (id !== undefined && ids.has(id))) duplicates.push(key);
+    keys.add(key);
+    if (id !== undefined) ids.add(id);
+  }
+  return duplicates;
+};
+
+const legacySourceDirections = ['left', 'top', 'bottom'];
+const legacyTargetDirections = ['right', 'top', 'bottom'];
+
+/** 历史普通出口统一到右侧；分支和显式输出保留原名以匹配真实端口。 */
+export const normalizeWorkflowSourceHandle = (
+  handle: string,
+  node: Pick<StoreNodeItemType, 'nodeId' | 'flowNodeType'> & {
+    outputs: readonly Pick<StoreNodeItemType['outputs'][number], 'key' | 'type'>[];
+  }
+) => {
+  const prefix = getHandleId({ nodeId: node.nodeId, type: 'source', key: '' });
+  if (!handle.startsWith(prefix)) return handle;
+
+  const key = handle.slice(prefix.length);
+  if (
+    !legacySourceDirections.includes(key) ||
+    getWorkflowBranchInputKey(node.flowNodeType) !== undefined ||
+    node.outputs.some(
+      (output) => output.type === FlowNodeOutputTypeEnum.source && output.key === key
+    )
+  ) {
+    return handle;
+  }
+  return getHandleId({ nodeId: node.nodeId, type: 'source', key: 'right' });
+};
+
+/** 历史普通入口统一到左侧，工具入口保持原值。 */
+export const normalizeWorkflowTargetHandle = (handle: string, nodeId: string) => {
+  const prefix = getHandleId({ nodeId, type: 'target', key: '' });
+  return handle.startsWith(prefix) && legacyTargetDirections.includes(handle.slice(prefix.length))
+    ? getHandleId({ nodeId, type: 'target', key: 'left' })
+    : handle;
+};
+
+/** 清理已有版本中的悬挂边，供编辑和复制历史数据时使用。 */
+export const filterWorkflowEdgesWithExistingNodes = ({
+  nodes,
+  edges
+}: {
+  nodes: readonly Pick<StoreNodeItemType, 'nodeId'>[];
+  edges: readonly StoreEdgeItemType[];
+}) => {
+  const nodeIds = new Set(nodes.map(({ nodeId }) => nodeId));
+  return edges.filter(({ source, target }) => nodeIds.has(source) && nodeIds.has(target));
+};
+
+/** 保证编辑器可建图，孤立节点和缺失父节点保留给业务诊断。 */
+export const assertWorkflowDocumentStructure = ({
+  nodes,
+  edges
+}: {
+  nodes: readonly Pick<StoreNodeItemType, 'nodeId' | 'parentNodeId'>[];
+  edges: readonly Pick<StoreEdgeItemType, 'source' | 'target'>[];
+}): void => {
+  // 内部诊断保留具体位置，面向用户只返回可翻译的结构提示。
+  const invalidStructure = (reason: string) =>
+    new UserConfigError(reason, i18nT('common:api_error.workflow_invalid_structure'));
+  const parentByNodeId = new Map<string, string | undefined>();
+  for (const { nodeId, parentNodeId } of nodes) {
+    if (!nodeId.trim()) throw invalidStructure('Empty workflow node id');
+    if (parentByNodeId.has(nodeId)) throw invalidStructure(`Duplicate workflow node id: ${nodeId}`);
+    parentByNodeId.set(nodeId, parentNodeId);
+  }
+
+  // 父链独立于执行边，允许草稿保存尚未连通的流程。
+  const checked = new Set<string>();
+  for (const [nodeId, parentId] of parentByNodeId) {
+    if (!parentId || checked.has(nodeId)) continue;
+
+    const chain = new Set<string>();
+    let currentId: string | undefined = nodeId;
+    while (currentId && !checked.has(currentId)) {
+      if (chain.has(currentId)) throw invalidStructure(`Circular workflow parent: ${currentId}`);
+      chain.add(currentId);
+      currentId = parentByNodeId.get(currentId);
+    }
+    chain.forEach((id) => checked.add(id));
+  }
+
+  for (const { source, target } of edges) {
+    if (!parentByNodeId.has(source) || !parentByNodeId.has(target)) {
+      throw invalidStructure(`Workflow edge references a missing node: ${source} -> ${target}`);
+    }
+  }
+};
+
+/** 草稿仅剔除失去端点的连线。节点身份和容器层级存在歧义时保留上次草稿。 */
+export const getWorkflowDraftEdges = (draft: {
+  nodes: readonly Pick<StoreNodeItemType, 'nodeId' | 'parentNodeId'>[];
+  edges: readonly StoreEdgeItemType[];
+}) => {
+  const edges = filterWorkflowEdgesWithExistingNodes(draft);
+  assertWorkflowDocumentStructure({ nodes: draft.nodes, edges });
+  return edges;
+};
 
 type ConnectionEdge = {
   source?: string;

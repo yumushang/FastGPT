@@ -1,137 +1,238 @@
-import type { ChatItemMiniType, UserChatItemFileItemType } from '@fastgpt/global/core/chat/type';
+import z from 'zod';
+import type {
+  ChatItemMiniType,
+  UserChatItemFileItemType,
+  UserChatItemValueItemType
+} from '@fastgpt/global/core/chat/type';
+import { createWorkflowRuntimeSummary, getWorkflowRuntimeSummary } from '../utils/summary';
 
-import { runWorkflow, type RunWorkflowProps } from '../index';
+import { runWorkflow } from '../index';
+import type { RunWorkflowProps } from '../type';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { ChatRoleEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { workflowSseEvent } from '@fastgpt/global/core/workflow/runtime/sse';
 import {
   getWorkflowEntryNodeIds,
-  storeEdges2RuntimeEdges,
-  rewriteNodeOutputByHistories,
-  storeNodes2RuntimeNodes
+  storeEdges2RuntimeEdges
 } from '@fastgpt/global/core/workflow/runtime/utils';
+import { storeNodes2RuntimeNodes } from '@fastgpt/global/common/workflow/runtime';
 import { type NodeInputKeyEnum, NodeOutputKeyEnum } from '@fastgpt/global/core/workflow/constants';
-import { filterWorkflowToolInputVariables } from '@fastgpt/global/core/app/tool/workflowTool/utils';
-import { appData2FlowNodeIO } from '@fastgpt/global/common/app/workflow';
 
 import { DispatchNodeResponseKeyEnum } from '@fastgpt/global/core/workflow/runtime/constants';
-import {
-  getNodeErrResponse,
-  getHistories,
-  removeUnfinishedInteractiveHistories,
-  safePoints
-} from '../utils';
-import { getWorkflowFileVariableInputs, WorkflowVariableState } from '../utils/variables';
+import { getNodeErrResponse, getHistories, safePoints } from '../utils';
+import { getWorkflowFileVariableInputs, WorkflowVariableState } from '../context/variables';
 import { chatValue2RuntimePrompt, runtimePrompt2ChatsValue } from '@fastgpt/global/core/chat/adapt';
 import type { DispatchNodeResultType, ModuleDispatchProps } from '../../types/runtime';
-import { prepareWorkflowFiles, runWithDerivedWorkflowFileContext } from '../../utils/context';
+import {
+  getWorkflowContext,
+  hasAppCycle,
+  isInsideToolCall,
+  isWorkflowStopping,
+  pushWorkflowCallFrame,
+  runWithDerivedWorkflowFileContext,
+  runWithContext,
+  type WorkflowRuntimeControl
+} from '../context';
+import { isDbTransactionOutcomeUnknownError } from '@fastgpt/dal/db/errors';
+import { UserError } from '@fastgpt/global/common/error/utils';
+import type { WorkflowFileInput } from '../context/file';
+import { WorkflowMemoryContext } from '../context/memory';
+import type { WorkflowNodeResponseScopeOptions } from '../context/nodeResponse';
+import type { WorkflowCheckpointContext } from '../../checkpoint/type';
+import type { WorkflowResponseType } from '@fastgpt/global/core/workflow/runtime/sse';
+import type {
+  RuntimeNodeItemType,
+  WorkflowResourceContext
+} from '@fastgpt/global/core/workflow/runtime/type';
+import type { AppVersionSchemaType } from '@fastgpt/global/core/app/version/type';
 import { loadChildWorkflowWithResource } from '../../resource/service';
 import { getUserChatInfo } from '../../../../support/user/team/utils';
-import { getWorkflowRuntimeSummary } from '../utils/summary';
-import { WorkflowMemoryState } from '../../memory/state';
 import { MODERATION_BLOCKED_REPLACE_TEXT } from '@fastgpt/global/core/plugin/moderation/constants';
 
-/**
- * 加载并执行子应用工作流（供画布子应用节点与 Agent 子应用工具共用）。
- *
- * - 变量过滤：`resourceType === 'tool'` 时按子应用输入声明过滤 `rawVariables`，`agent` 透传原始变量。
- * - 输入与交互恢复：存在 `lastInteractive` 时优先透传当前轮交互 `query`，否则由 `userChatInput` 与文件列表构造子流程输入。
- * - 流式控制：`forbidStream` 为 `true`（`tool` 默认开启）时关闭子流程 `stream` 与 `workflowStreamResponse`；未禁流且父流程开启流式时先输出换行分隔符再复用父流响应。
- */
-export const runChildAppWorkflow = async ({
-  appId,
-  versionId,
-  resourceType,
-  userChatInput,
-  history,
-  userInputFiles = [],
-  rawVariables = {},
-  forbidStream = resourceType === 'tool',
-  ...workflowProps
-}: Omit<
-  RunWorkflowProps,
-  'runtimeNodes' | 'runtimeEdges' | 'chatConfig' | 'memoryState' | 'histories' | 'stream'
-> & {
-  stream?: boolean;
-  memoryState?: WorkflowMemoryState;
-  histories?: ChatItemMiniType[];
-  node?: { nodeId?: string };
-  usagePush?: ModuleDispatchProps<any>['usagePush'];
-  nodeSummary?: ModuleDispatchProps<any>['nodeSummary'];
-  appId: string;
-  versionId?: string;
-  resourceType: 'agent' | 'tool';
-  userChatInput: string;
-  history?: ChatItemMiniType[] | number;
-  userInputFiles?: UserChatItemFileItemType[];
-  rawVariables?: Record<string, any>;
-  forbidStream?: boolean;
-}) => {
-  const isTool = resourceType === 'tool';
-  const { appData, childVersion, resourceContext } = await loadChildWorkflowWithResource({
-    appId,
-    versionId,
-    tmbId: workflowProps.runningUserInfo.tmbId,
-    type: resourceType
-  });
-  const { nodes, edges, chatConfig } = childVersion;
-  const isChatAgent = appData.type === AppTypeEnum.chatAgent;
+export const ChildWorkflowCheckpointStateSchema = z.object({
+  childVariables: z.record(z.string(), z.any()).optional(),
+  clearedVariableKeys: z.array(z.string()).optional(),
+  childMemories: z.record(z.string(), z.any()).optional()
+});
+export type ChildWorkflowCheckpointState = z.infer<typeof ChildWorkflowCheckpointStateSchema>;
 
-  if (!forbidStream && workflowProps.stream) {
-    workflowProps.workflowStreamResponse?.(workflowSseEvent.answerDelta('\n'));
+/** 从子工作流断点状态还原变量覆盖快照（保留显式清空为 undefined 的键）。 */
+const restoreChildCheckpointVariables = (
+  state?: Pick<ChildWorkflowCheckpointState, 'childVariables' | 'clearedVariableKeys'>
+): Record<string, unknown> | undefined => {
+  if (!state) return undefined;
+  const restored: Record<string, unknown> = { ...(state.childVariables ?? {}) };
+  for (const key of state.clearedVariableKeys ?? []) {
+    restored[key] = undefined;
   }
+  return restored;
+};
 
-  const resolvedVariables = isTool
-    ? filterWorkflowToolInputVariables({
-        inputs: appData2FlowNodeIO({ chatConfig, isChatAgent }).inputs,
-        variables: rawVariables
-      })
-    : rawVariables;
-  const { fileUrlList, ...childrenAppVariables } = resolvedVariables;
-  const resolvedInputFiles =
-    isTool && Array.isArray(fileUrlList)
-      ? await prepareWorkflowFiles({ files: fileUrlList.map((url: string) => ({ url })) })
-      : userInputFiles;
+/** 统一保存或清理子工作流断点状态（暂停时自动派生 clearedVariableKeys 与记忆差量，非停止终态清理作用域）。 */
+const finalizeChildWorkflowCheckpoint = ({
+  parentCheckpointContext,
+  isSuspended,
+  isStopping,
+  storeVariables,
+  childMemoryContext,
+  extraState
+}: {
+  parentCheckpointContext?: WorkflowCheckpointContext;
+  isSuspended: boolean;
+  isStopping: boolean;
+  storeVariables?: Record<string, unknown>;
+  childMemoryContext: WorkflowMemoryContext;
+  extraState?: Record<string, unknown>;
+}) => {
+  if (!parentCheckpointContext) return;
+  if (isSuspended) {
+    const clearedVariableKeys = storeVariables
+      ? Object.entries(storeVariables)
+          .filter(([, value]) => value === undefined)
+          .map(([key]) => key)
+      : [];
+    const childMemoryDelta = childMemoryContext.getDelta();
+    parentCheckpointContext.writeNodeState({
+      ...extraState,
+      childVariables: storeVariables,
+      ...(clearedVariableKeys.length ? { clearedVariableKeys } : {}),
+      ...(Object.keys(childMemoryDelta).length > 0 ? { childMemories: childMemoryDelta } : {})
+    });
+  } else if (!isStopping) {
+    parentCheckpointContext.clearScope();
+  }
+};
 
-  const interactive = workflowProps.lastInteractive;
-  const runtimeNodes = rewriteNodeOutputByHistories(
-    storeNodes2RuntimeNodes(nodes, getWorkflowEntryNodeIds(nodes, interactive || undefined)),
-    interactive
-  );
-  const runtimeEdges = storeEdges2RuntimeEdges(edges, interactive);
-  const theQuery = interactive
-    ? workflowProps.query
-    : runtimePrompt2ChatsValue({ files: resolvedInputFiles, text: userChatInput });
+export type ExecuteChildWorkflowMemoryScope = {
+  segment?: string;
+  history?: ChatItemMiniType[] | number;
+  histories?: ChatItemMiniType[];
+  isolated?: boolean;
+};
 
-  // Rewrite children app variables
-  const { externalProvider } = await getUserChatInfo(appData.tmbId);
-  const childRunningAppInfo = {
-    sourceType: ChatSourceTypeEnum.app,
-    sourceId: String(appData._id),
-    teamId: String(appData.teamId),
-    tmbId: String(appData.tmbId),
-    name: appData.name,
-    isChildApp: true
+export type ExecuteChildWorkflowPrepareParams = {
+  runtimeNodes: RuntimeNodeItemType[];
+  runtimeVariables: Record<string, any>;
+  filterFiles: <File extends WorkflowFileInput>(files: File[]) => File[];
+  isResumingChild: boolean;
+  isPaymentPauseResume: boolean;
+};
+
+export type ExecuteChildWorkflowParams = Omit<
+  RunWorkflowProps,
+  | 'runtimeNodes'
+  | 'runtimeEdges'
+  | 'chatConfig'
+  | 'histories'
+  | 'stream'
+  | 'query'
+  | 'runningAppInfo'
+> & {
+  childRunningAppInfo: RunWorkflowProps['runningAppInfo'];
+  externalProviderTmbId?: string;
+  childVersion: {
+    nodes: AppVersionSchemaType['nodes'];
+    edges: AppVersionSchemaType['edges'];
+    chatConfig?: AppVersionSchemaType['chatConfig'];
   };
-  const parentMemoryState = WorkflowMemoryState.fromWorkflow(workflowProps);
-  // ChatAgent 不支持外部配置聊天记录，运行时直接透传父级历史并由内部 AgentNode 应用默认 50 轮限制。
-  const effectiveHistory = isChatAgent ? undefined : history;
-  const parentHistories = workflowProps.histories ?? [];
-  const inputHistories = isTool
-    ? []
-    : isChatAgent
-      ? parentHistories
-      : getHistories(effectiveHistory, parentHistories);
+  resourceContext: WorkflowResourceContext;
+  query?: RunWorkflowProps['query'];
+  histories: ChatItemMiniType[];
+  inputVariables: Record<string, any>;
+  extraFiles?: WorkflowFileInput[];
+  memoryScope?: ExecuteChildWorkflowMemoryScope;
+  restoredCheckpointState?: ChildWorkflowCheckpointState;
+  stream: boolean;
+  workflowStreamResponse?: WorkflowResponseType;
+  runtimeControlOverrides?: Partial<WorkflowRuntimeControl>;
+  nodeResponseScopeOverrides?: Omit<WorkflowNodeResponseScopeOptions, 'workflowRuntimeSummary'>;
+  prepareExecution?: (params: ExecuteChildWorkflowPrepareParams) => {
+    runtimeNodes?: RuntimeNodeItemType[];
+    query?: UserChatItemValueItemType[];
+  };
+  getCheckpointExtraState?: (
+    result: Awaited<ReturnType<typeof runWorkflow>>
+  ) => Record<string, unknown> | undefined;
+};
 
-  const workflowResult = await runWithDerivedWorkflowFileContext({
-    query: theQuery,
-    histories: inputHistories,
-    files: getWorkflowFileVariableInputs({
-      variablesConfig: chatConfig.variables ?? [],
-      inputVariables: childrenAppVariables
-    }),
+/**
+ * 纯基础设施内核：统一执行子应用、工作流插件与 Tool 子 Agent 工作流，零 `isTool` / `resourceType` 分支。
+ *
+ * 集中收敛子断点读写/派生/清理、记忆作用域派生、派生文件上下文、子变量初始化与运行时摘要聚合；
+ * 上层编排仅通过 `prepareExecution` 与 `getCheckpointExtraState` 注入插件入参或子 Agent 扩展断点字段。
+ */
+export const executeChildWorkflow = async ({
+  childRunningAppInfo,
+  externalProviderTmbId,
+  childVersion,
+  resourceContext,
+  query,
+  histories,
+  inputVariables,
+  extraFiles = [],
+  memoryScope,
+  restoredCheckpointState,
+  stream,
+  workflowStreamResponse,
+  runtimeControlOverrides,
+  nodeResponseScopeOverrides,
+  prepareExecution,
+  getCheckpointExtraState,
+  ...workflowProps
+}: ExecuteChildWorkflowParams) => {
+  const parentContext = getWorkflowContext();
+  const parentCheckpointContext = parentContext.checkpointContext;
+  const isResumingChild = Boolean(parentCheckpointContext?.isOnResumePath());
+  // 跨应用压栈公共入口统一拦截递归环路（覆盖画布子应用、插件与子 Agent 工具），保留同 App 容器与合法断点恢复语义。
+  if (!isResumingChild && hasAppCycle(parentContext.runtimeControl, childRunningAppInfo.sourceId)) {
+    throw new UserError(
+      `Recursive workflow invocation detected for app "${childRunningAppInfo.name}" (${childRunningAppInfo.sourceId}).`
+    );
+  }
+  const isPaymentPauseResume = Boolean(parentCheckpointContext?.hasPaymentPauseInScope('child'));
+  const restoredState =
+    restoredCheckpointState ??
+    (isResumingChild
+      ? parentCheckpointContext?.readNodeState(ChildWorkflowCheckpointStateSchema)
+      : undefined);
+  const checkpointVariables = restoreChildCheckpointVariables(restoredState);
+
+  const childMemoryContext = memoryScope?.isolated
+    ? WorkflowMemoryContext.fromRecord({})
+    : parentContext.memoryContext.fork(memoryScope?.segment, {
+        history: memoryScope?.history,
+        histories: memoryScope?.histories,
+        hasInteractiveResume: isResumingChild
+      });
+  if (restoredState?.childMemories) {
+    childMemoryContext.merge(restoredState.childMemories);
+  }
+  const childCheckpointContext = parentCheckpointContext?.forkScope('child');
+
+  const { nodes, edges, chatConfig = {} } = childVersion;
+  const baseRuntimeNodes = storeNodes2RuntimeNodes(
+    nodes,
+    isResumingChild ? [] : getWorkflowEntryNodeIds(nodes)
+  );
+  const runtimeEdges = storeEdges2RuntimeEdges(edges);
+
+  const { externalProvider } = await getUserChatInfo(
+    externalProviderTmbId ?? childRunningAppInfo.tmbId
+  );
+
+  return runWithDerivedWorkflowFileContext({
+    query,
+    histories,
+    files: [
+      ...extraFiles,
+      ...getWorkflowFileVariableInputs({
+        variablesConfig: chatConfig.variables ?? [],
+        inputVariables,
+        checkpointVariables
+      })
+    ],
     resourceContext,
-    fn: async ({ resolveInputFile, query: childQuery, histories: childHistories }) => {
+    fn: async ({ resolveInputFile, query: childQuery, histories: childHistories, filterFiles }) => {
       const childrenVariableState = await WorkflowVariableState.create({
         timezone: workflowProps.timezone,
         runningAppInfo: childRunningAppInfo,
@@ -139,50 +240,174 @@ export const runChildAppWorkflow = async ({
         responseChatItemId: workflowProps.responseChatItemId,
         histories: childHistories,
         uid: workflowProps.uid,
-        variablesConfig: chatConfig.variables,
-        inputVariables: childrenAppVariables,
+        variablesConfig: chatConfig.variables ?? [],
+        inputVariables,
+        checkpointVariables,
         externalVariables: externalProvider?.externalWorkflowVariables,
-        sourceVariableState: workflowProps.variableState,
+        sourceVariableState: getWorkflowContext().variableContext,
         resolveInputFile
       });
-      // 应用工具按 appId 隔离记忆作用域；画布子应用按节点隔离，并在自定义历史切片时跳过继承父级记忆。
-      const childMemoryState = isTool
-        ? parentMemoryState.fork(`app:${childRunningAppInfo.sourceId}`)
-        : parentMemoryState.fork(
-            workflowProps.node?.nodeId ? `node:${workflowProps.node.nodeId}` : undefined,
-            {
-              history: effectiveHistory,
-              histories: childHistories,
-              hasInteractiveResume: !!interactive
-            }
-          );
 
-      const result = await runWorkflow({
-        ...workflowProps,
-        memoryState: childMemoryState,
-        isToolCall: isTool ? true : workflowProps.isToolCall,
-        stream: forbidStream ? false : Boolean(workflowProps.stream),
-        ...(forbidStream ? { workflowStreamResponse: undefined } : {}),
-        runningAppInfo: childRunningAppInfo,
-        runtimeNodes,
-        runtimeEdges,
-        histories: childHistories,
-        variableState: childrenVariableState,
-        query: childQuery,
-        chatConfig
+      const prepared = prepareExecution?.({
+        runtimeNodes: baseRuntimeNodes,
+        runtimeVariables: childrenVariableState.toRuntimeRecord(),
+        filterFiles,
+        isResumingChild,
+        isPaymentPauseResume
       });
+      const runtimeNodes = prepared?.runtimeNodes ?? baseRuntimeNodes;
+      const effectiveQuery = prepared?.query ?? childQuery;
+
+      const derivedParentContext = getWorkflowContext();
+      const childContext = derivedParentContext.getChildContext({
+        workflowStreamResponse,
+        memoryContext: childMemoryContext,
+        checkpointContext: childCheckpointContext,
+        stepMemoContext: derivedParentContext.stepMemoContext?.forkScope('child'),
+        ...(runtimeControlOverrides ? { runtimeControl: runtimeControlOverrides } : {}),
+        variableContext: childrenVariableState,
+        nodeResponseSink: derivedParentContext.nodeResponseSink.getChildContext({
+          workflowRuntimeSummary: createWorkflowRuntimeSummary(),
+          ...(workflowProps.nodeResponseParentId !== undefined
+            ? { defaultParentId: workflowProps.nodeResponseParentId }
+            : {}),
+          ...nodeResponseScopeOverrides
+        })
+      });
+
+      const result = await runWithContext(childContext, () =>
+        runWorkflow({
+          ...workflowProps,
+          checkpointContext: childCheckpointContext,
+          stream,
+          runningAppInfo: childRunningAppInfo,
+          runtimeNodes,
+          runtimeEdges,
+          histories: childHistories,
+          query: effectiveQuery,
+          chatConfig
+        })
+      );
+
+      const isSuspended = Boolean(result.workflowSuspendResult);
+      const isStopping = isWorkflowStopping(derivedParentContext);
+      finalizeChildWorkflowCheckpoint({
+        parentCheckpointContext,
+        isSuspended,
+        isStopping,
+        storeVariables: isSuspended ? childrenVariableState.toStoreRecord() : undefined,
+        childMemoryContext,
+        extraState: isSuspended ? getCheckpointExtraState?.(result) : undefined
+      });
+
+      const runtimeSummary = getWorkflowRuntimeSummary({
+        workflowRuntimeSummary: result.workflowRuntimeSummary
+      });
+
       return {
         ...result,
-        completeMessages: childHistories.concat(
-          interactive ? [] : [{ obj: ChatRoleEnum.Human, value: childQuery }],
-          { obj: ChatRoleEnum.AI, value: result.assistantResponses }
-        )
+        childRunningAppInfo,
+        runtimeSummary,
+        isSuspended,
+        isStopping,
+        isResumingChild,
+        childQuery: effectiveQuery,
+        childHistories
       };
     }
   });
-  if (isTool) {
-    parentMemoryState.merge(workflowResult.system_memories);
+};
+
+/**
+ * 加载并执行画布子应用工作流（供画布 `appModule` 与兼容旧节点 `abandoned/runApp` 使用）。
+ * Tool 模式子 Agent 位于 `dispatch/ai/agent/sub/app/`，此处仅保留画布语义。
+ */
+export const runChildAppWorkflow = async ({
+  appId,
+  versionId,
+  userChatInput,
+  history,
+  userInputFiles = [],
+  rawVariables = {},
+  forbidStream = false,
+  ...workflowProps
+}: Omit<
+  RunWorkflowProps,
+  'runtimeNodes' | 'runtimeEdges' | 'chatConfig' | 'histories' | 'stream'
+> & {
+  stream?: boolean;
+  histories?: ChatItemMiniType[];
+  node?: { nodeId?: string };
+  usagePush?: ModuleDispatchProps<any>['usagePush'];
+  nodeSummary?: ModuleDispatchProps<any>['nodeSummary'];
+  appId: string;
+  versionId?: string;
+  userChatInput: string;
+  history?: ChatItemMiniType[] | number;
+  userInputFiles?: UserChatItemFileItemType[];
+  rawVariables?: Record<string, any>;
+  forbidStream?: boolean;
+}) => {
+  const { appData, childVersion, resourceContext } = await loadChildWorkflowWithResource({
+    appId,
+    versionId,
+    tmbId: workflowProps.runningUserInfo.tmbId,
+    type: 'agent'
+  });
+  const isChatAgent = appData.type === AppTypeEnum.chatAgent;
+
+  const parentContext = getWorkflowContext();
+  if (!forbidStream && workflowProps.stream) {
+    parentContext.workflowStreamResponse?.(workflowSseEvent.answerDelta('\n'));
   }
+
+  const { fileUrlList: _omitFileUrlList, ...childrenAppVariables } = rawVariables;
+  const parentCheckpointContext = parentContext.checkpointContext;
+  const isResumingChild = Boolean(parentCheckpointContext?.isOnResumePath());
+  const isPaymentPauseResume = Boolean(parentCheckpointContext?.hasPaymentPauseInScope('child'));
+
+  // 欠费暂停恢复时绝不以 "continue" 覆盖子应用真实入参（防止子流程 WorkflowStart 尚未执行时入参被破坏）。
+  const theQuery =
+    isResumingChild && !isPaymentPauseResume
+      ? workflowProps.query
+      : runtimePrompt2ChatsValue({ files: userInputFiles, text: userChatInput });
+
+  // ChatAgent 不支持外部配置聊天记录，运行时直接透传父级历史并由内部 AgentNode 应用默认 50 轮限制。
+  const effectiveHistory = isChatAgent ? undefined : history;
+  const parentHistories = workflowProps.histories ?? [];
+  const inputHistories = isChatAgent
+    ? parentHistories
+    : getHistories(effectiveHistory, parentHistories);
+
+  const workflowResult = await executeChildWorkflow({
+    ...workflowProps,
+    childRunningAppInfo: {
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: String(appData._id),
+      teamId: String(appData.teamId),
+      tmbId: String(appData.tmbId),
+      name: appData.name,
+      isChildApp: true
+    },
+    childVersion,
+    resourceContext,
+    query: theQuery,
+    histories: inputHistories,
+    inputVariables: childrenAppVariables,
+    memoryScope: {
+      segment: workflowProps.node?.nodeId ? `node:${workflowProps.node.nodeId}` : undefined,
+      history: effectiveHistory,
+      histories: inputHistories
+    },
+    stream: forbidStream ? false : Boolean(workflowProps.stream),
+    workflowStreamResponse: forbidStream ? undefined : parentContext.workflowStreamResponse,
+    runtimeControlOverrides: {
+      callStack: pushWorkflowCallFrame(parentContext.runtimeControl, {
+        kind: 'workflow',
+        appId: String(appData._id)
+      })
+    }
+  });
 
   // ChatAgent 的 AgentNode 将包含工具中间轮次与交互恢复前序轮次的完整过程文本写入 toolResponse，
   // 而 assistantResponses 仅保留当前轮次的聊天气泡，优先取 toolResponse 以与原生 AgentNode 保持一致。
@@ -190,30 +415,31 @@ export const runChildAppWorkflow = async ({
     isChatAgent && typeof workflowResult.toolResponse === 'string'
       ? workflowResult.toolResponse
       : chatValue2RuntimePrompt(workflowResult.assistantResponses).text;
-  const runtimeSummary = getWorkflowRuntimeSummary({
-    workflowRuntimeSummary: workflowResult.workflowRuntimeSummary
+  const { runtimeSummary } = workflowResult;
+  const totalPoints = workflowResult.flowUsages.reduce(
+    (sum, item) => sum + safePoints(item.totalPoints),
+    0
+  );
+  workflowProps.usagePush?.([{ moduleName: appData.name, totalPoints }]);
+  workflowProps.nodeSummary?.mergeNodeSummary({
+    llmInputTokens: runtimeSummary.llmInputTokens,
+    llmOutputTokens: runtimeSummary.llmOutputTokens,
+    totalPoints: Math.max(runtimeSummary.totalPoints ?? 0, totalPoints),
+    citeCollectionIds: runtimeSummary.citeCollectionIds
   });
-  if (!isTool) {
-    const totalPoints = workflowResult.flowUsages.reduce(
-      (sum, item) => sum + safePoints(item.totalPoints),
-      0
-    );
-    workflowProps.usagePush?.([{ moduleName: appData.name, totalPoints }]);
-    workflowProps.nodeSummary?.mergeNodeSummary({
-      llmInputTokens: runtimeSummary.llmInputTokens,
-      llmOutputTokens: runtimeSummary.llmOutputTokens,
-      totalPoints,
-      citeCollectionIds: runtimeSummary.citeCollectionIds,
-      hasAgentSandbox: runtimeSummary.hasAgentSandbox
-    });
-  }
+
+  const completeMessages = workflowResult.childHistories.concat(
+    workflowResult.isResumingChild
+      ? []
+      : [{ obj: ChatRoleEnum.Human, value: workflowResult.childQuery }],
+    { obj: ChatRoleEnum.AI, value: workflowResult.assistantResponses }
+  );
 
   return {
     ...workflowResult,
     appData,
-    resolvedVariables,
     text,
-    runtimeSummary
+    completeMessages
   };
 };
 
@@ -234,9 +460,7 @@ type Response = DispatchNodeResultType<{
  */
 export const dispatchRunAppNode = async (props: Props): Promise<Response> => {
   const {
-    histories,
     query,
-    lastInteractive,
     node: { pluginId: appId, version },
     params: {
       system_forbid_stream = false,
@@ -247,15 +471,14 @@ export const dispatchRunAppNode = async (props: Props): Promise<Response> => {
     }
   } = props;
   const { files } = chatValue2RuntimePrompt(query);
-  const childrenInteractive =
-    lastInteractive?.type === 'childrenInteractive'
-      ? lastInteractive.params.childrenResponse
-      : undefined;
+  const isResumingChild = Boolean(getWorkflowContext().checkpointContext?.isOnResumePath());
   const userInputFiles = fileUrlList
-    ? await prepareWorkflowFiles({ files: fileUrlList.map((url) => ({ url })) })
+    ? await getWorkflowContext().fileContext.prepareFiles({
+        files: fileUrlList.map((url) => ({ url }))
+      })
     : files;
 
-  if (!childrenInteractive && !userChatInput && userInputFiles.length === 0) {
+  if (!isResumingChild && !userChatInput && userInputFiles.length === 0) {
     return getNodeErrResponse({ error: 'Input is empty' });
   }
   if (!appId) {
@@ -267,7 +490,7 @@ export const dispatchRunAppNode = async (props: Props): Promise<Response> => {
       appData,
       assistantResponses,
       runTimes,
-      workflowInteractiveResponse,
+      workflowSuspendResult,
       system_memories,
       customFeedbacks,
       completeMessages,
@@ -275,10 +498,8 @@ export const dispatchRunAppNode = async (props: Props): Promise<Response> => {
       runtimeSummary
     } = await runChildAppWorkflow({
       ...props,
-      lastInteractive: childrenInteractive,
       appId,
       versionId: version,
-      resourceType: 'agent',
       userChatInput,
       history,
       userInputFiles,
@@ -287,8 +508,9 @@ export const dispatchRunAppNode = async (props: Props): Promise<Response> => {
     });
 
     // 详情由子流程独立发布，父流程需要从摘要显式接收未捕获错误，才能触发自己的错误分支。
-    const isToolModerationBlocked = Boolean(props.isToolCall && runtimeSummary.hasModerationBlock);
-    if (props.isToolCall) {
+    const insideToolCall = isInsideToolCall(getWorkflowContext().runtimeControl);
+    const isToolModerationBlocked = Boolean(insideToolCall && runtimeSummary.hasModerationBlock);
+    if (insideToolCall) {
       props.nodeSummary?.mergeNodeSummary({
         ...(runtimeSummary.hasModerationBlock ? { hasModerationBlock: true } : {}),
         ...(runtimeSummary.hasToolResultModerated ? { hasToolResultModerated: true } : {})
@@ -296,7 +518,7 @@ export const dispatchRunAppNode = async (props: Props): Promise<Response> => {
     }
     const effectiveText = isToolModerationBlocked ? MODERATION_BLOCKED_REPLACE_TEXT : text;
     const errorText =
-      !isToolModerationBlocked && runtimeSummary.errorCount > 0
+      !isToolModerationBlocked && !workflowSuspendResult && runtimeSummary.errorCount > 0
         ? runtimeSummary.errorText || 'Run workflow failed'
         : undefined;
     return {
@@ -309,20 +531,12 @@ export const dispatchRunAppNode = async (props: Props): Promise<Response> => {
       }),
       [DispatchNodeResponseKeyEnum.answerText]: isToolModerationBlocked ? undefined : effectiveText,
       system_memories,
-      [DispatchNodeResponseKeyEnum.interactive]: workflowInteractiveResponse
+      [DispatchNodeResponseKeyEnum.interactive]: workflowSuspendResult
         ? {
-            type: 'childrenInteractive',
-            params: {
-              childrenResponse: workflowInteractiveResponse
-            }
+            type: 'suspended',
+            pendingInterrupts: workflowSuspendResult.pendingInterrupts
           }
         : undefined,
-      ...(!workflowInteractiveResponse && lastInteractive
-        ? {
-            [DispatchNodeResponseKeyEnum.rewriteHistories]:
-              removeUnfinishedInteractiveHistories(histories)
-          }
-        : {}),
       assistantResponses: system_forbid_stream || isToolModerationBlocked ? [] : assistantResponses,
       [DispatchNodeResponseKeyEnum.runTimes]: runTimes,
       [DispatchNodeResponseKeyEnum.nodeResponse]: {
@@ -338,6 +552,7 @@ export const dispatchRunAppNode = async (props: Props): Promise<Response> => {
       [DispatchNodeResponseKeyEnum.customFeedbacks]: customFeedbacks
     };
   } catch (error) {
+    if (isDbTransactionOutcomeUnknownError(error)) throw error;
     return getNodeErrResponse({ error });
   }
 };

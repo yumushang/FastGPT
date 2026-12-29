@@ -5,16 +5,11 @@ import { useRouter } from 'next/router';
 import { useSafeTranslation } from '@fastgpt/web/hooks/useSafeTranslation';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { type ParentIdType } from '@fastgpt/global/common/parentFolder/type';
-import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
-import { type TemplateTypeSchemaType } from '@fastgpt/global/core/app/type';
-import type { AppFormEditFormType } from '@fastgpt/global/core/app/formEdit/type';
+import { isKnownAppType, type TemplateTypeSchemaType } from '@fastgpt/global/core/app/type';
 import type { AppTemplateListItemType } from '@fastgpt/global/openapi/core/app/template/api';
-import { form2AppWorkflow } from '@/pageComponents/app/detail/Edit/SimpleApp/utils';
+import { createAppFromTemplate } from '@/pageComponents/dashboard/agent/utils/createAppFromTemplate';
 import MyBox from '@fastgpt/web/components/common/MyBox';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
-import { getTemplateMarketItemDetail } from '@/web/core/app/api/template';
-import { postCreateApp } from '@/web/core/app/api';
-import { webPushTrack } from '@/web/common/middle/tracks/utils';
 import Avatar from '@fastgpt/web/components/common/Avatar';
 
 import dynamic from 'next/dynamic';
@@ -25,7 +20,12 @@ import { usePersistedFilters } from '@fastgpt/web/hooks/usePersistedFilters';
 import MyIcon from '@fastgpt/web/components/common/Icon';
 import { appTypeTagMap } from '@/pageComponents/dashboard/constant';
 import MyTooltip from '@fastgpt/web/components/common/MyTooltip';
-import { getAppDetailRoute, isWorkflowAppType } from '@/web/core/app/utils';
+import {
+  getAppDetailRoute,
+  getSafeExperienceUrl,
+  isWorkflowAppType,
+  openExperienceUrl
+} from '@/web/core/app/utils';
 import { useUserStore } from '@/web/support/user/useUserStore';
 import { buildFilterStorageKey } from '@/web/common/filter/storageKey';
 import TemplateCategoryFilter from '@/pageComponents/dashboard/agent/filters/TemplateCategoryFilter';
@@ -87,37 +87,15 @@ const TemplateMarket = ({
   }, [categoryFilter, selectableTags, templateList]);
 
   const { runAsync: onUseTemplate, loading: isCreating } = useRequest(
-    async (template: AppTemplateListItemType) => {
-      const templateDetail = await getTemplateMarketItemDetail(template.templateId);
-
-      if (template.type === AppTypeEnum.simple) {
-        // TODO: 特殊类型
-        const completeWorkflow = form2AppWorkflow(
-          templateDetail.workflow as unknown as AppFormEditFormType,
-          t
-        );
-        templateDetail.workflow = completeWorkflow;
-      }
-
-      const appType = template.type as AppTypeEnum;
-      const appId = await postCreateApp({
+    async (template: AppTemplateListItemType) =>
+      createAppFromTemplate({
+        templateId: template.templateId,
         parentId,
         avatar: template.avatar,
         name: template.name,
-        type: appType,
-        nodes: templateDetail.workflow.nodes || [],
-        edges: templateDetail.workflow.edges || [],
-        chatConfig: templateDetail.workflow.chatConfig,
-        templateId: templateDetail.templateId
-      });
-
-      webPushTrack.useAppTemplate({
-        id: appId,
-        name: template.name
-      });
-
-      return { appId, appType };
-    },
+        type: template.type,
+        t
+      }),
     {
       onSuccess({ appId, appType }) {
         router.push(
@@ -135,7 +113,9 @@ const TemplateMarket = ({
   const TemplateCard = useCallback(
     ({ item }: { item: AppTemplateListItemType }) => {
       const { t } = useSafeTranslation();
-      const icon = appTypeTagMap[item.type as keyof typeof appTypeTagMap]?.icon;
+      const canUseTemplate = isKnownAppType(item.type);
+      const icon = isKnownAppType(item.type) ? appTypeTagMap[item.type]?.icon : 'common/info';
+      const experienceUrl = getSafeExperienceUrl(item.experienceUrl);
 
       return (
         <MyBox
@@ -164,7 +144,7 @@ const TemplateMarket = ({
             <Avatar src={item.avatar} borderRadius={'4px'} w={10} h={10} />
             <Box flex={1} />
             <Flex w={10} h={10} justifyContent={'center'} alignItems={'center'}>
-              <MyIcon name={icon as any} w={4} color={'myGray.900'} />
+              {icon && <MyIcon name={icon} w={4} color={'myGray.900'} />}
             </Flex>
           </HStack>
           <Box w={'100%'} minWidth={0}>
@@ -218,7 +198,7 @@ const TemplateMarket = ({
             </MyTooltip>
           </Box>
 
-          <Flex justifyContent={'space-between'} alignItems={'center'}>
+          <Flex justifyContent={'space-between'} alignItems={'center'} gap={2}>
             {(item.userGuide?.type === 'markdown' && item.userGuide?.content) ||
             (item.userGuide?.type === 'link' && item.userGuide?.link) ? (
               <UseGuideModal
@@ -233,6 +213,9 @@ const TemplateMarket = ({
                     color={'myGray.500'}
                     gap={1}
                     fontSize={'14px'}
+                    alignItems={'center'}
+                    flexShrink={0}
+                    whiteSpace={'nowrap'}
                     onClick={onClick}
                     _hover={{
                       color: 'primary.600'
@@ -246,16 +229,36 @@ const TemplateMarket = ({
             ) : (
               <Box></Box>
             )}
-            <Button
-              variant={'transparentBase'}
-              px={5}
-              py={2.5}
-              rounded={'sm'}
-              color={'primary.700'}
-              onClick={() => onUseTemplate(item)}
-            >
-              {t('app:templateMarket.Use')}
-            </Button>
+            <Flex alignItems={'center'} gap={2} flexShrink={0}>
+              {experienceUrl && (
+                <Button
+                  variant={'transparentBase'}
+                  px={{ base: 2, lg: 5 }}
+                  py={2.5}
+                  rounded={'sm'}
+                  color={'primary.700'}
+                  whiteSpace={'nowrap'}
+                  onClick={() => openExperienceUrl(experienceUrl)}
+                >
+                  {t('app:templateMarket.online_preview')}
+                </Button>
+              )}
+              <Button
+                variant={'transparentBase'}
+                px={experienceUrl ? { base: 2, lg: 5 } : 5}
+                py={2.5}
+                rounded={'sm'}
+                color={'primary.700'}
+                whiteSpace={'nowrap'}
+                isDisabled={!canUseTemplate}
+                onClick={() => {
+                  if (!canUseTemplate) return;
+                  onUseTemplate(item);
+                }}
+              >
+                {t('app:templateMarket.Use')}
+              </Button>
+            </Flex>
           </Flex>
         </MyBox>
       );
@@ -363,7 +366,7 @@ const TemplateMarket = ({
                         fontWeight={'medium'}
                         fontSize={'14px'}
                       >
-                        {t(item.typeName as any)}
+                        {t(item.typeName)}
                       </Box>
                       <Grid
                         gridTemplateColumns={[

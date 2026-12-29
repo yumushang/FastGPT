@@ -18,9 +18,9 @@ const createAdapter = () =>
 
 describe('AwsS3StorageAdapter.constructor', () => {
   it('rejects a non AWS-compatible vendor with the supported vendor list', () => {
-    expect(
-      () =>
-        new AwsS3StorageAdapter({
+    expect(() =>
+      Reflect.construct(AwsS3StorageAdapter, [
+        {
           vendor: 'oss',
           bucket: 'fastgpt-private',
           endpoint: 'http://localhost:9000',
@@ -29,7 +29,8 @@ describe('AwsS3StorageAdapter.constructor', () => {
             accessKeyId: 'access-key',
             secretAccessKey: 'secret-key'
           }
-        } as never)
+        }
+      ])
     ).toThrow('Invalid storage vendor: expected aws-s3,minio,r2');
   });
 });
@@ -335,11 +336,13 @@ describe('AwsS3StorageAdapter.multipartUpload', () => {
       })
     ).rejects.toThrow('Multipart part etag is required');
     await expect(
-      adapter.completeMultipartUpload({
-        key: 'file.txt',
-        uploadId: 'upload-1',
-        parts: [null]
-      } as never)
+      Reflect.apply(adapter.completeMultipartUpload, adapter, [
+        {
+          key: 'file.txt',
+          uploadId: 'upload-1',
+          parts: [null]
+        }
+      ])
     ).rejects.toThrow('Multipart part is invalid');
     expect(send).not.toHaveBeenCalled();
   });
@@ -535,5 +538,88 @@ describe('AwsS3StorageAdapter.generatePublicGetUrl', () => {
     expect(() => adapter.generatePublicGetUrl({ key: 'file.txt' })).toThrow(
       'publicEndpoint must not contain query or hash'
     );
+  });
+});
+
+describe('AwsS3StorageAdapter.uploadObject', () => {
+  it('rejects a pre-aborted upload without dispatching a request', async () => {
+    const adapter = createAdapter();
+    const send = vi.fn();
+    (adapter as any).client = { config: {}, send };
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      adapter.uploadObject({
+        key: 'dataset/team/file.txt',
+        body: Buffer.from('file'),
+        abortSignal: controller.signal
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('aborts an in-flight upload when the caller aborts', async () => {
+    const adapter = createAdapter();
+    const send = vi.fn(() => new Promise(() => {}));
+    (adapter as any).client = {
+      config: {
+        requestHandler: undefined,
+        forcePathStyle: false,
+        endpoint: () => ({
+          protocol: 'https:',
+          hostname: 's3.test',
+          port: '',
+          path: '/'
+        })
+      },
+      send
+    };
+    const controller = new AbortController();
+    const abortReason = new Error('client aborted');
+
+    const uploadPromise = adapter.uploadObject({
+      key: 'dataset/team/file.txt',
+      body: Readable.from([Buffer.from('file')]),
+      abortSignal: controller.signal
+    });
+    await vi.waitFor(() => expect(send).toHaveBeenCalled());
+    controller.abort(abortReason);
+
+    await expect(uploadPromise).rejects.toBe(abortReason);
+  });
+});
+
+describe('AwsS3StorageAdapter.listObjects', () => {
+  it('awaits each page without retaining keys and preserves the default aggregate result', async () => {
+    const adapter = createAdapter();
+    const send = vi.fn(async ({ input }: { input: { ContinuationToken?: string } }) =>
+      input.ContinuationToken === 'next'
+        ? { Contents: [{ Key: 'dataset/b' }] }
+        : {
+            Contents: [{ Key: 'dataset/a', LastModified: new Date(123456) }],
+            IsTruncated: true,
+            NextContinuationToken: 'next'
+          }
+    );
+    Object.assign(adapter, { client: { send } });
+    const seen: string[][] = [];
+    const result = await adapter.listObjects({
+      prefix: 'dataset/',
+      onPage: async (page, times) => {
+        expect(times).toEqual(seen.length ? new Map() : new Map([['dataset/a', 123456]]));
+        await Promise.resolve();
+        expect(send).toHaveBeenCalledTimes(seen.length + 1);
+        seen.push(page);
+      }
+    });
+    expect(result.keys).toEqual([]);
+    expect(seen).toEqual([['dataset/a'], ['dataset/b']]);
+    expect((await adapter.listObjects({ prefix: 'dataset/' })).keys).toEqual(seen.flat());
+  });
+  it('rejects truncated responses without a usable continuation token', async () => {
+    const adapter = createAdapter();
+    Object.assign(adapter, { client: { send: vi.fn().mockResolvedValue({ IsTruncated: true }) } });
+    await expect(adapter.listObjects({})).rejects.toThrow('cursor did not advance');
   });
 });
