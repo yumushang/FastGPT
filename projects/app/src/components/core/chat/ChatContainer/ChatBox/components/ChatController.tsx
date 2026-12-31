@@ -13,6 +13,7 @@ import MyImage from '@fastgpt/web/components/common/Image/MyImage';
 import { ChatRecordContext } from '@/web/core/chat/context/chatRecordContext';
 import { useRequest } from '@fastgpt/web/hooks/useRequest';
 import { eventBus, EventNameEnum } from '@/web/common/utils/eventbus';
+import { stripFlowTags } from '@/components/core/chat/utils/flowTags';
 
 export type ChatControllerProps = {
   isLastChild: boolean;
@@ -68,7 +69,10 @@ const ChatController = ({
   const setAudioPlayingChatId = useContextSelector(ChatBoxContext, (v) => v.setAudioPlayingChatId);
   const chatType = useContextSelector(ChatBoxContext, (v) => v.chatType);
 
-  const chatText = useMemo(() => formatChatValue2InputType(chat.value).text || '', [chat.value]);
+  const chatText = useMemo(
+    () => stripFlowTags(formatChatValue2InputType(chat.value).text || ''),
+    [chat.value]
+  );
 
   const isLogMode = chatType === 'log';
 

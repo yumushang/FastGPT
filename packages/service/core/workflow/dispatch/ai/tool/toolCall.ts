@@ -22,6 +22,7 @@ import {
 } from '@fastgpt/global/core/chat/adapt';
 import type {
   AIChatItemValueItemType,
+  ChatHistoryItemResType,
   ToolModuleResponseItemType,
   ToolProgressType
 } from '@fastgpt/global/core/chat/type';
@@ -95,7 +96,9 @@ import {
   type DocTagAttrs
 } from './documentStream';
 import { runAgentCall } from '../../../../ai/llm/agentCall';
+import { buildLLMRequestResponseNode } from '../../../../ai/llm/agentCall/responseNode';
 import { stripDSMLToolCalls } from '../../../../ai/llm/dsmlCall';
+import { i18nT } from '../../../../../../web/i18n/utils';
 import type { ToolCallChildrenInteractive } from '@fastgpt/global/core/workflow/template/system/interactive/type';
 import type { JsonSchemaPropertiesItemType } from '@fastgpt/global/core/app/jsonschema';
 import {
@@ -134,6 +137,8 @@ type ResponseType = {
   requestIds: string[];
   error?: string;
   toolDispatchFlowResponses: ChildResponseItemType[];
+  // 调用链子节点（按时间顺序：上下文压缩、每次 LLM 请求、工具调用），供完整响应展开
+  toolDetailResponses?: ChatHistoryItemResType[];
   toolCallInputTokens: number;
   toolCallOutputTokens: number;
   toolCallTotalPoints: number; // 每次 LLM 调用单独计价后的累计价格（用于梯度计费）
@@ -2017,6 +2022,8 @@ export const runToolCall = async (
 
   // 工具响应原始值
   const toolRunResponses: ChildResponseItemType[] = [];
+  // 调用链子节点（按时间顺序收集：每次 LLM 请求、工具调用、上下文压缩）
+  const callChainResponses: ChatHistoryItemResType[] = [];
 
   /* 子代理进度：仅子代理自身循环发射。收集器只在最外层建——内层 assistantResponses
      经 chats2GPTMessages 往返只保留 id/type/function，挂在内层的 childProcess 会丢。 */
@@ -2223,6 +2230,25 @@ export const runToolCall = async (
       userKey: externalProvider.openaiAccount,
       isAborted: checkIsStopping,
       usagePush,
+      // 每次 LLM 请求记为调用链子节点（完整响应里可展开）
+      onLLMResponse: (record) => {
+        callChainResponses.push(buildLLMRequestResponseNode(record));
+      },
+      // 上下文压缩同样进入调用链
+      onCompressContext: ({ modelName, inputTokens, outputTokens, totalPoints, seconds }) => {
+        callChainResponses.push({
+          nodeId: getNanoid(6),
+          id: getNanoid(6),
+          moduleType: FlowNodeTypeEnum.emptyNode,
+          moduleName: i18nT('chat:compress_llm_messages'),
+          moduleLogo: 'core/app/agent/child/contextCompress',
+          model: modelName,
+          inputTokens,
+          outputTokens,
+          totalPoints,
+          runningTime: seconds
+        });
+      },
       onReasoning({ text }) {
         if (!aiChatReasoning) return;
         if (isSubAgentLoop) {
@@ -2360,6 +2386,7 @@ export const runToolCall = async (
         } = await (async () => {
           if (isDocumentCall(call.function.name)) {
             const { name } = call.function;
+            const docToolStartTime = Date.now();
             // 写操作不补全截断的 JSON，但容忍字符串内裸控制字符（弱模型常见）。
             let args;
             try {
@@ -2411,6 +2438,21 @@ export const runToolCall = async (
             // 读取/大纲在历史中保留结构化摘要（版本、块 ID 与短预览），不再替换为“请重新读取”
             const summary = summarizeDocumentToolResponse(name, response);
             documentSummaries.set(call.id, summary);
+            // 文档工具调用也进入完整响应的调用链
+            callChainResponses.push({
+              nodeId: call.id,
+              id: call.id,
+              moduleType: FlowNodeTypeEnum.tool,
+              moduleName: tool?.name || documentNode?.name || name,
+              moduleLogo: tool?.avatar || documentNode?.avatar || '',
+              toolInput:
+                args && typeof args === 'object' && !Array.isArray(args)
+                  ? { summary: summarizeDocumentArgs(name, args) }
+                  : { args: call.function.arguments ?? '' },
+              toolRes: summary,
+              totalPoints: 0,
+              runningTime: +((Date.now() - docToolStartTime) / 1000).toFixed(2)
+            });
             return { response };
           }
           // 拦截 plan 控制工具调用
@@ -2424,13 +2466,13 @@ export const runToolCall = async (
             if (result.success) {
               activePlan = result.plan;
             }
-            toolRunResponses.push(
-              getPlanToolWorkflowResponse({
-                callId: call.id,
-                operation: call.function.name as 'set_plan' | 'update_plan',
-                message: result.message
-              })
-            );
+            const planFlowResponse = getPlanToolWorkflowResponse({
+              callId: call.id,
+              operation: call.function.name as 'set_plan' | 'update_plan',
+              message: result.message
+            });
+            toolRunResponses.push(planFlowResponse);
+            callChainResponses.push(...(planFlowResponse.flowResponses || []));
             if (!isSubAgentLoop) {
               if (result.success) {
                 workflowStreamResponse?.({
@@ -2734,6 +2776,7 @@ export const runToolCall = async (
 
         if (flowResponse) {
           toolRunResponses.push(flowResponse);
+          callChainResponses.push(...(flowResponse.flowResponses || []));
         }
 
         return {
@@ -2912,6 +2955,7 @@ export const runToolCall = async (
         }
 
         toolRunResponses.push(toolRunResponse);
+        callChainResponses.push(...(toolRunResponse.flowResponses || []));
         const assistantMessages = collapseToCard
           ? []
           : chats2GPTMessages({
@@ -3265,6 +3309,7 @@ export const runToolCall = async (
     requestIds,
     error,
     toolDispatchFlowResponses: toolRunResponses,
+    toolDetailResponses: callChainResponses,
     toolCallInputTokens: inputTokens,
     toolCallOutputTokens: outputTokens,
     toolCallTotalPoints: llmTotalPoints,

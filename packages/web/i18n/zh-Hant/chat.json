@@ -208,5 +208,13 @@
   "sandbox_status_ready_cold": "沙箱就緒",
   "sandbox_status_failed": "沙箱啟動失敗",
   "sandbox_status_lazyInit": "初始化沙箱...",
-  "skill_calling": "正在呼叫技能：{{name}}"
+  "skill_calling": "正在呼叫技能：{{name}}",
+  "flow_tag_generating": "生成中…",
+  "flow_tag_collapse": "收起",
+  "flow_tag_preview_body": "預覽正文",
+  "flow_tag_wenshu_card": "AI文書 · {{name}}",
+  "flow_tag_wenshu_unnamed": "AI文書",
+  "flow_tag_wenshu_op_create": "生成",
+  "flow_tag_wenshu_op_update": "更新",
+  "llm_request_node": "模型請求"
 }

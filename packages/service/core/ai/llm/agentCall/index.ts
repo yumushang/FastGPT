@@ -23,6 +23,21 @@ import { getLogger, LogCategories } from '../../../../common/logger';
 
 const logger = getLogger(LogCategories.MODULE.AI.AGENT);
 
+/** 单次 LLM 请求记录（用于完整响应里展示 Agent 内部调用链） */
+export type AgentLLMRequestRecord = {
+  requestId: string;
+  model: string;
+  runningTime: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalPoints: number;
+  finishReason?: CompletionFinishReason;
+  answerText?: string;
+  reasoningText?: string;
+  toolCalls?: { id: string; name: string }[];
+  error?: any;
+};
+
 type RunAgentCallProps = {
   maxRunAgentTimes: number;
   compressTaskDescription?: string;
@@ -50,6 +65,8 @@ type RunAgentCallProps = {
     totalPoints: number;
     seconds: number;
   }) => void;
+  // 每次 LLM 请求结束后回调（供完整响应记录调用链）
+  onLLMResponse?: (record: AgentLLMRequestRecord) => void;
   // 工具压缩后回调
   onToolCompress?: (e: {
     call: ChatCompletionMessageToolCall;
@@ -129,6 +146,7 @@ export const runAgentCall = async ({
   isAborted,
 
   onCompressContext,
+  onLLMResponse,
   childrenInteractiveParams,
   controlToolNames,
   compactToolCall,
@@ -276,11 +294,13 @@ export const runAgentCall = async ({
     }
 
     // 2. Request LLM
+    const requestStartTime = Date.now();
     // 已有直出段落时，收尾正文与末段之间补空行（流式首块前推送，历史 content 同前缀）
     let roundStreamPrefixed = false;
     let {
       requestId,
       answerText: answer,
+      reasoningText: reasoning = '',
       toolCalls = [],
       usage,
       responseEmptyTip,
@@ -323,6 +343,33 @@ export const runAgentCall = async ({
     requestError = error;
     requestIds.push(requestId);
 
+    // 单次 LLM 请求记录（完整响应调用链 / 计费）
+    const requestInputTokens = usage?.inputTokens ?? 0;
+    const requestOutputTokens = usage?.outputTokens ?? 0;
+    const requestTotalPoints = userKey
+      ? 0
+      : formatModelChars2Points({
+          model: modelData,
+          inputTokens: requestInputTokens,
+          outputTokens: requestOutputTokens
+        }).totalPoints;
+    onLLMResponse?.({
+      requestId,
+      model: modelData.name,
+      runningTime: +((Date.now() - requestStartTime) / 1000).toFixed(2),
+      inputTokens: requestInputTokens,
+      outputTokens: requestOutputTokens,
+      totalPoints: requestTotalPoints,
+      finishReason,
+      answerText: answer,
+      reasoningText: reasoning,
+      toolCalls: toolCalls.map((tool) => ({
+        id: tool.id,
+        name: tool.function?.name || ''
+      })),
+      error: requestError
+    });
+
     if (requestError) {
       break;
     }
@@ -353,24 +400,17 @@ export const runAgentCall = async ({
     }
 
     // Record usage
-    inputTokens += usage.inputTokens;
-    outputTokens += usage.outputTokens;
-    const totalPoints = userKey
-      ? 0
-      : formatModelChars2Points({
-          model: modelData,
-          inputTokens: usage.inputTokens,
-          outputTokens: usage.outputTokens
-        }).totalPoints;
-    llmTotalPoints += totalPoints; // 每次调用单独计价后累加，保证梯度计费正确
+    inputTokens += requestInputTokens;
+    outputTokens += requestOutputTokens;
+    llmTotalPoints += requestTotalPoints; // 每次调用单独计价后累加，保证梯度计费正确
 
     usagePush?.([
       {
         moduleName: i18nT('account_usage:agent_call'),
         model: modelData.name,
-        totalPoints,
-        inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens
+        totalPoints: requestTotalPoints,
+        inputTokens: requestInputTokens,
+        outputTokens: requestOutputTokens
       }
     ]);
 

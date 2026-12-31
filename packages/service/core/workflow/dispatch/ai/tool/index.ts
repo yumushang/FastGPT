@@ -410,6 +410,7 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
     const {
       toolWorkflowInteractiveResponse,
       toolDispatchFlowResponses, // tool flow response
+      toolDetailResponses,
       toolCallInputTokens,
       toolCallOutputTokens,
       toolCallTotalPoints,
@@ -482,7 +483,9 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
             10000,
             useVision
           ),
-          toolDetail: toolDispatchFlowResponses.map((item) => item.flowResponses).flat(),
+          toolDetail:
+            toolDetailResponses ??
+            toolDispatchFlowResponses.map((item) => item.flowResponses).flat(),
           mergeSignId: nodeId,
           finishReason: finish_reason,
           llmRequestIds: requestIds
@@ -521,7 +524,8 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
           10000,
           useVision
         ),
-        toolDetail: toolDispatchFlowResponses.map((item) => item.flowResponses).flat(),
+        toolDetail:
+          toolDetailResponses ?? toolDispatchFlowResponses.map((item) => item.flowResponses).flat(),
         mergeSignId: nodeId,
         finishReason: finish_reason,
         llmRequestIds: requestIds

@@ -78,6 +78,7 @@ import { TeamErrEnum } from '@fastgpt/global/common/error/code/team';
 import { useMemoEnhance } from '@fastgpt/web/hooks/useMemoEnhance';
 import { cloneDeep } from 'lodash';
 import { ChatGenerateStatusEnum } from '@fastgpt/global/core/chat/constants';
+import { stripFlowTags } from '@/components/core/chat/utils/flowTags';
 
 const FeedbackModal = dynamic(() => import('./components/FeedbackModal'));
 const SelectMarkCollection = dynamic(() => import('./components/SelectMarkCollection'));
@@ -379,7 +380,7 @@ const ChatBox = ({
           if (item.obj !== ChatRoleEnum.AI) return item;
 
           if (autoTTSResponse) {
-            splitText2Audio(formatChatValue2InputType(item.value).text || '');
+            splitText2Audio(stripFlowTags(formatChatValue2InputType(item.value).text || ''));
           }
 
           const updateIndex = (() => {
@@ -964,7 +965,7 @@ const ChatBox = ({
             }, 100);
 
             // tts audio
-            autoTTSResponse && splitText2Audio(responseText, true);
+            autoTTSResponse && splitText2Audio(stripFlowTags(responseText), true);
             const finishedInActiveChat = activeChatIdRef.current === chatId;
             setChatBoxData((state) =>
               state.chatId === chatId
@@ -1143,7 +1144,7 @@ const ChatBox = ({
         setAdminMarkData({
           dataId: chat.dataId,
           q,
-          a: formatChatValue2InputType(chat.value).text
+          a: stripFlowTags(formatChatValue2InputType(chat.value).text)
         });
       }
     };

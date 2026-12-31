@@ -212,5 +212,13 @@
   "sandbox_status_ready_cold": "Sandbox ready",
   "sandbox_status_failed": "Sandbox failed to start",
   "sandbox_status_lazyInit": "Initializing sandbox...",
-  "skill_calling": "Calling skill: {{name}}"
+  "skill_calling": "Calling skill: {{name}}",
+  "flow_tag_generating": "Generating…",
+  "flow_tag_collapse": "Collapse",
+  "flow_tag_preview_body": "Preview",
+  "flow_tag_wenshu_card": "AI Document · {{name}}",
+  "flow_tag_wenshu_unnamed": "AI Document",
+  "flow_tag_wenshu_op_create": "Create",
+  "flow_tag_wenshu_op_update": "Update",
+  "llm_request_node": "LLM Request"
 }

@@ -45,6 +45,7 @@ import type { AgentPlanType } from '@fastgpt/global/core/ai/agent/type';
 import { ChatRecordContext } from '@/web/core/chat/context/chatRecordContext';
 import Icon from '@fastgpt/web/components/common/Icon';
 import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
+import FlowTagText from './FlowTagText';
 
 const accordionButtonStyle = {
   w: 'auto',
@@ -140,7 +141,7 @@ const RenderResoningContent = React.memo(function RenderResoningContent({
           borderColor={'myGray.300'}
           color={'myGray.500'}
         >
-          <Markdown source={content} showAnimation={showAnimation} isDisabled={isDisabled} />
+          <FlowTagText text={content} showAnimation={showAnimation} isDisabled={isDisabled} />
         </AccordionPanel>
       </AccordionItem>
     </Accordion>
@@ -178,8 +179,8 @@ const RenderText = React.memo(function RenderText({
   }, [appId, chatId, chatItemDataId, outLinkAuthData]);
 
   return (
-    <Markdown
-      source={source}
+    <FlowTagText
+      text={source}
       showAnimation={showAnimation}
       chatAuthData={chatAuthData}
       onOpenCiteModal={onOpenCiteModal}

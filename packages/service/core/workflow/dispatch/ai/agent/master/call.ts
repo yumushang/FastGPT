@@ -3,6 +3,7 @@ import type {
   ChatCompletionTool
 } from '@fastgpt/global/core/ai/llm/type';
 import { runAgentCall } from '../../../../../ai/llm/agentCall';
+import { buildLLMRequestResponseNode } from '../../../../../ai/llm/agentCall/responseNode';
 import { chats2GPTMessages, runtimePrompt2ChatsValue } from '@fastgpt/global/core/chat/adapt';
 import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import { addFilePrompt2Input, ReadFileToolSchema } from '../sub/file/utils';
@@ -303,6 +304,10 @@ export const masterCall = async ({
         totalPoints,
         runningTime: seconds
       });
+    },
+    // 每次 LLM 请求记为调用链子节点（完整响应里可展开）
+    onLLMResponse: (record) => {
+      childrenResponses.push(buildLLMRequestResponseNode(record));
     },
     handleToolResponse: async ({ call, messages }) => {
       const toolId = call.function.name;

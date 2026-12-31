@@ -42,6 +42,7 @@ import {
   hasVisibleAnswer,
   hasPendingConfirm
 } from '../../../components/processFold';
+import { stripFlowTags } from '@/components/core/chat/utils/flowTags';
 
 const ResponseTags = dynamic(() => import('./ResponseTags'));
 
@@ -553,7 +554,9 @@ const ChatItem = ({ hasPlanCheck, ...props }: Props) => {
                         name={'copy'}
                         color={'myGray.500'}
                         _hover={{ color: 'primary.600' }}
-                        onClick={() => copyData(formatChatValue2InputType(value).text ?? '')}
+                        onClick={() =>
+                          copyData(stripFlowTags(formatChatValue2InputType(value).text ?? ''))
+                        }
                       />
                     </MyTooltip>
                   </Box>
