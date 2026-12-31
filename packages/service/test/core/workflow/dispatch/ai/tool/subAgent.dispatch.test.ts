@@ -62,6 +62,7 @@ vi.mock('@fastgpt/service/core/chat/document/controller', () => ({
 }));
 
 import {
+  buildAnnotationsPromptText,
   dispatchRunTools,
   documentTagSystemPrompt
 } from '@fastgpt/service/core/workflow/dispatch/ai/tool/index';
@@ -653,5 +654,45 @@ describe('documentTagSystemPrompt', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('跨块同一条意见合并为一个编号，覆盖段落逐个列出', () => {
+    const text = buildAnnotationsPromptText([
+      {
+        id: 'a2',
+        order: 1,
+        blockId: 3,
+        anchorText: '第三段原文',
+        selectedText: '第三段片段',
+        note: '精简这两段',
+        groupId: 'g1'
+      },
+      {
+        id: 'a1',
+        order: 1,
+        blockId: 2,
+        anchorText: '第二段原文',
+        selectedText: '第二段片段',
+        note: '精简这两段',
+        groupId: 'g1'
+      },
+      {
+        id: 'a3',
+        order: 2,
+        blockId: 5,
+        anchorText: '第五段原文',
+        note: '补充依据'
+      }
+    ]);
+    expect(text).toContain('[1] blockId=2、blockId=3');
+    expect(text).toContain('原文：第二段原文');
+    expect(text).toContain('原文：第三段原文');
+    expect(text).toContain('选中片段（blockId=2）：第二段片段');
+    expect(text).toContain('选中片段（blockId=3）：第三段片段');
+    expect(text.match(/意见：精简这两段/g)).toHaveLength(1);
+    expect(text).toContain('[2] blockId=5');
+    expect(text).toContain('意见：补充依据');
+    const prompt = documentTagSystemPrompt({ annotationsText: text });
+    expect(prompt).toContain('需要对其中每个 blockId 各输出一个标签');
   });
 });

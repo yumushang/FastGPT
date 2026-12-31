@@ -19,6 +19,7 @@ import type {
   UserChatItemValueItemType,
   ToolProgressType
 } from '@fastgpt/global/core/chat/type';
+import type { DocumentAnnotation } from '@fastgpt/global/core/chat/document';
 import { ChatRoleEnum } from '@fastgpt/global/core/chat/constants';
 import {
   GPTMessages2Chats,
@@ -45,6 +46,36 @@ import { splitPoolForLLM } from './subAgentUtils';
 import { isDocumentTagEnabled, isDocumentTagReviewEnabled } from './documentStream';
 import { selectionContext } from '../../../../chat/document/selection';
 
+// 批注上下文文本：同一条意见跨块拆分（同 groupId/同 order）合并为一条展示，
+// 覆盖的段落逐个列出，模型对每个段落分别输出标签。
+export function buildAnnotationsPromptText(annotations: DocumentAnnotation[]): string {
+  const groups = new Map<string, DocumentAnnotation[]>();
+  for (const annotation of [...annotations].sort(
+    (a, b) => a.order - b.order || a.blockId - b.blockId
+  )) {
+    const key = annotation.groupId ?? `row:${annotation.id}`;
+    const list = groups.get(key);
+    if (list) list.push(annotation);
+    else groups.set(key, [annotation]);
+  }
+  return [...groups.values()]
+    .map((list) => {
+      const [first] = list;
+      const blocks = list.map((item) => `blockId=${item.blockId}`).join('、');
+      const anchors = list.map((item) => `原文：${item.anchorText}`).join('\n');
+      const selected = list
+        .filter((item) => item.selectedText)
+        .map((item) => `选中片段（blockId=${item.blockId}）：${item.selectedText}`)
+        .join('\n');
+      return (
+        `[${first.order}] ${blocks}\n${anchors}` +
+        (selected ? `\n${selected}` : '') +
+        `\n意见：${first.note}`
+      );
+    })
+    .join('\n\n');
+}
+
 // 回复内 <doc> 标签写入协议的系统提示（正文不进工具参数）
 export function documentTagSystemPrompt(context?: {
   selectionContextText?: string;
@@ -53,7 +84,7 @@ export function documentTagSystemPrompt(context?: {
   const selectionContextText = context?.selectionContextText;
   const annotationsText = context?.annotationsText;
   const annotationRule =
-    '本轮存在用户批注（见下方批注上下文）：先按 order 逐条处理批注并输出 <doc> 标签；修改用 replace（block=批注块），删除用 delete（block=批注块），需新增用 insert（after=批注块；在批注块前插入则 after=批注块前一块，若批注块为第一块则 after="0"）。若用户消息还明确提出其他修改（例如删除或改写其他章节、在指定段落后/文末插入内容），也应按用户指示对相应段落输出 replace/delete/insert（after="end" 表示文末，after="0" 表示开头，可连续多次按顺序追加）；未提及的段落不要改动。同一块有多条批注时优先合并为一次完整 replace/delete，或按 order 顺序执行，避免相互覆盖；除用户明确要求新建报告外不得新建，用户要求时可用 create（title 必填）；不使用 rewrite_selection；标签可省略 version（同一轮多个标签整轮合并为一次版本递增，version 由服务端以本轮基线为准，模型无需计算版本）；标签外只写简短说明。若批注包含【选中片段】，意见中的“这/该片段/这一列/这一行”等指均指该选中片段，修改时以选中片段定位，但仍对整个批注块输出完整的 replace/delete 正文。每条批注都必须用一个完整的 <doc> 标签回应，不能用文字说明代替标签。';
+    '本轮存在用户批注（见下方批注上下文）：先按 order 逐条处理批注并输出 <doc> 标签；修改用 replace（block=批注块），删除用 delete（block=批注块），需新增用 insert（after=批注块；在批注块前插入则 after=批注块前一块，若批注块为第一块则 after="0"）。若用户消息还明确提出其他修改（例如删除或改写其他章节、在指定段落后/文末插入内容），也应按用户指示对相应段落输出 replace/delete/insert（after="end" 表示文末，after="0" 表示开头，可连续多次按顺序追加）；未提及的段落不要改动。同一块有多条批注时优先合并为一次完整 replace/delete，或按 order 顺序执行，避免相互覆盖；除用户明确要求新建报告外不得新建，用户要求时可用 create（title 必填）；不使用 rewrite_selection；标签可省略 version（同一轮多个标签整轮合并为一次版本递增，version 由服务端以本轮基线为准，模型无需计算版本）；标签外只写简短说明。若批注包含【选中片段】，意见中的“这/该片段/这一列/这一行”等指均指该选中片段，修改时以选中片段定位，但仍对整个批注块输出完整的 replace/delete 正文。每条批注都必须用一个完整的 <doc> 标签回应，不能用文字说明代替标签；批注里列出多个 blockId 时，表示同一条意见覆盖这些段落，需要对其中每个 blockId 各输出一个标签（内容按意见分别改写）。';
   // 横向页标记的写法与使用原则；哪些内容用横向页、前后内容是否一并放入，由模型判断
   const landscapeRule =
     '横向页：纵向页面放不下的内容（列数多或单元格内容长的表格），以及用户要求横向显示的内容，可以排到横向页上。写法：在需要横向页的内容前单独写一行 <!-- landscape -->，内容结束后单独写一行 <!-- /landscape -->；首次创建报告和之后的替换、插入都用这种写法，这两行标记不会保存进报告。表格标题、紧接表格的说明等是否和表格放进同一个横向页，根据阅读效果自行判断，其余内容保持纵向。文档快照里标有 [横向] 的内容块当前排在横向页上。';
@@ -313,15 +344,7 @@ export const dispatchRunTools = async (props: DispatchToolModuleProps): Promise<
         : undefined;
     const annotationsText =
       docTagMode && ctx?.annotations?.length
-        ? [...ctx.annotations]
-            .sort((a, b) => a.order - b.order)
-            .map(
-              (annotation) =>
-                `[${annotation.order}] blockId=${annotation.blockId}\n原文：${annotation.anchorText}` +
-                (annotation.selectedText ? `\n选中片段：${annotation.selectedText}` : '') +
-                `\n意见：${annotation.note}`
-            )
-            .join('\n\n')
+        ? buildAnnotationsPromptText(ctx.annotations)
         : undefined;
     const selectionPrompt = docTagMode
       ? documentTagSystemPrompt({ selectionContextText, annotationsText })

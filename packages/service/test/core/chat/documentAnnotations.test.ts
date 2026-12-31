@@ -56,6 +56,42 @@ describe('documentAnnotationsSchema', () => {
     ).toBe(true);
   });
 
+  it('跨块同一条意见：同 groupId 共用 order 通过，组内 order 不一致拒绝', () => {
+    expect(
+      documentAnnotationsSchema.safeParse([
+        annotation({ id: 'a1', order: 1, blockId: 1, groupId: 'g1' }),
+        annotation({ id: 'a2', order: 1, blockId: 2, groupId: 'g1' })
+      ]).success
+    ).toBe(true);
+    expect(
+      documentAnnotationsSchema.safeParse([
+        annotation({ id: 'a1', order: 1, blockId: 1, groupId: 'g1' }),
+        annotation({ id: 'a2', order: 2, blockId: 2, groupId: 'g1' })
+      ]).success
+    ).toBe(false);
+    // 不同组不能共用 order
+    expect(
+      documentAnnotationsSchema.safeParse([
+        annotation({ id: 'a1', order: 1, blockId: 1, groupId: 'g1' }),
+        annotation({ id: 'a2', order: 1, blockId: 2, groupId: 'g2' })
+      ]).success
+    ).toBe(false);
+  });
+
+  it('意见长度按组只计一次', () => {
+    const long = '字'.repeat(2000);
+    // 同一条意见拆成 11 行：按组只计一次（2000 字）应通过
+    const grouped = Array.from({ length: 11 }, (_, i) =>
+      annotation({ id: `g${i}`, order: 1, blockId: i + 1, note: long, groupId: 'g1' })
+    );
+    expect(documentAnnotationsSchema.safeParse(grouped).success).toBe(true);
+    // 11 条独立意见：合计 22000 字超限应拒绝
+    const ungrouped = Array.from({ length: 11 }, (_, i) =>
+      annotation({ id: `u${i}`, order: i + 1, blockId: i + 1, note: long })
+    );
+    expect(documentAnnotationsSchema.safeParse(ungrouped).success).toBe(false);
+  });
+
   it('限制条数、意见合计与原文合计上限', () => {
     expect(documentAnnotationsSchema.safeParse([]).success).toBe(false);
     const many = Array.from({ length: 51 }, (_, i) =>
